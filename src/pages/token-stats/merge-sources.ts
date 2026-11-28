@@ -56,6 +56,9 @@ function mergeGroups(left: TokenStatsGroup[], right: TokenStatsGroup[]): TokenSt
       project: existing.project ?? group.project,
       sessionId: existing.sessionId ?? group.sessionId,
       uid: existing.uid ?? group.uid,
+      // R9-01：会话 id 相同即为同一个会话，任一侧标了历史就保留标记——否则合并后
+      // 徽标会凭空消失（并集是展示层的，不代表会话又回到了磁盘上）。
+      historical: existing.historical === true || group.historical === true ? true : undefined,
     });
   }
   return [...merged.values()];
@@ -141,5 +144,7 @@ export function mergeTokenSources(
     parseErrors: base.parseErrors + extra.parseErrors,
     coverageStartAt: earliest(base.coverageStartAt, extra.coverageStartAt),
     coverageEndAt: latest(base.coverageEndAt, extra.coverageEndAt),
+    // 页头的「含 N 个已删除会话」按并集后的行数说话，与 `sessions` 里带标记的行一致。
+    historicalSessions: (base.historicalSessions ?? 0) + (extra.historicalSessions ?? 0),
   };
 }

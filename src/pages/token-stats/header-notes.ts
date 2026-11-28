@@ -31,6 +31,8 @@ export interface SourceNoteInput {
   coverageEndAt: number | null | undefined;
   /** 最后一条日志距今几天；`null` = 无从判断（无覆盖信息 / 时钟偏差）。 */
   staleDays: number | null;
+  /** R9-01：本来源合并进来的已删除会话条数；缺省 / 0 = 没有历史行，不写提示。 */
+  historicalSessions?: number | null;
 }
 
 export interface SourceNotes {
@@ -40,6 +42,14 @@ export interface SourceNotes {
   unassignedNote: string | null;
   /** 断更提示。IDE 用「客户端升级」文案，其它来源用中性文案。 */
   staleNote: string | null;
+  /**
+   * R9-01：`含 N 个已删除会话的历史数据`。
+   *
+   * 只在真的合并了历史行（`N > 0`）时出现：没有删除过会话的用户不该被提醒去看一份
+   * 不存在的「历史」。数字与 `sessions` 里带 `historical` 标记的行数同源
+   * （core 在合并后写入 `historicalSessions`）。
+   */
+  historyNote: string | null;
 }
 
 const MERGE_NOTE =
@@ -65,15 +75,17 @@ function neutralStaleNote(days: number, lastAt: number | null | undefined): stri
 }
 
 /**
- * 生成页头三条说明。
+ * 生成页头四条说明。
  *
  * 合并说明与「未归属」说明只在 `active === "codebuddy-ide"` 且确实合并过时返回；
- * 断更提示在 `staleDays` 达到 `STALE_HINT_DAYS` 时返回，文案随来源分档。
+ * 断更提示在 `staleDays` 达到 `STALE_HINT_DAYS` 时返回，文案随来源分档；
+ * 历史行提示（R9-01）在 `historicalSessions > 0` 时返回，与来源无关。
  */
 export function sourceNotes(input: SourceNoteInput): SourceNotes {
   const isIde = input.active === "codebuddy-ide";
   const merged = isIde && input.merged;
   const upgradeAt = input.upgradeAt;
+  const historical = input.historicalSessions ?? 0;
   return {
     mergeNote: merged
       ? typeof upgradeAt === "number" && upgradeAt > 0
@@ -86,6 +98,10 @@ export function sourceNotes(input: SourceNoteInput): SourceNotes {
         ? isIde
           ? ideStaleNote(input.staleDays, input.coverageEndAt)
           : neutralStaleNote(input.staleDays, input.coverageEndAt)
+        : null,
+    historyNote:
+      historical > 0
+        ? `含 ${historical} 个已删除会话的历史数据（数字来自本机历史库，不是当前磁盘上的日志）。`
         : null,
   };
 }

@@ -22,6 +22,7 @@ import { SettingsSyncCard } from "./settings-sync-card";
 import { SettingsToc } from "./settings-toc";
 import { StartupCard } from "./startup-card";
 import { SupportedToolsCard } from "./supported-tools-card";
+import { TokenHistoryCard } from "./token-history-card";
 import { UpdateCard } from "./update-card";
 import { filterSections, groupSettingsSections, visibleSettingsSections } from "./sections";
 
@@ -80,6 +81,7 @@ export default function SettingsPage() {
       "settings-notifications": () => <NotificationHistoryCard />,
       "settings-error-log": () => <ErrorLogCard />,
       "settings-credential": () => <CredentialCard />,
+      "settings-token-history": () => <TokenHistoryCard />,
       "settings-diagnostics": () => <DiagnosticsCard />,
       "settings-pending-writes": () => <PendingWritesCard />,
       "settings-updates": () => <UpdateCard />,

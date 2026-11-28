@@ -4,23 +4,30 @@
 //! 进程内单文件解析缓存（见 `cache.rs`）。WorkBuddy 删除会话时通常连正文文件一起删，
 //! 下次扫描就不再计入——用户看到的数字「凭空少了一截」。
 //!
+//! 本文件只负责**写入侧**（建表、upsert、标删、清空、概况）；把历史行合并回响应的是
+//! `history_merge.rs`，设置面回包在 `history_settings.rs`。三者共用同一个库与同一套
+//! `Totals::value()` 形状。
+//!
 //! 口径（与任务书 R9-01 一致）：
 //! - 每个来源扫描**完整成功**后 upsert 本轮的会话（`last_seen_at = now`、清 `deleted_at`）；
 //! - 按日 / 按模型 / 按小时行对该会话**先删后写**，避免重复累加；
 //! - 只有「数据根可读 + 扫描完整」时，才把本次**未出现**的会话标 `deleted_at`；
 //!   根缺失 / 扫描失败一律不判定（fail-open——否则一次读盘失败就会把整个来源标成已删除）；
 //! - `keepDeleted`（`token_history.json`）关闭时**不再新增**「未出现」会话的删除标记，
-//!   也不参与合并；已写入的行保留到用户点「清空已删除历史」。
+//!   也不参与合并；已写入的行保留到用户点「清空已删除历史」；
+//! - **不设自动保留上限**：用户不点清空就一直留着（体积在设置页展示）。
 //!
 //! 隐私：库里存会话标题、项目名、账号 uid。它**不进诊断包**（`diagnostics` 只收集
 //! 账号库/配置，不遍历 store 下的 SQLite），标题也不写进任何日志：错误只报路径与 SQL 阶段。
 
 use rusqlite::{params, Connection};
-use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::modules::config::{keep_deleted_enabled, store_dir_at, token_history_config_file_at};
+use crate::modules::config::{
+    keep_deleted_enabled, store_dir_at, token_history_config_file_at,
+};
 
 use super::*;
 
@@ -219,10 +226,8 @@ impl Recorder {
             value["historicalSessions"] = json!(0);
             return 0;
         }
-        match self.deleted_sessions(source, value) {
-            Ok(merged) => {
-                let count = merged.len();
-                apply_merged(value, merged);
+        match history_merge::merge_deleted(&self.conn, source, value) {
+            Ok(count) => {
                 value["historicalSessions"] = json!(count);
                 count
             }
@@ -233,155 +238,6 @@ impl Recorder {
                 0
             }
         }
-    }
-
-    /// 读出该来源所有已删除会话，并跳过仍在实时结果里的 id。
-    fn deleted_sessions(
-        &self,
-        source: &str,
-        value: &Value,
-    ) -> Result<Vec<HistoricalSession>, String> {
-        let live: HashSet<&str> = value
-            .get("sessions")
-            .and_then(Value::as_array)
-            .map(|rows| {
-                rows.iter()
-                    .filter_map(|row| row.get("sessionId").and_then(Value::as_str))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT session_id, title, project, uid, totals_json, hours_json
-                   FROM sessions WHERE source = ?1 AND deleted_at IS NOT NULL",
-            )
-            .map_err(|error| format!("查询已删除会话失败：{error}"))?;
-        let rows = stmt
-            .query_map([source], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                ))
-            })
-            .map_err(|error| format!("读取已删除会话失败：{error}"))?;
-
-        let mut sessions: Vec<HistoricalSession> = Vec::new();
-        for row in rows {
-            let (session_id, title, project, uid, totals_json, hours_json) =
-                row.map_err(|error| format!("解析已删除会话失败：{error}"))?;
-            if live.contains(session_id.as_str()) {
-                continue;
-            }
-            let Some(totals) = parse_totals(&totals_json) else {
-                continue;
-            };
-            let hours = parse_map(&hours_json);
-            sessions.push(HistoricalSession {
-                session_id,
-                title,
-                project,
-                uid,
-                totals,
-                hours,
-                daily: Vec::new(),
-                models: Vec::new(),
-                daily_models: Vec::new(),
-            });
-        }
-        if sessions.is_empty() {
-            return Ok(sessions);
-        }
-
-        // 逐会话明细：三条按 source 过滤的查询比「每个会话查一次」少两个数量级的往返。
-        // 索引表用**自有 String** 做键：下面要 `&mut sessions[*index]` 写明细，
-        // 借用 `session_id` 的 `&str` 键会把整个 Vec 冻住。
-        let by_session: HashMap<String, usize> = sessions
-            .iter()
-            .enumerate()
-            .map(|(index, session)| (session.session_id.clone(), index))
-            .collect();
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT d.session_id, d.date, d.totals_json FROM daily d
-                   JOIN sessions s ON s.source = d.source AND s.session_id = d.session_id
-                  WHERE d.source = ?1 AND s.deleted_at IS NOT NULL",
-            )
-            .map_err(|error| format!("查询历史按日失败：{error}"))?;
-        let rows = stmt
-            .query_map([source], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(|error| format!("读取历史按日失败：{error}"))?;
-        for row in rows.flatten() {
-            if let Some(index) = by_session.get(row.0.as_str()) {
-                if let Some(totals) = parse_totals(&row.2) {
-                    sessions[*index].daily.push((row.1, totals));
-                }
-            }
-        }
-
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT m.session_id, m.model, m.totals_json FROM models m
-                   JOIN sessions s ON s.source = m.source AND s.session_id = m.session_id
-                  WHERE m.source = ?1 AND s.deleted_at IS NOT NULL",
-            )
-            .map_err(|error| format!("查询历史按模型失败：{error}"))?;
-        let rows = stmt
-            .query_map([source], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(|error| format!("读取历史按模型失败：{error}"))?;
-        for row in rows.flatten() {
-            if let Some(index) = by_session.get(row.0.as_str()) {
-                if let Some(totals) = parse_totals(&row.2) {
-                    sessions[*index].models.push((row.1, totals));
-                }
-            }
-        }
-
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT dm.session_id, dm.date, dm.model, dm.totals_json FROM daily_models dm
-                   JOIN sessions s ON s.source = dm.source AND s.session_id = dm.session_id
-                  WHERE dm.source = ?1 AND s.deleted_at IS NOT NULL",
-            )
-            .map_err(|error| format!("查询历史按模型趋势失败：{error}"))?;
-        let rows = stmt
-            .query_map([source], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })
-            .map_err(|error| format!("读取历史按模型趋势失败：{error}"))?;
-        for row in rows.flatten() {
-            if let Some(index) = by_session.get(row.0.as_str()) {
-                if let Some(totals) = parse_totals(&row.3) {
-                    sessions[*index].daily_models.push((row.1, row.2, totals));
-                }
-            }
-        }
-        Ok(sessions)
     }
 
     /// 库里的历史条数 / 已删除条数 / 文件体积（设置页展示用；不读任何会话内容）。
@@ -408,17 +264,48 @@ impl Recorder {
     }
 }
 
-/// 历史库里的一个已删除会话（读取侧的中间结构）。
-struct HistoricalSession {
-    session_id: String,
-    title: Option<String>,
-    project: String,
-    uid: String,
-    totals: Value,
-    hours: Map<String, Value>,
-    daily: Vec<(String, Value)>,
-    models: Vec<(String, Value)>,
-    daily_models: Vec<(String, String, Value)>,
+/// 把本轮某来源的会话快照写进历史库，并把已删除的会话并回响应。
+///
+/// 一行调用包住「写 + 读」两步：调用方顺序错（先合并后写）会让本轮新标记的删除
+/// 晚一轮才显示，这类错误在编排层看不出来，所以固定成一次调用。
+///
+/// 写失败只记一行日志（不含会话内容）：历史库是**附加**数据，任何磁盘/锁问题都不该
+/// 让整次统计失败。`complete` 决定「未出现的会话」是否可以标为已删除。
+pub(super) fn record_and_merge(
+    recorder: &mut Option<Recorder>,
+    source: &str,
+    complete: bool,
+    sessions: &[SessionTotals],
+    value: &mut Value,
+) {
+    record_source(recorder, source, complete, sessions);
+    merge_source(recorder, source, value);
+}
+
+/// 把本轮某来源的会话快照写进历史库（`collect_statistics` 的唯一写入口）。
+pub(super) fn record_source(
+    recorder: &mut Option<Recorder>,
+    source: &str,
+    complete: bool,
+    sessions: &[SessionTotals],
+) {
+    let Some(recorder) = recorder.as_mut() else {
+        return;
+    };
+    let records: Vec<SessionRecord> = sessions.iter().map(SessionRecord::from_session).collect();
+    if let Err(error) = recorder.record(source, complete, &records) {
+        eprintln!("[token-history] 写入历史失败（{source}）：{error}");
+    }
+}
+
+/// 把历史库里已删除的会话并进该来源的响应（没开历史库时只写 `historicalSessions: 0`）。
+pub(super) fn merge_source(recorder: &Option<Recorder>, source: &str, value: &mut Value) {
+    match recorder.as_ref() {
+        Some(recorder) => {
+            recorder.merge(source, value);
+        }
+        None => value["historicalSessions"] = json!(0),
+    }
 }
 
 fn upsert_session(
@@ -533,197 +420,6 @@ fn mark_missing_deleted(
     Ok(())
 }
 
-/// 把历史会话并进一份来源响应：总量 / 会话行 / 按日 / 按模型 / 按小时 / 项目 / 账号。
-fn apply_merged(value: &mut Value, sessions: Vec<HistoricalSession>) {
-    let Some(root) = value.as_object_mut() else {
-        return;
-    };
-    for session in &sessions {
-        add_totals(root.get_mut("summary"), &session.totals);
-
-        let mut row = session.totals.clone();
-        if let Some(row) = row.as_object_mut() {
-            row.insert(
-                "key".to_string(),
-                json!(format!("{} · {}", session.project, session.session_id)),
-            );
-            row.insert("title".to_string(), json!(session.title));
-            row.insert("project".to_string(), json!(session.project));
-            row.insert("sessionId".to_string(), json!(session.session_id));
-            row.insert("uid".to_string(), json!(session.uid));
-            // 前端据此标「已删除（历史）」，CSV 也靠它区分历史行。
-            row.insert("historical".to_string(), json!(true));
-        }
-        push_row(&mut *root, "sessions", row);
-
-        for (date, totals) in &session.daily {
-            push_grouped(root, "daily", date, totals);
-        }
-        for (model, totals) in &session.models {
-            push_grouped(root, "models", model, totals);
-        }
-        for (hour, totals) in &session.hours {
-            push_grouped(root, "hours", hour, totals);
-        }
-        push_grouped(root, "projects", &session.project, &session.totals);
-
-        if let Some(map) = root.get_mut("dailyByModel").and_then(Value::as_object_mut) {
-            for (date, model, totals) in &session.daily_models {
-                let series = map
-                    .entry(model.clone())
-                    .or_insert_with(|| Value::Array(Vec::new()));
-                if let Some(rows) = series.as_array_mut() {
-                    push_row_in(rows, date, totals);
-                }
-            }
-        }
-        merge_account(root, session);
-    }
-    // 合并后行序失效：按总量倒序重排，保持与实时数据一致的展示顺序。
-    sort_by_total(root, "sessions");
-    sort_by_total(root, "daily");
-    sort_by_total(root, "models");
-    sort_by_total(root, "projects");
-    sort_by_total(root, "hours");
-}
-
-fn merge_account(root: &mut Map<String, Value>, session: &HistoricalSession) {
-    let Some(accounts) = root.get_mut("accounts").and_then(Value::as_array_mut) else {
-        return;
-    };
-    let existing = accounts.iter().position(|row| {
-        row.get("uid").and_then(Value::as_str).unwrap_or_default() == session.uid
-    });
-    let index = match existing {
-        Some(index) => index,
-        None => {
-            accounts.push(json!({
-                "uid": session.uid,
-                "summary": json!({
-                    "total": 0, "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0,
-                    "uncachedInput": 0, "records": 0, "cacheHitRate": null
-                }),
-                "models": [], "projects": [], "daily": [], "dailyByModel": {}, "hours": [],
-            }));
-            accounts.len() - 1
-        }
-    };
-    let Some(account) = accounts[index].as_object_mut() else {
-        return;
-    };
-    add_totals(account.get_mut("summary"), &session.totals);
-    for (date, totals) in &session.daily {
-        push_grouped(account, "daily", date, totals);
-    }
-    for (model, totals) in &session.models {
-        push_grouped(account, "models", model, totals);
-    }
-    for (hour, totals) in &session.hours {
-        push_grouped(account, "hours", hour, totals);
-    }
-    push_grouped(account, "projects", &session.project, &session.totals);
-    if let Some(map) = account.get_mut("dailyByModel").and_then(Value::as_object_mut) {
-        for (date, model, totals) in &session.daily_models {
-            let series = map
-                .entry(model.clone())
-                .or_insert_with(|| Value::Array(Vec::new()));
-            if let Some(rows) = series.as_array_mut() {
-                push_row_in(rows, date, totals);
-            }
-        }
-    }
-}
-
-/// 往 `Object[key]` 的分组数组里累加一行（同 key 相加，不同 key 追加）。
-fn push_grouped(container: &mut Map<String, Value>, field: &str, key: &str, totals: &Value) {
-    let Some(rows) = container.get_mut(field).and_then(Value::as_array_mut) else {
-        return;
-    };
-    push_row_in(rows, key, totals);
-}
-
-fn push_row_in(rows: &mut Vec<Value>, key: &str, totals: &Value) {
-    if let Some(existing) = rows.iter_mut().find(|row| {
-        row.get("key").and_then(Value::as_str).unwrap_or_default() == key
-    }) {
-        add_totals(Some(existing), totals);
-        return;
-    }
-    let mut row = totals.clone();
-    if let Some(row) = row.as_object_mut() {
-        row.insert("key".to_string(), json!(key));
-    }
-    rows.push(row);
-}
-
-fn push_row(root: &mut Map<String, Value>, field: &str, row: Value) {
-    match root.get_mut(field).and_then(Value::as_array_mut) {
-        Some(rows) => rows.push(row),
-        None => {
-            root.insert(field.to_string(), Value::Array(vec![row]));
-        }
-    }
-}
-
-/// 逐字段相加 + 重算派生值（`total` / `uncachedInput` / `cacheHitRate`）。
-///
-/// 派生值一律重算而不是相加：命中率相加没有意义，`total` 也不是三个数字的简单和
-/// （口径见 `projection::Totals::value`）。
-fn add_totals(target: Option<&mut Value>, extra: &Value) {
-    let (Some(target), Some(extra)) = (target.and_then(Value::as_object_mut), extra.as_object())
-    else {
-        return;
-    };
-    for field in ["input", "output", "cacheRead", "cacheWrite", "records"] {
-        let sum = target
-            .get(field)
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .saturating_add(extra.get(field).and_then(Value::as_u64).unwrap_or(0));
-        target.insert(field.to_string(), json!(sum));
-    }
-    let input = target.get("input").and_then(Value::as_u64).unwrap_or(0);
-    let read = target.get("cacheRead").and_then(Value::as_u64).unwrap_or(0);
-    let output = target.get("output").and_then(Value::as_u64).unwrap_or(0);
-    let write = target.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
-    target.insert(
-        "total".to_string(),
-        json!(input.saturating_add(output).saturating_add(write)),
-    );
-    target.insert(
-        "uncachedInput".to_string(),
-        json!(input.saturating_sub(read)),
-    );
-    target.insert(
-        "cacheHitRate".to_string(),
-        if input > 0 {
-            json!(read as f64 / input as f64)
-        } else {
-            Value::Null
-        },
-    );
-}
-
-fn sort_by_total(root: &mut Map<String, Value>, field: &str) {
-    if let Some(rows) = root.get_mut(field).and_then(Value::as_array_mut) {
-        rows.sort_by_key(|row| std::cmp::Reverse(total_value(row)));
-    }
-}
-
-fn parse_totals(text: &str) -> Option<Value> {
-    serde_json::from_str::<Value>(text).ok()
-}
-
-fn parse_map(text: &str) -> Map<String, Value> {
-    serde_json::from_str::<Value>(text)
-        .ok()
-        .and_then(|value| match value {
-            Value::Object(map) => Some(map),
-            _ => None,
-        })
-        .unwrap_or_default()
-}
-
 /// 读开关（注入家目录）：沙箱/单测都只碰 `<home>/.workbuddy-shift/token_history.json`。
 fn load_token_history_config_at_home(home: &Path) -> Value {
     crate::modules::config::load_token_history_config_at(&token_history_config_file_at(home))
@@ -742,10 +438,7 @@ pub fn clear_deleted_at(home: &Path) -> Result<usize, String> {
         .unchecked_transaction()
         .map_err(|error| format!("开启事务失败：{error}"))?;
     let removed = tx
-        .execute(
-            "DELETE FROM sessions WHERE deleted_at IS NOT NULL",
-            [],
-        )
+        .execute("DELETE FROM sessions WHERE deleted_at IS NOT NULL", [])
         .map_err(|error| format!("删除已删除会话历史失败：{error}"))?;
     // 明细表按 (source, session_id) 孤立：会话行删掉后它们不会自动消失。
     tx.execute(

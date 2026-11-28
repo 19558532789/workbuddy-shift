@@ -175,6 +175,8 @@ export default function TokenStatsPage() {
     upgradeAt: rawSource?.coverageEndAt,
     coverageEndAt: source?.coverageEndAt,
     staleDays: logStaleDays,
+    // R9-01：历史条数取**展示用来源**（可能已并上 CLI 日志）的合并结果。
+    historicalSessions: source?.historicalSessions,
   });
   const options = useMemo(
     () => accountOptions(active, accounts, source?.accounts),
@@ -305,6 +307,12 @@ export default function TokenStatsPage() {
               {notes.unassignedNote ? (
                 <p className="mt-1 max-w-2xl text-[11px] leading-5 text-muted-foreground">
                   {notes.unassignedNote}
+                </p>
+              ) : null}
+              {notes.historyNote ? (
+                <p className="mt-1 flex max-w-2xl items-start gap-1.5 text-[11px] leading-5 text-muted-foreground">
+                  <Info className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/70" aria-hidden="true" />
+                  <span>{notes.historyNote}</span>
                 </p>
               ) : null}
               {notes.staleNote ? (

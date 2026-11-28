@@ -152,4 +152,35 @@ describe("mergeTokenSources", () => {
     );
     expect(merged.requests?.map((item) => item.timestamp)).toEqual([300, 200, 100]);
   });
+
+  /**
+   * R9-01：历史行的标记必须活过并集。
+   *
+   * 「CodeBuddy IDE」标签页会把 CLI 日志并进来；如果合并时把 `historical` 丢掉，
+   * 页面上那条「已删除（历史）」徽标会在并集后凭空消失——而会话其实并没有回到磁盘。
+   * 历史条数（页头计数）同样要相加。
+   */
+  it("历史会话的 historical 标记与条数在并集后保留", () => {
+    const merged = mergeTokenSources(
+      source({
+        sessions: [
+          { ...group("project-a · gone", { input: 10, records: 1 }), historical: true },
+          group("project-a · live", { input: 5, records: 1 }),
+        ],
+        historicalSessions: 1,
+      }),
+      source({
+        source: "codebuddy-cli",
+        sessions: [{ ...group("project-a · gone", { input: 20, records: 2 }), historical: true }],
+        historicalSessions: 2,
+      }),
+    );
+    const gone = merged.sessions.find((row) => row.key === "project-a · gone");
+    const live = merged.sessions.find((row) => row.key === "project-a · live");
+    expect(gone?.historical).toBe(true);
+    // 实时行不该被邻居「传染」成历史行。
+    expect(live?.historical).toBeUndefined();
+    expect(gone?.input).toBe(30);
+    expect(merged.historicalSessions).toBe(3);
+  });
 });

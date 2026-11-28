@@ -104,6 +104,36 @@ describe("sourceNotes 合并说明", () => {
 });
 
 /**
+ * R9-01：历史行提示。
+ *
+ * 这条文案的存在意义是「解释数字为什么比磁盘上的日志多」——只在真的合并了历史会话时
+ * 出现。没有删除过会话的用户不该看到任何关于「历史库」的提醒。
+ */
+describe("sourceNotes 已删除会话的历史提示", () => {
+  it("有历史行时写明条数，并说明来源不是当前日志", () => {
+    const notes = sourceNotes(input({ active: "workbuddy", merged: false, historicalSessions: 3 }));
+    expect(notes.historyNote).toBe(
+      "含 3 个已删除会话的历史数据（数字来自本机历史库，不是当前磁盘上的日志）。",
+    );
+  });
+
+  it("没有历史行（缺省 / 0 / null）时不提示", () => {
+    expect(sourceNotes(input()).historyNote).toBeNull();
+    expect(sourceNotes(input({ historicalSessions: 0 })).historyNote).toBeNull();
+    expect(sourceNotes(input({ historicalSessions: null })).historyNote).toBeNull();
+  });
+
+  it("与来源无关：IDE 之外的来源也要提示（各来源各自写自己的历史库行）", () => {
+    const cli = sourceNotes(input({ active: "codebuddy-cli", merged: false, historicalSessions: 1 }));
+    expect(cli.historyNote).toContain("含 1 个已删除会话的历史数据");
+    // 历史提示独立于断更提示：两者可以同时出现，互不覆盖。
+    const both = sourceNotes(input({ active: "workbuddy", merged: false, staleDays: 5, historicalSessions: 2 }));
+    expect(both.staleNote).not.toBeNull();
+    expect(both.historyNote).not.toBeNull();
+  });
+});
+
+/**
  * `index.tsx` 的接线契约：IDE 标签页先并集、再按并集后的覆盖终点判断更。
  * 单独测文案或并集都测不到「合并后提示消失」这件事，回归时最容易漏。
  */

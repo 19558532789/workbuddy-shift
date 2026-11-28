@@ -53,7 +53,10 @@ pub use token_history::{
     default_token_history_config, keep_deleted_enabled, load_token_history_config,
     load_token_history_config_with_defaults, save_token_history_config,
 };
-pub(crate) use token_history::load_token_history_config_at;
+pub(crate) use token_history::{
+    load_token_history_config_at, load_token_history_config_with_defaults_at,
+    save_token_history_config_at,
+};
 
 pub use automation::{
     add_rotate_log, auto_rotate_notify_file, default_auto_rotate_config, default_rate_limit_config,

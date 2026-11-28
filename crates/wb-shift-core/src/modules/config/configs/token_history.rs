@@ -48,7 +48,12 @@ pub fn load_token_history_config() -> Value {
 
 /// 设置页回包：配置 + 出厂默认值（`defaults`，与其它配置同构）。
 pub fn load_token_history_config_with_defaults() -> Value {
-    with_defaults(load_token_history_config(), default_token_history_config())
+    load_token_history_config_with_defaults_at(&token_history_config_file())
+}
+
+/// 可注入路径版本（沙箱 / 单测）。
+pub(crate) fn load_token_history_config_with_defaults_at(path: &Path) -> Value {
+    with_defaults(load_token_history_config_at(path), default_token_history_config())
 }
 
 /// 可注入路径的读取实现（单测用临时文件）。

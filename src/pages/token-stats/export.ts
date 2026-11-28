@@ -99,6 +99,11 @@ function summarySection(source: TokenStatsSource, range: StatsRangeKey): ExportS
     ["会话文件数", source.filesScanned],
     ["解析错误数", source.parseErrors],
   ];
+  // R9-01：只在真的合并了历史行时补两行，避免给没删过会话的用户加噪音行。
+  const historical = source.historicalSessions ?? 0;
+  if (historical > 0) {
+    rows.push(["已删除会话（历史）", historical]);
+  }
   if (source.coverageStartAt) {
     rows.push(["覆盖起算", formatRequestTime(source.coverageStartAt)]);
   }
@@ -108,14 +113,22 @@ function summarySection(source: TokenStatsSource, range: StatsRangeKey): ExportS
   return { name: "汇总", header: ["指标", "数值"], rows };
 }
 
+/** 会话行的数据源标注（R9-01）：历史库补回的已删除会话写 `historical`，其余写 `live`。 */
+function dataSourceCell(group: TokenStatsGroup): string {
+  return group.historical === true ? "historical" : "live";
+}
+
 function sessionSection(source: TokenStatsSource): ExportSection {
   return {
     name: "按会话",
-    header: ["项目 · 会话", "标题", "账号", ...TOTALS_HEADERS],
+    // 「数据源」列与页面徽标同源：`historical` = 已从磁盘删除、数字来自本机历史库。
+    // 没有这一列时，用户会把「会话已经删了却还在表里」当成导出 bug。
+    header: ["项目 · 会话", "标题", "账号", "数据源", ...TOTALS_HEADERS],
     rows: source.sessions.map((group) => [
       group.key,
       group.title ?? "",
       accountCell(group.uid),
+      dataSourceCell(group),
       ...totalsCells(group),
     ]),
   };
