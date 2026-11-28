@@ -16,6 +16,7 @@ import { Button } from "@/components/ui/button";
 import { CardContent } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
 import * as api from "@/lib/api";
+import { invalidateTokenStatisticsCache } from "@/lib/stats-cache";
 import type { TokenHistoryConfig } from "@/lib/types";
 
 import { SettingsFieldRow, SettingsGroup } from "./rows";
@@ -89,6 +90,9 @@ export function TokenHistoryCard() {
       const saved = await api.saveTokenHistoryConfig(next);
       setConfig(saved);
       setError("");
+      // 开关改变的是「下次扫描是否合并历史行」：不清 Token 页缓存，用户回到统计页
+      // 还会看到 10 分钟内的旧数据，像是开关没生效。
+      invalidateTokenStatisticsCache();
       toast.success(
         saved.keepDeleted
           ? "已开启已删除会话的统计"
@@ -107,6 +111,8 @@ export function TokenHistoryCard() {
       const result = await api.clearDeletedTokenHistory();
       setConfig(result);
       setError("");
+      // 清空后历史行不会再出现在任何一次扫描里：缓存必须一起作废。
+      invalidateTokenStatisticsCache();
       toast.success(
         result.removed > 0
           ? `已清空 ${result.removed} 个已删除会话的历史`
