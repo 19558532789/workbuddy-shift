@@ -214,12 +214,6 @@ export function CredentialCard() {
               </div>
             )}
 
-            {inlineError && (
-              <p role="alert" className="px-4 pt-2.5 text-xs text-danger sm:px-5">
-                {inlineError}
-              </p>
-            )}
-
             <SettingsFieldRow
               label="只读查询使用本机凭据"
               description="积分、官方用量查询。关闭后写操作开关一并失效，也不再拉起客户端进程。"
