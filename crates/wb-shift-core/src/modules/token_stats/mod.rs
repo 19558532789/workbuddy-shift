@@ -217,8 +217,13 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
     backfill_once_at(&store_root);
     let mut attribution = Attribution::new(OriginIndex::load_at(&store_root));
 
-    let workbuddy = source_from_roots(
-        &existing_roots(&roots.workbuddy),
+    // R9-01：历史库写手。打不开就整体降级（本次不记录、不合并），实时统计照常返回。
+    let mut history = history::Recorder::open_at(home, generated_at);
+
+    let cn_roots = existing_roots(&roots.workbuddy);
+    let cn_complete = !cn_roots.is_empty();
+    let (mut workbuddy, cn_sessions) = source_from_roots_with_sessions(
+        &cn_roots,
         "workbuddy",
         cutoff,
         false,
@@ -226,10 +231,14 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
         &mut attribution,
         Some(namespace_for_variant(WbVariant::Cn)),
     );
+    record_history(&mut history, "workbuddy", cn_complete, &cn_sessions);
+    merge_history(&history, "workbuddy", &mut workbuddy);
     // CN ↔ AI 共用同一份 workbuddy 指纹集合（扫描顺序固定 CN → AI）：跨档位复制/同步的
     // 同一段历史只计一次，归属取首次命中的段（否则跨档位合计会翻倍）。
-    let workbuddy_ai = source_from_roots(
-        &existing_roots(&roots.workbuddy_ai),
+    let ai_roots = existing_roots(&roots.workbuddy_ai);
+    let ai_complete = !ai_roots.is_empty();
+    let (mut workbuddy_ai, ai_sessions) = source_from_roots_with_sessions(
+        &ai_roots,
         "workbuddy-ai",
         cutoff,
         false,
@@ -237,15 +246,25 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
         &mut attribution,
         Some(namespace_for_variant(WbVariant::Ai)),
     );
+    record_history(&mut history, "workbuddy-ai", ai_complete, &ai_sessions);
+    merge_history(&history, "workbuddy-ai", &mut workbuddy_ai);
     // 请求明细目前只对 CodeBuddy CLI 开放（见 spec 的 requests 契约）。
     // CLI 日志不按账号分目录、也没有账号字段 → 全部归「未归属」，指纹集合独立
     // （不记录账号，和 WorkBuddy 共用只会少计）。
-    let cli = source(roots.codebuddy_cli, "codebuddy-cli", cutoff, true);
+    let cli_complete = roots.codebuddy_cli.is_dir();
+    let (mut cli, cli_sessions) = source_with_sessions(
+        roots.codebuddy_cli,
+        "codebuddy-cli",
+        cutoff,
+        true,
+    );
+    record_history(&mut history, "codebuddy-cli", cli_complete, &cli_sessions);
+    merge_history(&history, "codebuddy-cli", &mut cli);
     // 第四轮 06：按客户端拆成三个 tab（同一套解析/去重/归因，只是扫描根收窄）。
     // `WorkBuddy/` 是 WorkBuddy 客户端内置扩展写的空壳，**不扫**：日常用量已经在
     // 国内版 JSONL 里，扫它会把同一份用量重复计一次。
     // R6-07：三个 IDE 来源共用一份 ide 指纹集合（同名 ids 不会跨客户端撞车）。
-    let vscode_ext = ide_client_source(
+    let (mut vscode_ext, vscode_sessions) = ide_client_source_with_sessions(
         roots.codebuddy_ide.clone(),
         "VSCode",
         "vscode-ext",
@@ -253,7 +272,15 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
         &ide_projects,
         &mut attribution,
     );
-    let jetbrains = ide_client_source(
+    let vscode_complete = ide_client_root_present(&roots.codebuddy_ide, "VSCode");
+    record_history(
+        &mut history,
+        "vscode-ext",
+        vscode_complete,
+        &vscode_sessions,
+    );
+    merge_history(&history, "vscode-ext", &mut vscode_ext);
+    let (mut jetbrains, jetbrains_sessions) = ide_client_source_with_sessions(
         roots.codebuddy_ide.clone(),
         "JetBrains",
         "jetbrains",
@@ -261,7 +288,16 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
         &ide_projects,
         &mut attribution,
     );
-    let codebuddy_ide = ide_client_source(
+    let jetbrains_complete = ide_client_root_present(&roots.codebuddy_ide, "JetBrains");
+    record_history(
+        &mut history,
+        "jetbrains",
+        jetbrains_complete,
+        &jetbrains_sessions,
+    );
+    merge_history(&history, "jetbrains", &mut jetbrains);
+    let ide_complete = ide_client_root_present(&roots.codebuddy_ide, "CodeBuddyIDE");
+    let (mut codebuddy_ide, ide_sessions) = ide_client_source_with_sessions(
         roots.codebuddy_ide,
         "CodeBuddyIDE",
         "codebuddy-ide",
@@ -269,6 +305,8 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
         &ide_projects,
         &mut attribution,
     );
+    record_history(&mut history, "codebuddy-ide", ide_complete, &ide_sessions);
+    merge_history(&history, "codebuddy-ide", &mut codebuddy_ide);
     // 全量统计之后顺带清一次死条目（条目对应的会话在所有客户端都不存在）。
     attribution.finish(&store_root);
 
@@ -282,6 +320,42 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
 /// 一次性回填的包一层：失败/已回填都不影响统计（`backfill_at` 内部只记日志）。
 fn backfill_once_at(store_root: &Path) {
     let _ = usage_origin::backfill_at(store_root);
+}
+
+// ---------------------------------------------------------------------------
+// 历史库（R9-01）：写入 + 合并，全部 fail-open
+// ---------------------------------------------------------------------------
+
+/// 把本轮某来源的会话快照写进历史库。
+///
+/// 写失败只记一行日志（不含会话内容）：历史库是**附加**数据，任何磁盘/锁问题都不该
+/// 让整次统计失败。`complete` 决定「未出现的会话」是否可以标为已删除。
+fn record_history(
+    recorder: &mut Option<history::Recorder>,
+    source: &str,
+    complete: bool,
+    sessions: &[SessionTotals],
+) {
+    let Some(recorder) = recorder.as_mut() else {
+        return;
+    };
+    let records: Vec<history::SessionRecord> = sessions
+        .iter()
+        .map(history::SessionRecord::from_session)
+        .collect();
+    if let Err(error) = recorder.record(source, complete, &records) {
+        eprintln!("[token-history] 写入历史失败（{source}）：{error}");
+    }
+}
+
+/// 把历史库里已删除的会话并进该来源的响应（没开历史库时只写 `historicalSessions: 0`）。
+fn merge_history(recorder: &Option<history::Recorder>, source: &str, value: &mut Value) {
+    match recorder.as_ref() {
+        Some(recorder) => {
+            recorder.merge(source, value);
+        }
+        None => value["historicalSessions"] = json!(0),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -414,9 +488,13 @@ use jsonl::*;
 use projection::*;
 
 mod cache;
+mod history;
 mod ide;
 mod jsonl;
 mod projection;
+
+/// 对外暴露的历史库能力（设置页与宿主用）：清空已删除历史、查看库概况。
+pub use history::{clear_deleted_at, history_path_at, status_at as history_status_at};
 
 #[cfg(test)]
 mod tests {
@@ -431,4 +509,5 @@ mod tests {
     include!("tests/origin.rs");
     include!("tests/cache.rs");
     include!("tests/memo.rs");
+    include!("tests/history.rs");
 }

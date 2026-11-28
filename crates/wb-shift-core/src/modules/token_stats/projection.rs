@@ -25,6 +25,49 @@ pub(super) struct SessionTotals {
     /// 该会话用量的归属账号（`sessions.user_id` / IDE 路径 uid / CLI 未归属为空串）。
     pub(super) uid: String,
     pub(super) totals: Totals,
+    /// 该会话自己的维度明细（按日 / 按模型 / 按模型逐日 / 按小时）。
+    ///
+    /// 全局 `SourceCollector::dims` 只有跨会话合计，回答不了「这条会话哪几天有用量」；
+    /// 而历史库（`history.rs`）要在会话被删掉后仍把它画进趋势图，必须按会话留一份。
+    /// **不进响应**：`session_groups` 只挑 totals/title/project/sessionId/uid。
+    pub(super) dims: DimensionTotals,
+    /// 该会话最早 / 最晚一次调用的时间戳（历史库的 `first_seen_at` / `last_seen_at`）。
+    pub(super) first_at: Option<i64>,
+    pub(super) last_at: Option<i64>,
+}
+
+/// 扫描过程中「按会话」的累加器：总量 + 维度 + 首末调用时间。
+///
+/// 与全局 `SourceCollector::dims` 并行累计（同一份 `DimensionTotals::add`，口径不会分叉）。
+#[derive(Clone, Debug, Default)]
+pub(super) struct SessionAccumulator {
+    pub(super) totals: Totals,
+    pub(super) dims: DimensionTotals,
+    pub(super) first_at: Option<i64>,
+    pub(super) last_at: Option<i64>,
+}
+
+impl SessionAccumulator {
+    pub(super) fn add(
+        &mut self,
+        usage: Usage,
+        model_name: &str,
+        project: &str,
+        timestamp: Option<i64>,
+    ) {
+        self.totals.add(usage);
+        self.dims.add(usage, model_name, project, timestamp);
+        if let Some(timestamp) = timestamp {
+            self.first_at = Some(
+                self.first_at
+                    .map_or(timestamp, |current| current.min(timestamp)),
+            );
+            self.last_at = Some(
+                self.last_at
+                    .map_or(timestamp, |current| current.max(timestamp)),
+            );
+        }
+    }
 }
 
 /// 一条记录的维度聚合：模型、项目、逐日、逐模型逐日、小时。

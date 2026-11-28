@@ -307,9 +307,9 @@ impl SourceCollector {
         title: Option<String>,
         project: String,
         uid: String,
-        totals: Totals,
+        accumulated: SessionAccumulator,
     ) {
-        if totals.records == 0 {
+        if accumulated.totals.records == 0 {
             return;
         }
         let base_key = format!("{project} · {session_id}");
@@ -327,7 +327,10 @@ impl SourceCollector {
             project,
             session_id,
             uid,
-            totals,
+            totals: accumulated.totals,
+            dims: accumulated.dims,
+            first_at: accumulated.first_at,
+            last_at: accumulated.last_at,
         });
     }
 
@@ -383,10 +386,24 @@ impl SourceCollector {
 ///
 /// CLI 日志不按账号分目录，也没有账号字段：这里不传 uid 映射，全部记录归「未归属」。
 /// **禁止**用当前登录账号反推历史用量——切过号就会错归属。
+///
+/// 生产路径一律走 [`source_with_sessions`]（历史库要按会话落盘）；本包装只留给单测，
+/// 免得每个用例都写一遍 `.0` 解构。
+#[cfg(test)]
 pub(super) fn source(root: PathBuf, name: &str, cutoff: Option<i64>, detail: bool) -> Value {
+    source_with_sessions(root, name, cutoff, detail).0
+}
+
+/// 与 [`source`] 同口径，额外交出**按会话**的快照（历史库写入用）。
+pub(super) fn source_with_sessions(
+    root: PathBuf,
+    name: &str,
+    cutoff: Option<i64>,
+    detail: bool,
+) -> (Value, Vec<SessionTotals>) {
     // CLI：没有账号归因也没有归属索引，指纹集合独立（不与 WorkBuddy 共用，避免少计）。
     let mut attribution = Attribution::empty();
-    source_from_roots(
+    source_from_roots_with_sessions(
         std::slice::from_ref(&root),
         name,
         cutoff,
@@ -449,6 +466,9 @@ pub(super) fn session_uid_index_at(data_root: &Path) -> HashMap<String, String> 
 ///
 /// `attribution` 携带本轮共享的归属索引与指纹集合：`namespace = None` 表示这个来源
 /// 没有账号归因（CodeBuddy CLI），此时归属一律为空串、指纹集合独立。
+///
+/// 生产路径一律走 [`source_from_roots_with_sessions`]；本包装只留给单测。
+#[cfg(test)]
 pub(super) fn source_from_roots(
     roots: &[PathBuf],
     name: &str,
@@ -458,6 +478,28 @@ pub(super) fn source_from_roots(
     attribution: &mut Attribution,
     namespace: Option<&'static str>,
 ) -> Value {
+    source_from_roots_with_sessions(
+        roots,
+        name,
+        cutoff,
+        detail,
+        uid_by_session,
+        attribution,
+        namespace,
+    )
+    .0
+}
+
+/// 与 [`source_from_roots`] 同口径，额外把**按会话**的快照交出来（历史库写入用）。
+pub(super) fn source_from_roots_with_sessions(
+    roots: &[PathBuf],
+    name: &str,
+    cutoff: Option<i64>,
+    detail: bool,
+    uid_by_session: &HashMap<String, String>,
+    attribution: &mut Attribution,
+    namespace: Option<&'static str>,
+) -> (Value, Vec<SessionTotals>) {
     let mut targets: Vec<Target> = Vec::new();
     for root in roots {
         let mut found = Vec::new();
@@ -508,7 +550,8 @@ pub(super) fn source_from_roots(
 
         // 按账号分别累计会话行：同一份文件里可能既有继承来的历史（归来源账号）、
         // 也有轮到自己新增的记录（归文件账号），一行装不下两种归属。
-        let mut totals_by_uid: HashMap<String, Totals> = HashMap::new();
+        // 累加器同时保留该会话自己的日/模型明细与首末调用时间（历史库要用）。
+        let mut totals_by_uid: HashMap<String, SessionAccumulator> = HashMap::new();
         // Detail rows are buffered per file so the file-scoped title can be
         // backfilled once the whole file has been read.
         let mut file_requests: Vec<RequestRow> = Vec::new();
@@ -551,12 +594,12 @@ pub(super) fn source_from_roots(
                 session_project = Some(project.to_string());
             }
             // 先查后插：uid 在同一文件里高度重复，避免每条都新分配。
-            if let Some(totals) = totals_by_uid.get_mut(&uid) {
-                totals.add(record.usage);
+            if let Some(accumulated) = totals_by_uid.get_mut(&uid) {
+                accumulated.add(record.usage, &record.model, project, record.timestamp);
             } else {
-                let mut totals = Totals::default();
-                totals.add(record.usage);
-                totals_by_uid.insert(uid.clone(), totals);
+                let mut accumulated = SessionAccumulator::default();
+                accumulated.add(record.usage, &record.model, project, record.timestamp);
+                totals_by_uid.insert(uid.clone(), accumulated);
             }
             collector.add(record.usage, &record.model, project, record.timestamp, &uid);
             if collector.collect_requests {
@@ -589,9 +632,9 @@ pub(super) fn source_from_roots(
             }
         }
         // 固定顺序（uid 升序）让同一份数据的响应可重复对比。
-        let mut ordered: Vec<(String, Totals)> = totals_by_uid.into_iter().collect();
+        let mut ordered: Vec<(String, SessionAccumulator)> = totals_by_uid.into_iter().collect();
         ordered.sort_by(|left, right| left.0.cmp(&right.0));
-        for (uid, totals) in ordered {
+        for (uid, accumulated) in ordered {
             collector.push_session(
                 session_id.clone(),
                 title.clone(),
@@ -599,10 +642,11 @@ pub(super) fn source_from_roots(
                     .clone()
                     .unwrap_or_else(|| fallback_project.clone()),
                 uid,
-                totals,
+                accumulated,
             );
         }
     }
 
-    collector.into_value(name, targets.len())
+    let sessions = collector.sessions.clone();
+    (collector.into_value(name, targets.len()), sessions)
 }
