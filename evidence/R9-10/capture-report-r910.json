@@ -1,0 +1,35 @@
+{
+  "generatedAt": "2026-11-28T16:12:43.628Z",
+  "baseUrl": "http://127.0.0.1:57914/",
+  "theme": {
+    "light": true,
+    "dark": true
+  },
+  "headerButtons": [
+    {
+      "label": "WorkBuddy：未运行 · 点击打开 · 当前账号：未登录",
+      "disabled": false,
+      "size": "32x32"
+    },
+    {
+      "label": "未检测到 CodeBuddy IDE · 点击重新检测",
+      "disabled": false,
+      "size": "32x32"
+    },
+    {
+      "label": "未检测到 CodeBuddy CLI · 点击重新检测",
+      "disabled": false,
+      "size": "32x32"
+    }
+  ],
+  "readonlySpanGroups": 1,
+  "screenshots": [
+    "header-light.png",
+    "tooltip-workbuddy.png",
+    "tooltip-codebuddy-ide.png",
+    "tooltip-codebuddy-cli.png",
+    "header-dark.png",
+    "after-click-cli-not-installed.png",
+    "after-click-workbuddy.png"
+  ]
+}

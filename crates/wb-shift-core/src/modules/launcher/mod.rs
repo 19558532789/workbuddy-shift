@@ -460,7 +460,10 @@ mod tests {
     /// kind 解析：合法值逐字命中；非法值返回可读错误并列出可选值。
     #[test]
     fn parse_accepts_known_kinds_and_rejects_unknown() {
-        assert_eq!(ClientKind::parse("workbuddy").unwrap(), ClientKind::Workbuddy);
+        assert_eq!(
+            ClientKind::parse("workbuddy").unwrap(),
+            ClientKind::Workbuddy
+        );
         assert_eq!(
             ClientKind::parse(" codebuddy-ide ").unwrap(),
             ClientKind::CodebuddyIde
@@ -539,7 +542,10 @@ mod tests {
     #[test]
     fn terminal_command_linux_lists_four_terminals_in_fallback_order() {
         let commands = build_terminal_command("linux", "/usr/bin/codebuddy").unwrap();
-        let programs: Vec<&str> = commands.iter().map(|command| command.program.as_str()).collect();
+        let programs: Vec<&str> = commands
+            .iter()
+            .map(|command| command.program.as_str())
+            .collect();
         assert_eq!(
             programs,
             vec!["x-terminal-emulator", "gnome-terminal", "konsole", "xterm"]
