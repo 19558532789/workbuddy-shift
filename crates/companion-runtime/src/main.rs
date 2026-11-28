@@ -203,12 +203,7 @@ fn ingest_hook_durably(collector: &mut Collector, payload: &Value) -> Result<Val
         .as_str()
         .or(payload["sessionId"].as_str())
         .unwrap_or("");
-    let hidden_codex_child = payload["agent_source"] == "codex"
-        && collector
-            .hub
-            .hidden_codeg_codex_ids
-            .contains(sid.trim_start_matches("thr_"));
-    if payload["agent_source"] == "codex" && !hidden_codex_child {
+    if payload["agent_source"] == "codex" {
         let session = collector
             .hub
             .sessions
@@ -225,7 +220,6 @@ fn ingest_hook_durably(collector: &mut Collector, payload: &Value) -> Result<Val
         )?;
     }
     if payload["agent_source"] == "codex"
-        && !hidden_codex_child
         && matches!(
             payload["hook_event_name"]
                 .as_str()
@@ -306,25 +300,6 @@ mod recovery_tests {
         let mut collector = Collector::new(home.clone()).unwrap();
         assert_eq!(ingest_hook_durably(&mut collector, &json!({"agent_source":"codex","session_id":"unknown","turn_id":"one","hook_event_name":"Stop","timestamp":now()})).unwrap(), false);
         assert!(collector.hub.sessions.is_empty());
-        std::fs::remove_dir_all(home).unwrap();
-    }
-    #[test]
-    fn hidden_codeg_child_stop_does_not_require_recovery_record() {
-        let home =
-            std::env::temp_dir().join(format!("codex-hidden-child-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&home).unwrap();
-        let mut collector = Collector::new(home.clone()).unwrap();
-        collector.hub.hide_codeg_child_codex("thr-child");
-        let started = now();
-        assert_eq!(ingest_hook_durably(&mut collector, &json!({"agent_source":"codex","session_id":"thr-child","turn_id":"one","hook_event_name":"UserPromptSubmit","timestamp":started})).unwrap(), true);
-        assert_eq!(ingest_hook_durably(&mut collector, &json!({"agent_source":"codex","session_id":"thr-child","turn_id":"one","hook_event_name":"Stop","timestamp":started+1})).unwrap(), true);
-        assert!(collector.hub.snapshot()["sessions"]
-            .as_array()
-            .unwrap()
-            .is_empty());
-        assert!(!home
-            .join(".workbuddy-shift-companion/codex-recovery-v1.json")
-            .exists());
         std::fs::remove_dir_all(home).unwrap();
     }
 }
