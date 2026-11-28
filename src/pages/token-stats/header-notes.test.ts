@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 
 import { formatDate } from "@/lib/format";
+import type { TokenStatsSource, TokenStatsTotals } from "@/lib/types";
 
+import { staleLogDays } from "./data";
 import { STALE_HINT_DAYS, sourceNotes, type SourceNoteInput } from "./header-notes";
+import { mergeTokenSources } from "./merge-sources";
 
 const ideUpgrade = new Date(2026, 10, 26, 23, 22).getTime();
 const threeDaysAgo = new Date(2026, 10, 25, 8, 0).getTime();
@@ -97,5 +100,68 @@ describe("sourceNotes 合并说明", () => {
     const unmergedIde = sourceNotes(input({ merged: false }));
     expect(unmergedIde.mergeNote).toBeNull();
     expect(unmergedIde.unassignedNote).toBeNull();
+  });
+});
+
+/**
+ * `index.tsx` 的接线契约：IDE 标签页先并集、再按并集后的覆盖终点判断更。
+ * 单独测文案或并集都测不到「合并后提示消失」这件事，回归时最容易漏。
+ */
+describe("合并后不再断档", () => {
+  const now = new Date(2026, 10, 28, 21, 0).getTime();
+  /** 旧索引最后一条 = 升级时点（11/26 23:20）；共用日志最后一条 = 11/28 20:40。 */
+  const oldIndexEnd = new Date(2026, 10, 26, 23, 20).getTime();
+  const sharedLogEnd = new Date(2026, 10, 28, 20, 40).getTime();
+
+  function emptySource(
+    key: TokenStatsSource["source"],
+    coverageStartAt: number,
+    coverageEndAt: number,
+  ): TokenStatsSource {
+    const summary: TokenStatsTotals = {
+      total: 0,
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      uncachedInput: 0,
+      records: 0,
+      cacheHitRate: null,
+    };
+    return {
+      source: key,
+      summary,
+      models: [],
+      projects: [],
+      sessions: [],
+      daily: [],
+      hours: [],
+      filesScanned: 0,
+      parseErrors: 0,
+      coverageStartAt,
+      coverageEndAt,
+    };
+  }
+
+  it("覆盖终点取并集的较晚一侧，断更提示消失，升级时点仍取旧索引终点", () => {
+    const mergedSource = mergeTokenSources(
+      emptySource("codebuddy-ide", oldIndexEnd - 86_400_000, oldIndexEnd),
+      emptySource("codebuddy-cli", sharedLogEnd - 86_400_000, sharedLogEnd),
+    );
+    expect(mergedSource.coverageEndAt).toBe(sharedLogEnd);
+    const staleDays = staleLogDays(mergedSource.coverageEndAt, now);
+    expect(staleDays).toBeNull();
+
+    const notes = sourceNotes({
+      active: "codebuddy-ide",
+      merged: true,
+      upgradeAt: oldIndexEnd,
+      coverageEndAt: mergedSource.coverageEndAt,
+      staleDays,
+    });
+    expect(notes.staleNote).toBeNull();
+    // 日期不跟着并集漂移：升级时点必须还是旧索引的最后一条。
+    expect(notes.mergeNote).toContain(formatDate(oldIndexEnd));
+    expect(notes.mergeNote).not.toContain(formatDate(sharedLogEnd));
   });
 });
