@@ -73,10 +73,7 @@ fn soft_deleted_counts_report_bytes_only_for_sessions_with_files() {
         counts["orphan"], 1,
         "无行的残留文件算孤儿，不算软删除：{counts}"
     );
-    assert_eq!(
-        counts["live"], 1,
-        "存活行不受影响：{counts}"
-    );
+    assert_eq!(counts["live"], 1, "存活行不受影响：{counts}");
 }
 
 #[test]
@@ -90,7 +87,9 @@ fn residual_targets_only_select_soft_deleted_sessions_with_files() {
     // 前端口径：只选 `softDeleted && total().files > 0`，`entries` 只放实际存在的 kind。
     let targets: Vec<Value> = sessions
         .iter()
-        .filter(|item| item["rowStatus"] == "softDeleted" && item["files"].as_i64().unwrap_or(0) > 0)
+        .filter(|item| {
+            item["rowStatus"] == "softDeleted" && item["files"].as_i64().unwrap_or(0) > 0
+        })
         .map(|item| {
             let entries: Vec<Value> = item["entries"]
                 .as_array()

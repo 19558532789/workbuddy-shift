@@ -30,7 +30,7 @@ export default function StoragePage() {
   const [tab, setTab] = useState<StorageTab>("categories");
   // 状态筛选提到页面层：顶部提示条的「查看这些会话」要能把它切到 `softDeleted`。
   const [sessionFilter, setSessionFilter] = useState<StatusFilter>("all");
-  const residual = residualBanner(page.scan);
+  const residual = residualBanner(page.scan, { sessionsLoaded: page.sessions !== null });
   const totalSessions = page.scan
     ? page.scan.sessions.counts.live +
       page.scan.sessions.counts.softDeleted +

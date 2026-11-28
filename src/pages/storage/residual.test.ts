@@ -5,6 +5,7 @@ import type { StorageScan, StorageSession } from "@/lib/types";
 import {
   RESIDUAL_CLEAN_BLOCKED,
   RESIDUAL_ROW_ONLY_NOTE,
+  RESIDUAL_SESSIONS_LOADING,
   isResidualSession,
   residualBanner,
   residualSummary,
@@ -138,6 +139,30 @@ describe("「客户端已删除」提示条", () => {
     expect(view.cleanDisabled).toBe(true);
     expect(view.cleanDisabledReason).toBe(RESIDUAL_CLEAN_BLOCKED);
     expect(view.cleanDisabledReason).toContain("退出");
+  });
+
+  it("会话资产没加载完时先禁用（这时算不出要清哪几条）", () => {
+    // 本机实测口径：109 条软删除里只有 1 条还有文件（116 KB）。
+    const scan = makeScan({
+      softDeleted: 109,
+      softDeletedWithFiles: 1,
+      softDeletedBytes: RESIDUAL_BYTES,
+    });
+    const loading = residualBanner(scan, { sessionsLoaded: false });
+    expect(loading.showCleanButton).toBe(true);
+    expect(loading.cleanDisabled).toBe(true);
+    expect(loading.cleanDisabledReason).toBe(RESIDUAL_SESSIONS_LOADING);
+
+    // 加载完就恢复可点。
+    expect(residualBanner(scan, { sessionsLoaded: true }).cleanDisabled).toBe(false);
+  });
+
+  it("运行中的说明优先于「加载中」：硬约束不该被覆盖", () => {
+    const view = residualBanner(
+      makeScan({ softDeleted: 109, softDeletedWithFiles: 1 }, true),
+      { sessionsLoaded: false },
+    );
+    expect(view.cleanDisabledReason).toBe(RESIDUAL_CLEAN_BLOCKED);
   });
 });
 

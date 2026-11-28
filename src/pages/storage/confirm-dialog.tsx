@@ -14,6 +14,12 @@ import type { StorageCleanPlan } from "@/lib/types";
 
 import { formatBytes, formatCount } from "./format";
 
+/** 目标行最多列几个名字：再多就换成「等 N 项」，避免一行小字撑开整个对话框。 */
+const LABELS_SHOWN = 3;
+
+/** 计划警告最多列几条：残留批量会为每条会话给一句「云端可能拉回」，39 条就是一堵墙。 */
+const WARNINGS_SHOWN = 5;
+
 interface ConfirmCleanDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -51,6 +57,11 @@ export function ConfirmCleanDialog({
 }: ConfirmCleanDialogProps) {
   const preview = plan?.items.slice(0, 12) ?? [];
   const more = (plan?.items.length ?? 0) - preview.length;
+  // 残留批量可能是几十条会话：目标行只列前三个，否则一行小字会把整个对话框顶开。
+  const labels = plan?.labels ?? [];
+  const shownLabels = labels.slice(0, LABELS_SHOWN).join("、");
+  const hiddenLabels = labels.length - Math.min(labels.length, LABELS_SHOWN);
+  const warnings = plan?.warnings ?? [];
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -70,7 +81,10 @@ export function ConfirmCleanDialog({
               </div>
             ) : null}
             <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
-              <span>目标：{plan.labels.join("、")}</span>
+              <span title={labels.join("\n")}>
+                目标：{shownLabels}
+                {hiddenLabels > 0 ? ` 等 ${labels.length} 项` : ""}
+              </span>
               <span>
                 {plan.items.length} 项 · {formatBytes(plan.bytes)} · {formatCount(plan.files)}
               </span>
@@ -92,13 +106,18 @@ export function ConfirmCleanDialog({
               {more > 0 ? <div className="px-1 text-muted-foreground">…另有 {more} 项</div> : null}
             </div>
 
-            {plan.warnings.length > 0 ? (
+            {warnings.length > 0 ? (
               <div className="flex gap-2 rounded-lg border border-warning-border bg-warning-soft p-3 text-xs leading-5 text-warning-foreground">
                 <AlertTriangle className="mt-0.5 size-4 shrink-0" />
                 <div className="space-y-1">
-                  {plan.warnings.map((warning) => (
+                  {warnings.slice(0, WARNINGS_SHOWN).map((warning) => (
                     <div key={warning}>{warning}</div>
                   ))}
+                  {warnings.length > WARNINGS_SHOWN ? (
+                    <div className="text-muted-foreground">
+                      …另有 {warnings.length - WARNINGS_SHOWN} 条会话有同样的云端回拉提示
+                    </div>
+                  ) : null}
                 </div>
               </div>
             ) : null}

@@ -21,6 +21,14 @@ export const RESIDUAL_CLEAN_BLOCKED =
 /** 无残留时的说明：只剩数据库行，没有可释放空间，因此不给按钮。 */
 export const RESIDUAL_ROW_ONLY_NOTE = "仅数据库行，无需清理";
 
+/**
+ * 会话资产还没加载完时的禁用原因。
+ *
+ * 批量目标来自会话资产（逐条看子项是否存在），没读完就等于「目标为空」，
+ * 这时点下去只会得到一条「没有可清理项」的错误。宁可先禁用。
+ */
+export const RESIDUAL_SESSIONS_LOADING = "正在读取会话资产：读完才能确定清哪几条，请稍候";
+
 /** 清理范围说明：说清「只清文件、不删行、不改删除状态」，避免用户以为在恢复会话。 */
 export const RESIDUAL_CLEAN_SCOPE_NOTE =
   "清理只移除残留正文与索引，保留数据库行；不会改变 WorkBuddy 的删除状态";
@@ -76,12 +84,26 @@ export interface ResidualBannerView {
   rowOnlyNote: string | null;
 }
 
+/** 派生提示条所需的额外输入（扫描结果之外的部分）。 */
+export interface ResidualBannerInput {
+  /**
+   * 会话资产是否已加载。
+   *
+   * 批量目标要逐条看「哪些子项真的存在」，读不到就等于目标为空 —— 此时按钮必须禁用，
+   * 否则点下去只会得到一条「没有可清理项」的错误。默认 `true`（已加载）。
+   */
+  sessionsLoaded?: boolean;
+}
+
 /**
  * 从扫描结果派生提示条视图。
  *
  * 纯函数：扫描数据没到（`null`）时一律不显示，避免首帧闪一条「检测到 0 个会话」。
  */
-export function residualBanner(scan: StorageScan | null): ResidualBannerView {
+export function residualBanner(
+  scan: StorageScan | null,
+  input: ResidualBannerInput = {},
+): ResidualBannerView {
   const counts = scan?.sessions.counts;
   const count = counts?.softDeleted ?? 0;
   const withFiles = counts?.softDeletedWithFiles ?? 0;
@@ -89,14 +111,23 @@ export function residualBanner(scan: StorageScan | null): ResidualBannerView {
   const visible = count > 0;
   const showCleanButton = visible && withFiles > 0;
   const running = scan?.clientRunning === true;
+  const sessionsLoaded = input.sessionsLoaded ?? true;
+  // 客户端运行中的原因优先：那是硬约束，加载中只是还没好。
+  const reason = !showCleanButton
+    ? null
+    : running
+      ? RESIDUAL_CLEAN_BLOCKED
+      : sessionsLoaded
+        ? null
+        : RESIDUAL_SESSIONS_LOADING;
   return {
     visible,
     count,
     withFiles,
     bytes,
     showCleanButton,
-    cleanDisabled: showCleanButton && running,
-    cleanDisabledReason: showCleanButton && running ? RESIDUAL_CLEAN_BLOCKED : null,
+    cleanDisabled: reason !== null,
+    cleanDisabledReason: reason,
     rowOnlyNote: visible && !showCleanButton ? RESIDUAL_ROW_ONLY_NOTE : null,
   };
 }
