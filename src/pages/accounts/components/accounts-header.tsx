@@ -15,7 +15,7 @@ interface Props {
   /** 点击已安装的客户端：运行中聚焦、未运行启动、CLI 打开终端。 */
   onOpenClient: (kind: OpenClientKind) => void;
   /** 正在打开 / 聚焦的客户端；非空时三个图标都禁用。 */
-  openingKind: OpenClientKind | null;
+  openingKinds: ReadonlySet<OpenClientKind>;
   /** 点击未安装的客户端：只重新探测。 */
   onRefreshClient: (kind: OpenClientKind) => void;
 }
@@ -28,7 +28,7 @@ export function AccountsHeader({
   clientStatus,
   enabledTools,
   onOpenClient,
-  openingKind,
+  openingKinds,
   onRefreshClient,
 }: Props) {
   const current = status?.current;
@@ -59,7 +59,7 @@ export function AccountsHeader({
           clientStatus={clientStatus}
           workbuddyCurrentName={workbuddyCurrentName}
           onOpenClient={onOpenClient}
-          openingKind={openingKind}
+          openingKinds={openingKinds}
           onRefreshClient={onRefreshClient}
         />
       </div>

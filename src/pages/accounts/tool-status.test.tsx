@@ -84,7 +84,7 @@ function clientStatus(overrides: Partial<ClientStatusSnapshot> = {}): ClientStat
 }
 
 function render(overrides: {
-  openingKind?: OpenClientKind | null;
+  openingKinds?: ReadonlySet<OpenClientKind>;
   status?: AppStatus;
   clientStatus?: ClientStatusSnapshot;
 } = {}): string {
@@ -97,7 +97,7 @@ function render(overrides: {
       workbuddyCurrentName: "本机账号",
       onOpenClient: () => {},
       onRefreshClient: () => {},
-      openingKind: overrides.openingKind ?? null,
+      openingKinds: overrides.openingKinds ?? new Set<OpenClientKind>(),
     }),
   );
 }
@@ -130,13 +130,21 @@ describe("ToolStatusMarks", () => {
     expect(markup).toContain("JetBrains IDE 插件");
   });
 
-  it("busy（openingKind 非空）时三个按钮都 disabled；空闲时不禁用", () => {
-    const busyMarkup = render({ openingKind: "workbuddy" });
+  it("busy 只禁用当前图标：打开 WorkBuddy 时 IDE / CLI 仍可点", () => {
+    const busyMarkup = render({ openingKinds: new Set<OpenClientKind>(["workbuddy"]) });
     expect((busyMarkup.match(/<button/g) ?? []).length).toBe(3);
-    expect((busyMarkup.match(/disabled=""/g) ?? []).length).toBe(3);
+    // 只有 WorkBuddy 那一个 disabled，其余两个仍可点（任务书：不整块灰）。
+    expect((busyMarkup.match(/disabled=""/g) ?? []).length).toBe(1);
+    expect(busyMarkup).toMatch(/<button[^>]*aria-label="WorkBuddy[^"]*"[^>]*disabled=""/);
 
-    const idleMarkup = render({ openingKind: null });
+    const idleMarkup = render({ openingKinds: new Set<OpenClientKind>() });
     expect((idleMarkup.match(/disabled=""/g) ?? []).length).toBe(0);
+
+    // 两个图标同时打开时，也只有这两个被禁用。
+    const bothMarkup = render({
+      openingKinds: new Set<OpenClientKind>(["workbuddy", "codebuddy-cli"]),
+    });
+    expect((bothMarkup.match(/disabled=""/g) ?? []).length).toBe(2);
   });
 
   it("WorkBuddy 运行中 aria-label 写「运行中 · 点击切换到前台」", () => {

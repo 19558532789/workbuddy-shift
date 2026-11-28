@@ -3,6 +3,8 @@
 复验日期：2026-11-28（E 轨 `/d/wb-shift-r9/E`，分支 `r9/track-E`）。
 被验提交：`e05be04`（core launcher）、`6f8f982`（两宿主 + `POST /api/clients/open`）、
 `5334800`（页头三图标）、`f4308ab`（tool-status 测试）。
+复验收口的修复提交：`79d3ca0`（rustfmt），以及紧随其后的一笔「拆文件 + busy 改按图标 + 本目录证据」
+（`git log --grep 'R9-10 复验' `）。
 
 ## 1. 采集方法
 
@@ -26,8 +28,15 @@
 | `tooltip-codebuddy-cli.png` | 未安装态文案「未检测到 CodeBuddy CLI · 点击重新检测」。 |
 | `after-click-cli-not-installed.png` | 点未安装的 CLI → 只重检，toast「未检测到 CodeBuddy CLI」；**没有**新开终端。 |
 | `after-click-workbuddy.png` | 点已安装的 WorkBuddy → toast「正在打开 WorkBuddy」（HTTP 200 / `action=launched`）。 |
+| `busy-current-only.png` + report 的 `openingState` | 打开中的 DOM 真值：WorkBuddy `disabled:true, dimmed:true`，IDE / CLI `disabled:false, dimmed:false` —— busy **只禁用当前图标**。 |
+| `after-click-concurrent.png` + report 的 `concurrentToasts` | WorkBuddy 仍在打开时点 CLI：两个图标各自触发一次（两条 toast），不整块灰；截图里 CLI 的 tooltip 仍能弹出。 |
 
-`capture-report-r910.json` 里还记了三个按钮的 `aria-label`、`disabled`（空闲态全为 `false`）与尺寸（32×32）。
+`capture-report-r910.json` 里还记了三个按钮的 `aria-label`、`disabled`（空闲态全为 `false`）、
+尺寸（32×32）、打开中的 `openingState` 与并发点击的 `concurrentToasts`。
+
+busy 语义（本轮改造）：`openingKinds` 是**集合**，每个图标 `disabled` 只由自己是否在集合里决定；
+连点同一图标只发一次请求（`beginOpening` 返回 `null`），不同图标互不影响、可并发。
+纯逻辑在 `src/pages/accounts/hooks/opening-kinds.ts`，单测 `opening-kinds.test.ts`（5 条）。
 
 ## 3. 实机四项
 

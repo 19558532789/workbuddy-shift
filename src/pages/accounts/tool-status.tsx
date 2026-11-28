@@ -22,8 +22,8 @@ interface ToolStatusMarksProps {
   workbuddyCurrentName: string;
   /** 点击已安装的客户端：运行中聚焦到前台、未运行启动、CLI 打开终端。 */
   onOpenClient: (kind: OpenClientKind) => void;
-  /** 正在打开 / 聚焦的客户端；非空时三个按钮都禁用（不改变布局）。 */
-  openingKind: OpenClientKind | null;
+  /** 正在打开 / 聚焦的图标集合；每个图标只按自己是否在集合里禁用，其余仍可点。 */
+  openingKinds: ReadonlySet<OpenClientKind>;
   /** 点击未安装的客户端：只重新探测，不启动。 */
   onRefreshClient: (kind: OpenClientKind) => void;
 }
@@ -40,7 +40,8 @@ interface StatusButtonProps {
 /**
  * 单个可点击状态图标：保留原 `group` + 绝对定位 tooltip 结构，把 `span` 换成 `button`。
  *
- * busy 由调用方统一 `disabled`；`opening` 只让当前图标变淡（`opacity-60`），不改变布局。
+ * 任务书要求「busy 时只禁用当前图标，不整块灰」：`disabled` 只由**自己**是否在
+ * `openingKinds` 里决定；`opening` 只让当前图标变淡（`opacity-60`），不改变布局。
  */
 function StatusButton({ active, opening, disabled, label, onActivate, children }: StatusButtonProps) {
   return (
@@ -103,13 +104,12 @@ export function ToolStatusMarks({
   clientStatus,
   workbuddyCurrentName,
   onOpenClient,
-  openingKind,
+  openingKinds,
   onRefreshClient,
 }: ToolStatusMarksProps) {
   const { codebuddyCli, codebuddyCnIde, vscodeExt, jetbrains } = clientStatus;
   const appName = variantAppName(variant);
   const ideName = variantCodebuddyIdeName(variant);
-  const busy = openingKind !== null;
 
   const codebuddyCurrentName = codebuddyCli?.configured
     ? codebuddyCli.activeAccountName || "未检测到"
@@ -159,8 +159,8 @@ export function ToolStatusMarks({
         {workbuddyEntryEnabled(enabledTools, variant) && (
           <StatusButton
             active={workbuddyRunning}
-            opening={openingKind === "workbuddy"}
-            disabled={busy}
+            opening={openingKinds.has("workbuddy")}
+            disabled={openingKinds.has("workbuddy")}
             label={workbuddyLabel}
             onActivate={() => activate("workbuddy", workbuddyInstalled)}
           >
@@ -170,8 +170,8 @@ export function ToolStatusMarks({
         {enabledTools.codebuddyIde && (
           <StatusButton
             active={ideInstalled}
-            opening={openingKind === "codebuddy-ide"}
-            disabled={busy}
+            opening={openingKinds.has("codebuddy-ide")}
+            disabled={openingKinds.has("codebuddy-ide")}
             label={ideLabel}
             onActivate={() => activate("codebuddy-ide", ideInstalled)}
           >
@@ -217,8 +217,8 @@ export function ToolStatusMarks({
         {enabledTools.codebuddyCli && (
           <StatusButton
             active={cliConfigured}
-            opening={openingKind === "codebuddy-cli"}
-            disabled={busy}
+            opening={openingKinds.has("codebuddy-cli")}
+            disabled={openingKinds.has("codebuddy-cli")}
             label={cliLabel}
             onActivate={() => activate("codebuddy-cli", cliInstalled)}
           >

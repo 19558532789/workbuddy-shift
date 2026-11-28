@@ -25,7 +25,7 @@ export default function AccountsPage() {
         clientStatus={page.clientStatus}
         enabledTools={page.enabledTools}
         onOpenClient={page.onOpenClient}
-        openingKind={page.openingKind}
+        openingKinds={page.openingKinds}
         onRefreshClient={page.onRefreshClient}
       />
 
