@@ -6,6 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
+// `process::cmd_builder` 只被 macOS / Windows 的聚焦实现使用；Linux 直接用
+// `std::process::Command`，无条件导入会在 `-D warnings` 下报 unused import。
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::modules::process;
 
 /// 一条「在终端里执行某个可执行文件」的候选命令。
