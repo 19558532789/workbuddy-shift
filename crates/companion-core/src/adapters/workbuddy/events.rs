@@ -224,7 +224,47 @@ impl Collector {
                 }
             }
             "PreToolUse" => {
-                if !id.is_empty() && state["calls"][&id]["resolved"] != true {
+                // 「授权已决策」不变式：同一会话里只要有新的工具开始执行，之前那次授权
+                // 询问就必然已经有结果了 —— 用户允许了才会往下跑；拒绝了不会有这次调用。
+                //
+                // 但 `PermissionRequest` 与确认类 `Notification` 建立的等待**没有结束
+                // 事件**：过去只能等 `UserPromptSubmit` 或 `Stop` 才消解，于是用户在
+                // 客户端点了「允许」之后，悬浮窗卡片还会一直显示「需要授权」，直到下一轮
+                // 对话。工具开始执行是「授权已决策」最早、也是最可靠的信号，就在这里清。
+                //
+                // 事件顺序假设：`PermissionRequest` 先于 `PreToolUse`（客户端在真正执行
+                // 前才请求授权）。如果哪天客户端把 `PreToolUse` 提前到授权询问之前，这里
+                // 会误清掉真实等待——那时必须退回按 `tool_use_id` 精确匹配。
+                //
+                // `async` 的 call 不参与清理：`request_user_input_async` 是「异步提问」，
+                // 工具开始执行不代表用户已经作答，它的 question 等待要留到用户真的回答。
+                let pending_permissions: Vec<String> = state["calls"]
+                    .as_object()
+                    .map(|calls| {
+                        calls
+                            .iter()
+                            .filter(|(_, c)| {
+                                c["permission"] == true
+                                    && c["resolved"] != true
+                                    && c["async"] != true
+                            })
+                            .map(|(call, _)| call.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                // 被清掉的若正好是当前这个 `tool_use_id`（`PermissionRequest` 带了 id 且
+                // 随后执行的就是它），这次 PreToolUse 仍然要把它登记成正在执行的工具，
+                // 否则这张卡会停在「已决策」而不是「执行中」，也就不会再有 step。
+                let mut cleared_current = false;
+                for call in pending_permissions {
+                    if let Some(entry) = state["calls"][&call].as_object_mut() {
+                        entry.insert("resolved".into(), json!(true));
+                    }
+                    cleared_current |= call == id;
+                    emit(json!({"type":"resolve","callId":call}));
+                }
+                let open = state["calls"][&id]["resolved"] != true || cleared_current;
+                if !id.is_empty() && open {
                     state["calls"][&id] = json!({
                         "tool":tool,
                         "resolved":false,
@@ -262,6 +302,10 @@ impl Collector {
                 // 权限确认通过后客户端会继续执行同一个工具：`PermissionRequest`
                 // 没带 `tool_use_id` 时用的是 `perm:<ts>` 占位，按 id 对不上，
                 // 这里按工具名兜底清掉，避免卡片一直挂着。
+                //
+                // 确认类 `Notification` 的 call 记的是 `tool="notification"`，永远不会
+                // 等于真实工具名，所以在按工具名匹配之外再把它整体纳入兜底：这条兜底覆盖
+                // 没有后续 `PreToolUse` 的执行路径（工具复用、客户端内部重试等）。
                 let stale: Vec<String> = state["calls"]
                     .as_object()
                     .map(|calls| {
@@ -271,8 +315,8 @@ impl Collector {
                                 c["permission"] == true
                                     && c["resolved"] != true
                                     && *call != &id
-                                    && !tool.is_empty()
-                                    && c["tool"] == json!(tool)
+                                    && (c["tool"] == json!("notification")
+                                        || (!tool.is_empty() && c["tool"] == json!(tool)))
                             })
                             .map(|(call, _)| call.clone())
                             .collect()
@@ -326,26 +370,47 @@ impl Collector {
                     emit(json!({"type":"meta","title":title}));
                 }
                 if confirmation_notification(p) {
-                    let call = if id.is_empty() {
-                        format!("notify:{ts}")
+                    // 去重：客户端一次授权会连发多帧确认类通知（首次询问、超时提醒、
+                    // 重复提醒），每帧的 `ts` 都不同 ⇒ `notify:<ts>` 也不同 ⇒ 过去会在
+                    // 悬浮窗里堆出好几张一模一样的「需要授权」卡片，托盘通知也会重复响。
+                    // 同一会话已经有一张未决的确认类卡片时只刷新它的 `ts`，不新建 call，
+                    // 也不再 emit 第二个 wait。
+                    let open_notification = state["calls"].as_object().and_then(|calls| {
+                        calls
+                            .iter()
+                            .find(|(_, c)| {
+                                c["tool"] == json!("notification")
+                                    && c["permission"] == true
+                                    && c["resolved"] != true
+                            })
+                            .map(|(call, _)| call.clone())
+                    });
+                    if let Some(call) = open_notification {
+                        if let Some(entry) = state["calls"][&call].as_object_mut() {
+                            entry.insert("ts".into(), json!(ts));
+                        }
                     } else {
-                        id.clone()
-                    };
-                    if state["calls"][&call]["resolved"] != true {
-                        state["calls"][&call] = json!({
-                            "tool":"notification",
-                            "resolved":false,
-                            "permission":true,
-                            "ts":ts
-                        });
-                        emit(json!({
-                            "type":"wait",
-                            "callId":call,
-                            "kind":"permission",
-                            "graceMs":crate::hub::PERMISSION_GRACE_MS,
-                            "tool":"notification",
-                            "text":wait_text(p, "需要你授权")
-                        }));
+                        let call = if id.is_empty() {
+                            format!("notify:{ts}")
+                        } else {
+                            id.clone()
+                        };
+                        if state["calls"][&call]["resolved"] != true {
+                            state["calls"][&call] = json!({
+                                "tool":"notification",
+                                "resolved":false,
+                                "permission":true,
+                                "ts":ts
+                            });
+                            emit(json!({
+                                "type":"wait",
+                                "callId":call,
+                                "kind":"permission",
+                                "graceMs":crate::hub::PERMISSION_GRACE_MS,
+                                "tool":"notification",
+                                "text":wait_text(p, "需要你授权")
+                            }));
+                        }
                     }
                 } else {
                     emit(json!({"type":"activity"}));
