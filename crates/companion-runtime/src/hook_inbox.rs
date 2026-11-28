@@ -20,7 +20,7 @@
 //! 旧的单文件队列（`companion-hook-spool.jsonl`）继续存在：v0.4.2 的 exe 命令与
 //! 遗留事件都在那里，两条链路都接在 [`crate::HookSpool::drain`] 上。
 
-use crate::hook_frame::parse_frame;
+use crate::hook_frame::{observed_ms, parse_frame, stamp_observed_at};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -33,6 +33,10 @@ const READY_SUFFIX: &str = "evt";
 const PARTIAL_SUFFIX: &str = "part";
 /// `.part` 留这么久还没改名，说明写它的进程被强杀了：回收掉，避免无限堆积。
 const STALE_PARTIAL: Duration = Duration::from_secs(300);
+/// `.evt` 的消费年龄上限（与 [`crate::hook_spool::REPLAY_MAX_AGE`] 同一语义）：
+/// 正常路径下 daemon 会在毫秒级把 `.evt` 读走，落到这条路径说明它不是活的事件流
+/// —— 例如 daemon 停机两天期间留下的文件。按文件 mtime 直接丢弃，不投递给适配器。
+const STALE_EVENT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// 收件箱目录。
 pub fn inbox_dir(home: &Path) -> PathBuf {
@@ -74,7 +78,17 @@ impl EventInbox {
         }
         ready.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let mut count = 0;
-        for (_, path) in ready {
+        let now = SystemTime::now();
+        for (at, path) in ready {
+            // 超龄事件（daemon 停了很久）直接丢弃：把它当实时事件投递，只会让两三天前的
+            // 操作以「刚刚发生」的姿态出现在悬浮窗里（见 `hook_spool` 文件头的现场）。
+            if now
+                .duration_since(at)
+                .is_ok_and(|age| age > STALE_EVENT)
+            {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
             let content = match std::fs::read(&path) {
                 Ok(bytes) => bytes,
                 // 被别的消费者（或用户）抢先删掉了：不是错误。
@@ -83,7 +97,9 @@ impl EventInbox {
             };
             match parse_frame(&String::from_utf8_lossy(&content)) {
                 Some(value) => {
-                    consume(value);
+                    // 载荷没有时间戳时用这个 `.evt` 的落地时间兜底（一帧一文件，
+                    // 所以这里的时间比共享队列精确）。
+                    consume(stamp_observed_at(value, observed_ms(at)));
                     count += 1;
                 }
                 None => eprintln!("忽略损坏的 hook 事件文件：{}", path.display()),

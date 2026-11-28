@@ -24,6 +24,28 @@
 //! 与 `wb-shift-core` 的积分签到系统完全隔离：签到写
 //! `~/.workbuddy-shift/hook-events.jsonl`，本模块写
 //! `~/.workbuddy-shift-companion/companion-hook-spool.jsonl` 与 `hook-inbox.d/`，两者互不读写。
+//!
+//! ## 补采语义（v0.5.5 起加了 24 小时上限）
+//!
+//! 队列的承诺是「daemon 没在跑期间的 hook 事件不丢」，而不是「无限期地把历史事件当实时事件
+//! 重放」。两者的区别在 R9-03 的现场被放大成了一次事故：`2026-11-26` 写入的 18 条
+//! `UserPromptSubmit`（`session_id="s1"`、没有 cwd、没有时间戳）在两天后 checkpoint 失效时
+//! 从 offset 0 被整段重放 —— 载荷没有时间戳，适配器只能退回 `now()`，于是一张点不开的
+//! 「WorkBuddy / hi」幽灵卡片以「运行中」的姿态出现在悬浮窗里。
+//!
+//! 现在两条链路各有一道年龄闸门，语义如下：
+//!
+//! - **单文件队列**（本模块）：[`HookSpool::new`] 发现 `offset == 0` 且文件 mtime 超过
+//!   [`REPLAY_MAX_AGE`] 时**不重放**，直接把整份文件归档成 `companion-hook-spool.done`。
+//!   「daemon 重启前刚停机几小时」的积压照旧补采；只有明显属于上一代配置 / 上次会话的
+//!   陈旧积压被丢掉。
+//! - **收件箱**（[`crate::hook_inbox`]）：超过 [`REPLAY_MAX_AGE`] 未消费的 `.evt` 按文件
+//!   mtime 直接丢弃（消费端本来就在几毫秒内读走，落到这条路径说明这不是活的事件流）。
+//! - **时间戳兜底**：两条链路解码时若 payload 没有 `timestamp`/`ts`，注入 `_observedAt`
+//!   （spool 用文件 mtime，inbox 用单个 `.evt` 的 mtime）。适配器据此把「落地时间」当成
+//!   事件时间，而不是把陈年事件记成「刚刚发生」。
+//!
+//! 上限只在「重放」这一侧生效：daemon 运行时 drain 到的事件永远是实时的。
 
 use crate::hook_frame::{Frame, HookFrameDecoder};
 use crate::hook_inbox::EventInbox;
@@ -39,6 +61,8 @@ const CHECKPOINT_FILE_NAME: &str = "companion-hook-spool.offset";
 const ROTATED_FILE_NAME: &str = "companion-hook-spool.done";
 /// 超过该大小且 daemon 重启时把已消费的旧文件改名归档，避免无限增长。
 const MAX_SPOOL_BYTES: u64 = 16 * 1024 * 1024;
+/// 补采年龄上限：`offset == 0` 且文件比这更旧时不再重放，整份归档（语义见文件头）。
+pub const REPLAY_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 /// checkpoint 同时记录消费位置前若干字节的指纹，用于识别「截断后又长回同样长度」。
 const TAIL_BYTES: usize = 32;
 /// 这些来源的 hook 走落盘队列；codex 仍走需要确认的同步 RPC。
@@ -150,6 +174,16 @@ fn bytes_at(path: &Path, start: u64, len: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// 文件的 mtime 是否比 `age` 更旧。取不到 mtime（文件不存在 / 平台不支持）时按「不过期」
+/// 处理：宁可多补采一次，也不要因为读不到时间就把正常事件丢掉。
+fn older_than(path: &Path, age: std::time::Duration) -> bool {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| std::time::SystemTime::now().duration_since(at).ok())
+        .is_some_and(|elapsed| elapsed > age)
+}
+
 /// daemon 侧的增量读取器。偏移量与内容指纹双重持久化：重启后不会重复消费也不丢事件。
 ///
 /// 同时负责脚本收件箱（[`crate::hook_inbox`]）：`drain` 会先清空单文件队列里的积压，
@@ -194,6 +228,18 @@ impl HookSpool {
             // 文件被截断后又长回同样长度：仅靠 offset 判断不出来，靠指纹识别。
             offset = 0;
             tail.clear();
+        }
+        // 补采年龄闸门（见文件头「补采语义」）：`offset == 0` 说明这份文件要么从没被消费
+        // 过、要么 checkpoint 刚刚失效。前者是「daemon 停了一会儿」的积压，照旧补采；
+        // 后者配合上很旧的 mtime，就是 R9-03 的现场——两天前的测试事件被当成实时事件重放。
+        // 年龄按文件 mtime 判，超过 24 小时就整份归档，一条都不投递。
+        if offset == 0 && len > 0 && older_than(&path, REPLAY_MAX_AGE) {
+            let rotated = state_dir(home).join(ROTATED_FILE_NAME);
+            let _ = std::fs::remove_file(&rotated);
+            if std::fs::rename(&path, &rotated).is_ok() {
+                offset = 0;
+                tail.clear();
+            }
         }
         // 只归档「已消费完」的旧文件：offset == len 表示没有未消费积压。
         // 若 offset < len（daemon 长期未运行导致的积压），此时 rename 会把
@@ -246,11 +292,16 @@ impl HookSpool {
 
     /// 消费单文件队列里自上次调用以来新增的完整行；不完整的尾行留给下一次。
     fn drain_file(&mut self, consume: &mut impl FnMut(Value)) -> Result<usize, String> {
-        let len = match std::fs::metadata(&self.path) {
-            Ok(meta) => meta.len(),
+        let meta = match std::fs::metadata(&self.path) {
+            Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(e.to_string()),
         };
+        let len = meta.len();
+        // 落地时间：这份文件被写入的时刻，用来给没有时间戳的载荷补 `_observedAt`。
+        // 本模块的文件是共享追加队列，一次 drain 读到的都是「自上次消费以来」的新增字节，
+        // 文件的 mtime 就是它们最近的落地时间（同一轮内足够精确）。
+        let observed = meta.modified().map(crate::hook_frame::observed_ms).unwrap_or(0);
         if len < self.offset
             || (self.offset > 0 && !self.tail.is_empty() && self.tail.len() as u64 > self.offset)
         {
@@ -289,7 +340,7 @@ impl HookSpool {
                     Ok(line) => match self.frames.push(line) {
                         Frame::Event(value) => {
                             // 投递回调 panic 时不推进 offset ⇒ 下次重投（至少一次）。
-                            consume(value);
+                            consume(crate::hook_frame::stamp_observed_at(value, observed));
                             count += 1;
                         }
                         Frame::Incomplete | Frame::Skipped => {}

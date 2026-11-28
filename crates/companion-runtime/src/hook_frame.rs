@@ -118,6 +118,39 @@ pub fn parse_frame(content: &str) -> Option<Value> {
     }
 }
 
+/// 给「落地时没有时间戳」的事件补一个 `_observedAt`（毫秒 epoch）。
+///
+/// 宿主不一定给时间戳：WorkBuddy 的 `UserPromptSubmit` 就只有 5 个字段（没有 `timestamp`、
+/// 没有 `cwd`）。没有时间戳时适配器只能退回 `now()`，于是一份两天前的积压（v0.4.2 的旧
+/// spool、checkpoint 失效后的重放）看起来像「刚刚发生」，还会把 `startedAt` 写成现在。
+///
+/// 这里用**事件落地时间**兜底：spool 用文件 mtime、inbox 用单个 `.evt` 的 mtime。
+/// 只在 `timestamp` / `ts` 都没有正数时才注入，宿主自己给了时间戳就完全不动它。
+pub fn stamp_observed_at(value: Value, observed_ms: i64) -> Value {
+    let mut object = match value {
+        Value::Object(map) => map,
+        // 非 object 不该走到这里（解码阶段已包装成 object），保持原样更安全。
+        other => return other,
+    };
+    let stamped = ["timestamp", "ts"].iter().any(|key| {
+        object
+            .get(*key)
+            .and_then(Value::as_i64)
+            .is_some_and(|ms| ms > 0)
+    });
+    if !stamped && observed_ms > 0 {
+        object.insert("_observedAt".to_string(), Value::from(observed_ms));
+    }
+    Value::Object(object)
+}
+
+/// 把时间点折算成毫秒 epoch；早于纪元或取不到时返回 `0`（调用方据此跳过注入）。
+pub fn observed_ms(at: std::time::SystemTime) -> i64 {
+    at.duration_since(std::time::UNIX_EPOCH)
+        .map(|delta| delta.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// 增量行解码器；`HookSpool` 持有一个实例，跨 `drain` 调用保留未完成的帧。
 #[derive(Default)]
 pub struct HookFrameDecoder {
