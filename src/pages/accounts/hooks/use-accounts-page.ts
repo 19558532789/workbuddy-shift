@@ -3,11 +3,14 @@ import { toast } from "sonner";
 
 import * as api from "@/lib/api";
 import { displayName } from "@/lib/account-display";
+import { DEMO_UNAVAILABLE_MESSAGE } from "@/lib/demo-mode";
 import { type PersistedPreferenceOptions, usePersistedPreferenceState } from "@/lib/persisted-preference";
 import { useSupportedTools } from "@/lib/supported-tools";
-import type { AccountMeta } from "@/lib/types";
+import type { AccountMeta, OpenClientKind } from "@/lib/types";
 import {
   accountVariant,
+  variantAppName,
+  variantCodebuddyIdeName,
   variantLabel,
   variantSupportsCheckin,
   variantSupportsTravel,
@@ -53,6 +56,7 @@ export function useAccountsPage() {
     loading,
     error,
     fetchAll,
+    refreshStatus,
     deleteAccount,
     creditMap,
     creditLoadingMap,
@@ -85,6 +89,8 @@ export function useAccountsPage() {
   const [cliSwitchTarget, setCliSwitchTarget] = useState<AccountMeta | null>(null);
   /** 删除账号确认目标（null=关闭） */
   const [deleteTarget, setDeleteTarget] = useState<AccountMeta | null>(null);
+  /** 正在打开 / 聚焦的客户端（R9-10）；非空时页头三个图标都禁用。 */
+  const [openingKind, setOpeningKind] = useState<OpenClientKind | null>(null);
 
   const visibleAccounts = useMemo(
     () => accounts.filter((account) => accountVariant(account) === variant),
@@ -370,6 +376,102 @@ export function useAccountsPage() {
     }
   }
 
+  /** 客户端展示名（按当前档位；CLI 无档位）。 */
+  function clientLabel(kind: OpenClientKind): string {
+    switch (kind) {
+      case "workbuddy":
+        return variantAppName(variant);
+      case "codebuddy-ide":
+        return variantCodebuddyIdeName(variant);
+      case "codebuddy-cli":
+        return "CodeBuddy CLI";
+    }
+  }
+
+  /**
+   * 实时读取「是否已安装」。
+   *
+   * 刷新后 store 已经更新，但闭包捕获的 `status` / `clientStatus` 仍是本次渲染的旧值，
+   * 因此这里直接读 store 快照，避免「刚刷新到、却按旧值判未安装」。
+   */
+  function clientInstalled(kind: OpenClientKind): boolean {
+    const snapshot = useAccountsStore.getState();
+    switch (kind) {
+      case "workbuddy":
+        return Boolean(snapshot.status?.appPath && snapshot.status.appPath.trim());
+      case "codebuddy-ide":
+        return Boolean(snapshot.clientStatus.codebuddyCnIde?.installed);
+      case "codebuddy-cli":
+        return snapshot.clientStatus.codebuddyCli?.installed === true;
+    }
+  }
+
+  /** 重新探测单个客户端状态：WorkBuddy 走 refreshStatus，IDE / CLI 各自刷新。 */
+  async function refreshClientForKind(kind: OpenClientKind): Promise<void> {
+    switch (kind) {
+      case "workbuddy":
+        await refreshStatus();
+        return;
+      case "codebuddy-ide":
+        await refreshCodebuddyCnIdeStatus();
+        return;
+      case "codebuddy-cli":
+        await refreshCodebuddyCliStatus();
+        return;
+    }
+  }
+
+  /** 点击未安装的客户端：只重新探测，刷新后仍缺失则提示「未检测到」。 */
+  async function onRefreshClient(kind: OpenClientKind) {
+    if (api.isDemoMode()) {
+      toast.info(DEMO_UNAVAILABLE_MESSAGE);
+      return;
+    }
+    if (openingKind !== null) return;
+    setOpeningKind(kind);
+    try {
+      await refreshClientForKind(kind);
+      if (!clientInstalled(kind)) {
+        toast.info(`未检测到 ${clientLabel(kind)}`);
+      }
+    } finally {
+      setOpeningKind(null);
+    }
+  }
+
+  /** 打开 / 聚焦客户端：运行中聚焦、未运行启动、CLI 新开终端；未安装转去重新探测。 */
+  async function onOpenClient(kind: OpenClientKind) {
+    if (api.isDemoMode()) {
+      toast.info(DEMO_UNAVAILABLE_MESSAGE);
+      return;
+    }
+    if (!clientInstalled(kind)) {
+      await onRefreshClient(kind);
+      return;
+    }
+    if (openingKind !== null) return;
+    setOpeningKind(kind);
+    try {
+      const result = await api.openClient(kind, kind === "codebuddy-cli" ? null : variant);
+      const label = clientLabel(kind);
+      if (result.action === "focused") {
+        toast.success(`已切换到 ${label} 前台`);
+      } else if (result.action === "launched") {
+        toast.success(`正在打开 ${label}`);
+      } else {
+        toast.success("已打开 CodeBuddy CLI 终端");
+      }
+      // 启动 / 聚焦后运行态会变化，延迟刷新让图标跟上（不阻塞按钮解锁）。
+      window.setTimeout(() => {
+        void refreshClientForKind(kind);
+      }, 1500);
+    } catch (error) {
+      toast.error("打开失败", { description: api.asError(error) });
+    } finally {
+      setOpeningKind(null);
+    }
+  }
+
   const current = status?.current;
   /**
    * 卡片顺序：按当前排序偏好计算。
@@ -482,6 +584,10 @@ export function useAccountsPage() {
     onSwitchCodebuddyCnIde,
     onInstallCodebuddyCli,
     confirmInstallCodebuddyCli,
+    // R9-10：页头三个状态图标的打开 / 重新探测动作
+    onOpenClient,
+    onRefreshClient,
+    openingKind,
   };
 }
 

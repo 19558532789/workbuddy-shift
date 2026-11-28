@@ -11,8 +11,10 @@ export default defineConfig({
     },
   },
   test: {
-    // 首批只覆盖纯逻辑模块（无 DOM 依赖），node 环境足够且启动最快。
+    // 大部分测试是纯逻辑模块（无 DOM 依赖），node 环境足够且启动最快；
+    // 少量组件测试用 `renderToStaticMarkup`（react-dom/server）也不依赖 DOM，
+    // 因此同时收 `.test.tsx`（R9-10 tool-status 属于这种）。
     environment: "node",
-    include: ["src/**/*.test.ts"],
+    include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
   },
 });

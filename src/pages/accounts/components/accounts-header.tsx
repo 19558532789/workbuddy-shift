@@ -1,7 +1,7 @@
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { displayName } from "@/lib/account-display";
 import type { ToolId } from "@/lib/supported-tools";
-import type { AppStatus, WbVariant } from "@/lib/types";
+import type { AppStatus, OpenClientKind, WbVariant } from "@/lib/types";
 import { normalizeVariant } from "@/lib/variant";
 import type { ClientStatusSnapshot } from "@/stores/accounts";
 import { ToolStatusMarks } from "../tool-status";
@@ -12,10 +12,25 @@ interface Props {
   status: AppStatus | null;
   clientStatus: ClientStatusSnapshot;
   enabledTools: Record<ToolId, boolean>;
+  /** 点击已安装的客户端：运行中聚焦、未运行启动、CLI 打开终端。 */
+  onOpenClient: (kind: OpenClientKind) => void;
+  /** 正在打开 / 聚焦的客户端；非空时三个图标都禁用。 */
+  openingKind: OpenClientKind | null;
+  /** 点击未安装的客户端：只重新探测。 */
+  onRefreshClient: (kind: OpenClientKind) => void;
 }
 
 /** 账号页页头：标题、说明、档位切换与右侧工具状态标记。 */
-export function AccountsHeader({ variant, onVariantChange, status, clientStatus, enabledTools }: Props) {
+export function AccountsHeader({
+  variant,
+  onVariantChange,
+  status,
+  clientStatus,
+  enabledTools,
+  onOpenClient,
+  openingKind,
+  onRefreshClient,
+}: Props) {
   const current = status?.current;
   const workbuddyCurrentName = current ? displayName(current) : "未登录";
   return (
@@ -43,6 +58,9 @@ export function AccountsHeader({ variant, onVariantChange, status, clientStatus,
           status={status}
           clientStatus={clientStatus}
           workbuddyCurrentName={workbuddyCurrentName}
+          onOpenClient={onOpenClient}
+          openingKind={openingKind}
+          onRefreshClient={onRefreshClient}
         />
       </div>
     </header>

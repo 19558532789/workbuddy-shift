@@ -3,6 +3,21 @@
 import { WbVariant } from "./account";
 import { SessionSyncMode, SessionSyncVerdict } from "./session";
 
+/** 账号页页头可点击打开的客户端（R9-10）。 */
+export type OpenClientKind = "workbuddy" | "codebuddy-ide" | "codebuddy-cli";
+
+/** 打开客户端的结果（不含 token / 账号信息）。 */
+export interface OpenClientResult {
+  ok: boolean;
+  kind: OpenClientKind;
+  /** CLI 没有档位概念，返回 `null`。 */
+  variant: WbVariant | null;
+  /** `focused` = 已聚焦到前台；`launched` = 已启动；`terminal` = 已打开终端。 */
+  action: "focused" | "launched" | "terminal";
+  /** 解析到的应用 / CLI 路径；解析失败时为 `null`。 */
+  appPath: string | null;
+}
+
 export interface CodeBuddyCliStatus {
   configured: boolean;
   authMode?: "settings-env" | "api-key-helper";
@@ -12,6 +27,13 @@ export interface CodeBuddyCliStatus {
   helperSupportsAccountIds: boolean;
   helperCurrent?: boolean;
   migrationRequired?: boolean;
+  /**
+   * 本机能否找到 `codebuddy` 可执行文件（R9-10 加法式字段，旧后端缺省 `undefined`）。
+   * 用于账号页页头 CLI 图标是否可打开终端；与「是否已接入 helper」无关。
+   */
+  installed?: boolean;
+  /** `codebuddy` 可执行文件绝对路径；找不到时为 `null`（R9-10 加法式字段）。 */
+  binaryPath?: string | null;
   /**
    * 需要用户介入的脱节：settings.json 里的 Token 已长期匹配不上账号库。
    *
