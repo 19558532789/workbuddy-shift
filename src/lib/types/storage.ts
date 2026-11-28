@@ -56,6 +56,15 @@ export interface StorageScan {
       present: number;
       partial: number;
       bodyMissing: number;
+      /**
+       * `rowStatus === "softDeleted"` 的资产包体积之和（只累加存在的子项）。
+       *
+       * 「软删除条数」≠「可释放空间」：实测 109 条软删除里 108 条只剩数据库行，
+       * 页面提示必须按体积说话，不按条数吓人。
+       */
+      softDeletedBytes: number;
+      /** `softDeleted && files > 0` 的条数，即「有残留、可清理」的会话数。 */
+      softDeletedWithFiles: number;
     };
     bytes: number;
     files: number;

@@ -244,7 +244,7 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
         <h2 className="session-detail-title break-words text-lg font-semibold leading-snug tracking-tight">{detail.title}</h2>
         <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1">
           <Badge variant="default" className="bg-primary-soft text-primary-soft-foreground">{clientNames[props.client]}</Badge>
-          <span className="flex min-w-0 items-center gap-1 text-[11px] text-muted-foreground"><Folder className="size-3 shrink-0" /><span className="truncate" title={detail.projectLabel}>{detail.projectLabel || "未标记项目"}</span></span>
+          <span className="flex min-w-0 items-center gap-1 text-[11px] text-muted-foreground"><Folder className="size-3 shrink-0" /><span className="truncate" title={detail.projectLabel}>{detail.projectLabel || "未归属项目"}</span></span>
         </div>
         <Alert variant={conflict ? "destructive" : canBatch ? "warning" : equal ? "success" : "default"} className={`my-3 min-w-0 items-center py-2.5 pr-11 [&>svg]:translate-y-0 ${conflict ? "border-danger-border bg-danger-soft text-danger-foreground" : canBatch || equal ? "" : "bg-muted/70"}`} data-relationship-summary>
           {conflict ? <TriangleAlert aria-hidden="true" /> : equal ? <Check aria-hidden="true" /> : <Info aria-hidden="true" />}

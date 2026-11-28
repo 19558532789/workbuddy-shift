@@ -705,12 +705,48 @@ pub(super) fn member_snapshot(
 ///   因为**两个桶的 workspaceHash 是同一个安装级常量**，那样两行仍然一模一样；
 /// - VS Code 插件 / CodeBuddy IDE：沿用既有「工作区 <md5 前 8 位>」（行为不变）。
 ///
+/// WorkBuddy 的「时间戳工作区目录」：`2026-11-05-00-44-11` / `2026_11_16_13-46-13` 这类由
+/// 客户端自动生成的目录名。它表示「这条会话没有保存到项目空间」，不是项目名。
+///
+/// 等价于 `^(\d{4})[-_](\d{2})[-_](\d{2})[-_](\d{2})[-_](\d{2})[-_](\d{2})$`：六段纯数字、
+/// 宽度依次 4/2/2/2/2/2、段间单个 `-` 或 `_`（两种分隔符可混用）、只认 ASCII 数字。
+///
+/// 手写而不引入 `regex`：全仓只为这一处需要，多一棵依赖树不划算；等价性由
+/// `project_label_tests` 的边界用例（半截日期、带前缀的目录名）守住。
+fn is_timestamp_dir_name(name: &str) -> bool {
+    const WIDTHS: [usize; 6] = [4, 2, 2, 2, 2, 2];
+    let mut widths: Vec<usize> = Vec::with_capacity(WIDTHS.len());
+    let mut width = 0usize;
+    for ch in name.chars() {
+        match ch {
+            '-' | '_' => {
+                widths.push(width);
+                width = 0;
+            }
+            ch if ch.is_ascii_digit() => width += 1,
+            // 出现任何非数字且非分隔符的字符（字母、空格、中文…）就不是时间戳目录。
+            _ => return false,
+        }
+    }
+    widths.push(width);
+    // 段数或宽度不符（含连续分隔符产生的空段）一律否决。
+    widths == WIDTHS
+}
+
 /// WorkBuddy 会话的项目名：优先用 `spaceName`，缺值时回退 `cwd` 文件夹名。
 ///
 /// `list_sessions_for_user_at` 已经把 `spaces.name` JOIN 成 `spaceName` 随行下发；
 /// WorkBuddy 会把当前 workspace 目录（如 `D:\WorkBuddy_data\spaces\2026_11_16_13-46-13`）
 /// 写进 `cwd`，直接取 basename 会得到一串时间戳，而客户端里真正的项目名在 space 上。
-/// 老库没有 `spaces` 表 / 空间行已删除时 `spaceName` 为空，保持原回退行为。
+///
+/// 没有 `spaceName` 时（老库没有 `spaces` 表 / 空间行已删除 / 会话根本没保存到项目空间）
+/// 只有**真实目录名**才当项目名：WorkBuddy 对「没有归属项目」的会话也会建一个时间戳工作区
+/// 目录，把它的 basename 当项目名会在「按项目」视图里生成一串
+/// 「项目 2026-11-05-00-44-11」这样的假项目。因此时间戳目录返回空字符串，由前端归入
+/// 「未归属项目」一个桶（`view.rs` 调用处已把空项目名映射成空 `projectLabel`）。
+///
+/// 有意取舍：用户真把项目命名为完整时间戳（`2026-11-05-00-44-11`）时也会被归入「未归属项目」；
+/// 只匹配六段纯数字，`2026-11-05`、`project-2026-11-05` 这类仍保留为项目名。
 pub(super) fn workbuddy_project_label(row: Option<&Value>, cwd: &str) -> String {
     let space_name = row
         .and_then(|row| row.get("spaceName"))
@@ -719,7 +755,14 @@ pub(super) fn workbuddy_project_label(row: Option<&Value>, cwd: &str) -> String 
         .filter(|name| !name.is_empty());
     match space_name {
         Some(name) => name.to_string(),
-        None => basename(cwd),
+        None => {
+            let dir = basename(cwd);
+            if is_timestamp_dir_name(&dir) {
+                String::new()
+            } else {
+                dir
+            }
+        }
     }
 }
 
@@ -1551,15 +1594,65 @@ mod project_label_tests {
         assert_eq!(workbuddy_project_label(Some(&row), cwd), "workbuddy-shift");
     }
 
-    /// 老库 / 空间行已删除：没有 `spaceName` 时保持原 basename(cwd) 行为。
+    /// 没有 `spaceName` 且 cwd 是时间戳工作区目录：不再回退成目录名，返回空（归「未归属项目」）。
+    ///
+    /// 这两种写法都来自本机真实数据：`spaces/2026_11_16_13-46-13`（下划线日期 + 连字符时间）
+    /// 与 `spaces/2026-11-05-00-44-11`（全连字符）。
     #[test]
-    fn workbuddy_falls_back_to_cwd_without_space_name() {
-        let cwd = r"D:/WorkBuddy_data/spaces/2026_11_16_13-46-13";
-        assert_eq!(workbuddy_project_label(None, cwd), "2026_11_16_13-46-13");
-        let row_without_space = json!({"cwd": cwd, "spaceName": ""});
+    fn workbuddy_timestamp_workspace_dir_falls_back_to_empty() {
+        for cwd in [
+            r"D:/WorkBuddy_data/spaces/2026_11_16_13-46-13",
+            r"D:\WorkBuddy_data\spaces\2026-11-05-00-44-11",
+        ] {
+            assert_eq!(workbuddy_project_label(None, cwd), "", "cwd={cwd}");
+            // 行存在但 `spaceName` 为空（空间行已删除 / 从未保存到项目空间）同样返回空。
+            let row_without_space = json!({ "cwd": cwd, "spaceName": "" });
+            assert_eq!(
+                workbuddy_project_label(Some(&row_without_space), cwd),
+                "",
+                "cwd={cwd}"
+            );
+        }
+    }
+
+    /// 真实目录名照旧当项目名：本次改动只针对六段纯数字的时间戳目录。
+    #[test]
+    fn workbuddy_keeps_real_directory_name() {
+        let cwd = r"D:/work/huangcenguo-website";
+        assert_eq!(workbuddy_project_label(None, cwd), "huangcenguo-website");
+        let row = json!({ "cwd": cwd, "spaceName": "   " });
         assert_eq!(
-            workbuddy_project_label(Some(&row_without_space), cwd),
-            "2026_11_16_13-46-13"
+            workbuddy_project_label(Some(&row), cwd),
+            "huangcenguo-website"
         );
+    }
+
+    /// 时间戳判定的边界：半截日期、带前缀/后缀的目录名都必须保留为项目名。
+    #[test]
+    fn timestamp_pattern_only_matches_full_six_segment_names() {
+        for name in [
+            "2026-11-05",                  // 三段日期
+            "2026-11-05-00-44",            // 少一段
+            "2026-11-05-00-44-11-01",      // 多一段
+            "project-2026-11-05-00-44-11", // 带前缀
+            "2026-11-05-00-44-11-x",       // 带后缀
+            "2026-11-05-00-44-1",          // 末段一位
+            "2026--11-05-00-44-11",        // 空段
+            "",                            // 空目录名
+            "临时工作区",                  // 非 ASCII
+        ] {
+            assert!(!is_timestamp_dir_name(name), "{name} 不该被当成时间戳目录");
+        }
+        for name in ["2026-11-05-00-44-11", "2026_11_16_13-46-13"] {
+            assert!(is_timestamp_dir_name(name), "{name} 应当被识别为时间戳目录");
+        }
+    }
+
+    /// 无 cwd（已删除会话 / 行缺失）时没有项目名可回退。
+    #[test]
+    fn workbuddy_empty_cwd_has_no_project_name() {
+        assert_eq!(workbuddy_project_label(None, ""), "");
+        let row = json!({ "cwd": "", "spaceName": "" });
+        assert_eq!(workbuddy_project_label(Some(&row), ""), "");
     }
 }

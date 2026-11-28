@@ -60,6 +60,8 @@ function makeScan(generatedAt: number): StorageScan {
         present: 0,
         partial: 0,
         bodyMissing: 0,
+        softDeletedBytes: 0,
+        softDeletedWithFiles: 0,
       },
       bytes: 0,
       files: 0,
