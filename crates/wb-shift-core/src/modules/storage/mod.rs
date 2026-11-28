@@ -86,11 +86,24 @@ fn scan_value(roots: &StorageRoots, snapshot: &snapshot::Snapshot) -> Value {
     let mut counts = json!({
         "live": 0, "softDeleted": 0, "orphan": 0, "redundant": 0,
         "present": 0, "partial": 0, "bodyMissing": 0,
+        // 「客户端已删除」的会话里真正占盘的部分：条数 ≠ 可释放空间
+        // （实测 109 条软删除里 108 条只剩数据库行），页面提示必须按体积说话。
+        "softDeletedBytes": 0, "softDeletedWithFiles": 0,
     });
+    // 只累加**存在子项**：`Usage::default()` 天然是 0，所以正文已删的软删除会话不贡献体积。
+    let mut soft_deleted = Usage::default();
+    let mut soft_deleted_with_files = 0_i64;
     for bundle in &snapshot.bundles {
         match bundle.row_status {
             "live" => bump(&mut counts, "live"),
-            "softDeleted" => bump(&mut counts, "softDeleted"),
+            "softDeleted" => {
+                bump(&mut counts, "softDeleted");
+                let total = bundle.total();
+                soft_deleted.add(total);
+                if total.files > 0 {
+                    soft_deleted_with_files += 1;
+                }
+            }
             _ => bump(&mut counts, "orphan"),
         }
         if bundle.redundant {
@@ -107,6 +120,13 @@ fn scan_value(roots: &StorageRoots, snapshot: &snapshot::Snapshot) -> Value {
         bytes: catalog.store_total.bytes + catalog.client_total.bytes,
         files: catalog.store_total.files + catalog.client_total.files,
     };
+
+    set_count(
+        &mut counts,
+        "softDeletedBytes",
+        i64::try_from(soft_deleted.bytes).unwrap_or(i64::MAX),
+    );
+    set_count(&mut counts, "softDeletedWithFiles", soft_deleted_with_files);
 
     json!({
         "generatedAt": snapshot.generated_at,
@@ -182,6 +202,13 @@ fn bump(counts: &mut Value, key: &str) {
     if let Some(object) = counts.as_object_mut() {
         let current = object.get(key).and_then(Value::as_i64).unwrap_or(0);
         object.insert(key.to_string(), json!(current + 1));
+    }
+}
+
+/// 直接写一个计数（`bump` 之外的累计值：体积与「有残留的条数」都要循环结束后才知道）。
+fn set_count(counts: &mut Value, key: &str, value: i64) {
+    if let Some(object) = counts.as_object_mut() {
+        object.insert(key.to_string(), json!(value));
     }
 }
 

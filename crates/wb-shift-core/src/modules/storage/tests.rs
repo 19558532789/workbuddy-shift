@@ -14,6 +14,7 @@ mod fixture;
 mod redundant;
 mod reveal;
 mod snapshot;
+mod soft_deleted;
 
 use fixture::{lock_snapshot, Sandbox};
 
