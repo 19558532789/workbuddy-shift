@@ -689,7 +689,10 @@ fn credential_save_request_defaults_to_no_probe() {
     assert_eq!(body.probe_now, None);
     assert_eq!(body.variant, None);
     assert_eq!(body.config.decrypt_write, Some(true));
-    assert_eq!(body.config.decrypt_read_only, None, "未提交的开关位保持原值");
+    assert_eq!(
+        body.config.decrypt_read_only, None,
+        "未提交的开关位保持原值"
+    );
 }
 
 /// `variant` 是**用户提交的参数**：非法值必须在边界 400，不能像历史数据那样回落国内版。

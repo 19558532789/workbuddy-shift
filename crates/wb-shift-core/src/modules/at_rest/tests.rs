@@ -860,8 +860,16 @@ fn save_without_probe_does_not_touch_probe_record() {
     let saved = save_switches_and_probe_in(&ctx, &json!({"decryptWrite": true}), false)
         .expect("save switches");
     assert_eq!(saved["decryptWrite"], json!(true), "开关必须落盘");
-    assert_eq!(saved["defaults"]["decryptReadOnly"], json!(true), "回包带出厂值");
-    assert_eq!(saved["platformProbe"], json!("failed"), "probe_now=false 不改结论");
+    assert_eq!(
+        saved["defaults"]["decryptReadOnly"],
+        json!(true),
+        "回包带出厂值"
+    );
+    assert_eq!(
+        saved["platformProbe"],
+        json!("failed"),
+        "probe_now=false 不改结论"
+    );
     assert_eq!(saved["platformProbeVersion"], json!("5.11.3"));
     let on_disk = read_credential_file(&ctx);
     assert_eq!(on_disk["platformProbe"], json!("failed"));
@@ -880,14 +888,26 @@ fn save_with_probe_runs_injectable_platform_probe() {
     let ctx = save_context("save-with-probe", "unknown", "");
     let saved = save_switches_and_probe_in(&ctx, &json!({"decryptWrite": true}), true)
         .expect("save switches");
-    assert_eq!(saved["decryptWrite"], json!(true), "探测不得覆盖刚保存的开关");
+    assert_eq!(
+        saved["decryptWrite"],
+        json!(true),
+        "探测不得覆盖刚保存的开关"
+    );
     if cfg!(target_os = "windows") {
         assert_eq!(saved["platformProbe"], json!("ok"), "Windows 已实测通过");
     } else {
-        assert_eq!(saved["platformProbe"], json!("failed"), "取不到可执行文件 → 探测失败");
+        assert_eq!(
+            saved["platformProbe"],
+            json!("failed"),
+            "取不到可执行文件 → 探测失败"
+        );
         assert_eq!(saved["platformProbeVersion"], json!(""));
         let on_disk = read_credential_file(&ctx);
-        assert_eq!(on_disk["platformProbe"], json!("failed"), "探测结论必须落盘");
+        assert_eq!(
+            on_disk["platformProbe"],
+            json!("failed"),
+            "探测结论必须落盘"
+        );
         assert_eq!(on_disk["decryptWrite"], json!(true));
     }
     let _ = std::fs::remove_dir_all(&ctx.store_root);
