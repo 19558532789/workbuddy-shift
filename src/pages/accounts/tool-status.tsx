@@ -7,7 +7,7 @@ import {
   WorkBuddyAiMark,
   WorkBuddyMark,
 } from "@/components/product-marks";
-import { useSupportedTools } from "@/lib/supported-tools";
+import { useSupportedTools, workbuddyEntryEnabled } from "@/lib/supported-tools";
 import type { AppStatus, WbVariant } from "@/lib/types";
 import { variantAppName, variantCodebuddyIdeName, variantUsesIntlCodebuddyIde } from "@/lib/variant";
 import type { ClientStatusSnapshot } from "@/stores/accounts";
@@ -22,6 +22,9 @@ interface ToolStatusMarksProps {
 
 /**
  * 页头右侧的五个工具状态标记：图标 + hover 卡片（是否运行 / 当前账号）。
+ *
+ * WorkBuddy 那一枚按当前档位取开关（国内版 / 国际版是独立开关，见
+ * `workbuddyEntryEnabled`）；其余四枚按客户端取。
  *
  * 展示名全部在这里派生，页面只负责把状态对象与当前账号名传进来——
  * 否则页面要在 JSX 前维护四个 `xxxCurrentName`，且只有一个消费点。
@@ -51,7 +54,7 @@ export function ToolStatusMarks({
   return (
     <div className="flex shrink-0 items-center gap-4 pt-1">
       <div className="flex items-center gap-2.5">
-{enabledTools.workbuddy && (
+{workbuddyEntryEnabled(enabledTools, variant) && (
         <span className="group relative inline-flex cursor-default">
           <span
             className={

@@ -6,6 +6,7 @@ import {
   writePreference,
   type PersistedPreferenceOptions,
 } from "@/lib/persisted-preference";
+import type { WbVariant } from "@/lib/types";
 
 /**
  * 「支持工具」开关：控制各客户端入口是否在界面上出现。
@@ -13,12 +14,14 @@ import {
  * 语义（与设置页文案一致）：
  * - 关闭某工具 = 该工具的入口（账号卡片按钮、页顶状态徽标）不渲染，相关状态
  *   轮询也跳过；**不影响账号库与其它工具**，重新打开即恢复。
- * - 默认值：现有的四个端默认开启；JetBrains 端默认关闭（作者要求的灰度策略）。
+ * - WorkBuddy 按档位拆成两个独立开关：`workbuddy`（国内版）与 `workbuddyAi`
+ *   （国际版）；关掉一档不影响另一档的账号卡与页顶徽标。
+ * - 默认值：现有的各个端默认开启；JetBrains 端默认关闭（作者要求的灰度策略）。
  *
  * 持久化在 localStorage（与 `workbuddy-shift.compact` / `workbuddy-shift.theme` 同风格），
  * 键名 `workbuddy-shift.tools.<id>`，值 `"1"` / `"0"`；缺省时取 `defaultEnabled`。
  */
-export type ToolId = "workbuddy" | "codebuddyIde" | "codebuddyCli" | "vscodeExt" | "jetbrains";
+export type ToolId = "workbuddy" | "workbuddyAi" | "codebuddyIde" | "codebuddyCli" | "vscodeExt" | "jetbrains";
 
 export interface ToolDef {
   id: ToolId;
@@ -33,8 +36,14 @@ export interface ToolDef {
 export const SUPPORTED_TOOLS: ToolDef[] = [
   {
     id: "workbuddy",
-    label: "WorkBuddy",
-    description: "WorkBuddy 桌面客户端账号切换与会话复制",
+    label: "WorkBuddy 国内版",
+    description: "WorkBuddy 桌面客户端（国内版档位）账号切换与会话复制",
+    defaultEnabled: true,
+  },
+  {
+    id: "workbuddyAi",
+    label: "WorkBuddy 国际版",
+    description: "WorkBuddy 桌面客户端（国际版档位）账号切换与会话复制",
     defaultEnabled: true,
   },
   {
@@ -67,16 +76,66 @@ export const SUPPORTED_TOOLS: ToolDef[] = [
 /** 同页面内的变更通知（storage 事件只在其它标签页触发）。 */
 const TOOLS_CHANGED_EVENT = "workbuddy-shift:tools-changed";
 
-function toolPreference(id: ToolId): PersistedPreferenceOptions<boolean> {
-  const def = SUPPORTED_TOOLS.find((tool) => tool.id === id);
+/** 存储键名：设置页开关与迁移判定共用这一份，避免拼串散落。 */
+function toolStorageKey(id: ToolId): string {
+  return `workbuddy-shift.tools.${id}`;
+}
+
+/**
+ * 构造某个工具开关的持久化选项。
+ *
+ * 读取语义与拆分前一致：键缺失才用 `fallback`，其余非 `"1"` 文本一律视为关闭。
+ */
+function buildToolPreference(id: ToolId, fallback: boolean): PersistedPreferenceOptions<boolean> {
   return {
-    key: `workbuddy-shift.tools.${id}`,
-    fallback: def?.defaultEnabled ?? true,
-    // 与拆分前的读取语义一致：键缺失才用默认值，其余非 "1" 文本一律视为关闭。
+    key: toolStorageKey(id),
+    fallback,
     parse: (raw: string) => raw === "1",
     serialize: (enabled: boolean) => (enabled ? "1" : "0"),
     eventName: TOOLS_CHANGED_EVENT,
   };
+}
+
+/**
+ * 旧版 WorkBuddy 开关（拆分前的唯一开关）当前取值。
+ *
+ * 迁移口径：`workbuddyAi` 键缺失时回退到这个值——以前把 WorkBuddy 关掉的用户升级后，
+ * 国际版入口不应重新出现；`workbuddy` 键同样缺失时（全新安装 / 从未动过开关）仍按
+ * `defaultEnabled` 默认开启。
+ */
+function legacyWorkbuddyEnabled(): boolean {
+  const def = SUPPORTED_TOOLS.find((tool) => tool.id === "workbuddy");
+  return readPreference(buildToolPreference("workbuddy", def?.defaultEnabled ?? true));
+}
+
+function toolPreference(id: ToolId): PersistedPreferenceOptions<boolean> {
+  if (id === "workbuddyAi") {
+    // 国际版专用的键一旦写过就不再走回退（见下面的 migrateWorkbuddySplit）。
+    return buildToolPreference("workbuddyAi", legacyWorkbuddyEnabled());
+  }
+  const def = SUPPORTED_TOOLS.find((tool) => tool.id === id);
+  return buildToolPreference(id, def?.defaultEnabled ?? true);
+}
+
+/**
+ * 把「拆分前的单一 WorkBuddy 开关」固化成两个独立开关。
+ *
+ * 只做一次：`workbuddyAi` 键缺失时，用当前解析出的值（即旧 `workbuddy` 的已存值）
+ * 补写这个键。补写之后两个开关彻底独立——否则用户关掉国内版会改写 `workbuddy` 键，
+ * 而国际版仍走回退路径，等于被一起关掉。
+ *
+ * 迁移发生在用户第一次动 WorkBuddy 任一开关时，而不是读路径上：读保持无副作用。
+ */
+function migrateWorkbuddySplit(): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (localStorage.getItem(toolStorageKey("workbuddyAi")) !== null) return;
+  } catch {
+    // 存储不可用（隐私模式等）：无从判断是否已迁移，跳过即可，回退路径仍能工作。
+    return;
+  }
+  const resolved = legacyWorkbuddyEnabled();
+  writePreference(buildToolPreference("workbuddyAi", resolved), resolved);
 }
 
 /**
@@ -92,11 +151,27 @@ export function toolEntryEnabled(
   return enabledTools?.[id] !== false;
 }
 
+/**
+ * WorkBuddy 入口开关：国内版与国际版是两个独立开关（`workbuddy` / `workbuddyAi`）。
+ *
+ * 账号卡片、页顶状态徽标必须按**账号档位**取对应的那个，否则关掉国际版会把国内版入口
+ * 一起关掉（或反过来）。档位缺省按国内版处理（与 `accountVariant` 同口径）。
+ */
+export function workbuddyEntryEnabled(
+  enabledTools: Partial<Record<ToolId, boolean>> | undefined,
+  variant: WbVariant | undefined,
+): boolean {
+  return toolEntryEnabled(enabledTools, variant === "ai" ? "workbuddyAi" : "workbuddy");
+}
+
 export function isToolEnabled(id: ToolId): boolean {
   return readPreference(toolPreference(id));
 }
 
 export function setToolEnabled(id: ToolId, enabled: boolean): void {
+  // 先固化旧开关的迁移结果，再写入本次改动：顺序不能反——回退源就是 `workbuddy` 键，
+  // 先写会让国际版读到刚被改过的新值。
+  if (id === "workbuddy" || id === "workbuddyAi") migrateWorkbuddySplit();
   writePreference(toolPreference(id), enabled);
 }
 
