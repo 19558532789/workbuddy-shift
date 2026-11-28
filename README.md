@@ -72,7 +72,7 @@ xattr -rd com.apple.quarantine "/Applications/WorkBuddy Shift.app"
 | VS Code CodeBuddy 插件 | ✅ | ✅ | ✅ | — | ✅ |
 | JetBrains IDE 插件（IDE 全家桶 / Android Studio） | ✅ | — | ✅ | — | — |
 
-✅ 表示支持，— 表示不支持。设置 →「支持工具」可按客户端逐个开启 / 关闭入口（WorkBuddy 国内版与国际版是两个独立开关）；关闭后该端入口与状态轮询一并隐藏，不影响账号库与其它端；JetBrains 端默认关闭，可在设置中随时打开。
+✅ 表示支持，— 表示不支持。设置 →「支持工具」可按客户端逐个开启 / 关闭入口（WorkBuddy 国内版与国际版是两个独立开关）；关闭后该端入口、状态轮询与数据视图（关联会话的客户端标签、Token 统计来源、积分客户端筛选）一并隐藏，不影响账号库与其它端。**只有用户显式关闭才生效**：JetBrains 端默认关闭只影响入口，历史数据视图仍保留，可在设置中随时打开。
 
 CodeBuddy CLI 切换时会先关闭正在运行的 CLI，当前会话会中断且不会自动重开；其余各端可在客户端运行时自动完成切换。CodeBuddy IDE 首次使用前需手动打开并登录一次。
 
