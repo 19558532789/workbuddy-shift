@@ -17,7 +17,11 @@ fn write_retired_home(home: &Home) -> serde_json::Value {
     // 旧版本允许任意来源 ID 上皮位；这里把第 1、7 个皮位钉在 codeg 上。
     settings["monitor"]["seats"][0] = json!("codeg");
     settings["monitor"]["seats"][6] = json!("codeg");
-    atomic_json(&home.0.join(".workbuddy-shift-companion/settings.json"), &settings).unwrap();
+    atomic_json(
+        &home.0.join(".workbuddy-shift-companion/settings.json"),
+        &settings,
+    )
+    .unwrap();
     let integrations = json!({"codeg": true, "codex": false});
     atomic_json(
         &home.0.join(".workbuddy-shift-companion/integrations.json"),

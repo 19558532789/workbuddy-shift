@@ -82,10 +82,7 @@ impl EventInbox {
         for (at, path) in ready {
             // 超龄事件（daemon 停了很久）直接丢弃：把它当实时事件投递，只会让两三天前的
             // 操作以「刚刚发生」的姿态出现在悬浮窗里（见 `hook_spool` 文件头的现场）。
-            if now
-                .duration_since(at)
-                .is_ok_and(|age| age > STALE_EVENT)
-            {
+            if now.duration_since(at).is_ok_and(|age| age > STALE_EVENT) {
                 let _ = std::fs::remove_file(&path);
                 continue;
             }

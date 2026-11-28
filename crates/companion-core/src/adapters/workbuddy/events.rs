@@ -164,10 +164,7 @@ impl Collector {
         // 只有 `UserPromptSubmit`（首帧拿到标题）与 `Stop`/`FinalStop`（客户端可能在这之后
         // 才生成摘要）各刷一次库；其余帧不打库，沿用载荷里的 `session_title`。
         // 查询失败 / 库不可用时 `queried == false`，此时既不回标题也不判死链。
-        let refresh_title = matches!(
-            event.as_str(),
-            "UserPromptSubmit" | "Stop" | "FinalStop"
-        );
+        let refresh_title = matches!(event.as_str(), "UserPromptSubmit" | "Stop" | "FinalStop");
         let looked_up = if refresh_title {
             self.workbuddy_titles
                 .lookup(&self.home, &agent_type, &sid, ts)
@@ -180,7 +177,11 @@ impl Collector {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         // 优先级：库（custom_title → title）→ 载荷 session_title → prompt（各分支自行兜底）。
-        let title = looked_up.title.clone().or(payload_title).unwrap_or_default();
+        let title = looked_up
+            .title
+            .clone()
+            .or(payload_title)
+            .unwrap_or_default();
         let base = json!({
             "source":"workbuddy",
             "sessionId":sid,

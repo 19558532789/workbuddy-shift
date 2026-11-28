@@ -89,7 +89,10 @@ fn permission_request_is_a_held_permission_wait() {
     );
     // 仍在 2.5s 宽限期内：不入快照、不改状态。
     assert!(visible_pending(&c, P).is_empty());
-    assert_eq!(c.hub.sessions[&format!("workbuddy:{P}")]["status"], json!("wait"));
+    assert_eq!(
+        c.hub.sessions[&format!("workbuddy:{P}")]["status"],
+        json!("wait")
+    );
 }
 
 #[test]
@@ -149,7 +152,10 @@ fn tool_result_clears_a_permission_wait_that_has_no_tool_use_id() {
         "tool_name":"Bash","tool_use_id":"tool-run","timestamp":t + 2
     })));
     assert!(pending(&c, R).is_empty());
-    assert_eq!(c.hub.sessions[&format!("workbuddy:{R}")]["status"], json!("running"));
+    assert_eq!(
+        c.hub.sessions[&format!("workbuddy:{R}")]["status"],
+        json!("running")
+    );
 }
 
 #[test]

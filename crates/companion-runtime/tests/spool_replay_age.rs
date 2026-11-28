@@ -59,19 +59,23 @@ fn a_checkpoint_stale_spool_older_than_a_day_is_archived_instead_of_replayed() {
     let mut spool = HookSpool::new(&home);
     // 不重放：一帧都不投递。
     assert_eq!(
-        spool.drain(|_| panic!("超龄积压不得被当成实时事件投递")).unwrap(),
+        spool
+            .drain(|_| panic!("超龄积压不得被当成实时事件投递"))
+            .unwrap(),
         0
     );
     // 整份归档，队列位置回到 0，后续新事件照常投递。
     assert!(!path.exists(), "超龄积压必须从队列里挪走");
-    let archived = home
-        .join(".workbuddy-shift-companion/companion-hook-spool.done");
+    let archived = home.join(".workbuddy-shift-companion/companion-hook-spool.done");
     assert!(archived.exists(), "归档文件必须留下（不是删除）");
     let fresh = write_spool_event(&home, "2db481ec-4265-46dc-a497-10b119927240");
     assert!(fresh.exists());
     let mut events = Vec::new();
     assert_eq!(spool.drain(|v| events.push(v)).unwrap(), 1);
-    assert_eq!(events[0]["session_id"], "2db481ec-4265-46dc-a497-10b119927240");
+    assert_eq!(
+        events[0]["session_id"],
+        "2db481ec-4265-46dc-a497-10b119927240"
+    );
     std::fs::remove_dir_all(&home).unwrap();
 }
 
@@ -84,7 +88,10 @@ fn a_recent_spool_is_still_replayed_after_a_restart() {
     let mut spool = HookSpool::new(&home);
     let mut events = Vec::new();
     assert_eq!(spool.drain(|v| events.push(v)).unwrap(), 1);
-    assert_eq!(events[0]["session_id"], "2db481ec-4265-46dc-a497-10b119927240");
+    assert_eq!(
+        events[0]["session_id"],
+        "2db481ec-4265-46dc-a497-10b119927240"
+    );
     std::fs::remove_dir_all(&home).unwrap();
 }
 
@@ -97,7 +104,9 @@ fn an_event_without_a_timestamp_carries_the_landing_time() {
     let mut spool = HookSpool::new(&home);
     let mut events = Vec::new();
     assert_eq!(spool.drain(|v| events.push(v)).unwrap(), 1);
-    let observed = events[0]["_observedAt"].as_i64().expect("必须注入 _observedAt");
+    let observed = events[0]["_observedAt"]
+        .as_i64()
+        .expect("必须注入 _observedAt");
     // 落地时间就是文件 mtime，而不是「现在」：两小时前的积压不会看起来像刚刚发生。
     assert!(
         (observed - mtime).abs() <= 2_000,
@@ -164,7 +173,10 @@ fn stale_inbox_events_are_dropped_and_fresh_ones_keep_their_landing_time() {
     let inbox = EventInbox::new(&home);
     let mut events = Vec::new();
     assert_eq!(inbox.drain(|v| events.push(v)).unwrap(), 1);
-    assert_eq!(events[0]["session_id"], "2db481ec-4265-46dc-a497-10b119927240");
+    assert_eq!(
+        events[0]["session_id"],
+        "2db481ec-4265-46dc-a497-10b119927240"
+    );
     assert!(!stale.exists(), "超龄 .evt 必须丢弃");
     assert!(events[0]["_observedAt"].as_i64().is_some());
     std::fs::remove_dir_all(&home).unwrap();

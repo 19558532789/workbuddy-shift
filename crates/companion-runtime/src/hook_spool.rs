@@ -301,7 +301,10 @@ impl HookSpool {
         // 落地时间：这份文件被写入的时刻，用来给没有时间戳的载荷补 `_observedAt`。
         // 本模块的文件是共享追加队列，一次 drain 读到的都是「自上次消费以来」的新增字节，
         // 文件的 mtime 就是它们最近的落地时间（同一轮内足够精确）。
-        let observed = meta.modified().map(crate::hook_frame::observed_ms).unwrap_or(0);
+        let observed = meta
+            .modified()
+            .map(crate::hook_frame::observed_ms)
+            .unwrap_or(0);
         if len < self.offset
             || (self.offset > 0 && !self.tail.is_empty() && self.tail.len() as u64 > self.offset)
         {

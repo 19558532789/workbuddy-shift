@@ -51,7 +51,10 @@ fn the_title_comes_from_the_client_database_not_the_prompt() {
         c.hub.sessions[&format!("workbuddy:{SID}")]["title"],
         "了解 workbuddy-shift 代码结构"
     );
-    assert_eq!(c.hub.sessions[&format!("workbuddy:{SID}")]["openable"], true);
+    assert_eq!(
+        c.hub.sessions[&format!("workbuddy:{SID}")]["openable"],
+        true
+    );
 }
 
 #[test]
@@ -102,7 +105,10 @@ fn stop_refreshes_the_title_and_marks_only_a_missing_row_unopenable() {
         c.hub.sessions[&format!("workbuddy:{SID}")]["title"],
         "结束才生成的标题"
     );
-    assert_eq!(c.hub.sessions[&format!("workbuddy:{SID}")]["openable"], true);
+    assert_eq!(
+        c.hub.sessions[&format!("workbuddy:{SID}")]["openable"],
+        true
+    );
     // 库里没有这一行 ⇒ 客户端只会显示「暂无对话记录」：不给入口。
     assert!(c.ingest_hook(&json!({
         "source":"workbuddy","session_id":GONE,"hook_event_name":"Stop","timestamp":later
@@ -148,5 +154,8 @@ fn a_missing_or_zero_byte_database_never_marks_a_session_unopenable() {
         "hook_event_name":"Stop","timestamp":t,"prompt":"hi"
     })));
     assert!(c.hub.sessions[&format!("workbuddy:{SID}")]["openable"].is_null());
-    assert_eq!(c.hub.sessions[&format!("workbuddy:{SID}")]["agentType"], "workbuddy-ai");
+    assert_eq!(
+        c.hub.sessions[&format!("workbuddy:{SID}")]["agentType"],
+        "workbuddy-ai"
+    );
 }

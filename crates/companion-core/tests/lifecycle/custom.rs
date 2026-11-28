@@ -62,9 +62,15 @@ fn session_monitor_close_targets_only_selected_source_session_and_round() {
             .unwrap(),
         json!({"closed":true})
     );
-    assert!(!collector.hub.sessions.contains_key(&format!("workbuddy:{SELECTED}")));
+    assert!(!collector
+        .hub
+        .sessions
+        .contains_key(&format!("workbuddy:{SELECTED}")));
     assert!(!collector.workbuddy_live.contains_key(SELECTED));
-    assert!(collector.hub.sessions.contains_key(&format!("workbuddy:{OTHER}")));
+    assert!(collector
+        .hub
+        .sessions
+        .contains_key(&format!("workbuddy:{OTHER}")));
     assert!(collector
         .hub
         .sessions
@@ -72,7 +78,10 @@ fn session_monitor_close_targets_only_selected_source_session_and_round() {
     assert!(!collector.ingest_workbuddy_hook(
         &json!({"session_id":SELECTED,"hook_event_name":"Stop","turn_id":"round-one"})
     ));
-    assert!(!collector.hub.sessions.contains_key(&format!("workbuddy:{SELECTED}")));
+    assert!(!collector
+        .hub
+        .sessions
+        .contains_key(&format!("workbuddy:{SELECTED}")));
     assert!(collector.ingest_workbuddy_hook(
         &json!({"session_id":SELECTED,"hook_event_name":"UserPromptSubmit","turn_id":"round-two"})
     ));

@@ -93,7 +93,9 @@ fn trimmed(value: Option<String>) -> Option<String> {
 pub fn lookup(database: &Path, session_id: &str) -> TitleLookup {
     // 0 字节文件是「客户端装了但还没登录」的正常形态，先按字节数挡掉：
     // 这样连连接都不建立，也不可能走到「只读打开顺手创建了空库」的边缘路径。
-    let size = std::fs::metadata(database).map(|meta| meta.len()).unwrap_or(0);
+    let size = std::fs::metadata(database)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
     if size == 0 || session_id.is_empty() {
         return TitleLookup::unavailable();
     }
@@ -107,8 +109,9 @@ pub fn lookup(database: &Path, session_id: &str) -> TitleLookup {
         return TitleLookup::unavailable();
     }
     let row = (|| -> rusqlite::Result<Option<(Option<String>, Option<String>)>> {
-        let mut statement = db
-            .prepare("SELECT custom_title, title FROM sessions WHERE id = ?1 AND deleted_at IS NULL")?;
+        let mut statement = db.prepare(
+            "SELECT custom_title, title FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
+        )?;
         let mut rows = statement.query([session_id])?;
         match rows.next()? {
             Some(row) => Ok(Some((row.get(0)?, row.get(1)?))),
@@ -141,7 +144,13 @@ impl Titles {
     /// 取标题：命中 30 秒内的缓存直接返回，否则查库并记录。
     ///
     /// `time` 由调用方给（毫秒 epoch），和 hub 的事件时间同源，便于测试固定时钟。
-    pub fn lookup(&mut self, home: &Path, agent_type: &str, session_id: &str, time: i64) -> TitleLookup {
+    pub fn lookup(
+        &mut self,
+        home: &Path,
+        agent_type: &str,
+        session_id: &str,
+        time: i64,
+    ) -> TitleLookup {
         let key = format!("{agent_type}:{session_id}");
         if let Some((fetched_at, hit)) = self.entries.get(&key) {
             if time.saturating_sub(*fetched_at) < TTL_MS {
@@ -211,7 +220,10 @@ mod tests {
     #[test]
     fn custom_title_wins_over_the_generated_title() {
         let home = Home::new();
-        let db = home.database("workbuddy", &[(SID, "自动摘要标题", "用户改过的名字", false)]);
+        let db = home.database(
+            "workbuddy",
+            &[(SID, "自动摘要标题", "用户改过的名字", false)],
+        );
         let hit = lookup(&db, SID);
         assert!(hit.queried);
         assert!(hit.present);
@@ -272,8 +284,11 @@ mod tests {
         let db = Connection::open(&path).unwrap();
         db.execute_batch("CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT);")
             .unwrap();
-        db.execute("INSERT INTO sessions (id, title) VALUES (?1, ?2)", rusqlite::params![SID, "旧库标题"])
-            .unwrap();
+        db.execute(
+            "INSERT INTO sessions (id, title) VALUES (?1, ?2)",
+            rusqlite::params![SID, "旧库标题"],
+        )
+        .unwrap();
         let hit = lookup(&path, SID);
         assert!(!hit.queried);
         assert_eq!(hit.title, None);
@@ -300,19 +315,34 @@ mod tests {
         let home = Home::new();
         let db = home.database("workbuddy", &[(SID, "第一版", "", false)]);
         let mut titles = Titles::new();
-        assert_eq!(titles.lookup(&home.0, "workbuddy", SID, 1_000).title.as_deref(), Some("第一版"));
+        assert_eq!(
+            titles
+                .lookup(&home.0, "workbuddy", SID, 1_000)
+                .title
+                .as_deref(),
+            Some("第一版")
+        );
         // 换掉库里的标题：TTL 内仍然回缓存。
         let conn = Connection::open(&db).unwrap();
-        conn.execute("UPDATE sessions SET title = ?1 WHERE id = ?2", rusqlite::params!["第二版", SID])
-            .unwrap();
+        conn.execute(
+            "UPDATE sessions SET title = ?1 WHERE id = ?2",
+            rusqlite::params!["第二版", SID],
+        )
+        .unwrap();
         drop(conn);
         assert_eq!(
-            titles.lookup(&home.0, "workbuddy", SID, 1_000 + TTL_MS - 1).title.as_deref(),
+            titles
+                .lookup(&home.0, "workbuddy", SID, 1_000 + TTL_MS - 1)
+                .title
+                .as_deref(),
             Some("第一版")
         );
         // 过了 TTL 重新查库。
         assert_eq!(
-            titles.lookup(&home.0, "workbuddy", SID, 1_000 + TTL_MS).title.as_deref(),
+            titles
+                .lookup(&home.0, "workbuddy", SID, 1_000 + TTL_MS)
+                .title
+                .as_deref(),
             Some("第二版")
         );
     }
