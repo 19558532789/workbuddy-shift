@@ -271,9 +271,9 @@ export function RateLimitCard() {
           识别是尽力而为的：只读本机日志、不注入插件；没有实时上报通道，最多滞后一个扫描周期。
         */}
         <div className="border-t border-border/50 px-4 py-3 text-xs leading-5 text-muted-foreground sm:px-5">
-          <p className="font-medium text-foreground">VS Code 插件：按本地日志识别（尽力而为）</p>
+          <p className="font-medium text-foreground">VS Code 插件：本地日志识别</p>
           <p className="mt-1">
-            插件宿主的日志里出现限额记录时，账号卡片会显示对应模型的限额标记与官方给出的恢复时刻；只读取本机日志，不向插件写入任何内容。插件没有实时上报通道，识别最多滞后一个扫描周期（约 5 分钟）；日志里没有记录时不会显示——看不到标记不代表没有被限流。
+            VS Code 插件的限额记录写入扩展日志。工具只读该日志，命中后在账号卡显示对应模型与官方恢复时间，不修改插件配置。日志按 5 分钟周期扫描，新记录通常在一个周期内出现；没有记录时不显示标记。
           </p>
           {probe ? (
             /*
