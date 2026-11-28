@@ -16,6 +16,24 @@ pub(crate) fn wait_text(p: &Value, fallback: &str) -> String {
     fallback.to_owned()
 }
 
+/// WorkBuddy 的会话 id 恒为标准 UUID（8-4-4-4-12）。本机 2026-11-28 只读核对：743/743
+/// 个真实会话都是 UUID，`workbuddy:s1` 这类短 id 从来不是真实会话。
+///
+/// 旧 spool 里 2026-11-26 写入的测试事件（`session_id="s1"`、无 cwd、无时间戳）在 checkpoint
+/// 失效后被重放，就造出了一张点不开的幽灵卡片。门禁放在适配器层：不合规的 id 直接忽略，
+/// 不建会话；将来客户端真引入了非 UUID 会话，要在这里放宽，而不是在 UI 兜。
+pub(crate) fn session_id_is_uuid(sid: &str) -> bool {
+    const SHAPE: [usize; 5] = [8, 4, 4, 4, 12];
+    let parts: [&str; 5] = match sid.split('-').collect::<Vec<_>>().try_into() {
+        Ok(parts) => parts,
+        Err(_) => return false,
+    };
+    parts
+        .iter()
+        .zip(SHAPE)
+        .all(|(part, len)| part.len() == len && part.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 pub(crate) fn confirmation_notification(p: &Value) -> bool {
     let kind = p["notification_type"]
         .as_str()
@@ -57,7 +75,10 @@ impl Collector {
         let get = |a: &str, b: &str| p[a].as_str().or(p[b].as_str()).unwrap_or("").to_owned();
         let sid = get("session_id", "sessionId");
         let event = get("hook_event_name", "hookEventName");
-        if sid.is_empty()
+        // `FinalStop` 是客户端在会话真正结束时的收尾事件（`Stop` 之后还会再来一次）；
+        // 只在这里接收，不写进 `WORKBUDDY_HOOK_EVENTS` 注册表——把未知事件名写进客户端
+        // 的 `settings.json` 有让整份 hook 配置失效的风险。
+        if !session_id_is_uuid(&sid)
             || !matches!(
                 event.as_str(),
                 "SessionStart"
@@ -68,6 +89,7 @@ impl Collector {
                     | "PostToolUseFailure"
                     | "PermissionRequest"
                     | "Stop"
+                    | "FinalStop"
                     | "Notification"
                     | "PreCompact"
                     | "Interrupt"
@@ -77,7 +99,10 @@ impl Collector {
         }
         let key = format!("workbuddy:{sid}");
         if self.closed_monitor_sessions.contains(&key) {
-            if matches!(event.as_str(), "Stop" | "SessionEnd" | "Interrupt") {
+            if matches!(
+                event.as_str(),
+                "Stop" | "FinalStop" | "SessionEnd" | "Interrupt"
+            ) {
                 return false;
             }
             if matches!(
@@ -87,9 +112,13 @@ impl Collector {
                 self.closed_monitor_sessions.remove(&key);
             }
         }
+        // 载荷里没有 `timestamp` 是常态（`UserPromptSubmit` 只带 5 个字段）。此时用事件
+        // 落地时间 `_observedAt`（runtime 在 spool / inbox 解码时注入）兜底，再退到 now()：
+        // 否则两天前的积压会在重放时被记成"刚刚发生"。
         let ts = p["timestamp"]
             .as_i64()
             .filter(|n| *n > 0)
+            .or_else(|| p["_observedAt"].as_i64().filter(|n| *n > 0))
             .unwrap_or_else(now);
         let previous = self.workbuddy_live.get(&sid).cloned();
         let mut state = previous
@@ -131,6 +160,28 @@ impl Collector {
                 .to_owned()
         };
         state["agentType"] = json!(agent_type);
+        // A. 会话标题：载荷里没有标题字段，真实标题在客户端自己的 `workbuddy.db`。
+        // 只有 `UserPromptSubmit`（首帧拿到标题）与 `Stop`/`FinalStop`（客户端可能在这之后
+        // 才生成摘要）各刷一次库；其余帧不打库，沿用载荷里的 `session_title`。
+        // 查询失败 / 库不可用时 `queried == false`，此时既不回标题也不判死链。
+        let refresh_title = matches!(event.as_str(), "UserPromptSubmit" | "Stop" | "FinalStop");
+        let looked_up = if refresh_title {
+            self.workbuddy_titles
+                .lookup(&self.home, &agent_type, &sid, ts)
+        } else {
+            TitleLookup::default()
+        };
+        let payload_title = p["session_title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        // 优先级：库（custom_title → title）→ 载荷 session_title → prompt（各分支自行兜底）。
+        let title = looked_up
+            .title
+            .clone()
+            .or(payload_title)
+            .unwrap_or_default();
         let base = json!({
             "source":"workbuddy",
             "sessionId":sid,
@@ -143,12 +194,12 @@ impl Collector {
         if previous.is_none() || begins {
             emit(json!({"type":"start"}));
         }
-        let title = p["session_title"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_default();
+        // 查询成功才写 `openable`：库里有这一行 ⇒ 点得开；成功查询却查不到行（或只有
+        // `deleted_at` 非空的删除行）⇒ 客户端只会显示"暂无对话记录"，不给入口。
+        // 查询失败时保持乐观（不写），避免把刚建好、库里还没落行的会话误判成死链。
+        if refresh_title && looked_up.queried {
+            emit(json!({"type":"meta","openable":looked_up.present}));
+        }
         let tool = get("tool_name", "toolName");
         let id = get("tool_use_id", "toolUseId");
         let input = p
@@ -164,13 +215,56 @@ impl Collector {
                     }
                 }
                 let prompt = content(&p["prompt"]);
+                // 库里有标题就用库里的；没有再退回首条用户消息（与修复前一致，但现在
+                // 只是一个过渡值：`Stop` 之后会再刷一次库）。客户端重命名会话后，
+                // 下一条 prompt 就会把新名字带进来。
                 let label = if !title.is_empty() { title } else { prompt };
                 if !label.trim().is_empty() {
                     emit(json!({"type":"meta","title":label}));
                 }
             }
             "PreToolUse" => {
-                if !id.is_empty() && state["calls"][&id]["resolved"] != true {
+                // 「授权已决策」不变式：同一会话里只要有新的工具开始执行，之前那次授权
+                // 询问就必然已经有结果了 —— 用户允许了才会往下跑；拒绝了不会有这次调用。
+                //
+                // 但 `PermissionRequest` 与确认类 `Notification` 建立的等待**没有结束
+                // 事件**：过去只能等 `UserPromptSubmit` 或 `Stop` 才消解，于是用户在
+                // 客户端点了「允许」之后，悬浮窗卡片还会一直显示「需要授权」，直到下一轮
+                // 对话。工具开始执行是「授权已决策」最早、也是最可靠的信号，就在这里清。
+                //
+                // 事件顺序假设：`PermissionRequest` 先于 `PreToolUse`（客户端在真正执行
+                // 前才请求授权）。如果哪天客户端把 `PreToolUse` 提前到授权询问之前，这里
+                // 会误清掉真实等待——那时必须退回按 `tool_use_id` 精确匹配。
+                //
+                // `async` 的 call 不参与清理：`request_user_input_async` 是「异步提问」，
+                // 工具开始执行不代表用户已经作答，它的 question 等待要留到用户真的回答。
+                let pending_permissions: Vec<String> = state["calls"]
+                    .as_object()
+                    .map(|calls| {
+                        calls
+                            .iter()
+                            .filter(|(_, c)| {
+                                c["permission"] == true
+                                    && c["resolved"] != true
+                                    && c["async"] != true
+                            })
+                            .map(|(call, _)| call.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                // 被清掉的若正好是当前这个 `tool_use_id`（`PermissionRequest` 带了 id 且
+                // 随后执行的就是它），这次 PreToolUse 仍然要把它登记成正在执行的工具，
+                // 否则这张卡会停在「已决策」而不是「执行中」，也就不会再有 step。
+                let mut cleared_current = false;
+                for call in pending_permissions {
+                    if let Some(entry) = state["calls"][&call].as_object_mut() {
+                        entry.insert("resolved".into(), json!(true));
+                    }
+                    cleared_current |= call == id;
+                    emit(json!({"type":"resolve","callId":call}));
+                }
+                let open = state["calls"][&id]["resolved"] != true || cleared_current;
+                if !id.is_empty() && open {
                     state["calls"][&id] = json!({
                         "tool":tool,
                         "resolved":false,
@@ -208,6 +302,10 @@ impl Collector {
                 // 权限确认通过后客户端会继续执行同一个工具：`PermissionRequest`
                 // 没带 `tool_use_id` 时用的是 `perm:<ts>` 占位，按 id 对不上，
                 // 这里按工具名兜底清掉，避免卡片一直挂着。
+                //
+                // 确认类 `Notification` 的 call 记的是 `tool="notification"`，永远不会
+                // 等于真实工具名，所以在按工具名匹配之外再把它整体纳入兜底：这条兜底覆盖
+                // 没有后续 `PreToolUse` 的执行路径（工具复用、客户端内部重试等）。
                 let stale: Vec<String> = state["calls"]
                     .as_object()
                     .map(|calls| {
@@ -217,8 +315,8 @@ impl Collector {
                                 c["permission"] == true
                                     && c["resolved"] != true
                                     && *call != &id
-                                    && !tool.is_empty()
-                                    && c["tool"] == json!(tool)
+                                    && (c["tool"] == json!("notification")
+                                        || (!tool.is_empty() && c["tool"] == json!(tool)))
                             })
                             .map(|(call, _)| call.clone())
                             .collect()
@@ -256,7 +354,12 @@ impl Collector {
                     }));
                 }
             }
-            "Stop" | "SessionEnd" | "Interrupt" => {
+            "Stop" | "FinalStop" | "SessionEnd" | "Interrupt" => {
+                // 客户端往往在 `Stop` 之后才把摘要写进 `sessions.title`，所以结束帧要
+                // 再刷一次标题：这是把「整段首条消息」换成真实会话名的最后机会。
+                if refresh_title && !title.is_empty() {
+                    emit(json!({"type":"meta","title":title}));
+                }
                 emit(json!({
                     "type":"end",
                     "status":if event=="Interrupt" {"aborted"} else {"done"}
@@ -267,26 +370,47 @@ impl Collector {
                     emit(json!({"type":"meta","title":title}));
                 }
                 if confirmation_notification(p) {
-                    let call = if id.is_empty() {
-                        format!("notify:{ts}")
+                    // 去重：客户端一次授权会连发多帧确认类通知（首次询问、超时提醒、
+                    // 重复提醒），每帧的 `ts` 都不同 ⇒ `notify:<ts>` 也不同 ⇒ 过去会在
+                    // 悬浮窗里堆出好几张一模一样的「需要授权」卡片，托盘通知也会重复响。
+                    // 同一会话已经有一张未决的确认类卡片时只刷新它的 `ts`，不新建 call，
+                    // 也不再 emit 第二个 wait。
+                    let open_notification = state["calls"].as_object().and_then(|calls| {
+                        calls
+                            .iter()
+                            .find(|(_, c)| {
+                                c["tool"] == json!("notification")
+                                    && c["permission"] == true
+                                    && c["resolved"] != true
+                            })
+                            .map(|(call, _)| call.clone())
+                    });
+                    if let Some(call) = open_notification {
+                        if let Some(entry) = state["calls"][&call].as_object_mut() {
+                            entry.insert("ts".into(), json!(ts));
+                        }
                     } else {
-                        id.clone()
-                    };
-                    if state["calls"][&call]["resolved"] != true {
-                        state["calls"][&call] = json!({
-                            "tool":"notification",
-                            "resolved":false,
-                            "permission":true,
-                            "ts":ts
-                        });
-                        emit(json!({
-                            "type":"wait",
-                            "callId":call,
-                            "kind":"permission",
-                            "graceMs":crate::hub::PERMISSION_GRACE_MS,
-                            "tool":"notification",
-                            "text":wait_text(p, "需要你授权")
-                        }));
+                        let call = if id.is_empty() {
+                            format!("notify:{ts}")
+                        } else {
+                            id.clone()
+                        };
+                        if state["calls"][&call]["resolved"] != true {
+                            state["calls"][&call] = json!({
+                                "tool":"notification",
+                                "resolved":false,
+                                "permission":true,
+                                "ts":ts
+                            });
+                            emit(json!({
+                                "type":"wait",
+                                "callId":call,
+                                "kind":"permission",
+                                "graceMs":crate::hub::PERMISSION_GRACE_MS,
+                                "tool":"notification",
+                                "text":wait_text(p, "需要你授权")
+                            }));
+                        }
                     }
                 } else {
                     emit(json!({"type":"activity"}));
@@ -317,173 +441,5 @@ impl Collector {
         self.workbuddy_presence.note_hook();
         self.poll_workbuddy().ok();
         true
-    }
-}
-
-#[cfg(test)]
-mod permission_tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    struct Home(PathBuf);
-    impl Home {
-        fn new() -> Self {
-            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "wb-permission-{}-{}-{}",
-                std::process::id(),
-                now(),
-                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-        fn collector(&self) -> Collector {
-            let mut settings = crate::settings::defaults();
-            for id in crate::settings::SOURCES {
-                settings["sources"][id]["enabled"] = json!(id == "workbuddy");
-            }
-            crate::atomic_json(
-                &self.0.join(".workbuddy-shift-companion/settings.json"),
-                &settings,
-            )
-            .unwrap();
-            Collector::new(self.0.clone()).unwrap()
-        }
-    }
-    impl Drop for Home {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn pending(c: &Collector, sid: &str) -> Vec<Value> {
-        c.hub.sessions[&format!("workbuddy:{sid}")]["pending"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    fn visible_pending(c: &Collector, sid: &str) -> Vec<Value> {
-        c.hub.snapshot()["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["id"] == json!(format!("workbuddy:{sid}")))
-            .map(|s| s["pending"].as_array().cloned().unwrap_or_default())
-            .unwrap_or_default()
-    }
-
-    fn start(c: &mut Collector, sid: &str, ts: i64) {
-        assert!(c.ingest_workbuddy_hook(&json!({
-            "source":"workbuddy","session_id":sid,"hook_event_name":"UserPromptSubmit","prompt":"go","timestamp":ts
-        })));
-    }
-
-    #[test]
-    fn permission_request_is_a_held_permission_wait() {
-        let home = Home::new();
-        let mut c = home.collector();
-        let t = now();
-        start(&mut c, "p", t);
-        assert!(c.ingest_workbuddy_hook(&json!({
-            "source":"workbuddy","session_id":"p","hook_event_name":"PermissionRequest",
-            "tool_name":"Bash","tool_use_id":"perm-tool","message":"允许删除 3 个文件？","timestamp":t + 1
-        })));
-        let items = pending(&c, "p");
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0]["kind"], json!(crate::hub::KIND_PERMISSION));
-        assert_eq!(items[0]["tool"], json!("Bash"));
-        assert_eq!(
-            items[0]["graceUntil"].as_i64(),
-            Some(t + 1 + crate::hub::PERMISSION_GRACE_MS)
-        );
-        // 仍在 2.5s 宽限期内：不入快照、不改状态。
-        assert!(visible_pending(&c, "p").is_empty());
-        assert_eq!(c.hub.sessions["workbuddy:p"]["status"], json!("wait"));
-    }
-
-    #[test]
-    fn notification_confirmation_is_a_permission_wait() {
-        let home = Home::new();
-        let mut c = home.collector();
-        let t = now();
-        start(&mut c, "n", t);
-        assert!(c.ingest_workbuddy_hook(&json!({
-            "source":"workbuddy","session_id":"n","hook_event_name":"Notification",
-            "notification_type":"permission_request","message":"允许访问凭证？","timestamp":t + 1
-        })));
-        let items = pending(&c, "n");
-        assert_eq!(items[0]["kind"], json!(crate::hub::KIND_PERMISSION));
-        assert!(items[0]["graceUntil"].as_i64().is_some());
-        // 非确认类通知不产生待确认项。
-        assert!(c.ingest_workbuddy_hook(&json!({
-            "source":"workbuddy","session_id":"n","hook_event_name":"Notification",
-            "notification_type":"auth_success","timestamp":t + 2
-        })));
-        assert_eq!(pending(&c, "n").len(), 1);
-    }
-
-    #[test]
-    fn question_tool_is_a_question_wait_without_grace() {
-        let home = Home::new();
-        let mut c = home.collector();
-        let t = now();
-        start(&mut c, "q", t);
-        assert!(c.ingest_workbuddy_hook(&json!({
-            "source":"workbuddy","session_id":"q","hook_event_name":"PreToolUse",
-            "tool_name":"AskUserQuestion","tool_use_id":"q1",
-            "tool_input":{"questions":[{"question":"选哪个？"}]},"timestamp":t + 1
-        })));
-        let items = pending(&c, "q");
-        assert_eq!(items[0]["kind"], json!(crate::hub::KIND_QUESTION));
-        assert_eq!(items[0]["text"], json!("选哪个？"));
-        assert!(items[0]["graceUntil"].is_null());
-        // 提问不被宽限期挡住。
-        assert_eq!(visible_pending(&c, "q").len(), 1);
-    }
-
-    #[test]
-    fn tool_result_clears_a_permission_wait_that_has_no_tool_use_id() {
-        let home = Home::new();
-        let mut c = home.collector();
-        let t = now();
-        start(&mut c, "r", t);
-        assert!(c.ingest_workbuddy_hook(&json!({
-            "source":"workbuddy","session_id":"r","hook_event_name":"PermissionRequest",
-            "tool_name":"Bash","message":"允许执行？","timestamp":t + 1
-        })));
-        assert_eq!(pending(&c, "r").len(), 1);
-        // 客户端批准后继续执行工具：PostToolUse 带的是另一个 id。
-        assert!(c.ingest_workbuddy_hook(&json!({
-            "source":"workbuddy","session_id":"r","hook_event_name":"PostToolUse",
-            "tool_name":"Bash","tool_use_id":"tool-run","timestamp":t + 2
-        })));
-        assert!(pending(&c, "r").is_empty());
-        assert_eq!(c.hub.sessions["workbuddy:r"]["status"], json!("running"));
-    }
-
-    #[test]
-    fn resolve_inside_the_grace_window_leaves_nothing_visible() {
-        let home = Home::new();
-        let mut c = home.collector();
-        let t = now();
-        start(&mut c, "g", t);
-        assert!(c.ingest_workbuddy_hook(&json!({
-            "source":"workbuddy","session_id":"g","hook_event_name":"PermissionRequest",
-            "tool_name":"Write","tool_use_id":"w1","message":"允许写入？","timestamp":t + 1
-        })));
-        assert!(c.ingest_workbuddy_hook(&json!({
-            "source":"workbuddy","session_id":"g","hook_event_name":"PostToolUse",
-            "tool_name":"Write","tool_use_id":"w1","timestamp":t + 2
-        })));
-        assert!(pending(&c, "g").is_empty());
-        assert!(visible_pending(&c, "g").is_empty());
-        // 也没有任何 wait 事件被播出去（否则托盘通知会误报）。
-        assert!(c.hub.snapshot()["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|e| e["kind"] != json!("wait")));
     }
 }

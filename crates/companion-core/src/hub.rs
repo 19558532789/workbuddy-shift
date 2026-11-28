@@ -1,6 +1,6 @@
 use crate::{now, question_tool, text};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 pub const STALE: i64 = 45 * 60 * 1000;
 /// Optional waits stop blocking after this window, matching the host app's own
 /// 60-second no-interaction auto-resolution.
@@ -46,19 +46,12 @@ pub fn pending_kind(ev: &Value) -> &'static str {
 #[derive(Default)]
 pub struct Hub {
     pub sessions: BTreeMap<String, Value>,
-    pub hidden_codeg_codex_ids: HashSet<String>,
     pub events: VecDeque<Value>,
     pub sources: BTreeMap<String, Value>,
     pub ready: bool,
     pub started: i64,
 }
 impl Hub {
-    pub fn hide_codeg_child_codex(&mut self, external_id: &str) {
-        let id = external_id.strip_prefix("thr_").unwrap_or(external_id);
-        if !id.is_empty() {
-            self.hidden_codeg_codex_ids.insert(id.to_owned());
-        }
-    }
     pub fn new() -> Self {
         Self {
             started: now(),
@@ -87,20 +80,20 @@ impl Hub {
             "title",
             "folderId",
             "agentType",
-            "externalId",
             "webPort",
             "hostKind",
             "sourceLabel",
-            "parentTitle",
-            "subagent",
+            // A session the host app cannot open (its row is gone from the client's own
+            // database) must not offer an "enter conversation" link: only the adapter
+            // that actually queried the database may write this, and only when the query
+            // succeeded. Absent/`true` means "optimistically openable".
+            "openable",
         ] {
             if !ev[key].is_null() && !text(&ev[key]).is_empty() {
                 s[key] = if key == "title" {
                     json!(text(&ev[key]).chars().take(240).collect::<String>())
                 } else if key == "sourceLabel" {
                     json!(text(&ev[key]).chars().take(60).collect::<String>())
-                } else if key == "parentTitle" {
-                    json!(text(&ev[key]).chars().take(80).collect::<String>())
                 } else {
                     ev[key].clone()
                 };
@@ -182,8 +175,8 @@ impl Hub {
             "wait" if !terminal(&text(&s["status"])) => {
                 let kind = pending_kind(&ev);
                 // Grace is opt-in per event: a source that never reported a
-                // false positive (Codeg, the Codex question card) keeps its
-                // current latency, and only adapters that ask for it are held.
+                // false positive (the Codex question card) keeps its current
+                // latency, and only adapters that ask for it are held.
                 let grace = ev["graceMs"].as_i64().unwrap_or(0).clamp(0, 60_000);
                 let a = s["pending"].as_array_mut().unwrap();
                 if !a.iter().any(|x| x["id"] == ev["callId"]) {
@@ -264,23 +257,9 @@ impl Hub {
     }
     pub fn snapshot(&self) -> Value {
         let time = now();
-        let hosted: HashSet<String> = self
-            .sessions
-            .values()
-            .filter(|s| s["source"] == "codeg")
-            .map(|s| text(&s["externalId"]).trim_start_matches("thr_").to_owned())
-            .filter(|s| !s.is_empty())
-            .collect();
         let mut sessions: Vec<Value> = self
             .sessions
             .values()
-            .filter(|s| {
-                !(s["source"] == "codex"
-                    && (hosted.contains(text(&s["sessionId"]).trim_start_matches("thr_"))
-                        || self
-                            .hidden_codeg_codex_ids
-                            .contains(text(&s["sessionId"]).trim_start_matches("thr_"))))
-            })
             .cloned()
             .map(|mut s| {
                 // An optional wait expires lazily on read: the host app hides
@@ -322,28 +301,7 @@ impl Hub {
             })
             .collect();
         sessions.sort_by_key(|s| std::cmp::Reverse(s["updatedAt"].as_i64().unwrap_or(0)));
-        let mut events: Vec<_> = self
-            .events
-            .iter()
-            .filter(|e| {
-                let id = text(&e["sessionId"]);
-                if let Some(s) = self.sessions.get(&id) {
-                    let sid = text(&s["sessionId"]);
-                    s["source"] != "codex"
-                        || !(self
-                            .hidden_codeg_codex_ids
-                            .contains(sid.trim_start_matches("thr_"))
-                            || hosted.contains(sid.trim_start_matches("thr_")))
-                } else {
-                    !self.hidden_codeg_codex_ids.contains(
-                        id.strip_prefix("codex:")
-                            .unwrap_or(&id)
-                            .trim_start_matches("thr_"),
-                    )
-                }
-            })
-            .cloned()
-            .collect();
+        let mut events: Vec<_> = self.events.iter().cloned().collect();
         for s in &sessions {
             for p in s["pending"].as_array().into_iter().flatten() {
                 let id = json!([s["id"], s["roundId"], "wait", p["id"]]).to_string();

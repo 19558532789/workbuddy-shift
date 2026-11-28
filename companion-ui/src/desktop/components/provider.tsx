@@ -4,11 +4,10 @@ import type { RailItem } from '../rail-model.js';
 
 /**
  * The provider name shown next to the badge, which is not always the source:
- * Codeg and the CodeBuddy IDE report the agent they are running.
+ * the CodeBuddy IDE reports the agent it is running.
  */
 export function providerLabel(item: RailItem, presentation: SessionPresentation) {
   const badge = presentation.badge;
-  if (item.session.source === 'codeg' && badge?.id !== 'codeg') return `Codeg · ${badge?.label || presentation.provider}`;
   // A nested badge on the IDE source means the CodeBuddy hook reported another
   // host (the VS Code plugin), which the label names next to CodeBuddy.
   if (item.session.source === 'codebuddy-ide' && badge && badge.host !== badge.id) return `${presentation.provider} · ${badge.label}`;

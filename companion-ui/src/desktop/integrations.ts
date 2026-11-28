@@ -2,12 +2,12 @@ import { desktopCommand, hostFetch, isDesktop } from './host.js';
 import type { IntegrationAction, IntegrationStatus, Integrations } from '../types/integrations.js';
 import type { SourceId } from '../types/settings.js';
 
-const sourceIds = ['codex', 'workbuddy', 'codebuddy-ide', 'codeg', 'dsh'];
+const sourceIds = ['codex', 'workbuddy', 'codebuddy-ide', 'dsh'];
 function isStatus(value: unknown): value is IntegrationStatus {
   if (!value || typeof value !== 'object') return false;
   const item = value as Record<string, unknown>;
   return typeof item.source === 'string' && sourceIds.includes(item.source)
-    && ['hooks', 'webhook', 'log'].includes(String(item.kind))
+    && ['hooks', 'log'].includes(String(item.kind))
     && ['installed', 'not_installed', 'partial', 'error', 'unavailable', 'pending'].includes(String(item.status))
     && typeof item.message === 'string' && typeof item.automatic === 'boolean'
     && Array.isArray(item.locations) && item.locations.every(path => typeof path === 'string')

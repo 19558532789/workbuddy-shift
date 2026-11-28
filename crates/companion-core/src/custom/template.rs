@@ -210,7 +210,7 @@ impl Template {
         if SOURCES.contains(&id) {
             return Err(TemplateError::new(
                 "/id",
-                "id 不能使用内置来源 ID（codex、workbuddy、codebuddy-ide、codeg）",
+                "id 不能使用内置来源 ID（codex、workbuddy、codebuddy-ide、dsh）",
             ));
         }
         let name = object.get("name").cloned().unwrap_or(Value::Null);

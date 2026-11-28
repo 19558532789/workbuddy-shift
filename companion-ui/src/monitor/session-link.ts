@@ -10,10 +10,12 @@ export interface LinkableSession {
   hostKind?: string;
   /** Display name an imported custom source carries on every event. */
   sourceLabel?: string;
-  /** Set on a Codeg session delegated by another one; drives the 子任务 badge. */
-  subagent?: boolean;
-  /** Title of the session a subagent was delegated from; absent when unreadable. */
-  parentTitle?: string;
+  /**
+   * `false` only when the WorkBuddy adapter positively established that the client's
+   * own `sessions` row is gone (`hub.rs` writes it after a *successful* database query).
+   * Absent means "optimistic" — see `Session.openable` in `types/snapshot.ts`.
+   */
+  openable?: boolean;
 }
 
 export interface SessionBadge {
@@ -28,15 +30,8 @@ export interface SessionBadge {
 
 export const SESSION_WINDOW = {x:14,y:18,width:484,height:232};
 export const SESSION_BUTTON = {x:385,y:250,width:110,height:25,radius:6};
-export const SESSION_SOURCES = ['codex','workbuddy','codebuddy-ide','codeg','dsh'];
-export const AGENT_ICON_IDS = ['codex','workbuddy','codebuddy-ide','codeg','dsh','grok','codebuddy-vscode'];
-const NESTED_AGENTS: Record<string, string> = {
-  code_buddy:'codebuddy-ide', codebuddy:'codebuddy-ide', codebuddy_code:'codebuddy-ide',
-  claude_code:'claude', claude_acp:'claude', claude:'claude',
-  grok:'grok', grok_build:'grok',
-  codex:'codex', codex_acp:'codex',
-  workbuddy:'workbuddy',
-};
+export const SESSION_SOURCES = ['codex','workbuddy','codebuddy-ide','dsh'];
+export const AGENT_ICON_IDS = ['codex','workbuddy','codebuddy-ide','dsh','grok','codebuddy-vscode'];
 export function sourceLabel(source?: string, agentType?: string) {
   if (source==='workbuddy') return agentType==='workbuddy-ai' || agentType==='international' ? 'WorkBuddy 国际版' : 'WorkBuddy';
   if (source==='codebuddy-ide') {
@@ -45,7 +40,7 @@ export function sourceLabel(source?: string, agentType?: string) {
     if (type==='codebuddy' || type==='international') return 'CodeBuddy 国际版';
     return 'CodeBuddy';
   }
-  return source==='codex'?'Codex':source==='codeg'?'Codeg':source==='dsh'?'DSH':source==='grok'?'Grok':source==='claude'?'Claude':'未绑定';
+  return source==='codex'?'Codex':source==='dsh'?'DSH':source==='grok'?'Grok':source==='claude'?'Claude':'未绑定';
 }
 /**
  * An imported custom source (`custom:<id>`) has no built-in name or icon: the
@@ -65,22 +60,10 @@ export function sessionSourceLabel(session?: LinkableSession | null) {
   if(isCustomSource(session?.source))return customSourceLabel(session);
   return sourceLabel(session?.source, session?.agentType);
 }
-export function nestedAgentId(agentType?: string): string | null {
-  const type=String(agentType||'').toLowerCase().replace(/[\s-]+/g,'_');
-  if(!type)return null;
-  return NESTED_AGENTS[type] || type;
-}
 export function sessionBadge(session?: LinkableSession | null): SessionBadge | null {
   if(!session?.source)return null;
   if(isCustomSource(session.source))return {host:session.source,id:session.source,label:customSourceLabel(session)};
   if(isCodeBuddyVSCodeHost(session))return {host:'codebuddy-ide',id:'codebuddy-vscode',label:'VS Code',avatar:'codebuddy-vscode'};
-  if(session.source==='codeg'){
-    const nested=nestedAgentId(session.agentType);
-    // A delegated child only appears while it waits for the user; the badge
-    // names what it is and whose task it belongs to.
-    if(session.subagent)return {host:'codeg',id:nested||'codeg',label:'子任务',detail:session.parentTitle?`父会话：${session.parentTitle}`:undefined};
-    if(nested)return {host:'codeg',id:nested,label:sourceLabel(nested)==='未绑定'?String(session.agentType):sourceLabel(nested)};
-  }
   if (session.source==='workbuddy') {
     const international = session.agentType==='workbuddy-ai' || session.agentType==='international';
     return {host:'workbuddy',id:'workbuddy',label:international?'WorkBuddy 国际版':'WorkBuddy'};
@@ -124,14 +107,16 @@ export function codeBuddyFolderLink(cwd: unknown, session?: LinkableSession | nu
 export function hasOpenableFolder(cwd: unknown): boolean {
   return folderAbsolutePath(cwd) !== null;
 }
-export function codegAppLink(session?: LinkableSession | null): string | null {
-  if(session?.source!=='codeg'||typeof session?.sessionId!=='string'||!session.sessionId.trim())return null;
-  if(session.sessionId.startsWith('connection:'))return '/api/open-session?source=codeg';
-  return `codeg://session/${encodeURIComponent(session.sessionId.trim())}`;
-}
-
 export function isWorkBuddyInternational(session?: LinkableSession | null) {
   return session?.source==='workbuddy' && (session.agentType==='workbuddy-ai' || session.agentType==='international');
+}
+
+/**
+ * True when the WorkBuddy client has positively reported that the conversation cannot be
+ * opened (its row is gone from the client's own database). Absent/`true` keeps the link.
+ */
+export function isWorkBuddyUnopenable(session?: LinkableSession | null) {
+  return session?.source==='workbuddy' && session.openable===false;
 }
 
 export function agentSessionLink(session?: LinkableSession | null): string | null {
@@ -148,11 +133,13 @@ export function agentSessionLink(session?: LinkableSession | null): string | nul
     const edition=isCodeBuddyInternational(session)?'international':'domestic';
     return codeBuddyFolderLink(session.cwd, session) || `/api/open-session?source=codebuddy-ide&edition=${edition}`;
   }
-  if(session?.source==='codeg')return codegAppLink(session);
   // DSH 桌面端没有会话 URL scheme（`crates/companion-desktop/src/session/url.rs`
   // 里也没有 dsh），所以 DSH 卡片只展示状态，不提供「进入对话」。
   if(session?.source==='dsh')return null;
   if(typeof session?.sessionId !== 'string' || !session.sessionId.trim())return null;
+  // 客户端数据库里已经没有这个会话：`workbuddy://chat/<id>` 只会打开一个「暂无对话记录」
+  // 的空页面。没有链接 ⇒ 卡片预览变 disabled、不渲染箭头（见 `SessionCard`）。
+  if(isWorkBuddyUnopenable(session))return null;
   const id=encodeURIComponent(session.sessionId);
   if(session.source==='codex')return `codex://threads/${id}`;
   if(session.source==='workbuddy')return `${isWorkBuddyInternational(session)?'workbuddy-ai':'workbuddy'}://chat/${id}`;
@@ -177,6 +164,7 @@ export function openSessionLink(url?: string | null, fetchImpl: typeof fetch | u
 
 export function workBuddySessionLink(session?: LinkableSession | null): string | null {
   if (session?.source !== 'workbuddy' || typeof session.sessionId !== 'string' || !session.sessionId.trim()) return null;
+  if (isWorkBuddyUnopenable(session)) return null;
   return `${isWorkBuddyInternational(session)?'workbuddy-ai':'workbuddy'}://chat/${encodeURIComponent(session.sessionId)}`;
 }
 

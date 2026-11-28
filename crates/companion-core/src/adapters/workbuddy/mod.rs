@@ -12,9 +12,16 @@ use std::time::SystemTime;
 mod events;
 mod hooks;
 mod log_watch;
+mod title;
+
+// `events.rs` 的权限/提问等待用例搬到独立文件，避免 `events.rs` 超过 500 行阈值
+// （`AGENTS.md` 第 4 节）。用例内容与可见性都没变。
+#[cfg(test)]
+mod permission_tests;
 
 pub use hooks::*;
 pub use log_watch::*;
+pub use title::*;
 
 // ---- 沙箱审批日志观察 ----
 // 沙箱类审批（敏感凭证/沙箱写/HTTP 拦截/批量删除）不发送任何 hook 事件，

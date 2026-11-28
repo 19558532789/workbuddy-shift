@@ -55,13 +55,6 @@ impl Collector {
     }
 
     pub(crate) fn save_codex_recovery(&mut self, sid: &str) {
-        if self
-            .hub
-            .hidden_codeg_codex_ids
-            .contains(sid.trim_start_matches("thr_"))
-        {
-            return;
-        }
         let id = format!("codex:{sid}");
         if let (Some(session), Some(live)) = (self.hub.sessions.get(&id), self.live.get(sid)) {
             if let Ok(record) = crate::codex_recovery::save(

@@ -91,22 +91,25 @@ export interface Session {
   hostKind?: string;
   /** Display name of an imported `custom:<id>` source, taken from its template. */
   sourceLabel?: string;
-  externalId?: string;
   webPort?: number;
   permissionChecks?: {id: string; ts: number}[];
-  /**
-   * Set on a Codeg session delegated by another one. Such a child only appears
-   * while it waits for the user, and the rail marks it with a 子任务 badge.
-   */
-  subagent?: boolean;
-  /** Title of the session a subagent was delegated from; absent when unreadable. */
-  parentTitle?: string;
   /** Set when a host process exited; absent after a new round starts. */
   endedBy?: string;
   /** Written by the Codex read-state watcher, not by the hub ingest path. */
   viewedRoundId?: string | null;
   /** Set only on Codex sessions restored from the native bounded state file. */
   recovered?: boolean;
+  /**
+   * `false` when the adapter has **positively established** that the host app cannot
+   * open this conversation any more — for WorkBuddy that means its row is gone from the
+   * client's own `sessions` table (or only a `deleted_at`-stamped row is left), so
+   * `workbuddy://chat/<id>` would land on an empty "暂无对话记录" page.
+   *
+   * Absent (or `true`) means "optimistic": a failed/unavailable lookup must never write
+   * `false`, otherwise a freshly created session would lose its link. Older snapshots
+   * simply omit it, which keeps the pre-existing behaviour.
+   */
+  openable?: boolean;
 
   // Added by the snapshot projection.
   project: string;

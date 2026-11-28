@@ -1,6 +1,3 @@
-mod codeg;
-mod codeg_stream;
-pub use codeg::{merge_codeg_webhooks, CodegHooks, CODEG_EVENTS};
 mod codex;
 pub mod custom;
 mod ide;
@@ -82,7 +79,6 @@ pub struct Collector {
     pub tail: crate::tail::Tail,
     pub rows: HashMap<String, Value>,
     pub hook_count: u64,
-    pub codeg: CodegHooks,
     pub integrations: Value,
     pub last_hook_at: HashMap<String, i64>,
     pub ide_live: HashMap<String, Value>,
@@ -90,7 +86,10 @@ pub struct Collector {
     pub workbuddy_live: HashMap<String, Value>,
     pub workbuddy_hook_count: u64,
     pub workbuddy_log_watch: workbuddy::LogWatch,
-    /// DSH 只读会话日志监听（第 5 个来源）。
+    /// WorkBuddy 会话标题的只读缓存（`workbuddy.db` → `sessions.custom_title/title`）。
+    /// hook 载荷里没有标题，只能读客户端的库；30 秒 TTL，失败静默回退。
+    pub workbuddy_titles: workbuddy::Titles,
+    /// DSH 只读会话日志监听（第 4 个来源）。
     pub dsh_log_watch: dsh::LogWatch,
     /// Ignore completion events after a user closes a task, until new activity arrives.
     pub closed_monitor_sessions: HashSet<String>,
@@ -114,18 +113,26 @@ impl Collector {
         } else {
             settings::defaults()
         };
+        // 旧配置迁移：`integrations.json` 里可能还留着已下线来源的键（v0.5.x 的
+        // `"codeg": true`）。丢弃未知键而不是报错——报错会让 `Collector::new` 失败、
+        // runtime 直接起不来。保存路径（`set_integration_automatic`）只写 `SOURCES`
+        // 内的键，所以残留键在下一次保存时自然消失。
         let integrations =
             match std::fs::read(home.join(".workbuddy-shift-companion/integrations.json")) {
                 Ok(bytes) => {
-                    let v: Value = serde_json::from_slice(&bytes).map_err(|_| "接入策略无效")?;
-                    if !v.is_object()
-                        || v.as_object().unwrap().iter().any(|(k, v)| {
-                            !settings::SOURCES.contains(&k.as_str()) || !v.is_boolean()
-                        })
-                    {
-                        return Err("接入策略无效".into());
+                    let raw: Value = serde_json::from_slice(&bytes).map_err(|_| "接入策略无效")?;
+                    let map = raw.as_object().ok_or("接入策略无效")?;
+                    let mut kept = serde_json::Map::new();
+                    for (source, enabled) in map {
+                        if !settings::SOURCES.contains(&source.as_str()) {
+                            continue;
+                        }
+                        if !enabled.is_boolean() {
+                            return Err("接入策略无效".into());
+                        }
+                        kept.insert(source.clone(), enabled.clone());
                     }
-                    v
+                    Value::Object(kept)
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
                 Err(e) => return Err(e.to_string()),
@@ -145,12 +152,12 @@ impl Collector {
             tail: Default::default(),
             rows: HashMap::new(),
             hook_count: 0,
-            codeg: Default::default(),
             ide_live: HashMap::new(),
             ide_hook_count: 0,
             workbuddy_live: HashMap::new(),
             workbuddy_hook_count: 0,
             workbuddy_log_watch: Default::default(),
+            workbuddy_titles: Default::default(),
             dsh_log_watch: Default::default(),
             closed_monitor_sessions: HashSet::new(),
             workbuddy_presence: crate::host_process::HostPresence::for_host("workbuddy"),
@@ -163,23 +170,6 @@ impl Collector {
     }
     pub fn poll(&mut self) {
         for id in settings::SOURCES {
-            if id == "codeg" {
-                if let Err(e) = self.maintain_codeg_webhook() {
-                    self.hub.health(
-                        id,
-                        if self.settings["sources"][id]["enabled"] == true {
-                            "error"
-                        } else {
-                            "disabled"
-                        },
-                        &e,
-                    );
-                }
-                if self.settings["sources"][id]["enabled"] != true {
-                    self.hub.health(id, "disabled", "已关闭监听");
-                }
-                continue;
-            }
             if self.settings["sources"][id]["enabled"] != true {
                 self.hub.health(id, "disabled", "已关闭监听");
                 continue;
@@ -277,7 +267,7 @@ impl Collector {
                 self.hub
                     .events
                     .retain(|event| event["sessionId"] != id || event["roundId"] != round);
-                if matches!(source, "workbuddy" | "codeg" | "dsh") {
+                if matches!(source, "workbuddy" | "dsh") {
                     if self.closed_monitor_sessions.len() >= 512 {
                         self.closed_monitor_sessions.clear();
                     }
@@ -301,15 +291,6 @@ impl Collector {
                         self.rows.retain(|k, _| !k.starts_with(&format!("{id}:")));
                         self.contexts
                             .retain(|k, _| !k.starts_with(&format!("{id}:")));
-                        if id == "codeg" {
-                            // Unregister against the old path before switching configuration.
-                            self.stop_codeg_webhook();
-                            let url = self.codeg.url.clone();
-                            let sink = self.codeg.stream_sink.clone();
-                            self.codeg = Default::default();
-                            self.codeg.stream_sink = sink;
-                            self.configure_codeg_webhook(url);
-                        }
                         if id == "codex" {
                             self.live.clear();
                             self.codex_read_state = Default::default();
@@ -401,28 +382,10 @@ impl Collector {
         if !self.integration_automatic(&source) {
             return false;
         }
-        if source == "codex"
-            && matches!(
-                p["hook_event_name"]
-                    .as_str()
-                    .or_else(|| p["hookEventName"].as_str()),
-                Some("SessionStart" | "UserPromptSubmit")
-            )
-        {
-            let sid = p["session_id"]
-                .as_str()
-                .or_else(|| p["sessionId"].as_str())
-                .unwrap_or("");
-            if self.is_codeg_child_codex(sid) {
-                self.hub.hide_codeg_child_codex(sid);
-                crate::codex_recovery::remove(&self.home, &self.settings, &self.integrations, sid);
-            }
-        }
         let accepted = match source.as_str() {
             "codebuddy-ide" => self.ingest_ide_hook(p),
             "workbuddy" => self.ingest_workbuddy_hook(p),
             "codex" => self.ingest_codex_hook(p),
-            "codeg" => self.ingest_codeg_hook(p),
             _ => false,
         };
         if accepted {
@@ -442,7 +405,6 @@ fn hook_agent(p: &Value) -> &str {
         "codebuddy-ide" => "codebuddy-ide",
         "workbuddy" => "workbuddy",
         "codex" => "codex",
-        "codeg" => "codeg",
         _ => "codex",
     }
 }

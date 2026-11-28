@@ -74,7 +74,6 @@ pub(super) fn session_target(url: &str) -> Result<SessionTarget, String> {
             .find(|(key, _)| key == "cwd")
             .map(|(_, value)| PathBuf::from(value.into_owned()));
         return match sources.as_slice() {
-            [source] if source == "codeg" => Ok(SessionTarget::App("app.codeg")),
             // Only the plugin's own target consults `host`; an unknown value
             // keeps the edition behaviour, and so does every other source.
             [source] if source == "codebuddy-ide" => {
@@ -108,7 +107,6 @@ pub(super) fn session_target(url: &str) -> Result<SessionTarget, String> {
             | ("workbuddy-ai", Some("chat"))
             | ("codebuddy", Some("file"))
             | ("codebuddycn", Some("file"))
-            | ("codeg", Some("session"))
     );
     // Older frontends emitted a bare file URL when a Hook reported cwd="/".
     // Activate the app rather than opening the filesystem root as a project.
@@ -186,7 +184,7 @@ mod tests {
             "codebuddy://user@file/",
             "codebuddycn://other/path",
             "/api/open-session?source=other",
-            "/api/open-session?source=codeg&source=codebuddy-ide",
+            "/api/open-session?source=codex&source=codebuddy-ide",
         ] {
             assert!(session_target(value).is_err());
         }
@@ -261,20 +259,22 @@ mod tests {
                 matches!(session_target(value).unwrap(), SessionTarget::App(found) if found == app)
             );
         }
-        assert!(session_target("/api/open-session?source=codeg&host=vscode").is_ok());
+        // A single unknown source is still rejected (not silently activated).
+        assert!(session_target("/api/open-session?source=unknown-agent&host=vscode").is_err());
     }
     #[test]
-    fn codeg_links_target_the_requested_session() {
-        let target = link("codeg://session/214");
-        assert_eq!(target.as_str(), "codeg://session/214");
-        let encoded = link("codeg://session/task%2Fa%20%3F%23");
-        assert_eq!(encoded.path(), "/task%2Fa%20%3F%23");
-        for invalid in [
-            "codeg://session/",
+    fn retired_codeg_links_are_rejected() {
+        // Codeg 已下线：旧的 `codeg://session/<id>` 深链与 `source=codeg` 链接
+        // 都不该再激活任何应用（否则会打开一个已不存在的 bundle）。
+        for retired in [
+            "codeg://session/214",
             "codeg://other/214",
             "codeg://user@session/214",
+            "/api/open-session?source=codeg",
+            "/api/open-session?source=codeg&host=vscode",
+            "/api/open-session?source=codeg&session=214",
         ] {
-            assert!(session_target(invalid).is_err());
+            assert!(session_target(retired).is_err(), "{retired} 必须被拒绝");
         }
     }
     #[test]

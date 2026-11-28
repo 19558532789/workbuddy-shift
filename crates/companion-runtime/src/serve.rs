@@ -1,4 +1,4 @@
-//! 常驻运行时：RPC、Codeg webhook 与通知轮询的 serve 循环。
+//! 常驻运行时：RPC 与通知轮询的 serve 循环。
 
 use super::integrations::{self, install_hooks};
 use super::{collector_request_command, ensure_hook_binary, ingest_hook_durably, Notifications};
@@ -33,24 +33,14 @@ pub(super) fn serve() -> Result<(), String> {
     let server = tiny_http::Server::http("127.0.0.1:0").map_err(|e| e.to_string())?;
     let port = server.server_addr().to_ip().ok_or("无效监听地址")?.port();
     let token = uuid::Uuid::new_v4().to_string();
-    let codeg_path = format!("/api/codeg-webhook/{}", uuid::Uuid::new_v4());
-    collector.configure_codeg_webhook(format!("http://127.0.0.1:{port}{codeg_path}"));
     type Job = (
         String,
         Value,
         Option<std::sync::mpsc::Sender<Result<Value, String>>>,
     );
     let (jobs, receiver) = std::sync::mpsc::channel::<Job>();
-    let stream_jobs = jobs.clone();
-    collector.set_codeg_stream_sink(std::sync::Arc::new(move |frame| {
-        let _ = stream_jobs.send(("codeg_stream".into(), frame, None));
-    }));
     let (updates, changes) = std::sync::mpsc::channel::<Value>();
     let initial_settings = collector.settings.clone();
-    let codeg_integrated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-        collector.integration_automatic("codeg"),
-    ));
-    let worker_codeg_integrated = codeg_integrated.clone();
     // WorkBuddy / CodeBuddy IDE hooks write to this spool instead of blocking on
     // RPC. The worker drains it every iteration (~100ms), including events that
     // accumulated while the daemon was not running.
@@ -76,22 +66,12 @@ pub(super) fn serve() -> Result<(), String> {
                     if command == "shutdown" {
                         break;
                     }
-                    let result = if command == "codeg_stream" {
-                        Ok(json!(collector.ingest_codeg_stream(&payload)))
-                    } else if command == "hook" {
+                    let result = if command == "hook" {
                         ingest_hook_durably(&mut collector, &payload)
                     } else if command == "integrations_get" {
                         Ok(integrations::get(&collector))
                     } else if command == "integrations_set" {
-                        {
-                            let result = integrations::set(&mut collector, &payload);
-                            // Policy is durable even when remote registration fails.
-                            worker_codeg_integrated.store(
-                                collector.integration_automatic("codeg"),
-                                std::sync::atomic::Ordering::Release,
-                            );
-                            result
-                        }
+                        integrations::set(&mut collector, &payload)
                     } else {
                         collector.request(&command, &payload)
                     };
@@ -99,10 +79,7 @@ pub(super) fn serve() -> Result<(), String> {
                         let _ = install_hooks(&collector);
                         poll_at = Instant::now() - Duration::from_secs(5);
                     }
-                    if command != "codeg_stream" || result.as_ref().is_ok_and(|v| v == &json!(true))
-                    {
-                        let _ = updates.send(collector.hub.snapshot());
-                    }
+                    let _ = updates.send(collector.hub.snapshot());
                     if let Some(reply) = reply {
                         let _ = reply.send(result);
                     }
@@ -113,7 +90,6 @@ pub(super) fn serve() -> Result<(), String> {
                 }
             }
         }
-        collector.stop_codeg_webhook();
     });
     atomic_json(
         &endpoint(&home),
@@ -174,42 +150,8 @@ pub(super) fn serve() -> Result<(), String> {
         else {
             continue;
         };
-        // Codeg cannot supply Authorization headers; a per-runtime random URL
-        // is the callback capability. It is never accepted by the RPC route.
-        if request.url() == codeg_path
-            && request.method() == &tiny_http::Method::Post
-            && !request.headers().iter().any(|h| h.field.equiv("Origin"))
-        {
-            if settings["sources"]["codeg"]["enabled"] != true
-                || !codeg_integrated.load(std::sync::atomic::Ordering::Acquire)
-            {
-                let _ = request.respond(tiny_http::Response::empty(410));
-                continue;
-            }
-            let mut body = Vec::new();
-            let _ = request.as_reader().take(65537).read_to_end(&mut body);
-            let status = if body.len() > 65536 {
-                413
-            } else {
-                match serde_json::from_slice::<Value>(&body) {
-                    Ok(p)
-                        if p["source"] == "codeg"
-                            && p["connection_id"].is_string()
-                            && companion_core::adapters::CODEG_EVENTS
-                                .contains(&text(&p["event"]).as_str()) =>
-                    {
-                        if jobs.send(("hook".into(), p, None)).is_ok() {
-                            204
-                        } else {
-                            503
-                        }
-                    }
-                    _ => 400,
-                }
-            };
-            let _ = request.respond(tiny_http::Response::empty(status));
-            continue;
-        }
+        // The loopback port is not a capability: every request must carry the
+        // per-runtime bearer token and must not come from a browser Origin.
         let authenticated = request.headers().iter().any(|h| {
             h.field.equiv("Authorization") && h.value.as_str() == format!("Bearer {token}")
         });

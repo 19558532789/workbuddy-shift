@@ -29,9 +29,9 @@ fn cleanup_preserves_mixed_groups_and_opt_out_survives_restart() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|r| !matches!(r["source"].as_str(), Some("codeg" | "dsh")))
+        .filter(|r| r["source"].as_str() != Some("dsh"))
         .all(|r| r["status"] == "not_installed" && r["automatic"] == false));
-    // 第 5 个来源 DSH 是只读日志接入：目录不存在即「暂不可用」，
+    // 第 4 个来源 DSH 是只读日志接入：目录不存在即「暂不可用」，
     // 而且 install / uninstall 都不能写盘（没有 hook 可装）。
     restarted.settings["sources"]["dsh"]["path"] = json!(home.join("no-dsh"));
     let dsh = get(&restarted)["sources"]
@@ -45,14 +45,24 @@ fn cleanup_preserves_mixed_groups_and_opt_out_survives_restart() {
     assert_eq!(dsh["status"], "unavailable");
     assert!(dsh["locations"].as_array().unwrap().is_empty());
     let entries_before = std::fs::read_dir(&home).unwrap().count();
+    // 按来源名取行：来源数量会随下线/新增变化，按下标取会在下次变动时静默错位。
+    let automatic_of = |c: &Collector, source: &str| {
+        get(c)["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["source"] == source)
+            .unwrap()["automatic"]
+            .clone()
+    };
     set(&mut restarted, &json!({"source":"dsh","action":"install"})).unwrap();
-    assert_eq!(get(&restarted)["sources"][4]["automatic"], true);
+    assert_eq!(automatic_of(&restarted, "dsh"), true);
     set(
         &mut restarted,
         &json!({"source":"dsh","action":"uninstall"}),
     )
     .unwrap();
-    assert_eq!(get(&restarted)["sources"][4]["automatic"], false);
+    assert_eq!(automatic_of(&restarted, "dsh"), false);
     assert_eq!(
         std::fs::read_dir(&home).unwrap().count(),
         entries_before,

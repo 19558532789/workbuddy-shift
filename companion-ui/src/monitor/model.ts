@@ -2,10 +2,36 @@ import type { MonitorAlert, PresentationStatus, Session, SessionStatus, Snapshot
 
 /** 展示状态文案；键覆盖 wire 状态与派生状态。 */
 export const STATUS: Record<PresentationStatus, string> = { running: '运行中', wait: '待确认', done: '已完成', error: '失败', aborted: '已中止', unknown: '状态未知', idle: '空闲', offline: '已断连' };
+
+/** 最近一条活动摘要：WorkBuddy 的会话名取不到时用它给第二行一个具体内容。 */
+function recentSummary(session: Partial<Session> | null | undefined): string {
+  const steps = Array.isArray(session?.steps) ? session.steps : [];
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    const label = String(steps[i]?.label || '').trim();
+    if (label) return label;
+  }
+  return '';
+}
+
+/**
+ * 卡片第二行的文案。
+ *
+ * 第一行是项目名（`railProjectLabel`），所以第二行**不得**再把项目名重复一遍：
+ * WorkBuddy 的 `UserPromptSubmit` 不携带标题，标题取自客户端会话库，取不到时会退回首条
+ * 用户消息；两者都空时旧逻辑会回退到 `project`，卡片就变成两行一样的项目名。这里对
+ * WorkBuddy 卡片改为「最近一条活动摘要」或「新会话」。
+ */
 export function sessionHeadline(session: Partial<Session> | null | undefined, status: PresentationStatus = 'idle'): string {
   const title=String(session?.title||'').trim();
-  if(title)return title;
   const project=String(session?.project||'').trim();
+  if(title && title!==project)return title;
+  if(session?.source==='workbuddy'){
+    const summary=recentSummary(session);
+    if(summary && summary!==project && summary!==title)return summary;
+    // 标题为空（或只是项目名重复）：给一个明确的「还没有名字」而不是重复项目名。
+    return '新会话';
+  }
+  if(title)return title;
   if(project && project!==session?.source)return project;
   return STATUS[status]||'空闲';
 }
@@ -37,6 +63,10 @@ export function assignSessions(previous: (string | null)[], sessions: Session[],
     // No adapter emits idle; the guard is carried over from the office-era model
     // so this migration does not change behaviour.
     else if(String(current.status)==='idle')slots[i]=null;
+    // `unknown` 是「45 分钟没有任何信号」的派生状态（`hub.rs` 的 `STALE`）。旧逻辑只释放
+    // idle 与终态，于是幽灵会话即使已经变成 `unknown` 也永久占着座位。`unknown` 不在
+    // `ACTIVE` 里，释放后不会被重新分配（见 `candidates`）。
+    else if(String(current.status)==='unknown')slots[i]=null;
     else if(dismissed.has(current.id) && TERMINAL.has(current.status))slots[i]=null;
     else if(TERMINAL.has(current.status) && now-(current.endedAt??current.updatedAt)>=(options.retentionHours??.5)*3600000)slots[i]=null;
   }

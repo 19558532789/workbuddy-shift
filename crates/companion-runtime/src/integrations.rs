@@ -29,13 +29,12 @@ const CODEX_EVENTS: [&str; 8] = [
     "Interrupt",
     "SessionEnd",
 ];
-/// 接入的三种类型：装 hook 的、注册 webhook 的、以及**只读日志**的。
+/// 接入的两种类型：装 hook 的、以及**只读日志**的。
 ///
 /// DSH 没有可装的 hook（它的 hook 覆盖面窄且要改用户 `profiles` 配置），
 /// 所以它的接入状态完全由「会话目录能不能读」决定。
 fn kind_of(source: &str) -> &'static str {
     match source {
-        "codeg" => "webhook",
         "dsh" => "log",
         _ => "hooks",
     }
@@ -387,12 +386,10 @@ pub fn install_hooks(c: &Collector) -> Result<(), String> {
 pub fn get(c: &Collector) -> Value {
     let sources: Vec<_> = SOURCES.iter().map(|source| {
         let locations = match kind_of(source) {
-            "webhook" => c.paths(source),
             "log" => dsh_locations(c),
             _ => files(c,source),
         };
         let result = match kind_of(source) {
-            "webhook" => c.inspect_codeg_webhook(),
             "log" => Ok(dsh_status(c)),
             _ => (|| {
                 if locations.is_empty() || locations.iter().all(|p| !p.parent().is_some_and(Path::is_dir)) { return Ok(("unavailable", "未找到应用配置目录".into())); }
@@ -424,9 +421,6 @@ pub fn set(c: &mut Collector, p: &Value) -> Result<Value, String> {
         Some("uninstall") => false,
         _ => return Err("未知接入操作".into()),
     };
-    if source == "codeg" && install && c.settings["sources"][source]["enabled"] != true {
-        return Err("请先开启 Codeg 监听，再注册 Webhook".into());
-    }
     if kind_of(source) == "log" {
         // 只读来源：install / uninstall 只切「自动接入」开关，不写任何文件。
         // DSH 的会话日志与配置全在 $DSH_HOME，我们一个字节都不碰。
@@ -437,18 +431,7 @@ pub fn set(c: &mut Collector, p: &Value) -> Result<Value, String> {
         return Ok(get(c));
     }
     c.set_integration_automatic(source, install)?;
-    if source == "codeg" {
-        c.codeg.registered = false;
-        c.codeg.next_attempt = None;
-        // Preserve pending ownership on offline cleanup; the status shows pending.
-        if let Err(e) = c.maintain_codeg_webhook() {
-            if install {
-                return Err(e);
-            }
-        }
-    } else {
-        edit(c, source, install)?;
-    }
+    edit(c, source, install)?;
     Ok(get(c))
 }
 
