@@ -61,3 +61,17 @@ busy 语义（本轮改造）：`openingKinds` 是**集合**，每个图标 `dis
 
 截图全部来自 `WB_SHIFT_HOME` 沙箱（页面显示「暂无账号」），不含 token、完整邮箱、真实姓名；
 报告中出现的路径只有客户端安装路径，不含用户目录内容。
+
+## 6. 已知问题（本轮不改，留给后续立项）
+
+**`WorkBuddy-app.exe` 不在 `CN_WINDOWS_IMAGES` 里，运行中的 WorkBuddy 被判为「未运行」。**
+
+- 现象：本机 WorkBuddy 由启动器 `D:\WorkBuddy\WorkBuddy.exe` + `versions\5.12.1\WorkBuddy-app.exe`
+  组成，实际在跑的是后者；`Variant::windows_image_names()` 只列 `WorkBuddy`
+  （`crates/wb-shift-core/src/modules/variant.rs` 的 `CN_WINDOWS_IMAGES`），因此
+  `process::is_workbuddy_running()` 返回 `false`，页头图标常显「未运行 · 点击打开」。
+- 影响面：R9-10 的「运行中只聚焦」分支在这台机器上走不到，点击实际走启动分支（由启动器把已有
+  实例拉到前台，**未多开**：进程数 8→8、带窗口实例恒为 1）；同时切号流程的「关进程 → 等退出」
+  也依赖同一份镜像名判定，属于同一处根因。
+- 为什么不本轮改：改镜像名会同时改变切号 / 关闭路径的「什么算运行中」判据，超出 R9-10 范围，
+  需要独立一轮带实机验证（关闭、切号、多窗口三种场景）后单独提交。
