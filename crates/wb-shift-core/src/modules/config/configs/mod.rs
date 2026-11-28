@@ -59,7 +59,8 @@ pub use automation::{
 pub use credential::{
     decrypt_read_enabled, decrypt_write_enabled, default_credential_config, load_credential_config,
     load_credential_config_with_defaults, platform_probe, save_credential_config,
-    save_credential_switches, set_platform_probe, ProbeState, CREDENTIAL_SWITCH_KEYS,
+    save_credential_switches, save_credential_switches_at, set_platform_probe, ProbeState,
+    CREDENTIAL_SWITCH_KEYS,
 };
 // 可注入 store 根的读写：`at_rest` 的平台探测写 `platformProbe` 时用，单测也用它隔离
 // `credential.json`。路径只在 `credential` 里定义一次。
@@ -70,7 +71,9 @@ pub use checkin::{
     add_checkin_log, compact_checkin_logs, default_checkin_config, load_checkin_config,
     load_checkin_config_with_defaults, load_checkin_logs, parse_clock, save_checkin_config,
 };
-pub(crate) use credential::{load_credential_config_at, save_credential_config_at};
+pub(crate) use credential::{
+    load_credential_config_at, load_credential_config_at_with_defaults, save_credential_config_at,
+};
 pub use travel::{
     default_travel_config, load_travel_cache, load_travel_config, load_travel_config_with_defaults,
     save_travel_cache, save_travel_config,

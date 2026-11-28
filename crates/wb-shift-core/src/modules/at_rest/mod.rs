@@ -17,7 +17,8 @@
 //! 4. **解密前必须 `same_account`**（uid + 档位），绝不把 B 的 live 凭据用到 A 的记录上。
 //! 5. **临时副本带 [`AT_REST_FIELD`] 标记**，任何序列化路径都要过滤它；副本不携带
 //!    可刷新的 refresh token（字段被移除），即使守卫被绕过也刷不动。
-//! 6. 解密能力**不经 HTTP / Tauri 接口暴露**：宿主只有「读写开关」两个命令。
+//! 6. 解密能力**不经 HTTP / Tauri 接口暴露**：宿主只有「读写开关」两个命令；
+//!    save 可选触发**一次**平台探测（只回 `ok` / `failed` + 客户端版本，不新增命令）。
 //!
 //! # 凭据使用优先级（每个调用点按同一顺序）
 //!
@@ -414,6 +415,43 @@ fn probe_state(probe: &PlatformProbe) -> config::ProbeState {
     } else {
         config::ProbeState::Failed
     }
+}
+
+/// 保存开关并可选**立刻**探测一次平台能力（R9-05「立即检测」；两个宿主共用的唯一实现）。
+///
+/// 顺序固定 `save → probe → reload`，每一步都有理由：
+///
+/// 1. **先 save**：探测要重写整份 `credential.json`（[`persist_probe`] 是读-改-写），
+///    反过来做会把用户刚提交的开关覆盖回去；
+/// 2. **probe 只在 `probe_now` 为真时发生**：结论只有 `ok` / `failed` + 客户端版本，
+///    不新增解密命令、也不回任何令牌；`probe_now = false` 时探测记录一个字节都不动；
+/// 3. **最后 reload**：回读值是设置页的权威状态（与 `config::save_credential_switches`
+///    的回包同构，含 `defaults`）。
+///
+/// 探测失败**不影响**保存结果：开关已经落盘，平台能力由回包的 `platformProbe` 表达
+/// （设置页据此显示「可用 / 不可用」，而不是把保存也判失败）。
+pub fn save_switches_and_probe(
+    config: &Value,
+    probe_now: bool,
+    variant: WbVariant,
+) -> std::io::Result<Value> {
+    let ctx = AtRestContext::for_variant(variant);
+    save_switches_and_probe_in(&ctx, config, probe_now)
+}
+
+/// 可注入上下文的组合实现（单测：临时 `credential.json` + 注入密钥，不拉真实客户端）。
+pub fn save_switches_and_probe_in(
+    ctx: &AtRestContext,
+    config: &Value,
+    probe_now: bool,
+) -> std::io::Result<Value> {
+    let file = ctx.credential_file();
+    config::save_credential_switches_at(&file, config)?;
+    if probe_now {
+        // 探测结论由 `probe_platform_in` 自己落盘；失败只体现在回读值里，不让保存失败。
+        let _ = probe_platform_in(ctx);
+    }
+    Ok(config::load_credential_config_at_with_defaults(&file))
 }
 
 /// R6-06 的**唯一入口**：账号是信封且本机 live 凭据可用时，返回本次请求专用的临时副本。
