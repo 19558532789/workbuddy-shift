@@ -256,6 +256,7 @@ pub fn run() {
             commands::dev_environment,
             commands::get_accounts,
             commands::get_codebuddy_cli_status,
+            commands::open_client,
             commands::install_codebuddy_cli_helper,
             commands::switch_codebuddy_cli_account,
             commands::get_codebuddy_cn_ide_status,

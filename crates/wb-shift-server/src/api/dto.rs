@@ -380,6 +380,18 @@ pub(crate) struct JetbrainsRestartPrecheckRequest {
     pub(crate) target_account_ids: Vec<String>,
 }
 
+/// `POST /api/clients/open` —— 打开 / 聚焦一个客户端（R9-10）。
+///
+/// 字段与 Tauri command `open_client(kind, variant)` 逐字一致：`kind` 由 core 的
+/// `ClientKind::parse` 校验（非法值返回可读错误）；`variant` 只在 WorkBuddy / CodeBuddy IDE
+/// 有意义，缺省按国内版处理。用明确 DTO 而不是 `Json<Value>`，因此不进入 api-contract baseline。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct OpenClientRequest {
+    pub(crate) kind: String,
+    pub(crate) variant: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // 存储管理（T3）
 // ---------------------------------------------------------------------------

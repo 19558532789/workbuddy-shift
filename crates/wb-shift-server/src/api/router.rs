@@ -20,6 +20,7 @@ pub fn router(state: SharedState) -> Router {
             post(api_codebuddy_cli_install_helper),
         )
         .route("/api/codebuddy-cli/switch", post(api_codebuddy_cli_switch))
+        .route("/api/clients/open", post(api_open_client))
         .route(
             "/api/codebuddy-cn-ide/status",
             get(api_codebuddy_cn_ide_status),
