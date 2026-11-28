@@ -97,7 +97,18 @@ function scan(): StorageScan {
       otherCategory("client", "cn.", 7.2 * GB - CATEGORIES.filter((item) => item.group === "client").reduce((sum, item) => sum + item.bytes, 0)),
     ],
     sessions: {
-      counts: { live: 225, softDeleted: 31, orphan: 4, redundant: 18, present: 198, partial: 33, bodyMissing: 9 },
+      counts: {
+        live: 225,
+        softDeleted: 31,
+        orphan: 4,
+        redundant: 18,
+        present: 198,
+        partial: 33,
+        bodyMissing: 9,
+        // 演示数据也要守住「条数 ≠ 可释放空间」：31 条软删除里只有 6 条还剩文件。
+        softDeletedBytes: Math.round(24.6 * MB),
+        softDeletedWithFiles: 6,
+      },
       bytes: 1.83 * GB,
       files: 7403,
     },

@@ -14,12 +14,14 @@ import {
 } from "@/lib/storage-cache";
 import type {
   StorageCleanPlan,
-  StorageCleanResult,
   StorageCleanTarget,
   StorageScan,
   StorageSession,
   StorageTrashPayload,
 } from "@/lib/types";
+
+import { formatCleanSize } from "./format";
+import { useCleanDialog } from "./use-clean-dialog";
 
 /** 外部删除重校验的防抖时长：页面 focus / 可见性变化后 3 秒才查一次。 */
 const REVALIDATE_DEBOUNCE_MS = 3000;
@@ -57,6 +59,10 @@ interface UseStoragePage {
   lastRevalidatedAt: number | null;
   plan: StorageCleanPlan | null;
   dialogOpen: boolean;
+  /** 本批是否为「清理残留文件」：决定确认框要不要显示「同时删除数据库行」复选框。 */
+  residualBatch: boolean;
+  /** 确认框复选框的当前值；每开一批都重置为 `false`（默认不删行）。 */
+  deleteRow: boolean;
   /** 「重新扫描」：只刷新已加载的 scope。 */
   refresh: () => Promise<void>;
   /** 页签切换：按需加载尚未拉过的数据。 */
@@ -64,6 +70,10 @@ interface UseStoragePage {
   retrySessions: () => Promise<void>;
   retryTrash: () => Promise<void>;
   previewClean: (targets: StorageCleanTarget[]) => Promise<void>;
+  /** 「清理残留文件」：只勾 `softDeleted && files > 0` 的会话，默认不删数据库行。 */
+  previewResidualClean: () => Promise<void>;
+  /** 切换「同时删除数据库行」：勾上会重算 dry-run 计划，让确认框里的行数跟着变。 */
+  changeDeleteRow: (deleteRow: boolean) => Promise<void>;
   closeDialog: () => void;
   confirmClean: () => Promise<void>;
   restore: (id: string) => Promise<void>;
@@ -101,9 +111,6 @@ export function useStoragePage(): UseStoragePage {
   const [busy, setBusy] = useState(false);
   const [presence, setPresence] = useState<Record<string, string>>({});
   const [lastRevalidatedAt, setLastRevalidatedAt] = useState<number | null>(null);
-  const [plan, setPlan] = useState<StorageCleanPlan | null>(null);
-  const [pending, setPending] = useState<StorageCleanTarget[] | null>(null);
-  const [dialogOpen, setDialogOpen] = useState(false);
   const sessionsRef = useRef<StorageSession[]>([]);
   sessionsRef.current = sessions ?? [];
   /** 当前页签，供「重新扫描」决定刷新哪些 scope。 */
@@ -301,59 +308,18 @@ export function useStoragePage(): UseStoragePage {
     await Promise.all([loadScan(true), loadSessions(true), loadTrash(true)]);
   }, [loadScan, loadSessions, loadTrash]);
 
-  const previewClean = useCallback(async (targets: StorageCleanTarget[]) => {
-    setBusy(true);
-    setPlan(null);
-    setPending(targets);
-    setDialogOpen(true);
-    try {
-      const result = await api.storageClean(targets, true);
-      if (result.dryRun) {
-        setPlan(result);
-      }
-    } catch (cause) {
-      setDialogOpen(false);
-      setPending(null);
-      toast.error("无法清理", { description: api.asError(cause) });
-    } finally {
-      setBusy(false);
-    }
-  }, []);
-
-  const closeDialog = useCallback(() => {
-    setDialogOpen(false);
-    setPlan(null);
-    setPending(null);
-  }, []);
-
-  const confirmClean = useCallback(async () => {
-    if (!pending) return;
-    setBusy(true);
-    try {
-      const result = (await api.storageClean(pending, false)) as StorageCleanResult;
-      const failed = result.failures.length;
-      if (failed > 0) {
-        toast.warning(`已清理 ${result.moved} 项，${failed} 项失败`, {
-          description: result.failures[0]?.error,
-        });
-      } else {
-        const detail = `${formatMb(result.bytes)} 已移入回收站 ${
-          result.deletedRows > 0 ? `· 删除 ${result.deletedRows} 条会话行` : ""
-        }`;
-        toast.success(`已清理 ${result.moved} 项`, {
-          // 一键清理冗余副本会带一句「删了几条、按什么规则保留」的说明，优先展示它。
-          description: result.note ? `${result.note} · ${detail}` : detail,
-        });
-      }
-      for (const warning of result.warnings) toast.info(warning);
-      closeDialog();
-      await refreshAfterWrite();
-    } catch (cause) {
-      toast.error("清理失败（未写入）", { description: api.asError(cause) });
-    } finally {
-      setBusy(false);
-    }
-  }, [pending, refreshAfterWrite, closeDialog]);
+  /**
+   * 清理确认流程（dry-run → 确认 → 执行 → 回收站）。
+   *
+   * 状态与动作都在 `use-clean-dialog.ts`：它们只依赖「已加载的会话资产」与「写入后刷新」，
+   * 与这里的加载 / 预取 / 重校验无关。`busy` 仍由本 hook 持有并传下去，
+   * 避免两套 loading 互相把对方的禁用解掉。
+   */
+  const clean = useCleanDialog({
+    sessions: sessions ?? [],
+    onDone: refreshAfterWrite,
+    setBusy,
+  });
 
   const restore = useCallback(
     async (id: string) => {
@@ -383,7 +349,7 @@ export function useStoragePage(): UseStoragePage {
       setBusy(true);
       try {
         const result = await api.storageTrashPurge(id);
-        toast.success(`已彻底删除，释放 ${formatMb(result.bytes)}`);
+        toast.success(`已彻底删除，释放 ${formatCleanSize(result.bytes)}`);
         await refreshAfterWrite();
       } catch (cause) {
         toast.error("彻底删除失败", { description: api.asError(cause) });
@@ -447,25 +413,14 @@ export function useStoragePage(): UseStoragePage {
     busy,
     presence,
     lastRevalidatedAt,
-    plan,
-    dialogOpen,
+    ...clean,
     refresh,
     selectTab,
     retrySessions: () => loadSessions(true),
     retryTrash: () => loadTrash(true),
-    previewClean,
-    closeDialog,
-    confirmClean,
     restore,
     purge,
     purgeAll,
     reveal,
   };
-}
-
-function formatMb(bytes: number): string {
-  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
-  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-  return `${bytes} B`;
 }

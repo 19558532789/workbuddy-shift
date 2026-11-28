@@ -13,10 +13,11 @@ import { cn } from "@/lib/utils";
 import {
   PRESENCE_LABELS,
   PRESENCE_TONES,
-  ROW_STATUS_LABELS,
   formatBytes,
   formatCount,
   formatTime,
+  rowStatusHint,
+  rowStatusLabel,
 } from "./format";
 
 interface SessionListProps {
@@ -25,6 +26,9 @@ interface SessionListProps {
   redundantCleanable: number;
   clientRunning: boolean;
   busy: boolean;
+  /** 状态筛选**受控**：页面顶部提示条的「查看这些会话」要能把它切到 `softDeleted`。 */
+  filter: StatusFilter;
+  onFilterChange: (filter: StatusFilter) => void;
   /** 已按外部校验刷新的 presence（外部删除后 focus 重校验的结果）。 */
   presenceOverrides: Record<string, string>;
   onClean: (sessionId: string, entries: StorageEntryKind[], deleteRow: boolean) => void;
@@ -34,7 +38,7 @@ interface SessionListProps {
   onReveal: (path: string, mode: "select" | "open", scope?: "storage" | "cwd") => void;
 }
 
-type StatusFilter = "all" | "live" | "softDeleted" | "orphan" | "redundant" | "missing";
+export type StatusFilter = "all" | "live" | "softDeleted" | "orphan" | "redundant" | "missing";
 
 /** 会话资产：可展开逐文件勾选；删除整条会话会同时删数据库行。 */
 export function SessionList({
@@ -42,13 +46,14 @@ export function SessionList({
   redundantCleanable,
   clientRunning,
   busy,
+  filter,
+  onFilterChange,
   presenceOverrides,
   onClean,
   onCleanRedundant,
   onReveal,
 }: SessionListProps) {
   const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<StatusFilter>("all");
   const [expanded, setExpanded] = useState<string | null>(null);
   const [selection, setSelection] = useState<Record<string, StorageEntryKind[]>>({});
 
@@ -96,7 +101,7 @@ export function SessionList({
             [
               ["all", "全部"],
               ["live", "存活"],
-              ["softDeleted", "软删除"],
+              ["softDeleted", "客户端已删除"],
               ["orphan", "孤儿"],
               ["redundant", "冗余副本"],
               ["missing", "不完整"],
@@ -106,7 +111,7 @@ export function SessionList({
               key={value}
               size="sm"
               variant={filter === value ? "secondary" : "ghost"}
-              onClick={() => setFilter(value)}
+              onClick={() => onFilterChange(value)}
             >
               {label}
             </Button>
@@ -256,8 +261,11 @@ export function SessionList({
                       >
                         {PRESENCE_LABELS[presence] ?? presence}
                       </span>
-                      <span className="text-[10px] text-muted-foreground">
-                        {ROW_STATUS_LABELS[session.rowStatus] ?? session.rowStatus}
+                      <span
+                        className="text-[10px] text-muted-foreground"
+                        title={rowStatusHint(session.rowStatus, session.files)}
+                      >
+                        {rowStatusLabel(session.rowStatus, session.files)}
                       </span>
                     </div>
                   </td>

@@ -1,4 +1,5 @@
-import { AlertTriangle, Loader2, RefreshCw } from "lucide-react";
+import { useState } from "react";
+import { AlertTriangle, Info, Loader2, RefreshCw, Trash2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -7,8 +8,10 @@ import type { StorageEntryKind } from "@/lib/types";
 
 import { CategoryTable } from "./category-table";
 import { ConfirmCleanDialog } from "./confirm-dialog";
+import { formatBytes } from "./format";
 import { StorageOverview } from "./overview";
-import { SessionList } from "./session-list";
+import { RESIDUAL_CLEAN_SCOPE_NOTE, residualBanner, residualSummary } from "./residual";
+import { SessionList, type StatusFilter } from "./session-list";
 import { TrashList } from "./trash-list";
 import { useStoragePage, type StorageTab } from "./use-storage-page";
 
@@ -18,9 +21,16 @@ import { useStoragePage, type StorageTab } from "./use-storage-page";
  * 加载方式（第三轮第 6 条）：挂载只拉总览，会话资产 / 回收站切到对应页签才拉，
  * 总览就绪后空闲预取。破坏性动作统一「dry-run → 确认 → 执行」；客户端运行时会话类
  * 清理被服务端拒绝，页面只展示原因，不做前端二次判定。
+ *
+ * 「客户端已删除」提示条（R9-06）按**有残留的条数与体积**说话：本机 109 条软删除里
+ * 108 条只剩数据库行，报条数会让人以为能腾出几十兆。
  */
 export default function StoragePage() {
   const page = useStoragePage();
+  const [tab, setTab] = useState<StorageTab>("categories");
+  // 状态筛选提到页面层：顶部提示条的「查看这些会话」要能把它切到 `softDeleted`。
+  const [sessionFilter, setSessionFilter] = useState<StatusFilter>("all");
+  const residual = residualBanner(page.scan);
   const totalSessions = page.scan
     ? page.scan.sessions.counts.live +
       page.scan.sessions.counts.softDeleted +
@@ -29,8 +39,15 @@ export default function StoragePage() {
 
   const handleTabChange = (value: string) => {
     if (value === "categories" || value === "sessions" || value === "trash") {
-      page.selectTab(value as StorageTab);
+      setTab(value);
+      page.selectTab(value);
     }
+  };
+
+  const showResidualSessions = () => {
+    setSessionFilter("softDeleted");
+    setTab("sessions");
+    page.selectTab("sessions");
   };
 
   return (
@@ -81,9 +98,51 @@ export default function StoragePage() {
 
       {page.scan ? (
         <div className="space-y-6">
+          {residual.visible ? (
+            <div className="rounded-xl border border-warning-border bg-warning-soft px-4 py-3 text-sm text-warning-foreground">
+              <div className="flex items-start gap-2">
+                <Info className="mt-0.5 size-4 shrink-0" />
+                <div className="min-w-0 space-y-2">
+                  <div className="font-medium">{residualSummary(residual)}</div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button variant="outline" size="sm" onClick={showResidualSessions}>
+                      查看这些会话
+                    </Button>
+                    {residual.showCleanButton ? (
+                      <DemoAction>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="text-danger"
+                          disabled={page.busy || residual.cleanDisabled}
+                          title={
+                            residual.cleanDisabledReason ??
+                            `把 ${residual.withFiles} 条会话的残留文件（${formatBytes(
+                              residual.bytes,
+                            )}）移入回收站，数据库行保留`
+                          }
+                          onClick={() => void page.previewResidualClean()}
+                        >
+                          <Trash2 className="size-3.5" />
+                          清理残留文件
+                        </Button>
+                      </DemoAction>
+                    ) : (
+                      <span className="text-xs">{residual.rowOnlyNote}</span>
+                    )}
+                  </div>
+                  {residual.cleanDisabledReason ? (
+                    <div className="text-xs">{residual.cleanDisabledReason}</div>
+                  ) : null}
+                  <div className="text-[11px] leading-5">{RESIDUAL_CLEAN_SCOPE_NOTE}</div>
+                </div>
+              </div>
+            </div>
+          ) : null}
+
           <StorageOverview scan={page.scan} />
 
-          <Tabs defaultValue="categories" onValueChange={handleTabChange}>
+          <Tabs value={tab} onValueChange={handleTabChange}>
             <TabsList>
               <TabsTrigger value="categories">分类明细</TabsTrigger>
               <TabsTrigger value="sessions">会话资产（{totalSessions}）</TabsTrigger>
@@ -118,6 +177,8 @@ export default function StoragePage() {
                   redundantCleanable={page.redundantCleanable}
                   clientRunning={page.scan.clientRunning}
                   busy={page.busy}
+                  filter={sessionFilter}
+                  onFilterChange={setSessionFilter}
                   presenceOverrides={page.presence}
                   onClean={(sessionId, entries: StorageEntryKind[], deleteRow) =>
                     void page.previewClean([
@@ -182,6 +243,9 @@ export default function StoragePage() {
         plan={page.plan}
         busy={page.busy}
         onConfirm={() => void page.confirmClean()}
+        showDeleteRowOption={page.residualBatch}
+        deleteRow={page.deleteRow}
+        onDeleteRowChange={(checked) => void page.changeDeleteRow(checked)}
       />
     </div>
   );

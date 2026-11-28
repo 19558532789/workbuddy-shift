@@ -46,7 +46,9 @@ export function StorageOverview({ scan }: OverviewProps) {
       icon: MessagesSquare,
       label: "会话资产包",
       value: scan.sessions.bytes,
-      detail: `${scan.sessions.counts.live} 存活 / ${scan.sessions.counts.softDeleted} 软删除 / ${scan.sessions.counts.orphan} 孤儿`,
+      // 软删除只报「其中几条有残留、占多少」：本机 109 条里 108 条只剩数据库行，
+      // 直接报 109 会让人以为能腾出很多空间。
+      detail: `${scan.sessions.counts.live} 存活 / ${sessionSoftDeletedDetail(scan)} / ${scan.sessions.counts.orphan} 孤儿`,
     },
     {
       icon: RotateCcw,
@@ -106,8 +108,23 @@ export function StorageOverview({ scan }: OverviewProps) {
       <p className="text-[11px] leading-5 text-muted-foreground">
         四张卡不可相加：「客户端数据」已包含「会话资产包」（= 会话资产页签里逐条之和），
         「工具数据」已包含「回收站」（= 分类明细里的「回收站」行）；后两张是子集，不是并列项。
+        软删除只报「其中几条有残留」——仅剩数据库行的会话不占盘，不能算进可释放空间。
         {scan.protectedPending ? "受保护大目录计算中，当前总量是部分和。" : "总量已含受保护大目录。"}
       </p>
     </div>
   );
+}
+
+/**
+ * 软删除那一段的文案：`Y 软删除（M 个有残留，Z）`。
+ *
+ * 括号只在「有残留」时才出现：一条都没有时写「109 软删除（0 个有残留，0 B）」是噪音。
+ */
+function sessionSoftDeletedDetail(scan: StorageScan): string {
+  const counts = scan.sessions.counts;
+  const base = `${counts.softDeleted} 软删除`;
+  if (counts.softDeletedWithFiles === 0) return base;
+  return `${base}（${counts.softDeletedWithFiles} 个有残留，${formatBytes(
+    counts.softDeletedBytes,
+  )}）`;
 }
