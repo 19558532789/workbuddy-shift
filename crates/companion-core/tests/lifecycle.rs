@@ -12,6 +12,8 @@ mod ide;
 mod retired_config;
 #[path = "lifecycle/workbuddy.rs"]
 mod workbuddy;
+#[path = "lifecycle/workbuddy_titles.rs"]
+mod workbuddy_titles;
 
 struct Home(PathBuf);
 impl Home {

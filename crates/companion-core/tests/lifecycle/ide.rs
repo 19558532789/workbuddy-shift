@@ -110,9 +110,9 @@ fn host_exit_marks_unfinished_sessions_aborted_and_recovers() {
     let home = Home::new();
     let mut c = home.collector("workbuddy");
     c.ingest_workbuddy_hook(&json!({
-        "session_id":"s1","hook_event_name":"UserPromptSubmit","prompt":"build","timestamp":now()
+        "session_id":"77777777-7777-4777-8777-777777777777","hook_event_name":"UserPromptSubmit","prompt":"build","timestamp":now()
     }));
-    assert_eq!(c.hub.sessions["workbuddy:s1"]["status"], json!("running"));
+    assert_eq!(c.hub.sessions["workbuddy:77777777-7777-4777-8777-777777777777"]["status"], json!("running"));
     *c.presence_mut("workbuddy", "workbuddy").unwrap() = HostPresence::with_runner(
         "workbuddy",
         Duration::ZERO,
@@ -123,17 +123,17 @@ fn host_exit_marks_unfinished_sessions_aborted_and_recovers() {
         .unwrap()
         .note_hook();
     c.poll_workbuddy().unwrap();
-    assert_eq!(c.hub.sessions["workbuddy:s1"]["status"], json!("running"));
+    assert_eq!(c.hub.sessions["workbuddy:77777777-7777-4777-8777-777777777777"]["status"], json!("running"));
     c.poll_workbuddy().unwrap();
-    assert_eq!(c.hub.sessions["workbuddy:s1"]["status"], json!("aborted"));
-    assert_eq!(c.hub.sessions["workbuddy:s1"]["endedBy"], json!("host"));
+    assert_eq!(c.hub.sessions["workbuddy:77777777-7777-4777-8777-777777777777"]["status"], json!("aborted"));
+    assert_eq!(c.hub.sessions["workbuddy:77777777-7777-4777-8777-777777777777"]["endedBy"], json!("host"));
     assert_eq!(c.hub.sources["workbuddy"]["state"], json!("exited"));
     c.ingest_workbuddy_hook(&json!({
-        "session_id":"s1","hook_event_name":"UserPromptSubmit","prompt":"again","timestamp":now()+1
+        "session_id":"77777777-7777-4777-8777-777777777777","hook_event_name":"UserPromptSubmit","prompt":"again","timestamp":now()+1
     }));
     assert_eq!(c.hub.sources["workbuddy"]["state"], json!("ok"));
-    assert_eq!(c.hub.sessions["workbuddy:s1"]["status"], json!("running"));
-    assert!(c.hub.sessions["workbuddy:s1"]["endedBy"].is_null());
+    assert_eq!(c.hub.sessions["workbuddy:77777777-7777-4777-8777-777777777777"]["status"], json!("running"));
+    assert!(c.hub.sessions["workbuddy:77777777-7777-4777-8777-777777777777"]["endedBy"].is_null());
 }
 
 // The VS Code plugin shares the IDE settings file, so a session belongs to the

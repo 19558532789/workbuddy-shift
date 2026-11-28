@@ -8,7 +8,7 @@ fn workbuddy_wait_and_authoritative_completion() {
     let t = now();
     assert!(c.ingest_hook(&json!({
         "source":"workbuddy",
-        "session_id":"x",
+        "session_id":"11111111-1111-4111-8111-111111111111",
         "cwd":"/p",
         "timestamp":t,
         "hook_event_name":"UserPromptSubmit",
@@ -16,7 +16,7 @@ fn workbuddy_wait_and_authoritative_completion() {
     })));
     assert!(c.ingest_hook(&json!({
         "source":"workbuddy",
-        "session_id":"x",
+        "session_id":"11111111-1111-4111-8111-111111111111",
         "cwd":"/p",
         "timestamp":t+1,
         "hook_event_name":"PreToolUse",
@@ -24,28 +24,28 @@ fn workbuddy_wait_and_authoritative_completion() {
         "tool_use_id":"q",
         "tool_input":{"questions":[{"question":"选哪个？"}]}
     })));
-    assert_eq!(c.hub.sessions["workbuddy:x"]["status"], "wait");
+    assert_eq!(c.hub.sessions["workbuddy:11111111-1111-4111-8111-111111111111"]["status"], "wait");
     assert_eq!(
-        c.hub.sessions["workbuddy:x"]["pending"][0]["text"],
+        c.hub.sessions["workbuddy:11111111-1111-4111-8111-111111111111"]["pending"][0]["text"],
         "选哪个？"
     );
     assert!(c.ingest_hook(&json!({
         "source":"workbuddy",
-        "session_id":"x",
+        "session_id":"11111111-1111-4111-8111-111111111111",
         "timestamp":t+2,
         "hook_event_name":"PostToolUse",
         "tool_name":"AskUserQuestion",
         "tool_use_id":"q"
     })));
-    assert_eq!(c.hub.sessions["workbuddy:x"]["status"], "running");
+    assert_eq!(c.hub.sessions["workbuddy:11111111-1111-4111-8111-111111111111"]["status"], "running");
     assert!(c.ingest_hook(&json!({
         "source":"workbuddy",
-        "session_id":"x",
+        "session_id":"11111111-1111-4111-8111-111111111111",
         "timestamp":t+3,
         "hook_event_name":"Stop"
     })));
-    assert_eq!(c.hub.sessions["workbuddy:x"]["status"], "done");
-    assert_eq!(c.hub.sessions["workbuddy:x"]["agentType"], "workbuddy");
+    assert_eq!(c.hub.sessions["workbuddy:11111111-1111-4111-8111-111111111111"]["status"], "done");
+    assert_eq!(c.hub.sessions["workbuddy:11111111-1111-4111-8111-111111111111"]["agentType"], "workbuddy");
     let mut restarted = home.collector("workbuddy");
     restarted.poll();
     assert!(restarted.hub.sessions.is_empty());
@@ -58,11 +58,11 @@ fn workbuddy_international_hooks_set_agent_type() {
     assert!(c.ingest_hook(&json!({
         "source":"workbuddy",
         "agent_edition":"international",
-        "session_id":"ai",
+        "session_id":"22222222-2222-4222-8222-222222222222",
         "hook_event_name":"UserPromptSubmit",
         "prompt":"hello"
     })));
-    assert_eq!(c.hub.sessions["workbuddy:ai"]["agentType"], "workbuddy-ai");
+    assert_eq!(c.hub.sessions["workbuddy:22222222-2222-4222-8222-222222222222"]["agentType"], "workbuddy-ai");
 }
 
 #[test]
@@ -71,45 +71,45 @@ fn workbuddy_permission_and_notification_become_wait() {
     let mut c = home.collector("workbuddy");
     assert!(c.ingest_hook(&json!({
         "source":"workbuddy",
-        "session_id":"p",
+        "session_id":"33333333-3333-4333-8333-333333333333",
         "hook_event_name":"UserPromptSubmit",
         "prompt":"read secrets"
     })));
     assert!(c.ingest_hook(&json!({
         "source":"workbuddy",
-        "session_id":"p",
+        "session_id":"33333333-3333-4333-8333-333333333333",
         "hook_event_name":"PermissionRequest",
         "tool_name":"Read",
         "tool_use_id":"cred",
         "message":"Allow the model to access sensitive credentials?"
     })));
-    assert_eq!(c.hub.sessions["workbuddy:p"]["status"], "wait");
+    assert_eq!(c.hub.sessions["workbuddy:33333333-3333-4333-8333-333333333333"]["status"], "wait");
     assert_eq!(
-        c.hub.sessions["workbuddy:p"]["pending"][0]["text"],
+        c.hub.sessions["workbuddy:33333333-3333-4333-8333-333333333333"]["pending"][0]["text"],
         "Allow the model to access sensitive credentials?"
     );
     assert!(c.ingest_hook(&json!({
         "source":"workbuddy",
-        "session_id":"p",
+        "session_id":"33333333-3333-4333-8333-333333333333",
         "hook_event_name":"PostToolUse",
         "tool_name":"Read",
         "tool_use_id":"cred"
     })));
-    assert_eq!(c.hub.sessions["workbuddy:p"]["status"], "running");
+    assert_eq!(c.hub.sessions["workbuddy:33333333-3333-4333-8333-333333333333"]["status"], "running");
     assert!(c.ingest_hook(&json!({
         "source":"workbuddy",
-        "session_id":"n",
+        "session_id":"44444444-4444-4444-8444-444444444444",
         "hook_event_name":"Notification",
         "message":"Allow the model to access sensitive credentials?"
     })));
-    assert_eq!(c.hub.sessions["workbuddy:n"]["status"], "wait");
+    assert_eq!(c.hub.sessions["workbuddy:44444444-4444-4444-8444-444444444444"]["status"], "wait");
     assert!(c.ingest_hook(&json!({
         "source":"workbuddy",
-        "session_id":"n",
+        "session_id":"44444444-4444-4444-8444-444444444444",
         "hook_event_name":"Notification",
         "notification_type":"auth_success"
     })));
-    assert_eq!(c.hub.sessions["workbuddy:n"]["status"], "wait");
+    assert_eq!(c.hub.sessions["workbuddy:44444444-4444-4444-8444-444444444444"]["status"], "wait");
     assert_eq!(
         companion_core::adapters::workbuddy_edition(std::path::Path::new(
             "/tmp/.workbuddy-ai/settings.json"
@@ -173,9 +173,9 @@ fn workbuddy_log_watch_marks_sandbox_approval_and_clears_on_settle() {
     let home = Home::new();
     let mut c = home.collector("workbuddy");
     assert!(c.ingest_hook(&json!({
-        "source":"workbuddy","session_id":"s1","hook_event_name":"UserPromptSubmit","prompt":"scan"
+        "source":"workbuddy","session_id":"55555555-5555-4555-8555-555555555555","hook_event_name":"UserPromptSubmit","prompt":"scan"
     })));
-    assert_eq!(c.hub.sessions["workbuddy:s1"]["status"], "running");
+    assert_eq!(c.hub.sessions["workbuddy:55555555-5555-4555-8555-555555555555"]["status"], "running");
 
     let dir = home.0.join(".workbuddy/logs/2026-09-26");
     std::fs::create_dir_all(&dir).unwrap();
@@ -195,12 +195,12 @@ fn workbuddy_log_watch_marks_sandbox_approval_and_clears_on_settle() {
     };
 
     // 弹框行 → 已跟踪会话变 wait；未跟踪会话不产生幽灵会话。
-    append("[9/26/2026, 3:00:11 AM.478] [Info] [pid=1] [enqueueSandboxApproval] Enqueued sandbox approval: tool=Bash, id=call-1, session=s1, mainSession=s1, queueSize=1");
+    append("[9/26/2026, 3:00:11 AM.478] [Info] [pid=1] [enqueueSandboxApproval] Enqueued sandbox approval: tool=Bash, id=call-1, session=55555555-5555-4555-8555-555555555555, mainSession=55555555-5555-4555-8555-555555555555, queueSize=1");
     append("[9/26/2026, 3:00:12 AM.000] [Info] [pid=1] [enqueueSandboxApproval] Enqueued sandbox approval: tool=Bash, id=call-2, session=s2, mainSession=s2, queueSize=1");
     scan(&mut c);
-    assert_eq!(c.hub.sessions["workbuddy:s1"]["status"], "wait");
-    assert_eq!(c.hub.sessions["workbuddy:s1"]["pending"][0]["id"], "call-1");
-    assert!(c.hub.sessions["workbuddy:s1"]["pending"][0]["text"]
+    assert_eq!(c.hub.sessions["workbuddy:55555555-5555-4555-8555-555555555555"]["status"], "wait");
+    assert_eq!(c.hub.sessions["workbuddy:55555555-5555-4555-8555-555555555555"]["pending"][0]["id"], "call-1");
+    assert!(c.hub.sessions["workbuddy:55555555-5555-4555-8555-555555555555"]["pending"][0]["text"]
         .as_str()
         .unwrap()
         .contains("沙箱审批"));
@@ -209,8 +209,8 @@ fn workbuddy_log_watch_marks_sandbox_approval_and_clears_on_settle() {
     // 允许行 → resolve，恢复 running。
     append("[9/26/2026, 3:00:20 AM.123] [Info] [pid=1] [Approve] User approved tool: Bash, id: call-1, alwaysApprove: false, scope: session");
     scan(&mut c);
-    assert_eq!(c.hub.sessions["workbuddy:s1"]["status"], "running");
-    assert!(c.hub.sessions["workbuddy:s1"]["pending"]
+    assert_eq!(c.hub.sessions["workbuddy:55555555-5555-4555-8555-555555555555"]["status"], "running");
+    assert!(c.hub.sessions["workbuddy:55555555-5555-4555-8555-555555555555"]["pending"]
         .as_array()
         .unwrap()
         .is_empty());
@@ -224,13 +224,13 @@ fn workbuddy_log_watch_idles_without_active_sessions() {
     assert!(!c.workbuddy_log_watch.primed);
     // 会话进入运行后才开始跟踪。
     assert!(c.ingest_hook(&json!({
-        "source":"workbuddy","session_id":"s1","hook_event_name":"UserPromptSubmit","prompt":"scan"
+        "source":"workbuddy","session_id":"55555555-5555-4555-8555-555555555555","hook_event_name":"UserPromptSubmit","prompt":"scan"
     })));
     c.poll_workbuddy_log_watch();
     assert!(c.workbuddy_log_watch.primed);
     // 会话结束后回到空闲：不再推进扫描。
     assert!(c.ingest_hook(&json!({
-        "source":"workbuddy","session_id":"s1","hook_event_name":"Stop"
+        "source":"workbuddy","session_id":"55555555-5555-4555-8555-555555555555","hook_event_name":"Stop"
     })));
     c.workbuddy_log_watch.last_scan = 0;
     c.poll_workbuddy_log_watch();

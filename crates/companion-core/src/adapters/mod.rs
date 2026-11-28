@@ -86,6 +86,9 @@ pub struct Collector {
     pub workbuddy_live: HashMap<String, Value>,
     pub workbuddy_hook_count: u64,
     pub workbuddy_log_watch: workbuddy::LogWatch,
+    /// WorkBuddy 会话标题的只读缓存（`workbuddy.db` → `sessions.custom_title/title`）。
+    /// hook 载荷里没有标题，只能读客户端的库；30 秒 TTL，失败静默回退。
+    pub workbuddy_titles: workbuddy::Titles,
     /// DSH 只读会话日志监听（第 4 个来源）。
     pub dsh_log_watch: dsh::LogWatch,
     /// Ignore completion events after a user closes a task, until new activity arrives.
@@ -154,6 +157,7 @@ impl Collector {
             workbuddy_live: HashMap::new(),
             workbuddy_hook_count: 0,
             workbuddy_log_watch: Default::default(),
+            workbuddy_titles: Default::default(),
             dsh_log_watch: Default::default(),
             closed_monitor_sessions: HashSet::new(),
             workbuddy_presence: crate::host_process::HostPresence::for_host("workbuddy"),

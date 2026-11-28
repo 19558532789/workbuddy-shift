@@ -83,6 +83,11 @@ impl Hub {
             "webPort",
             "hostKind",
             "sourceLabel",
+            // A session the host app cannot open (its row is gone from the client's own
+            // database) must not offer an "enter conversation" link: only the adapter
+            // that actually queried the database may write this, and only when the query
+            // succeeded. Absent/`true` means "optimistically openable".
+            "openable",
         ] {
             if !ev[key].is_null() && !text(&ev[key]).is_empty() {
                 s[key] = if key == "title" {
