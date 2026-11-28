@@ -9,13 +9,17 @@ import {
 import type { WbVariant } from "@/lib/types";
 
 /**
- * 「支持工具」开关：控制各客户端入口是否在界面上出现。
+ * 「支持工具」开关：控制各客户端在界面上的一切呈现。
  *
  * 语义（与设置页文案一致）：
- * - 关闭某工具 = 该工具的入口（账号卡片按钮、页顶状态徽标）不渲染，相关状态
- *   轮询也跳过；**不影响账号库与其它工具**，重新打开即恢复。
+ * - 关闭某工具 = **入口、轮询、数据视图一并隐藏**：账号卡片按钮与页顶状态徽标不渲染，
+ *   相关状态轮询也跳过，关联会话的客户端标签 / Token 统计的来源标签 / 积分统计的
+ *   客户端筛选项同样不再列出。**不影响账号库与其它工具**，重新打开即恢复。
+ * - 只有**用户显式关闭**（localStorage 里写了 `"0"`）才会隐藏数据视图；
+ *   `defaultEnabled: false`（JetBrains 的灰度策略）只是入口默认不出现，历史数据照常展示。
  * - WorkBuddy 按档位拆成两个独立开关：`workbuddy`（国内版）与 `workbuddyAi`
- *   （国际版）；关掉一档不影响另一档的账号卡与页顶徽标。
+ *   （国际版）；关掉一档不影响另一档的账号卡与页顶徽标。数据视图只要任一档开启就保留
+ *   （国内版 / 国际版共用一列会话、一个积分客户端键，官方明细的 `client` 不分档位）。
  * - 默认值：现有的各个端默认开启；JetBrains 端默认关闭（作者要求的灰度策略）。
  *
  * 持久化在 localStorage（与 `workbuddy-shift.compact` / `workbuddy-shift.theme` 同风格），
@@ -173,6 +177,62 @@ export function setToolEnabled(id: ToolId, enabled: boolean): void {
   // 先写会让国际版读到刚被改过的新值。
   if (id === "workbuddy" || id === "workbuddyAi") migrateWorkbuddySplit();
   writePreference(toolPreference(id), enabled);
+}
+
+/**
+ * 用户是否**显式关闭**了某个工具。数据视图（关联会话 / Token 统计 / 积分统计）
+ * 的过滤只认这一条判定，与入口判定 `isToolEnabled` 刻意分开：
+ *
+ * - `defaultEnabled: false`（JetBrains 的灰度策略）**不算关闭**：入口默认不出现，
+ *   但它的历史数据仍要能看——否则用户装过 JetBrains 插件却默认看不到任何统计；
+ * - 键缺失、值既不是 `"1"` 也不是 `"0"`（损坏）、存储不可用（隐私模式）一律不算关闭；
+ * - 只读原始存储，不走 `toolPreference` 的回退链：`workbuddyAi` 键缺失时那条回退是给
+ *   入口用的（旧用户关掉 WorkBuddy 后国际版入口别复活），而「国际版数据视图是否保留」
+ *   要按用户对国际版的显式操作为准。
+ */
+export function isToolExplicitlyDisabled(id: ToolId): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return localStorage.getItem(toolStorageKey(id)) === "0";
+  } catch {
+    return false;
+  }
+}
+
+/** 显式关闭的快照：`true` = 用户在设置页把它关掉了（只有这种情况才隐藏数据视图）。 */
+export type ExplicitToolDisables = Record<ToolId, boolean>;
+
+function readExplicitDisables(): ExplicitToolDisables {
+  return SUPPORTED_TOOLS.reduce(
+    (acc, tool) => {
+      acc[tool.id] = isToolExplicitlyDisabled(tool.id);
+      return acc;
+    },
+    {} as ExplicitToolDisables,
+  );
+}
+
+/**
+ * 订阅「显式关闭」快照；设置页改动后（同页事件 + 其它标签页 storage 事件）立即同步。
+ *
+ * 与 `useSupportedTools` 分开而不是复用：两者的判定源不同（回退链 vs 原始存储），
+ * 混用会让 JetBrains 这类默认关闭的工具在视图里被误删。
+ */
+export function useExplicitToolDisables(): ExplicitToolDisables {
+  const [state, setState] = useState<ExplicitToolDisables>(readExplicitDisables);
+  useEffect(() => {
+    const sync = () => setState(readExplicitDisables());
+    return subscribePreferenceChanges(TOOLS_CHANGED_EVENT, sync);
+  }, []);
+  return state;
+}
+
+/** 某工具的数据视图是否保留：只有「显式关闭」才隐藏，快照缺失时视为保留。 */
+export function toolViewVisible(
+  disables: Partial<Record<ToolId, boolean>> | undefined,
+  id: ToolId,
+): boolean {
+  return disables?.[id] !== true;
 }
 
 function readAll(): Record<ToolId, boolean> {

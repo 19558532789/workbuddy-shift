@@ -6,12 +6,12 @@ import { Button } from "@/components/ui/button";
 import { DemoAction } from "@/components/demo-action";
 import { ExportMenu } from "@/components/export-menu";
 import { StatsRangeControl } from "@/components/stats-range";
-import { CodeBuddyCnIdeMark, CodeBuddyMark, JetbrainsMark, VscodeExtMark, WorkBuddyAiMark, WorkBuddyMark } from "@/components/product-marks";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Skeleton } from "@/components/ui/skeleton";
 import * as api from "@/lib/api";
 import { formatDate, formatDateTime } from "@/lib/format";
 import { usePersistedPreferenceState } from "@/lib/persisted-preference";
+import { useExplicitToolDisables } from "@/lib/supported-tools";
 import {
   statsDateSpanDays,
   statsRangeLabel,
@@ -54,6 +54,9 @@ import { sourceNotes } from "./header-notes";
 import { mergeTokenSources } from "./merge-sources";
 import { RequestDetailDialog } from "./request-detail";
 import { TokenStatsLoadingSkeleton } from "./skeleton";
+import { visibleSources, type SourceTab } from "./sources";
+import { SOURCE_MARKS } from "./source-marks";
+import { NoEnabledSources } from "./no-enabled-sources";
 
 const SOURCE_KEYS: SourceKey[] = [
   "workbuddy",
@@ -77,6 +80,21 @@ function readAllSelections(): Record<SourceKey, AccountSelection> {
 
 
 export default function TokenStatsPage() {
+  const disables = useExplicitToolDisables();
+  const sourceTabs = useMemo(() => visibleSources(disables), [disables]);
+  // 全部关闭时不挂载页面主体：主体一挂载就会全量扫盘（大库要几十秒），
+  // 这些客户端都被用户显式关掉了，没必要为一个看不见的统计付这份代价。
+  if (sourceTabs.length === 0) return <NoEnabledSources />;
+  return <TokenStatsContent sourceTabs={sourceTabs} />;
+}
+
+/**
+ * 所有客户端都被显式关闭时的空态。
+ *
+ * 不展示任何数字：既没有「0 token」的误导，也不留一个空标签栏；出路写清楚
+ * （去设置里开启），避免被当成后端扫描失败。
+ */
+function TokenStatsContent({ sourceTabs }: { sourceTabs: SourceTab[] }) {
   // 首帧直接用共享缓存（启动预热可能已经扫完盘），避免把整页推回骨架屏再等一次 IPC。
   const [stats, setStats] = useState<TokenStatistics | null>(() => readTokenStatisticsCache());
   const [active, setActive] = useState<SourceKey>(readPreferredTokenSource);
@@ -124,7 +142,11 @@ export default function TokenStatsPage() {
 
   useEffect(() => {
     if (!stats || stats.sources.length === 0) return;
-    const available = stats.sources.map((item) => item.source);
+    // 只考虑「有数据且没被显式关闭」的来源：否则会切到一个已经不在标签栏里的视图上。
+    const available = stats.sources
+      .map((item) => item.source)
+      .filter((key) => sourceTabs.some((item) => item.key === key));
+    if (available.length === 0) return;
     const next = available.includes(active)
       ? active
       : available.includes("workbuddy")
@@ -133,7 +155,7 @@ export default function TokenStatsPage() {
     if (!next) return;
     if (next !== active) setActive(next);
     persistPreferredTokenSource(next);
-  }, [active, stats]);
+  }, [active, stats, sourceTabs]);
 
   const accounts = useAccountsStore((state) => state.accounts);
   const fetchAccounts = useAccountsStore((state) => state.fetchAll);
@@ -381,7 +403,9 @@ export default function TokenStatsPage() {
         </div>
       </header>
 
-      {/* 数据源 Tab 独占一行：数据源变多时不与右上角操作挤在同一排 */}
+      {/* 数据源 Tab 独占一行：数据源变多时不与右上角操作挤在同一排。
+          `sourceTabs` 已按「显式关闭」过滤，所以这里只需要逐项渲染 + 有无数据的禁用判定；
+          一个标签都没有的情况在外层包装组件就分流成空态了，不会走到这里。 */}
       {loading && !stats ? (
         <Skeleton className="mb-8 h-9 w-full max-w-md rounded-lg" aria-hidden="true" />
       ) : (
@@ -396,54 +420,17 @@ export default function TokenStatsPage() {
             }}
           >
             <TabsList className="h-auto max-w-full flex-wrap" aria-label="Token 数据来源">
-              <TabsTrigger
-                className="max-w-full gap-2 whitespace-normal"
-                value="workbuddy"
-                disabled={Boolean(stats && !stats.sources.some((item) => item.source === "workbuddy"))}
-              >
-                <WorkBuddyMark size={16} />
-                WorkBuddy
-              </TabsTrigger>
-              <TabsTrigger
-                className="max-w-full gap-2 whitespace-normal"
-                value="workbuddy-ai"
-                disabled={Boolean(stats && !stats.sources.some((item) => item.source === "workbuddy-ai"))}
-              >
-                <WorkBuddyAiMark size={16} />
-                WorkBuddy 国际版
-              </TabsTrigger>
-              <TabsTrigger
-                className="max-w-full gap-2 whitespace-normal"
-                value="codebuddy-cli"
-                disabled={Boolean(stats && !stats.sources.some((item) => item.source === "codebuddy-cli"))}
-              >
-                <CodeBuddyMark size={16} />
-                CodeBuddy CLI
-              </TabsTrigger>
-              <TabsTrigger
-                className="max-w-full gap-2 whitespace-normal"
-                value="vscode-ext"
-                disabled={Boolean(stats && !stats.sources.some((item) => item.source === "vscode-ext"))}
-              >
-                <VscodeExtMark size={16} />
-                VS Code 插件
-              </TabsTrigger>
-              <TabsTrigger
-                className="max-w-full gap-2 whitespace-normal"
-                value="jetbrains"
-                disabled={Boolean(stats && !stats.sources.some((item) => item.source === "jetbrains"))}
-              >
-                <JetbrainsMark size={16} />
-                JetBrains 插件
-              </TabsTrigger>
-              <TabsTrigger
-                className="max-w-full gap-2 whitespace-normal"
-                value="codebuddy-ide"
-                disabled={Boolean(stats && !stats.sources.some((item) => item.source === "codebuddy-ide"))}
-              >
-                <CodeBuddyCnIdeMark size={16} />
-                CodeBuddy IDE
-              </TabsTrigger>
+              {sourceTabs.map((item) => (
+                <TabsTrigger
+                  key={item.key}
+                  className="max-w-full gap-2 whitespace-normal"
+                  value={item.key}
+                  disabled={Boolean(stats && !stats.sources.some((entry) => entry.source === item.key))}
+                >
+                  {SOURCE_MARKS[item.key]}
+                  {item.label}
+                </TabsTrigger>
+              ))}
             </TabsList>
           </Tabs>
           {hasAccountDimension(source) ? (
