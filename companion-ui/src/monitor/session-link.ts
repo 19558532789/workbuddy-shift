@@ -10,6 +10,12 @@ export interface LinkableSession {
   hostKind?: string;
   /** Display name an imported custom source carries on every event. */
   sourceLabel?: string;
+  /**
+   * `false` only when the WorkBuddy adapter positively established that the client's
+   * own `sessions` row is gone (`hub.rs` writes it after a *successful* database query).
+   * Absent means "optimistic" — see `Session.openable` in `types/snapshot.ts`.
+   */
+  openable?: boolean;
 }
 
 export interface SessionBadge {
@@ -105,6 +111,14 @@ export function isWorkBuddyInternational(session?: LinkableSession | null) {
   return session?.source==='workbuddy' && (session.agentType==='workbuddy-ai' || session.agentType==='international');
 }
 
+/**
+ * True when the WorkBuddy client has positively reported that the conversation cannot be
+ * opened (its row is gone from the client's own database). Absent/`true` keeps the link.
+ */
+export function isWorkBuddyUnopenable(session?: LinkableSession | null) {
+  return session?.source==='workbuddy' && session.openable===false;
+}
+
 export function agentSessionLink(session?: LinkableSession | null): string | null {
   if(session?.source==='codebuddy-ide'){
     // The plugin has no URI handler, so a VS Code session can only ever open
@@ -123,6 +137,9 @@ export function agentSessionLink(session?: LinkableSession | null): string | nul
   // 里也没有 dsh），所以 DSH 卡片只展示状态，不提供「进入对话」。
   if(session?.source==='dsh')return null;
   if(typeof session?.sessionId !== 'string' || !session.sessionId.trim())return null;
+  // 客户端数据库里已经没有这个会话：`workbuddy://chat/<id>` 只会打开一个「暂无对话记录」
+  // 的空页面。没有链接 ⇒ 卡片预览变 disabled、不渲染箭头（见 `SessionCard`）。
+  if(isWorkBuddyUnopenable(session))return null;
   const id=encodeURIComponent(session.sessionId);
   if(session.source==='codex')return `codex://threads/${id}`;
   if(session.source==='workbuddy')return `${isWorkBuddyInternational(session)?'workbuddy-ai':'workbuddy'}://chat/${id}`;
@@ -147,6 +164,7 @@ export function openSessionLink(url?: string | null, fetchImpl: typeof fetch | u
 
 export function workBuddySessionLink(session?: LinkableSession | null): string | null {
   if (session?.source !== 'workbuddy' || typeof session.sessionId !== 'string' || !session.sessionId.trim()) return null;
+  if (isWorkBuddyUnopenable(session)) return null;
   return `${isWorkBuddyInternational(session)?'workbuddy-ai':'workbuddy'}://chat/${encodeURIComponent(session.sessionId)}`;
 }
 

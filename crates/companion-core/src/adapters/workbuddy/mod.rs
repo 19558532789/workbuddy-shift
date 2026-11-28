@@ -14,6 +14,11 @@ mod hooks;
 mod log_watch;
 mod title;
 
+// `events.rs` 的权限/提问等待用例搬到独立文件，避免 `events.rs` 超过 500 行阈值
+// （`AGENTS.md` 第 4 节）。用例内容与可见性都没变。
+#[cfg(test)]
+mod permission_tests;
+
 pub use hooks::*;
 pub use log_watch::*;
 pub use title::*;

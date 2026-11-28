@@ -99,6 +99,17 @@ export interface Session {
   viewedRoundId?: string | null;
   /** Set only on Codex sessions restored from the native bounded state file. */
   recovered?: boolean;
+  /**
+   * `false` when the adapter has **positively established** that the host app cannot
+   * open this conversation any more — for WorkBuddy that means its row is gone from the
+   * client's own `sessions` table (or only a `deleted_at`-stamped row is left), so
+   * `workbuddy://chat/<id>` would land on an empty "暂无对话记录" page.
+   *
+   * Absent (or `true`) means "optimistic": a failed/unavailable lookup must never write
+   * `false`, otherwise a freshly created session would lose its link. Older snapshots
+   * simply omit it, which keeps the pre-existing behaviour.
+   */
+  openable?: boolean;
 
   // Added by the snapshot projection.
   project: string;
