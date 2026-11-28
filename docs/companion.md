@@ -53,12 +53,20 @@
 | `codex` | Codex | `~/.codex/hooks.json`（命令 hooks） | 安装/修复 hooks 时写 |
 | `workbuddy` | WorkBuddy | `settings.json` hooks + 运行日志兜底（沙箱审批不发 hook） | 安装/修复 hooks 时写 |
 | `codebuddy-ide` | CodeBuddy | IDE 的 `settings.json` hooks | 安装/修复 hooks 时写 |
-| `codeg` | Codeg | 本地 Webhook 回调 | 不写用户文件 |
 | `dsh` | DSH（DeepSeek Harness） | **只读**轮询 `$DSH_HOME/sessions/<project>/<session-dir>/session*.jsonl.zstd` | **不写任何文件** |
 
-DSH 的接入类型是 `kind: "log"`（另外两种是 `hooks` / `webhook`）：接入页不装 hook，
+DSH 的接入类型是 `kind: "log"`（另一种是 `hooks`）：接入页不装 hook，
 `install` / `uninstall` 只切换「自动接入」开关。状态判定读目录——`sessions` 可读即
 「已连接（只读）」，目录不存在即「暂不可用」，存在但没有日志则提示「暂无会话记录」。
+
+WorkBuddy 来源的三条附加约定：
+
+- **标题**优先读客户端会话库 `~/.workbuddy/workbuddy.db`（国际版 `~/.workbuddy-ai/workbuddy.db`）的
+  `sessions.custom_title` → `title`，只读这三列并做 30 秒缓存；库缺失、0 字节或查询失败时
+  回退 hook payload 的 `session_title` / `prompt`，不报错。
+- **会话 id 必须是 UUID**（8-4-4-4-12）；非 UUID 的事件直接忽略，避免 hook 重放造出幽灵会话。
+- `Stop` / `FinalStop` 时若会话库查询成功但没有这一行（或 `deleted_at` 非空），会话标
+  `openable=false`，卡片不再提供跳转（客户端里确实没有这条对话）；查询失败不写，避免误杀新会话。
 
 DSH 适配器的取舍（都有实测依据，改之前先看 `crates/companion-core/src/adapters/dsh/`）：
 
@@ -79,10 +87,10 @@ DSH 适配器的取舍（都有实测依据，改之前先看 `crates/companion-
 
 | 环节 | 行为 |
 | --- | --- |
-| 事件 | WorkBuddy `PermissionRequest` 与确认类 `Notification` → `wait.kind="permission"`；提问工具 → `wait.kind="question"`。Codeg / Codex 未打标时由 `hub.rs#pending_kind` 推断：带 `questions` 或提问工具名的是提问，其余（含沙箱审批日志兜底）按授权处理 |
+| 事件 | WorkBuddy `PermissionRequest` 与确认类 `Notification` → `wait.kind="permission"`；提问工具 → `wait.kind="question"`。Codex 未打标时由 `hub.rs#pending_kind` 推断：带 `questions` 或提问工具名的是提问，其余（含沙箱审批日志兜底）按授权处理 |
 | 防误报 | 授权类 `wait` 带 `graceMs`（`hub::PERMISSION_GRACE_MS` = 2500）。hub 存 `graceUntil`，`snapshot()` 到点才投影；期间被 `resolve` 掉的请求既不出卡片也不发通知（覆盖客户端的自动批准）。提问不延迟 |
 | 展示 | `presentation.ts`：授权 → 状态「需要授权」、正文「工具 · 原文」、动作「去处理」；提问 → 维持「待确认」+ 问题正文。卡片用琥珀色描边 + 盾牌图标（`rail.css` 的 `[data-kind=permission]`） |
-| 去重与清理 | 同一 `callId` 重复上报只保留一条；`PostToolUse`/`PostToolUseFailure` 按 id 结算，缺 `tool_use_id` 的授权请求（占位 `perm:<ts>`）按工具名兜底结算；`Stop`/`Interrupt`/`SessionEnd` 清空该会话的 `pending` |
+| 去重与清理 | 同一 `callId` 重复上报只保留一条；**同一会话一旦有新工具开始执行（`PreToolUse`），之前所有未决且非异步的授权等待立即结算**——单线程 agent 不会越过未决授权继续跑，所以「新工具开始」等于「上一个授权已决策」；`PostToolUse`/`PostToolUseFailure` 按 id 结算，`tool` 为 `notification` 的等待同样按工具名兜底结算；确认类通知按会话去重（已有未决通知只刷新时间，不再新建）；`Stop`/`Interrupt`/`SessionEnd` 清空该会话的 `pending` |
 | 通知 | 复用运行时桥：`companion-runtime` 把 `wait` 事件交给 `companion-desktop` 弹系统通知，去重键含 `sessionId + roundId + callId`。悬浮窗 WebView 的 capability **不含** `notification:allow-notify`，因此不从页面里重复发通知；通知不可用（未开启「桌面通知」或系统拒绝）时降级为浮窗高亮（`monitor/permission-attention.ts` 给 `#desktop-rail` 加 `permission-attention`，2.4 秒后自移除），不抛错 |
 | 已知缺口 | 托盘通知标题由 `companion-desktop` 统一写成「需要确认」，尚未按 `kind` 分成「需要授权」；沙箱审批日志兜底（`adapters/workbuddy/log_watch.rs`）没有 `kind` 字段，靠推断归为授权 |
 
@@ -99,7 +107,7 @@ DSH 适配器的取舍（都有实测依据，改之前先看 `crates/companion-
 | `~/.workbuddy-shift-companion/runtime-v1.json` / `.lock` | 运行时端点与单实例锁 |
 | `~/.workbuddy-shift-companion/desktop-notifications.json` | 桌面通知去重所需的「已读」状态（运行时写入） |
 | `~/.workbuddy-shift-companion/hook-inbox.d/` | 脚本写入的**一事件一文件**收件箱：进程先写自己的 `.part`，再用一次 `mv` 原子发布成 `.evt`，daemon 读完即删 |
-| `~/.workbuddy-shift-companion/companion-hook-spool.jsonl` | 旧格式事件队列（v0.4.2 的 exe 命令仍在写；`.lock` 串行追加、`.offset` + 内容指纹记录消费进度；daemon 每轮增量读取，升级后其中的未消费事件照常补采） |
+| `~/.workbuddy-shift-companion/companion-hook-spool.jsonl` | 旧格式事件队列（v0.4.2 的 exe 命令仍在写；`.lock` 串行追加、`.offset` + 内容指纹记录消费进度；daemon 每轮增量读取。**消费位置为 0 且文件超过 24 小时未更新时不再重放，直接归档为 `.done`**——近期停机仍可补采，两天前的积压不会被当成刚发生的事件） |
 
 WorkBuddy / CodeBuddy IDE 的 hook 注册的是**几 KB 的 shell 脚本**（`bash '<脚本>'`，注册
 `timeout` 为 3 秒），不是运行时 exe。宿主给 hook 的 3000ms 预算包含进程冷启动：慢盘 /
