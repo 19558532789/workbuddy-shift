@@ -159,6 +159,15 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/credits", post(api_credits))
         .route("/api/credits/stats", get(api_credit_statistics))
         .route("/api/token-stats", get(api_token_statistics))
+        // R9-01：已删除会话的统计（开关 / 清空已删除历史）。
+        .route(
+            "/api/token-history/config",
+            get(api_token_history_config).post(api_save_token_history_config),
+        )
+        .route(
+            "/api/token-history/clear",
+            post(api_clear_deleted_token_history),
+        )
         .route("/api/save-text-file", post(api_save_text_file))
         .route(
             "/api/refresh-official-usage",

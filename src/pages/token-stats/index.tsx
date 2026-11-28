@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { CircleAlert, Download, FileSpreadsheet, ListTree, Loader2, RefreshCw } from "lucide-react";
+import { CircleAlert, Download, FileSpreadsheet, Info, ListTree, Loader2, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -49,7 +49,9 @@ import {
   tokenStatsFileName,
   tokenStatsXlsxFileName,
 } from "./export";
-import { SourceKey, isSourceKey, persistPreferredTokenSource, readPreferredTokenSource } from "./data";
+import { SourceKey, isSourceKey, persistPreferredTokenSource, readPreferredTokenSource, staleLogDays } from "./data";
+import { sourceNotes } from "./header-notes";
+import { mergeTokenSources } from "./merge-sources";
 import { RequestDetailDialog } from "./request-detail";
 import { TokenStatsLoadingSkeleton } from "./skeleton";
 
@@ -142,7 +144,40 @@ export default function TokenStatsPage() {
     if (accounts.length === 0) void fetchAccounts();
   }, [accounts.length, fetchAccounts]);
 
-  const source = stats?.sources.find((item) => item.source === active);
+  const rawSource = stats?.sources.find((item) => item.source === active);
+  /**
+   * CodeBuddy IDE 标签页取「旧 index.json 历史 ∪ CLI 日志」。
+   *
+   * 新版 IDE（2026-11-27 升级）不再写 `CodeBuddyExtension/Data/**\/history/<id>/index.json`，
+   * 改用内置 CLI 内核把会话写进 `~/.codebuddy/projects/*.jsonl`，与终端 CLI 完全同一份
+   * 目录、同一个 `agent = "cli"` 标记，本地没有任何字段能拆分（详见 `merge-sources.ts`）。
+   * 并集之后：旧索引覆盖到升级前一刻，之后由共用日志接续，IDE 标签页不会再断档；
+   * 代价是两个标签页的数字有重叠，页头已注明（文案见 `header-notes.ts`）。
+   */
+  const cliSource = useMemo(
+    () => stats?.sources.find((item) => item.source === "codebuddy-cli"),
+    [stats],
+  );
+  const merged = rawSource?.source === "codebuddy-ide" && Boolean(cliSource);
+  const source = useMemo(() => {
+    if (rawSource?.source !== "codebuddy-ide") return rawSource;
+    return cliSource ? mergeTokenSources(rawSource, cliSource) : rawSource;
+  }, [rawSource, cliSource]);
+  /** 最后一条日志距今几天（`null` = 无覆盖信息）：达到 `STALE_HINT_DAYS` 才在页头提示。 */
+  const logStaleDays = staleLogDays(source?.coverageEndAt);
+  /**
+   * 页头三条说明。`upgradeAt` 取**未合并**的 IDE 来源覆盖终点（= 旧索引最后一条日志，
+   * 也就是升级时点），日期由数据决定，不硬编码。
+   */
+  const notes = sourceNotes({
+    active,
+    merged,
+    upgradeAt: rawSource?.coverageEndAt,
+    coverageEndAt: source?.coverageEndAt,
+    staleDays: logStaleDays,
+    // R9-01：历史条数取**展示用来源**（可能已并上 CLI 日志）的合并结果。
+    historicalSessions: source?.historicalSessions,
+  });
   const options = useMemo(
     () => accountOptions(active, accounts, source?.accounts),
     [active, accounts, source],
@@ -262,6 +297,28 @@ export default function TokenStatsPage() {
                 <p className="mt-1 max-w-2xl text-[11px] leading-5 text-muted-foreground">
                   本地日志口径（不是官方账单）：覆盖 {formatDate(source.coverageStartAt)} ~{" "}
                   {formatDate(source.coverageEndAt)} · 账号：{scopeLabel} · 逐请求明细仅 CodeBuddy CLI 提供
+                </p>
+              ) : null}
+              {notes.mergeNote ? (
+                <p className="mt-1 max-w-2xl text-[11px] leading-5 text-muted-foreground">
+                  {notes.mergeNote}
+                </p>
+              ) : null}
+              {notes.unassignedNote ? (
+                <p className="mt-1 max-w-2xl text-[11px] leading-5 text-muted-foreground">
+                  {notes.unassignedNote}
+                </p>
+              ) : null}
+              {notes.historyNote ? (
+                <p className="mt-1 flex max-w-2xl items-start gap-1.5 text-[11px] leading-5 text-muted-foreground">
+                  <Info className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/70" aria-hidden="true" />
+                  <span>{notes.historyNote}</span>
+                </p>
+              ) : null}
+              {notes.staleNote ? (
+                <p className="mt-1 flex max-w-2xl items-start gap-1.5 text-[11px] leading-5 text-muted-foreground">
+                  <Info className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-500" aria-hidden="true" />
+                  <span>{notes.staleNote}</span>
                 </p>
               ) : null}
             </>

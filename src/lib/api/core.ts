@@ -122,6 +122,10 @@ const ROUTES: Record<string, Route> = {
   get_credit_expiry: { method: "POST", path: "/api/credits" },
   get_credit_statistics: { method: "GET", path: "/api/credits/stats" },
   get_token_statistics: { method: "GET", path: "/api/token-stats" },
+  // R9-01：已删除会话的统计。key = Tauri 命令名 = core 导出名，三个宿主逐字一致。
+  get_token_history_config: { method: "GET", path: "/api/token-history/config" },
+  save_token_history_config: { method: "POST", path: "/api/token-history/config" },
+  clear_deleted_token_history: { method: "POST", path: "/api/token-history/clear" },
   get_rate_limits: { method: "GET", path: "/api/rate-limits" },
   get_rate_limit_hook_status: { method: "GET", path: "/api/rate-limits/hook-status" },
   install_rate_limit_hook: { method: "POST", path: "/api/rate-limits/install-hook" },

@@ -34,6 +34,36 @@ pub async fn get_token_statistics(days: Option<i64>) -> Result<Value, String> {
         .map_err(|error| format!("扫描 Token 统计失败: {error}"))
 }
 
+/// GET /api/token-history/config —— 「已删除会话的统计」开关 + 历史库概况。
+///
+/// 回包 = `{keepDeleted, defaults:{keepDeleted}, status:{sessions,deletedSessions,bytes}}`，
+/// 与 HTTP 端逐字段同形（DTO 见 `wb-shift-server` 的同名 handler）。
+/// 走 `spawn_blocking`：要读 SQLite 计数，不该占用 async 线程。
+#[tauri::command]
+pub async fn get_token_history_config() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(token_stats::get_token_history_config)
+        .await
+        .map_err(|error| format!("读取已删除会话统计设置失败: {error}"))
+}
+
+/// POST /api/token-history/config —— 保存开关，回包与读取同形。
+#[tauri::command]
+pub async fn save_token_history_config(config: Value) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || token_stats::save_token_history_config(&config))
+        .await
+        .map_err(|error| format!("保存已删除会话统计设置失败: {error}"))?
+}
+
+/// POST /api/token-history/clear —— 清空已删除历史（只删 `deleted_at` 非空的会话）。
+///
+/// 回包 = 最新设置项 + `removed`（本次删掉的会话条数）。
+#[tauri::command]
+pub async fn clear_deleted_token_history() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(token_stats::clear_deleted_token_history)
+        .await
+        .map_err(|error| format!("清空已删除会话历史失败: {error}"))?
+}
+
 /// POST /api/refresh-token —— 单账号刷新 token。
 ///
 /// 响应投影由 core 的 `refresh::refresh_result_meta` 统一提供（与 HTTP 端逐字段同形）：

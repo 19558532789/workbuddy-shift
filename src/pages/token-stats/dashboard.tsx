@@ -171,6 +171,14 @@ export function Dashboard({
           提供。三个插件来源各自只扫自己的数据目录（VS Code / JetBrains / CodeBuddy IDE），
           客户端内置扩展写的 WorkBuddy 目录不计入，避免与国内版重复计数。
         </p>
+        {/* R9-01：只在确实有历史行时解释它的来源与关闭方式，否则是纯噪音。 */}
+        {(source.historicalSessions ?? 0) > 0 && (
+          <p className="text-[11px] leading-5 text-muted-foreground">
+            标「已删除（历史）」的会话已从磁盘删除，数字取自本机历史库
+            （`token_history.db`，只记录至少被扫描过一次的会话）；
+            可在「设置 · 已删除会话的统计」里关闭保留或清空历史。
+          </p>
+        )}
       </div>
     </div>
   );

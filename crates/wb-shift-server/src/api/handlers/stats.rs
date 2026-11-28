@@ -71,6 +71,59 @@ pub(crate) async fn api_token_statistics(RawQuery(query): RawQuery) -> Response 
     }
 }
 
+// ---------------------------------------------------------------------------
+// R9-01：已删除会话的统计（`token_history.db` + `token_history.json`）
+//
+// 三个 handler 都只做转发 + 错误字符串化；配置形状、清空口径与「只删 deleted_at
+// 非空行」的判定全在 core（`token_stats::get_token_history_config` 等），两个宿主同源。
+// ---------------------------------------------------------------------------
+
+/// GET /api/token-history/config —— 开关 + 出厂默认值 + 历史库概况（行数/体积）。
+pub(crate) async fn api_token_history_config() -> Response {
+    match tokio::task::spawn_blocking(token_stats::get_token_history_config).await {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(
+            format!("读取已删除会话统计设置失败: {error}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
+
+/// POST /api/token-history/config —— 保存开关（`{config:{keepDeleted}}`），回包同读取。
+pub(crate) async fn api_save_token_history_config(
+    payload: Result<Json<TokenHistoryConfigRequest>, JsonRejection>,
+) -> Response {
+    let request = match parse_body(payload) {
+        Ok(request) => request,
+        Err(rejection) => return invalid_body(rejection),
+    };
+    let Some(config) = request.config else {
+        return json_err("缺少 config 字段".to_string(), StatusCode::BAD_REQUEST);
+    };
+    let result =
+        tokio::task::spawn_blocking(move || token_stats::save_token_history_config(&config)).await;
+    match result {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(
+            format!("保存已删除会话统计设置失败: {error}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
+
+/// POST /api/token-history/clear —— 清空已删除历史（只删 `deleted_at` 非空的会话）。
+pub(crate) async fn api_clear_deleted_token_history() -> Response {
+    match tokio::task::spawn_blocking(token_stats::clear_deleted_token_history).await {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(
+            format!("清空已删除会话历史失败: {error}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
+
 /// POST /api/refresh-token —— 刷新单账号 token。
 ///
 /// 只返回 `refresh::refresh_result_meta`（= `account_meta` + 跳过标记，与桌面端

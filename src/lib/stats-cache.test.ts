@@ -12,6 +12,7 @@ import type { CreditStatistics, TokenStatistics } from "@/lib/types";
 import {
   __resetStatsCacheForTests,
   invalidateCreditStatisticsCache,
+  invalidateTokenStatisticsCache,
   isTokenStatisticsCacheFresh,
   loadCreditStatistics,
   loadTokenStatistics,
@@ -226,5 +227,27 @@ describe("积分统计缓存", () => {
     await expect(loadCreditStatistics(false)).resolves.toBe(second);
     expect(getCreditStatistics).toHaveBeenCalledTimes(2);
     expect(readCreditStatisticsCache()).toBe(second);
+  });
+});
+
+/**
+ * R9-01：「已删除会话的统计」的开关 / 清空会改变下一次扫描的结果，但已缓存的那份响应
+ * 里仍然带着历史行。清缓存是让「关了开关 → 历史行消失」在 10 分钟窗口内也成立的唯一手段。
+ */
+describe("invalidateTokenStatisticsCache", () => {
+  it("清掉缓存值，下一次读真的重新扫描", async () => {
+    const first = makeTokenStatistics(1_000_000);
+    getTokenStatistics.mockResolvedValueOnce(first);
+    await loadTokenStatistics();
+
+    invalidateTokenStatisticsCache();
+    expect(readTokenStatisticsCache()).toBeNull();
+    expect(isTokenStatisticsCacheFresh()).toBe(false);
+
+    const second = makeTokenStatistics(2_000_000);
+    getTokenStatistics.mockResolvedValueOnce(second);
+    await expect(loadTokenStatistics()).resolves.toBe(second);
+    expect(getTokenStatistics).toHaveBeenCalledTimes(2);
+    expect(readTokenStatisticsCache()).toBe(second);
   });
 });

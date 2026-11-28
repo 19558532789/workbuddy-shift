@@ -284,7 +284,7 @@ pub(super) fn collect_ide_requests(
     requests: &[Value],
     context: &IdeRequestContext<'_>,
     seen: &mut HashSet<String>,
-    totals_by_uid: &mut HashMap<String, Totals>,
+    totals_by_uid: &mut HashMap<String, SessionAccumulator>,
 ) {
     for request in requests {
         let ts = ide_request_timestamp(request);
@@ -307,7 +307,12 @@ pub(super) fn collect_ide_requests(
             .origin
             .and_then(|(index, namespace)| index.attribute(namespace, context.session_id, ts));
         let uid = attributed.as_deref().unwrap_or(context.file_uid);
-        totals_by_uid.entry(uid.to_string()).or_default().add(usage);
+        totals_by_uid.entry(uid.to_string()).or_default().add(
+            usage,
+            context.model_name,
+            context.project,
+            ts,
+        );
         collector.add(usage, context.model_name, context.project, ts, uid);
     }
 }
@@ -330,6 +335,17 @@ pub(super) fn ide_client_index_files(root: &Path, client: &str, output: &mut Vec
     }
 }
 
+/// 某个客户端在 `Data` 根下**是否存在目录**。
+///
+/// 历史库用它判定「该来源这一轮是否扫得完整」：目录不在（用户没装这个客户端）时
+/// 绝不能把历史库里该来源的会话标成已删除——那是 fail-open 的核心（R9-01）。
+pub(super) fn ide_client_root_present(root: &Path, client: &str) -> bool {
+    let Ok(uids) = std::fs::read_dir(root) else {
+        return false;
+    };
+    uids.flatten().any(|uid| uid.path().join(client).is_dir())
+}
+
 /// 全量版本：扫描整棵 `Data/**`（仅测试与旧调用路径使用；生产已按客户端拆分）。
 #[cfg(test)]
 pub(super) fn ide_source(
@@ -350,9 +366,13 @@ pub(super) fn ide_source(
         attribution,
         None,
     )
+    .0
 }
 
 /// 按客户端目录收集后聚合：解析、去重与账号归因逻辑与全量版完全一致。
+///
+/// 生产路径一律走 [`ide_client_source_with_sessions`]；本包装只留给单测。
+#[cfg(test)]
 pub(super) fn ide_client_source(
     root: PathBuf,
     client: &str,
@@ -361,6 +381,18 @@ pub(super) fn ide_client_source(
     project_by_session: &HashMap<String, String>,
     attribution: &mut Attribution,
 ) -> Value {
+    ide_client_source_with_sessions(root, client, name, cutoff, project_by_session, attribution).0
+}
+
+/// 与 [`ide_client_source`] 同口径，额外交出**按会话**的快照（历史库写入用）。
+pub(super) fn ide_client_source_with_sessions(
+    root: PathBuf,
+    client: &str,
+    name: &str,
+    cutoff: Option<i64>,
+    project_by_session: &HashMap<String, String>,
+    attribution: &mut Attribution,
+) -> (Value, Vec<SessionTotals>) {
     let mut paths = Vec::new();
     ide_client_index_files(&root, client, &mut paths);
     // 命名空间严格用写入侧同一份映射（`VSCode → ide:vscode` 等），未知客户端不覆盖。
@@ -384,7 +416,7 @@ fn ide_source_from_paths(
     project_by_session: &HashMap<String, String>,
     attribution: &mut Attribution,
     namespace: Option<&'static str>,
-) -> Value {
+) -> (Value, Vec<SessionTotals>) {
     // 复用 `Target`：mtime 只取一次，既用于「副本按落地顺序处理」，也用于窗口裁剪。
     let mut targets: Vec<Target> = paths
         .into_iter()
@@ -483,7 +515,7 @@ fn ide_source_from_paths(
             origin: namespace.map(|namespace| (&*origin, namespace)),
             file_uid: "",
         };
-        let mut totals_by_uid: HashMap<String, Totals> = HashMap::new();
+        let mut totals_by_uid: HashMap<String, SessionAccumulator> = HashMap::new();
         for member in members {
             let Ok(text) = std::fs::read_to_string(&targets[*member].path) else {
                 collector.note_parse_error();
@@ -513,19 +545,20 @@ fn ide_source_from_paths(
             );
         }
 
-        let mut ordered: Vec<(String, Totals)> = totals_by_uid.into_iter().collect();
+        let mut ordered: Vec<(String, SessionAccumulator)> = totals_by_uid.into_iter().collect();
         // 固定顺序（uid 升序）让同一份数据的响应可重复对比。
         ordered.sort_by(|left, right| left.0.cmp(&right.0));
-        for (uid, totals) in ordered {
+        for (uid, accumulated) in ordered {
             collector.push_session(
                 lead_session_id.clone(),
                 title.clone(),
                 project.clone(),
                 uid,
-                totals,
+                accumulated,
             );
         }
     }
 
-    collector.into_value(name, targets.len())
+    let sessions = collector.sessions.clone();
+    (collector.into_value(name, targets.len()), sessions)
 }

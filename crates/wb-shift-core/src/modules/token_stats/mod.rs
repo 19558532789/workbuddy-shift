@@ -21,9 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::modules::locks;
-use crate::modules::usage_origin::{
-    self, key_of, namespace_for_variant, IdeClientSource, OriginIndex,
-};
+use crate::modules::usage_origin::{self, key_of, namespace_for_variant, OriginIndex};
 use crate::modules::variant::{HostOs, WbVariant};
 
 /// 某档位的候选 jsonl 根（顺序固定；纯函数，便于单测）。
@@ -217,8 +215,13 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
     backfill_once_at(&store_root);
     let mut attribution = Attribution::new(OriginIndex::load_at(&store_root));
 
-    let workbuddy = source_from_roots(
-        &existing_roots(&roots.workbuddy),
+    // R9-01：历史库写手。打不开就整体降级（本次不记录、不合并），实时统计照常返回。
+    let mut history = history::Recorder::open_at(home, generated_at);
+
+    let cn_roots = existing_roots(&roots.workbuddy);
+    let cn_complete = !cn_roots.is_empty();
+    let (mut workbuddy, cn_sessions) = source_from_roots_with_sessions(
+        &cn_roots,
         "workbuddy",
         cutoff,
         false,
@@ -226,10 +229,19 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
         &mut attribution,
         Some(namespace_for_variant(WbVariant::Cn)),
     );
+    history::record_and_merge(
+        &mut history,
+        "workbuddy",
+        cn_complete,
+        &cn_sessions,
+        &mut workbuddy,
+    );
     // CN ↔ AI 共用同一份 workbuddy 指纹集合（扫描顺序固定 CN → AI）：跨档位复制/同步的
     // 同一段历史只计一次，归属取首次命中的段（否则跨档位合计会翻倍）。
-    let workbuddy_ai = source_from_roots(
-        &existing_roots(&roots.workbuddy_ai),
+    let ai_roots = existing_roots(&roots.workbuddy_ai);
+    let ai_complete = !ai_roots.is_empty();
+    let (mut workbuddy_ai, ai_sessions) = source_from_roots_with_sessions(
+        &ai_roots,
         "workbuddy-ai",
         cutoff,
         false,
@@ -237,15 +249,31 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
         &mut attribution,
         Some(namespace_for_variant(WbVariant::Ai)),
     );
+    history::record_and_merge(
+        &mut history,
+        "workbuddy-ai",
+        ai_complete,
+        &ai_sessions,
+        &mut workbuddy_ai,
+    );
     // 请求明细目前只对 CodeBuddy CLI 开放（见 spec 的 requests 契约）。
     // CLI 日志不按账号分目录、也没有账号字段 → 全部归「未归属」，指纹集合独立
     // （不记录账号，和 WorkBuddy 共用只会少计）。
-    let cli = source(roots.codebuddy_cli, "codebuddy-cli", cutoff, true);
+    let cli_complete = roots.codebuddy_cli.is_dir();
+    let (mut cli, cli_sessions) =
+        source_with_sessions(roots.codebuddy_cli, "codebuddy-cli", cutoff, true);
+    history::record_and_merge(
+        &mut history,
+        "codebuddy-cli",
+        cli_complete,
+        &cli_sessions,
+        &mut cli,
+    );
     // 第四轮 06：按客户端拆成三个 tab（同一套解析/去重/归因，只是扫描根收窄）。
     // `WorkBuddy/` 是 WorkBuddy 客户端内置扩展写的空壳，**不扫**：日常用量已经在
     // 国内版 JSONL 里，扫它会把同一份用量重复计一次。
     // R6-07：三个 IDE 来源共用一份 ide 指纹集合（同名 ids 不会跨客户端撞车）。
-    let vscode_ext = ide_client_source(
+    let (mut vscode_ext, vscode_sessions) = ide_client_source_with_sessions(
         roots.codebuddy_ide.clone(),
         "VSCode",
         "vscode-ext",
@@ -253,7 +281,15 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
         &ide_projects,
         &mut attribution,
     );
-    let jetbrains = ide_client_source(
+    let vscode_complete = ide_client_root_present(&roots.codebuddy_ide, "VSCode");
+    history::record_and_merge(
+        &mut history,
+        "vscode-ext",
+        vscode_complete,
+        &vscode_sessions,
+        &mut vscode_ext,
+    );
+    let (mut jetbrains, jetbrains_sessions) = ide_client_source_with_sessions(
         roots.codebuddy_ide.clone(),
         "JetBrains",
         "jetbrains",
@@ -261,13 +297,29 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
         &ide_projects,
         &mut attribution,
     );
-    let codebuddy_ide = ide_client_source(
+    let jetbrains_complete = ide_client_root_present(&roots.codebuddy_ide, "JetBrains");
+    history::record_and_merge(
+        &mut history,
+        "jetbrains",
+        jetbrains_complete,
+        &jetbrains_sessions,
+        &mut jetbrains,
+    );
+    let ide_complete = ide_client_root_present(&roots.codebuddy_ide, "CodeBuddyIDE");
+    let (mut codebuddy_ide, ide_sessions) = ide_client_source_with_sessions(
         roots.codebuddy_ide,
         "CodeBuddyIDE",
         "codebuddy-ide",
         cutoff,
         &ide_projects,
         &mut attribution,
+    );
+    history::record_and_merge(
+        &mut history,
+        "codebuddy-ide",
+        ide_complete,
+        &ide_sessions,
+        &mut codebuddy_ide,
     );
     // 全量统计之后顺带清一次死条目（条目对应的会话在所有客户端都不存在）。
     attribution.finish(&store_root);
@@ -285,89 +337,10 @@ fn backfill_once_at(store_root: &Path) {
 }
 
 // ---------------------------------------------------------------------------
-// 一次统计内的共享上下文（R6-07）
+// 历史库（R9-01）：写入 + 合并，全部 fail-open
 // ---------------------------------------------------------------------------
 
-/// WorkBuddy JSONL 记录的指纹：`(时间戳, 输入, 输出, 读, 写, 模型)`。
-///
-/// 副本逐字重放父历史（时间戳与 usage 都不变），所以它可以直接当并集去重的键；
-/// 模型名是 interned 的 `Arc<str>`，建键不额外分配。
-pub(super) type WbFingerprint = (i64, u64, u64, u64, u64, Arc<str>);
-
-/// 一次统计内的共享状态：归属索引 + 存活键 + 两份**跨来源共用**的指纹集合。
-///
-/// 共享是 R6-07 的核心：同一段历史散落在 CN/AI 两个档位（或 IDE 三个客户端）时，
-/// 只有共用指纹集合才能「只计一次、归首次命中的账号」。
-pub(super) struct Attribution {
-    /// 归属索引（每轮只 load 一次，逐条记录按 ts 落段）。
-    pub(super) origin: OriginIndex,
-    /// 本轮在磁盘上真的见到的会话键（GC 用；空集合表示什么都没读到 → 跳过 GC）。
-    pub(super) alive_keys: HashSet<String>,
-    /// WorkBuddy 国内版 + 国际版共用。
-    pub(super) workbuddy_seen: HashSet<WbFingerprint>,
-    /// VS Code / JetBrains / CodeBuddy IDE 三个来源共用。
-    pub(super) ide_seen: HashSet<String>,
-}
-
-impl Attribution {
-    /// 用给定索引开一轮统计。
-    pub(super) fn new(origin: OriginIndex) -> Self {
-        Self {
-            origin,
-            alive_keys: HashSet::new(),
-            workbuddy_seen: HashSet::new(),
-            ide_seen: HashSet::new(),
-        }
-    }
-
-    /// 空上下文（CLI 来源与单测用：没有归属、指纹集合独立）。
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn empty() -> Self {
-        Self::new(OriginIndex::empty())
-    }
-
-    /// 记一个「这一轮确实存在」的会话键（GC 依据）。
-    pub(super) fn note_alive(&mut self, namespace: &str, session_id: &str) {
-        if !session_id.is_empty() {
-            self.alive_keys.insert(key_of(namespace, session_id));
-        }
-    }
-
-    /// 统计结束：GC 死条目并落盘。
-    ///
-    /// `alive_keys` 为空时**不 GC**：那说明这一轮一个会话都没读到（DB 被锁、目录被删、
-    /// 沙箱为空…），据此删条目会把用户的归属一次性清空。
-    fn finish(&mut self, store_root: &Path) {
-        if self.alive_keys.is_empty() {
-            return;
-        }
-        let removed = self.origin.gc(&self.alive_keys);
-        if removed == 0 {
-            return;
-        }
-        if let Err(error) = self.origin.save_at(store_root) {
-            eprintln!("[usage-origin] 归属索引清理结果保存失败：{error}");
-        }
-    }
-
-    /// 记录级归属：命中段就用段里的 uid，否则回退文件自身 uid。
-    fn uid_for(
-        &self,
-        namespace: &str,
-        session_id: &str,
-        ts: Option<i64>,
-        file_uid: &str,
-    ) -> String {
-        self.origin
-            .attribute(namespace, session_id, ts)
-            .unwrap_or_else(|| file_uid.to_string())
-    }
-
-    /// IDE 来源的命名空间：未知客户端返回 `None`（不做覆盖，回退文件 uid）。
-    fn ide_namespace(client: &str) -> Option<&'static str> {
-        IdeClientSource::from_client_dir(client).map(|source| source.namespace())
-    }
-}
+// 一次扫描内的共享上下文（归属索引 / 存活键 / 跨来源指纹集合）见 `attribution.rs`。
 
 /// 单测用的「完整统计次数」计数器（按 home 路径计数）。
 ///
@@ -408,15 +381,36 @@ fn memo_test_guard() -> MutexGuard<'static, ()> {
     locks::recover(&MEMO_TEST_GUARD)
 }
 
+use attribution::*;
 use cache::*;
 use ide::*;
 use jsonl::*;
 use projection::*;
 
+mod attribution;
 mod cache;
+mod history;
+mod history_merge;
+mod history_settings;
 mod ide;
 mod jsonl;
 mod projection;
+
+/// 对外暴露的历史库能力（设置页与宿主用）。
+///
+/// 三个设置面动作**导出名 = Tauri 命令名 = 前端 `ROUTES` 的 key**：
+/// `get_token_history_config` / `save_token_history_config` / `clear_deleted_token_history`。
+/// 两处宿主（`src-tauri/src/commands/stats.rs`、`crates/wb-shift-server/src/api/handlers/stats.rs`）
+/// 只做转发；命名逐字相同，是为了让「契约漂移」在改名时就编译失败，而不是等到运行时
+/// 才发现某个宿主的 route 没有对应实现。
+///
+/// `history_path_at` / `history_status_at` / `clear_deleted_at` 走注入家目录的口径
+/// （沙箱与单测用）。
+pub use history::{clear_deleted_at, history_path_at, status_at as history_status_at};
+pub use history_settings::{
+    clear_deleted as clear_deleted_token_history, save_settings as save_token_history_config,
+    settings as get_token_history_config, settings_at as get_token_history_config_at,
+};
 
 #[cfg(test)]
 mod tests {
@@ -431,4 +425,5 @@ mod tests {
     include!("tests/origin.rs");
     include!("tests/cache.rs");
     include!("tests/memo.rs");
+    include!("tests/history.rs");
 }

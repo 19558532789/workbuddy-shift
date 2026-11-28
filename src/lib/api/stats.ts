@@ -6,6 +6,8 @@ import type {
   CheckinResult,
   CreditExpiry,
   CreditStatistics,
+  TokenHistoryClearResult,
+  TokenHistoryConfig,
   TokenStatistics,
   RateLimitConfig,
   RateLimitHookStatus,
@@ -66,6 +68,34 @@ export function refreshOfficialUsage(): Promise<{
 }
 
 export function getTokenStatistics(days?: number): Promise<TokenStatistics> { return call("get_token_statistics", days ? { days } : undefined); }
+
+// ---------------------------------------------------------------------------
+// R9-01：已删除会话的统计（`token_history.db` + `token_history.json`）
+//
+// 三个命令名与 `core.ts` 的 ROUTES key、两侧宿主的命令名逐字一致：
+// `get_token_history_config` / `save_token_history_config` / `clear_deleted_token_history`。
+// 响应形状由 core 唯一提供（`token_stats::history_settings`），两个宿主只做转发。
+// ---------------------------------------------------------------------------
+
+/** 「已删除会话的统计」设置项：开关 + 出厂默认值 + 历史库概况（行数 / 体积）。 */
+export function getTokenHistoryConfig(): Promise<TokenHistoryConfig> {
+  return call("get_token_history_config");
+}
+
+/**
+ * 保存开关，回包与读取同形（设置页保存后直接用新值刷新卡片）。
+ *
+ * 只下发 `keepDeleted`：core 的 `resolve_token_history_config` 会丢弃未知键，
+ * 这里也不把 `defaults` / `status` 原样回传，避免把只读字段写进配置文件。
+ */
+export function saveTokenHistoryConfig(keepDeleted: boolean): Promise<TokenHistoryConfig> {
+  return call("save_token_history_config", { config: { keepDeleted } });
+}
+
+/** 清空已删除历史（只删 `deleted_at` 非空的会话，仍在磁盘上的会话不受影响）。 */
+export function clearDeletedTokenHistory(): Promise<TokenHistoryClearResult> {
+  return call("clear_deleted_token_history");
+}
 
 /**
  * 模型限额台账：一次返回**全部账号**当前受限的模型与官方恢复时刻。

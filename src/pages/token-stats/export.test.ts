@@ -125,8 +125,47 @@ describe("Token 导出（CSV / xlsx）", () => {
     expect(csv).toContain("1064789123");
     expect(csv).not.toContain('"1064789123"');
     expect(csv).not.toContain('="1064789123"');
-    // 会话段能看到标题。
-    expect(csv).toContain("project-a · session-1,会话标题,账号 …456789,10");
+    // 会话段能看到标题；「数据源」列（R9-01）紧跟账号列，实时会话写 `live`。
+    expect(csv).toContain("project-a · session-1,会话标题,账号 …456789,live,10");
+  });
+
+  /**
+   * R9-01：会话段的「数据源」列。
+   *
+   * 这一列是「为什么已经删掉的会话还在表里」的唯一解释：没有它，用户只能看到一行
+   * 用量却找不到任何日志文件，会当成导出 bug。取值固定两个：`historical` / `live`。
+   */
+  it("会话段的「数据源」列区分 historical 与 live，汇总段标注历史条数", () => {
+    const data = source({
+      sessions: [
+        {
+          key: "project-gone · session-gone",
+          title: "已删会话",
+          project: "project-gone",
+          sessionId: "session-gone",
+          uid: "uid-123456789",
+          // 历史库补回的行：页面徽标与这一列都只认 `historical === true`。
+          historical: true,
+          ...totals(7),
+        },
+        {
+          key: "project-a · session-1",
+          title: "会话标题",
+          project: "project-a",
+          sessionId: "session-1",
+          uid: "uid-123456789",
+          ...totals(10),
+        },
+      ],
+      historicalSessions: 1,
+    });
+    const csv = buildTokenStatsCsv(data, "all");
+    expect(csv).toContain("已删会话,账号 …456789,historical,7");
+    expect(csv).toContain("会话标题,账号 …456789,live,10");
+    expect(csv).toContain("已删除会话（历史）,1");
+
+    // 没有历史行时不留噪音行（用户没删过会话就不该看到这一行）。
+    expect(buildTokenStatsCsv(source(), "all")).not.toContain("已删除会话（历史）");
   });
 
   it("CSV 与 xlsx 的数值逐段一致（抽样三段）", () => {

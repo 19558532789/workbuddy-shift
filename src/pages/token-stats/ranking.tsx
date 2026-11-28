@@ -2,11 +2,11 @@ import type {
   ReactNode,
 } from "react";
 
+import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
 import type {
   TokenStatsGroup,
 } from "@/lib/types";
-
 import { RANKING_LIMIT, formatTokenCompact, formatTokenExact, percentage, shortAccountLabel, tokenTotal } from "./data";
 import { SectionTitle } from "./metric";
 
@@ -116,11 +116,26 @@ export function SessionRanking({
                     <div className="truncate font-medium" title={label} aria-label={label}>
                       {label}
                     </div>
-                    {detail && (
-                      <div className="mt-0.5 truncate text-[11px] text-muted-foreground" title={detail}>
-                        {detail}
-                      </div>
-                    )}
+                    <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-1.5">
+                      {/*
+                        R9-01：该会话已从磁盘消失，数字来自本机历史库。徽标必须紧贴标题，
+                        否则用户会把「已删除的会话仍有消耗」当成统计错误。
+                      */}
+                      {row.historical === true ? (
+                        <Badge
+                          variant="outline"
+                          className="text-[10px] leading-4 text-muted-foreground"
+                          title="该会话已从磁盘删除，用量来自本机历史库（token_history.db）"
+                        >
+                          已删除（历史）
+                        </Badge>
+                      ) : null}
+                      {detail && (
+                        <span className="min-w-0 truncate text-[11px] text-muted-foreground" title={detail}>
+                          {detail}
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <span
                     className="mt-0.5 shrink-0 tabular-nums"

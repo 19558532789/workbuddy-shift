@@ -104,7 +104,15 @@ fn sandbox_path_key(path: &Path) -> String {
 }
 
 pub fn store_dir() -> PathBuf {
-    home_dir().join(".workbuddy-shift")
+    store_dir_at(&home_dir())
+}
+
+/// 可注入家目录的 store 根：`<home>/.workbuddy-shift`。
+///
+/// `WB_SHIFT_HOME` 沙箱、单测临时目录都走这里；新增落盘文件请用它的返回值拼路径，
+/// 不要再自己写一遍 `.workbuddy-shift`（写两遍就会有一处忘记认沙箱）。
+pub fn store_dir_at(home: &Path) -> PathBuf {
+    home.join(".workbuddy-shift")
 }
 
 pub fn accounts_file() -> PathBuf {
@@ -161,4 +169,28 @@ pub fn auto_rotate_logs_file() -> PathBuf {
 
 pub fn workbuddy_exe_cache_file() -> PathBuf {
     store_dir().join("workbuddy_exe.json")
+}
+
+/// Token 历史库（R9-01）：`<store_root>/token_history.db`。
+///
+/// 与 `credit_ledger.db` 同级。SQLite + WAL：统计页读它时不会阻塞下一次扫描的批量写。
+pub fn token_history_db_file() -> PathBuf {
+    token_history_db_file_at(&home_dir())
+}
+
+/// 可注入家目录版本（沙箱 / 单测）。
+pub fn token_history_db_file_at(home: &Path) -> PathBuf {
+    store_dir_at(home).join("token_history.db")
+}
+
+/// 「已删除会话的统计」开关：`<store_root>/token_history.json`（`{"keepDeleted":true}`）。
+///
+/// 本机偏好，**不进设置包**（换机后按默认值重新开；需求见 R9-01 风险节）。
+pub fn token_history_config_file() -> PathBuf {
+    token_history_config_file_at(&home_dir())
+}
+
+/// 可注入家目录版本（沙箱 / 单测）。
+pub fn token_history_config_file_at(home: &Path) -> PathBuf {
+    store_dir_at(home).join("token_history.json")
 }

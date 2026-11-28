@@ -496,6 +496,18 @@ pub(crate) struct SaveTextFileRequest {
     pub(crate) content: String,
 }
 
+/// `POST /api/token-history/config`（R9-01「已删除会话的统计」开关）。
+///
+/// 字段名 `config` 与桌面端命令参数逐字一致（前端统一发 `{config: {...}}` 信封）；
+/// 信封内层只有 `keepDeleted` 一个键，白名单与默认值属于 core
+/// （`config::resolve_token_history_config`），宿主层不复制 schema。
+/// 缺 `config` 直接 400：静默按默认值落盘会把用户的开关悄悄改回「开」。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct TokenHistoryConfigRequest {
+    pub(crate) config: Option<Value>,
+}
+
 /// `POST /api/settings/import`：设置包（四份自动化配置的打包结果）。
 ///
 /// 字段就是整份 JSON 对象，**不在这里拆成四个具名结构**：白名单校验（含未知键、

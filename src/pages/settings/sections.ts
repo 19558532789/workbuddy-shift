@@ -185,6 +185,31 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
     availability: "always",
   },
   {
+    // R9-01：已删除会话的统计（本机历史库的保留开关 + 清空）。放在「诊断包」之前：
+    // 它是「本机数据留多久」的正面配置，而不是出问题后的排障入口；诊断包不进历史库，
+    // 这里的说明也是用户核对「为什么诊断包里没有会话标题」的地方。
+    id: "settings-token-history",
+    title: "已删除会话的统计",
+    group: "desktop",
+    rows: ["已删除会话的统计", "清空已删除历史", "积分消耗"],
+    keywords: [
+      "已删除",
+      "删除会话",
+      "历史",
+      "历史库",
+      "保留",
+      "token",
+      "统计",
+      "会话",
+      "清空",
+      "积分",
+      "token_history",
+      "keepDeleted",
+    ],
+    // 会读写本机历史库、并且默认开着写行为：演示模式没有后端，渲染出来只会报错。
+    availability: "not-demo",
+  },
+  {
     // 反馈前的「一次导出」入口：含版本、宿主、客户端安装情况与最近错误日志，
     // 全部自动脱敏。桌面端落盘、网页版下载/复制，因此两种形态都要能看见（`always`）。
     id: "settings-diagnostics",

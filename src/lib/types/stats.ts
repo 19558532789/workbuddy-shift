@@ -470,7 +470,8 @@ export interface CreditLocalCoverage {
 
 export interface TokenStatsTotals { total: number; input: number; output: number; cacheRead: number; cacheWrite: number; uncachedInput: number; records: number; cacheHitRate: number | null; }
 
-export interface TokenStatsGroup extends TokenStatsTotals { key: string; title?: string | null; project?: string; sessionId?: string; /** 归属账号 uid；空串 = 未归属（旧后端缺省）。 */ uid?: string; }
+/** 聚合行；`historical`（R9-01）只出现在 `sessions` 上：该会话已从磁盘删除，数字来自本机历史库，页面据此标「已删除（历史）」、CSV 的「数据源」列写 `historical`。判定一律 `=== true`（旧后端不下发）。 */
+export interface TokenStatsGroup extends TokenStatsTotals { key: string; title?: string | null; project?: string; sessionId?: string; /** 归属账号 uid；空串 = 未归属（旧后端缺省）。 */ uid?: string; /** 历史库补回的已删除会话（R9-01）；实时行缺省。 */ historical?: boolean; }
 
 /** 一次模型调用的明细行；`total = input + output + cacheWrite`，`uncachedInput = max(0, input - cacheRead)`，`thinking` 是 `output` 中思考过程的 token 数（回复内容 = max(0, output - thinking)），均与聚合口径一致。 */
 export interface TokenStatsRequestRow { timestamp: number; model: string; project: string; sessionId: string; title?: string | null; /** 归属账号 uid；空串 = 未归属（旧后端缺省）。 */ uid?: string; input: number; output: number; cacheRead: number; cacheWrite: number; uncachedInput: number; thinking: number; total: number; }
@@ -492,7 +493,7 @@ export interface TokenStatsAccount {
 }
 
 /** `workbuddy-ai` 为国际版本地数据源，与国内版分开统计，数据源缺失时为空集。 */
-export interface TokenStatsSource { source: "workbuddy" | "workbuddy-ai" | "codebuddy-cli" | "vscode-ext" | "jetbrains" | "codebuddy-ide"; summary: TokenStatsTotals; models: TokenStatsGroup[]; projects: TokenStatsGroup[]; sessions: TokenStatsGroup[]; daily: TokenStatsGroup[]; /** Optional model-specific daily series for trend filtering. */ dailyByModel?: Record<string, TokenStatsGroup[]>; /** 仅 CodeBuddy CLI 来源返回的最近请求明细；旧后端或缺失时按空数组处理。 */ requests?: TokenStatsRequestRow[]; hours: TokenStatsGroup[]; /** 按账号聚合；旧后端缺省，此时不显示账号下拉。 */ accounts?: TokenStatsAccount[]; filesScanned: number; parseErrors: number; coverageStartAt?: number | null; coverageEndAt?: number | null; }
+export interface TokenStatsSource { source: "workbuddy" | "workbuddy-ai" | "codebuddy-cli" | "vscode-ext" | "jetbrains" | "codebuddy-ide"; summary: TokenStatsTotals; models: TokenStatsGroup[]; projects: TokenStatsGroup[]; sessions: TokenStatsGroup[]; daily: TokenStatsGroup[]; /** Optional model-specific daily series for trend filtering. */ dailyByModel?: Record<string, TokenStatsGroup[]>; /** 仅 CodeBuddy CLI 来源返回的最近请求明细；旧后端或缺失时按空数组处理。 */ requests?: TokenStatsRequestRow[]; hours: TokenStatsGroup[]; /** 按账号聚合；旧后端缺省，此时不显示账号下拉。 */ accounts?: TokenStatsAccount[]; filesScanned: number; parseErrors: number; coverageStartAt?: number | null; coverageEndAt?: number | null; /** R9-01：本来源合并进来的已删除会话条数（页头「含 N 个已删除会话的历史数据」用）；旧后端缺省 = 0。 */ historicalSessions?: number; }
 
 
 export interface TokenStatistics { generatedAt: number; rangeDays?: number | null; sources: TokenStatsSource[]; }
