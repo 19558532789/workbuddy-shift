@@ -50,6 +50,7 @@ import type {
   WbVariant,
 } from "@/lib/types";
 
+import { useExplicitToolDisables } from "@/lib/supported-tools";
 import { accountVariant } from "@/lib/variant";
 import { useAccountsStore } from "@/stores/accounts";
 import { SelectedAccountDetails } from "./account-details";
@@ -87,6 +88,7 @@ import {
   localCoverageText,
   statsRangeConsumption,
 } from "./coverage";
+import { filterClientOptionsByTools } from "./client-tool-filter";
 import { ModelBreakdown } from "./model-breakdown";
 import { useProgressiveRefresh } from "./progressive-refresh";
 import { buildCreditStatsCsv, creditStatsFileName } from "./export";
@@ -105,7 +107,6 @@ const STATISTICS_AUTO_REFRESH_MS = 30 * 60 * 1000;
 function rangeFileLabel(range: StatsRangeKey): string {
   return statsRangeLabel(range).replace(/\s+/g, "");
 }
-
 
 export default function CreditStatsPage() {
   const {
@@ -150,6 +151,8 @@ export default function CreditStatsPage() {
   const [viewVariant, setViewVariant] = useState<StatsVariantView>("all");
   /** 客户端筛选（与档位正交）：只在明细上做，选具体值时四卡改「据明细汇总」。 */
   const [clientView, setClientView] = useState<CreditClientKey>("all");
+  /** 显式关闭快照：只有用户在设置页关掉的客户端才从「客户端」筛选里移除。 */
+  const disables = useExplicitToolDisables();
   const [rangeLoading, setRangeLoading] = useState(false);
   const initialRangeRef = useRef<CreditRange | null>(dataRange === "30d" ? null : dataRange);
   const syncedWindowKeyRef = useRef<string | null>(null);
@@ -392,13 +395,10 @@ export default function CreditStatsPage() {
     return recomputeOfficialUsage(officialUsage, variantAccountIds);
   }, [stats, viewVariant, variantAccountIds]);
 
-  // 客户端维度只能在明细上做（官方没有按客户端聚合）。
+  // 客户端维度只能在明细上做（官方没有按客户端聚合）；用户在设置页显式关闭的客户端不再列出。
   const clientOptions = useMemo(
-    () =>
-      dataRange === "all"
-        ? ledgerClientViewOptions(stats?.ledger)
-        : clientViewOptions(stats?.officialUsage?.requests),
-    [dataRange, stats],
+    () => filterClientOptionsByTools(dataRange === "all" ? ledgerClientViewOptions(stats?.ledger) : clientViewOptions(stats?.officialUsage?.requests), disables),
+    [dataRange, stats, disables],
   );
   useEffect(() => {
     // 明细里没有该客户端（换账号、后端换了明细范围）→ 回到「全部」，不留一个空筛选项。

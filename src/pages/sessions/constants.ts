@@ -5,6 +5,7 @@ import {
   writePreference,
   type PersistedPreferenceOptions,
 } from "@/lib/persisted-preference";
+import { toolViewVisible, type ToolId } from "@/lib/supported-tools";
 import type {
   SessionGroupClient,
   SessionGroupSummary,
@@ -26,12 +27,37 @@ export const PAGINATION_HIDE_MAX = 4;
  */
 export const PROJECT_SECTIONS_PER_PAGE = 4;
 
-export const CLIENTS: { id: SessionGroupClient; title: string; description: string }[] = [
+export type SessionClientEntry = { id: SessionGroupClient; title: string; description: string };
+
+export const CLIENTS: SessionClientEntry[] = [
   { id: "workbuddy", title: "WorkBuddy", description: "含国内版与国际版会话" },
   { id: "vscodeExt", title: "CodeBuddy 插件", description: "VS Code 扩展会话" },
   { id: "codebuddyIde", title: "CodeBuddy IDE", description: "国内版 / 国际版独立分组" },
   { id: "jetbrains", title: "JetBrains 插件", description: "IDEA / PyCharm 共用" },
 ];
+
+/**
+ * 页头可切换的客户端：与设置页「支持工具」开关同步。
+ *
+ * 语义只有一条——**用户显式关闭**（localStorage 写了 `"0"`）就等于「这个工具不存在」：
+ * 标签页不列出，也不为它拉一遍会话组（大库上一次要几十秒）。因此判定用
+ * `toolViewVisible`（看显式关闭快照），而不是 `isToolEnabled`：JetBrains 默认关闭只是
+ * 入口灰度，它的历史会话仍要能看。
+ *
+ * 全部关闭时返回空数组，由页面渲染「未启用任何客户端」的空态，不硬塞一个默认客户端。
+ *
+ * WorkBuddy 是唯一一个「两个开关对应一个标签」的客户端：本页按客户端分组、不按档位，
+ * 所以国内版或国际版任一**未被显式关闭**都要保留这个标签。
+ */
+export function visibleClients(
+  disables: Partial<Record<ToolId, boolean>> | undefined,
+): SessionClientEntry[] {
+  return CLIENTS.filter((item) =>
+    item.id === "workbuddy"
+      ? toolViewVisible(disables, "workbuddy") || toolViewVisible(disables, "workbuddyAi")
+      : toolViewVisible(disables, item.id),
+  );
+}
 
 /**
  * 记住上次选的客户端：切到 CodeBuddy IDE 后离开页面再回来，不该跳回 WorkBuddy。
