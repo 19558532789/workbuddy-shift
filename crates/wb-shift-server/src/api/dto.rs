@@ -520,15 +520,23 @@ pub(crate) struct SessionWriteDiscardRequest {
     pub(crate) operation_id: String,
 }
 
-/// `POST /api/credential-config`（R6-06）。
+/// `POST /api/credential-config`（R6-06，R9-05 扩两个可选字段）。
 ///
-/// 与 Tauri 命令参数同名（`config`）。**只**允许三个开关位进入边界：平台探测结论
-/// 由闸门自己写，不接受外部提交，因此这里连字段都不留。
+/// 与 Tauri 命令参数同名（`config` / `probeNow` / `variant`）。**只**允许三个开关位
+/// 进入边界：平台探测结论由闸门自己写，不接受外部提交，因此这里连字段都不留。
+///
+/// `probeNow`（R9-05「立即检测」）缺省 false：不给就只是保存，与改造前逐字一致。
+/// `variant` 决定探测哪个客户端（`cn` / `ai`）；缺省国内版，非法值由 handler 变成 400
+/// —— 这是**用户提交的参数**，不能像历史数据那样回落国内版去探测另一个客户端。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SaveCredentialConfigRequest {
     #[serde(default)]
     pub(crate) config: CredentialSwitches,
+    #[serde(default)]
+    pub(crate) probe_now: Option<bool>,
+    #[serde(default)]
+    pub(crate) variant: Option<String>,
 }
 
 /// 凭据开关位（全部可选：只提交改动的项，未提交的保持原值）。
