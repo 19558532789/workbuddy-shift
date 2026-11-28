@@ -1,11 +1,11 @@
-import type { SessionGroupSummary } from "@/lib/types";
+import type { SessionGroupClient, SessionGroupSummary } from "@/lib/types";
 
 import { PAGE_SIZE, PAGINATION_HIDE_MAX, PROJECT_SECTIONS_PER_PAGE } from "./constants";
 
 /** 列表的呈现方式：平铺（默认）或按项目折叠成节。 */
 export type SessionGroupMode = "none" | "project";
 
-/** 按项目分组后的一节（`project === ""` 表示「未标记项目」）。 */
+/** 按项目分组后的一节（`project === ""` 表示「未归属项目」）。 */
 export interface SessionGroupSection {
   project: string;
   groups: SessionGroupSummary[];
@@ -48,7 +48,7 @@ export function filterAndSortGroups(
 }
 
 /**
- * 按 `projectLabel` 收拢成节；空项目名归入「未标记项目」节（`project === ""`）。
+ * 按 `projectLabel` 收拢成节；空项目名归入「未归属项目」节（`project === ""`）。
  *
  * 节的排列取各节**第一条**会话在入参里的位置（`Map` 插入顺序），因此节的次序与排序口径
  * 一致——「最近更新」时最活跃的项目在最前；节内条目保持入参顺序（同一排序）。
@@ -62,6 +62,23 @@ export function groupByProject(groups: SessionGroupSummary[]): SessionGroupSecti
     else buckets.set(project, [group]);
   }
   return Array.from(buckets, ([project, items]) => ({ project, groups: items }));
+}
+
+/**
+ * 空桶节头（「未归属项目」）的解释文案；不该解释时返回 `null`。
+ *
+ * 只有 WorkBuddy 的空桶有明确成因值得说：会话建在客户端自动生成的时间戳临时工作区里、
+ * 没保存到项目空间，所以后端不把那个目录名当项目名（见 `view.rs::workbuddy_project_label`）。
+ * 其它客户端的空桶成因不同（没有工作区 / 没有项目），套同一句话会误导用户。
+ *
+ * `project !== ""` 时返回 `null`：真实项目名不需要解释，哪怕它恰好叫「未归属项目」。
+ */
+export function emptyBucketHint(
+  client: SessionGroupClient | undefined,
+  project: string,
+): string | null {
+  if (project !== "" || client !== "workbuddy") return null;
+  return "WorkBuddy 临时工作区，未保存到项目空间";
 }
 
 /** 一页要渲染的内容与分页条状态。 */

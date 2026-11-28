@@ -13,6 +13,7 @@ import type {
   WbVariant,
 } from "@/lib/types";
 import type { SessionGroupSection } from "./hooks/use-session-groups";
+import { emptyBucketHint } from "./list-view";
 
 export function ClientMark({ client, variantScope }: { client: SessionGroupClient; variantScope?: WbVariant }) {
   if (client === "workbuddy") return variantScope === "ai" ? <WorkBuddyAiMark size={34} /> : <WorkBuddyMark size={34} />;
@@ -32,7 +33,7 @@ export function SessionGroupCard({ group, selected, onSelect, onRequestDelete }:
   // 区分同一标题的两条会话（「无项目」桶 vs 某个项目桶）——所以第 4 张卡把项目放到**行尾**。
   // 其余三个客户端维持既有版式：位置标签在行首、相对时间在行尾。
   const projectAtTail = group.client === "jetbrains";
-  const projectLabel = group.projectLabel || "未标记项目";
+  const projectLabel = group.projectLabel || "未归属项目";
   // 「…」不能嵌在整卡按钮里（button 不能嵌套 button），所以绝对定位到卡片右上角。
   return <div className="relative min-w-0">
     <button type="button" onClick={onSelect} aria-pressed={selected} className={`w-full min-w-0 cursor-pointer rounded-lg border bg-card px-4 py-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${selected ? "border-brand shadow-sm" : "border-border hover:border-brand/50"}`}>
@@ -88,13 +89,17 @@ export function ProjectSection({ section, columns, selectedGroupId, onSelectGrou
   onRequestDelete: (group: SessionGroupSummary) => void;
 }) {
   const [open, setOpen] = useState(true);
-  const projectLabel = section.project || "未标记项目";
+  const projectLabel = section.project || "未归属项目";
+  // 空桶的成因只有 WorkBuddy 说得清（临时工作区没保存到项目空间），判定见 `emptyBucketHint`。
+  // 节来自 `listSessionGroups(client)` 的单客户端列表，取首条会话的 client 即代表本节。
+  const emptyProjectHint = emptyBucketHint(section.groups[0]?.client, section.project) ?? undefined;
+  const labelTitle = emptyProjectHint ?? projectLabel;
   return <Collapsible open={open} onOpenChange={setOpen} asChild>
     <section className="min-w-0" aria-label={`项目 ${projectLabel}`}>
       <CollapsibleTrigger asChild>
-        <button type="button" className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg px-1 py-1.5 text-left text-xs text-muted-foreground hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        <button type="button" title={labelTitle} className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg px-1 py-1.5 text-left text-xs text-muted-foreground hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
           <ChevronDown className={`size-4 shrink-0 transition-transform ${open ? "" : "-rotate-90"}`} aria-hidden="true" />
-          <span className="truncate font-medium text-foreground" title={projectLabel}>{projectLabel}</span>
+          <span className="truncate font-medium text-foreground" title={labelTitle}>{projectLabel}</span>
           <span className="shrink-0 tabular-nums" aria-label={`${section.groups.length} 个会话`}>· {section.groups.length} 个会话</span>
         </button>
       </CollapsibleTrigger>

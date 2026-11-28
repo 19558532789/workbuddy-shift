@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { SessionGroupSummary } from "@/lib/types";
 
 import { PAGE_SIZE, PAGINATION_HIDE_MAX, PROJECT_SECTIONS_PER_PAGE } from "./constants";
-import { filterAndSortGroups, groupByProject, paginateList } from "./list-view";
+import { emptyBucketHint, filterAndSortGroups, groupByProject, paginateList } from "./list-view";
 
 /**
  * 关联会话列表「搜索 / 筛选 / 排序 / 分组 / 分页」纯逻辑单测。
@@ -121,18 +121,36 @@ describe("groupByProject", () => {
     expect(groupByProject(groups).map((section) => section.project)).toEqual(["项目A", "项目B"]);
   });
 
-  it("空项目名归入「未标记项目」（project 为空字符串），不会与同名项目混淆", () => {
+  it("空项目名归入「未归属项目」节（project 为空字符串），不会与真的叫「未归属项目」的项目混淆", () => {
     const sections = groupByProject([
       summary({ title: "无项目", projectLabel: "" }),
-      summary({ title: "有项目", projectLabel: "未标记项目" }),
+      summary({ title: "有项目", projectLabel: "未归属项目" }),
     ]);
-    expect(sections.map((section) => section.project)).toEqual(["", "未标记项目"]);
+    expect(sections.map((section) => section.project)).toEqual(["", "未归属项目"]);
     expect(sections[0].groups).toHaveLength(1);
     expect(sections[1].groups).toHaveLength(1);
   });
 
   it("空列表返回空节数组", () => {
     expect(groupByProject([])).toEqual([]);
+  });
+});
+
+describe("emptyBucketHint（空桶节头的解释文案）", () => {
+  it("WorkBuddy 的空桶给出「临时工作区」解释", () => {
+    expect(emptyBucketHint("workbuddy", "")).toBe("WorkBuddy 临时工作区，未保存到项目空间");
+  });
+
+  it("其它客户端的空桶不套 WorkBuddy 的解释", () => {
+    // 它们的空桶成因不同（没有工作区 / 没有项目），同一句话会误导。
+    for (const client of ["codebuddyIde", "jetbrains", "vscodeExt", undefined] as const) {
+      expect(emptyBucketHint(client, "")).toBeNull();
+    }
+  });
+
+  it("有真实项目名的节不出解释（哪怕这个项目就叫「未归属项目」）", () => {
+    expect(emptyBucketHint("workbuddy", "未归属项目")).toBeNull();
+    expect(emptyBucketHint("workbuddy", "workbuddy-shift")).toBeNull();
   });
 });
 
