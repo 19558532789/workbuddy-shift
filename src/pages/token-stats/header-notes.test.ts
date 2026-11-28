@@ -1,0 +1,101 @@
+import { describe, expect, it } from "vitest";
+
+import { formatDate } from "@/lib/format";
+
+import { STALE_HINT_DAYS, sourceNotes, type SourceNoteInput } from "./header-notes";
+
+const ideUpgrade = new Date(2026, 10, 26, 23, 22).getTime();
+const threeDaysAgo = new Date(2026, 10, 25, 8, 0).getTime();
+
+function input(overrides: Partial<SourceNoteInput> = {}): SourceNoteInput {
+  return {
+    active: "codebuddy-ide",
+    merged: true,
+    upgradeAt: ideUpgrade,
+    coverageEndAt: ideUpgrade,
+    staleDays: null,
+    ...overrides,
+  };
+}
+
+describe("sourceNotes 断更提示", () => {
+  it("IDE 来源出现「客户端升级」文案", () => {
+    const notes = sourceNotes(input({ staleDays: 3, coverageEndAt: threeDaysAgo }));
+    expect(notes.staleNote).toContain("客户端升级后可能不再写本机日志");
+    expect(notes.staleNote).toContain("3 天前");
+    // IDE 来源不该落到中性文案上：两句话的归因完全不同。
+    expect(notes.staleNote).not.toContain("该来源最近");
+  });
+
+  it("非 IDE 来源不出现「客户端升级」文案，改用中性表述", () => {
+    const notes = sourceNotes(
+      input({ active: "workbuddy", merged: false, staleDays: 3, coverageEndAt: threeDaysAgo }),
+    );
+    expect(notes.staleNote).toBe(
+      `该来源最近 3 天没有新日志（最后一条是 ${formatDate(threeDaysAgo)}），` +
+        "本页只显示已有的本机日志；这段时间没有使用该来源时属于正常现象。",
+    );
+    expect(notes.staleNote).not.toContain("客户端升级");
+    expect(notes.staleNote).not.toContain("CodeBuddy CLI");
+  });
+
+  it("所有非 IDE 来源都不出现「客户端升级」文案", () => {
+    const others: SourceNoteInput["active"][] = [
+      "workbuddy",
+      "workbuddy-ai",
+      "codebuddy-cli",
+      "vscode-ext",
+      "jetbrains",
+    ];
+    for (const active of others) {
+      const notes = sourceNotes(input({ active, merged: false, staleDays: 5 }));
+      expect(notes.staleNote).toContain("该来源最近 5 天没有新日志");
+      expect(notes.staleNote).not.toContain("客户端升级");
+    }
+  });
+
+  it("未达阈值或无覆盖信息时不提示", () => {
+    expect(sourceNotes(input({ staleDays: null })).staleNote).toBeNull();
+    expect(sourceNotes(input({ staleDays: STALE_HINT_DAYS - 1 })).staleNote).toBeNull();
+    expect(sourceNotes(input({ staleDays: STALE_HINT_DAYS })).staleNote).not.toBeNull();
+  });
+});
+
+describe("sourceNotes 合并说明", () => {
+  it("合并过的 IDE 来源写明重叠与「未归属」含 CLI 用量", () => {
+    const notes = sourceNotes(input());
+    expect(notes.mergeNote).toContain("旧索引历史 + CLI 共用日志（含终端 CLI）合并显示");
+    expect(notes.mergeNote).toContain("与「CodeBuddy CLI」标签页数字重叠");
+    expect(notes.mergeNote).toContain("终端 CLI 的历史用量也会计入本标签");
+    expect(notes.unassignedNote).toBe(
+      "「未归属」包含 CLI 日志（不记录账号）的用量，切到具体账号时数字会相应减少。",
+    );
+  });
+
+  it("升级时点从数据里取，不硬编码日期", () => {
+    const anotherDay = new Date(2026, 0, 5, 9, 0).getTime();
+    const early = sourceNotes(input({ upgradeAt: ideUpgrade })).mergeNote;
+    const late = sourceNotes(input({ upgradeAt: anotherDay })).mergeNote;
+    expect(early).toContain(formatDate(ideUpgrade));
+    expect(late).toContain(formatDate(anotherDay));
+    // 日期跟着数据走：换一个覆盖终点，文案必须跟着变。
+    expect(early).not.toBe(late);
+    // 曾经写死过「11/26 以前来自旧索引，之后来自共用日志」这类固定表述，不允许再出现。
+    expect(early).not.toContain("以前来自旧索引");
+    expect(early).not.toContain("之后来自共用日志");
+  });
+
+  it("没有旧索引覆盖信息时不写升级时点", () => {
+    expect(sourceNotes(input({ upgradeAt: null })).mergeNote).not.toContain("旧索引最后一条日志");
+    expect(sourceNotes(input({ upgradeAt: undefined })).mergeNote).toContain("合并显示");
+  });
+
+  it("非 IDE 来源与未合并的 IDE 来源都没有合并说明", () => {
+    const workbuddy = sourceNotes(input({ active: "workbuddy", merged: false }));
+    expect(workbuddy.mergeNote).toBeNull();
+    expect(workbuddy.unassignedNote).toBeNull();
+    const unmergedIde = sourceNotes(input({ merged: false }));
+    expect(unmergedIde.mergeNote).toBeNull();
+    expect(unmergedIde.unassignedNote).toBeNull();
+  });
+});
