@@ -675,3 +675,48 @@ async fn prune_without_dry_run_is_rejected_at_the_boundary() {
         "错误必须来自请求体解析，不能是 core 的运行时错误：{error}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// R9-05：凭据保存的可选动作（`probeNow` / `variant`）
+// ---------------------------------------------------------------------------
+
+/// DTO 缺省与改造前一致：不带 `probeNow` / `variant` 就是「只保存、不探测、国内版」，
+/// 老前端与老脚本的请求体不需要改。
+#[test]
+fn credential_save_request_defaults_to_no_probe() {
+    let body: super::SaveCredentialConfigRequest =
+        serde_json::from_value(json!({"config": {"decryptWrite": true}})).expect("解析请求体");
+    assert_eq!(body.probe_now, None);
+    assert_eq!(body.variant, None);
+    assert_eq!(body.config.decrypt_write, Some(true));
+    assert_eq!(body.config.decrypt_read_only, None, "未提交的开关位保持原值");
+}
+
+/// `variant` 是**用户提交的参数**：非法值必须在边界 400，不能像历史数据那样回落国内版。
+///
+/// 拒绝发生在读盘/写盘之前，所以这个测试不会碰测试机的 `credential.json`。
+#[tokio::test]
+async fn credential_save_rejects_unknown_variant_with_400() {
+    let response = app_router(shared_state())
+        .oneshot(post_json(
+            "/api/credential-config",
+            json!({"config": {"decryptReadOnly": true}, "probeNow": true, "variant": "intl"}),
+        ))
+        .await
+        .expect("Router 应返回响应");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("读取响应体");
+    let value: serde_json::Value = serde_json::from_slice(&body).expect("响应是 JSON");
+    assert_eq!(value["ok"], json!(false));
+    let error = value["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("intl"),
+        "错误文案要带用户提交的原值，才能看出是哪个参数错了：{error}"
+    );
+    assert!(
+        error.contains("cn") && error.contains("ai"),
+        "错误文案要说明可接受值：{error}"
+    );
+}

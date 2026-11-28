@@ -91,6 +91,38 @@ pub fn set_platform_probe(cfg: &mut Value, state: ProbeState, version: Option<&s
     cfg["platformProbeVersion"] = json!(version.unwrap_or("").trim());
 }
 
+/// 读取归一：Windows 上把 `unknown` 当作 `ok`（**只在内存里**，不写盘）。
+///
+/// # 为什么需要它（R9-05）
+///
+/// Windows 客户端的解密能力已实测通过（`at_rest::probe_platform` 在该平台直接返回 ok，
+/// 不拉起子进程），但它从不把结论落盘，于是 `platformProbe` 永远停在 `unknown`：设置页
+/// 一直显示「尚未探测」，而闸门对 Windows 的 `unknown` 是放行 —— 界面说没验证、实际
+/// 却在用，用户无法确认开关是否真的生效。
+///
+/// # 为什么不在磁盘上伪造结论
+///
+/// 结论只有真的探测过才该落盘。读取侧归一既能让界面如实反映「本平台可用」，又不会让
+/// 一份从未探测过的文件看起来像探测过；下一次保存（[`save_credential_switches_at`]）会
+/// 顺带把归一后的值写下去。macOS / Linux 保持原始值 —— 那两个平台的 `unknown` 就是
+/// 「还没探测」，必须如实展示。
+fn normalize_probe_for_read(cfg: Value) -> Value {
+    if !cfg!(target_os = "windows") {
+        return cfg;
+    }
+    if platform_probe(&cfg).0 != ProbeState::Unknown {
+        return cfg;
+    }
+    let version = cfg
+        .get("platformProbeVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut normalized = cfg;
+    set_platform_probe(&mut normalized, ProbeState::Ok, Some(&version));
+    normalized
+}
+
 /// 读取凭据配置（缺失 / 损坏 / 手改非法值一律归一）。
 pub fn load_credential_config() -> Value {
     load_credential_config_at(&credential_config_file())
@@ -98,7 +130,7 @@ pub fn load_credential_config() -> Value {
 
 /// 设置页回包：配置 + 出厂默认值（`defaults`，纯增量字段，与其它配置同构）。
 pub fn load_credential_config_with_defaults() -> Value {
-    with_defaults(load_credential_config(), default_credential_config())
+    load_credential_config_at_with_defaults(&credential_config_file())
 }
 
 /// 可注入路径的读取实现（单测用临时文件）。
@@ -106,7 +138,12 @@ pub(crate) fn load_credential_config_at(path: &Path) -> Value {
     let input = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    resolve_credential_config(input.as_ref())
+    normalize_probe_for_read(resolve_credential_config(input.as_ref()))
+}
+
+/// 可注入路径的设置页回包（`at_rest::save_switches_and_probe` 回读与单测用）。
+pub(crate) fn load_credential_config_at_with_defaults(path: &Path) -> Value {
+    with_defaults(load_credential_config_at(path), default_credential_config())
 }
 
 /// 归一：已知字段逐个校验，未知字段丢弃，只读关闭时写开关一并失效。
@@ -168,9 +205,17 @@ pub(crate) fn apply_credential_switches(cfg: Value, patch: &Value) -> Value {
 ///
 /// 桌面端与 WebUI 共用这一个实现：两个宿主都只做参数拆封，不各自拼配置。
 pub fn save_credential_switches(patch: &Value) -> std::io::Result<Value> {
-    let merged = apply_credential_switches(load_credential_config(), patch);
-    save_credential_config(&merged)?;
+    save_credential_switches_at(&credential_config_file(), patch)?;
     Ok(load_credential_config_with_defaults())
+}
+
+/// 保存开关到指定路径（`.workbuddy-shift/credential.json` 或单测的临时文件）。
+///
+/// `at_rest::save_switches_and_probe` 的「先 save」用它：探测要重写整份配置，必须先让
+/// 用户的开关落盘，否则探测的读-改-写会把刚提交的开关覆盖回去。
+pub fn save_credential_switches_at(path: &Path, patch: &Value) -> std::io::Result<()> {
+    let merged = apply_credential_switches(load_credential_config_at(path), patch);
+    save_credential_config_at(path, &merged)
 }
 
 /// 保存凭据配置（只保留已知字段；写入走原子替换）。
@@ -207,7 +252,7 @@ mod tests {
         dir.join("credential.json")
     }
 
-    /// 缺文件 = 全新安装：只读开、写关、未弹过说明、未探测。
+    /// 缺文件 = 全新安装：只读开、写关、未弹过说明、未探测（Windows 读取归一为 ok）。
     #[test]
     fn missing_file_returns_documented_defaults() {
         let path = temp_path("missing");
@@ -215,8 +260,61 @@ mod tests {
         assert_eq!(cfg["decryptReadOnly"], json!(true));
         assert_eq!(cfg["decryptWrite"], json!(false));
         assert_eq!(cfg["firstPromptShown"], json!(false));
-        assert_eq!(cfg["platformProbe"], json!("unknown"));
+        // R9-05：Windows 读取归一（unknown → ok）；其它平台如实展示「尚未探测」。
+        let expected_probe = if cfg!(target_os = "windows") {
+            "ok"
+        } else {
+            "unknown"
+        };
+        assert_eq!(cfg["platformProbe"], json!(expected_probe));
         assert_eq!(cfg["platformProbeVersion"], json!(""));
+        assert!(!path.exists(), "读取不得写盘");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Windows 读取归一不影响真实失败结论：`failed` 必须原样读回（否则等于把闸门放开）。
+    #[test]
+    fn failed_probe_is_never_normalized() {
+        let path = temp_path("failed-kept");
+        std::fs::write(
+            &path,
+            r#"{"platformProbe":"failed","platformProbeVersion":"5.11.3"}"#,
+        )
+        .expect("write credential config");
+        let cfg = load_credential_config_at(&path);
+        assert_eq!(cfg["platformProbe"], json!("failed"));
+        assert_eq!(cfg["platformProbeVersion"], json!("5.11.3"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 保存顺带把读取归一后的结论落盘（Windows 写 ok，其它平台保持 unknown）。
+    #[test]
+    fn save_switches_persists_normalized_probe() {
+        let path = temp_path("save-normalized");
+        save_credential_switches_at(&path, &json!({"decryptWrite": true}))
+            .expect("save credential switches");
+        let text = std::fs::read_to_string(&path).expect("read credential config");
+        let on_disk: Value = serde_json::from_str(&text).expect("parse credential config");
+        let expected_probe = if cfg!(target_os = "windows") {
+            "ok"
+        } else {
+            "unknown"
+        };
+        assert_eq!(on_disk["platformProbe"], json!(expected_probe));
+        assert_eq!(on_disk["decryptWrite"], json!(true));
+        assert_eq!(on_disk["decryptReadOnly"], json!(true));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 保存后的回读值带 `defaults`（与设置页 `get_credential_config` 同构）。
+    #[test]
+    fn load_with_defaults_keeps_defaults_block() {
+        let path = temp_path("with-defaults");
+        save_credential_switches_at(&path, &json!({"decryptWrite": false}))
+            .expect("save credential switches");
+        let cfg = load_credential_config_at_with_defaults(&path);
+        assert_eq!(cfg["defaults"]["decryptReadOnly"], json!(true));
+        assert_eq!(cfg["defaults"]["decryptWrite"], json!(false));
         let _ = std::fs::remove_file(&path);
     }
 

@@ -1,7 +1,14 @@
 import type { ReactNode } from "react";
 
 import type { ToolId } from "@/lib/supported-tools";
-import type { AccountMeta, CreditExpiry, RateLimitBorrowed, RateLimitEntry, TravelStatus } from "@/lib/types";
+import type {
+  AccountMeta,
+  CreditExpiry,
+  CredentialConfig,
+  RateLimitBorrowed,
+  RateLimitEntry,
+  TravelStatus,
+} from "@/lib/types";
 
 export interface AccountCardProps {
   account: AccountMeta;
@@ -87,4 +94,11 @@ export interface AccountCardProps {
    * 缺省不传即不渲染，卡片其余行为不变。调用方负责只在需要提示的那张卡上传。
    */
   decryptWriteHint?: ReactNode;
+  /**
+   * 凭据解密设置（R9-07）：决定信封账号的 chip 是「按需解密」还是「凭据已加密」。
+   *
+   * `null` / 缺省 = 尚未加载或读取失败 —— 此时 chip 维持「凭据已加密」，不猜能力。
+   * 纯展示入参：缺省时卡片行为与改造前逐字一致（老调用方、截图测试都不用改）。
+   */
+  credentialConfig?: CredentialConfig | null;
 }

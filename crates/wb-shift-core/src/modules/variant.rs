@@ -153,6 +153,34 @@ impl WbVariant {
         }
     }
 
+    /// **严格**解析档位：只接受 `cn` / `ai`（大小写不敏感，允许首尾空白），其它返回 `None`。
+    ///
+    /// 与 [`Self::parse`] 的分工：`parse` 面向历史数据与缺省值（非法值回落国内版，保证
+    /// 向后兼容）；这个面向**用户提交的参数**（接口里的 `variant`），非法值必须由宿主
+    /// 变成 400 / 错误提示，而不是悄悄当成国内版去探测另一个客户端。
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cn" => Some(Self::Cn),
+            "ai" => Some(Self::Ai),
+            _ => None,
+        }
+    }
+
+    /// 解析**用户提交**的档位参数（两个宿主共用）。
+    ///
+    /// 分工：未提交（`None`）或空串 → 国内版，保持改造前「不带 variant 就是国内版」的
+    /// 行为；明确提交的值必须合法，非法值返回面向用户的中文错误。
+    ///
+    /// 错误文案只写这一份：Tauri 把它变成 `Err(String)`（前端行内展示），HTTP 把它变成
+    /// 400 + `{ ok: false, error }`。两侧各写一套文案会让同一个非法输入报不同的话。
+    pub fn parse_submitted(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim) {
+            None | Some("") => Ok(Self::Cn),
+            Some(value) => Self::parse_strict(value)
+                .ok_or_else(|| format!("未知的档位：{value}（只接受 cn / ai）")),
+        }
+    }
+
     /// 从账号记录判定档位：显式 `variant` 字段优先，其次 `domain` 后缀兜底。
     pub fn from_account(acc: &Value) -> Self {
         if let Some(raw) = acc.get("variant").and_then(Value::as_str).map(str::trim) {
@@ -378,6 +406,34 @@ mod tests {
         assert_eq!(WbVariant::parse(Some("AI")), WbVariant::Ai);
         assert_eq!(WbVariant::parse(Some("intl")), WbVariant::Ai);
         assert_eq!(WbVariant::parse(Some("global")), WbVariant::Ai);
+    }
+
+    #[test]
+    fn parse_strict_rejects_unknown_values() {
+        assert_eq!(WbVariant::parse_strict("cn"), Some(WbVariant::Cn));
+        assert_eq!(WbVariant::parse_strict(" CN "), Some(WbVariant::Cn));
+        assert_eq!(WbVariant::parse_strict("ai"), Some(WbVariant::Ai));
+        assert_eq!(WbVariant::parse_strict("AI"), Some(WbVariant::Ai));
+        // 宽松解析接受的历史别名与空值，严格解析一律拒绝：用户提交的档位不能猜。
+        assert_eq!(WbVariant::parse_strict(""), None);
+        assert_eq!(WbVariant::parse_strict("   "), None);
+        assert_eq!(WbVariant::parse_strict("intl"), None);
+        assert_eq!(WbVariant::parse_strict("global"), None);
+        assert_eq!(WbVariant::parse_strict("unknown"), None);
+    }
+
+    #[test]
+    fn parse_submitted_defaults_but_rejects_typos() {
+        // 未提交 / 空串：保持改造前行为（国内版）。
+        assert_eq!(WbVariant::parse_submitted(None), Ok(WbVariant::Cn));
+        assert_eq!(WbVariant::parse_submitted(Some("")), Ok(WbVariant::Cn));
+        assert_eq!(WbVariant::parse_submitted(Some("  ")), Ok(WbVariant::Cn));
+        assert_eq!(WbVariant::parse_submitted(Some(" cn ")), Ok(WbVariant::Cn));
+        assert_eq!(WbVariant::parse_submitted(Some("AI")), Ok(WbVariant::Ai));
+        // 明确提交的非法值必须报错，而不是悄悄当成国内版去探测另一个客户端。
+        let error = WbVariant::parse_submitted(Some("intl")).expect_err("非法档位必须报错");
+        assert!(error.contains("intl"), "错误文案要带原值：{error}");
+        assert!(error.contains("cn"), "错误文案要说明可接受值：{error}");
     }
 
     #[test]

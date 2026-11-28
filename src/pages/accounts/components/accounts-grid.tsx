@@ -125,6 +125,8 @@ export function AccountsGrid({ page }: { page: AccountsPageController }) {
           creditLoading={creditLoadingMap[account.id]}
           creditUpdatedAt={creditUpdatedAtMap[account.id]}
           creditPriority={account.id === priorityAccountId}
+          // R9-07：信封账号的 chip 按「有效读取能力」显示，判据是这份全局配置。
+          credentialConfig={credentialConfig.config}
           workbuddyActive={enabledTools.workbuddy && isWorkbuddyCurrent(account, current)}
           codebuddyCliConfigured={codebuddyCli?.configured && !codebuddyCli.migrationRequired && !codebuddyCli.syncPending && !codebuddyCli.syncInProgress}
           codebuddyCliActive={enabledTools.codebuddyCli && account.id === cliCurrentAccountId}

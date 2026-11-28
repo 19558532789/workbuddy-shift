@@ -15,12 +15,14 @@ import { cn } from "@/lib/utils";
 import type {
   AccountMark,
   AccountMeta,
+  CredentialConfig,
   RateLimitBorrowed,
   RateLimitEntry,
   TravelStatus,
 } from "@/lib/types";
 
 import { chipClass } from "./chip-class";
+import { credentialChipState, RELOGIN_RECOVERY_HINT } from "./credential-state";
 import {
   formatLastUsedAgo,
   formatRateLimitClock,
@@ -39,21 +41,18 @@ import { selectCompactStatusChips, STATUS_PRIORITY, type StatusChipDescriptor } 
 export { chipClass };
 
 /**
- * 「删除该账号后重新 OAuth 扫码」——账号真的失效时**唯一**的恢复路径（R6-05 / R6-02 共用）。
- *
- * 不能再写「从本机导入」：UI 早已没有这个入口（`importLocal` 只剩定义、无调用方），
- * 而且信封账号即使重新导入本机登录态，拿到的仍然是信封，救不回来。
+ * 凭据相关文案的真实来源已挪到 `credential-state.ts`（R9-07：chip 按「有效读取能力」
+ * 派生成两态，判定必须脱离渲染层才测得动）。这里保留 re-export，既有导入方不受影响。
  */
-const OAUTH_RELOGIN_RECOVERY = "删除该账号后重新 OAuth 扫码";
-
-/** 「需重新登录 / Token 已过期」chip 的 hover 说明（R6-05）。 */
-export const RELOGIN_RECOVERY_HINT = `若客户端仍可正常使用，请${OAUTH_RELOGIN_RECOVERY}`;
-
-/** 信封（加密）凭据账号的状态 chip 文案（R6-02）。 */
-export const ENCRYPTED_CREDENTIAL_LABEL = "凭据已加密";
-
-/** 上面那个 chip 的 hover 说明：两条恢复路径中，能读本机客户端凭据时不必重登（R6-02）。 */
-export const ENCRYPTED_CREDENTIAL_HINT = `可用本机客户端凭据读取，或${OAUTH_RELOGIN_RECOVERY}`;
+export {
+  DECRYPTABLE_CREDENTIAL_HINT,
+  DECRYPTABLE_CREDENTIAL_LABEL,
+  ENCRYPTED_CREDENTIAL_HINT,
+  ENCRYPTED_CREDENTIAL_LABEL,
+  ENCRYPTED_CREDENTIAL_PROBE_FAILED_HINT,
+  ENCRYPTED_CREDENTIAL_READ_OFF_HINT,
+  RELOGIN_RECOVERY_HINT,
+} from "./credential-state";
 
 /**
  * 卡片头部的状态 chip 区：标记 / 企业版 / 签到 / 旅行 / 最近切换 / 限额 / 失效 /
@@ -70,6 +69,7 @@ export function AccountStatusChips({
   autoCheckinAllowed,
   compact,
   creditPriority,
+  credentialConfig,
   now,
   onEditMark,
   rateLimits,
@@ -83,6 +83,11 @@ export function AccountStatusChips({
   autoCheckinAllowed?: boolean;
   compact: boolean;
   creditPriority?: boolean;
+  /**
+   * 凭据解密设置（R9-07）。`null` / 缺省 = 尚未加载或读取失败：信封账号维持
+   * 「凭据已加密」，不因为没有配置就猜「按需解密」。
+   */
+  credentialConfig?: CredentialConfig | null;
   /** 限额倒计时的本地时钟（每秒推进）。 */
   now: number;
   /** 点击标记图标 → 打开标记对话框（有标记时才渲染图标）。 */
@@ -198,17 +203,19 @@ export function AccountStatusChips({
 
   // 8）凭据形态（R6-02）/ 需重新登录 / Token 已过期。
   // R6-02：信封（加密）凭据的账号不是坏了，只是本工具读不到明文，历史上却被误标成
-  // `needsRelogin`。这类账号改显示「凭据已加密」，不再显示「需重新登录」；
-  // 与 R6-05 的失效提示共用 `OAUTH_RELOGIN_RECOVERY`，避免两处文案再漂移。
-  // 提示只挂在 `title` 上：肉眼看到的仍是同一个 chip，视觉结构不变。
-  if (account.credentialKind === "envelope") {
+  // `needsRelogin`。这类账号改显示凭据 chip，不再显示「需重新登录」。
+  // R9-07：信封账号的文案改由 `credentialChipState` 按**有效读取能力**派生 —— 只读解密
+  // 开着且平台探测没失败时是「按需解密」，否则仍是「凭据已加密」并给出具体原因。
+  // 槽位（`key` / `priority`）不变，紧凑卡的 `+N` 选择逻辑因此完全不受影响。
+  const credential = credentialChipState(account, credentialConfig);
+  if (credential) {
     chips.push({
       key: "credential",
       priority: STATUS_PRIORITY.credential,
-      detail: ENCRYPTED_CREDENTIAL_LABEL,
+      detail: credential.label,
       node: (
-        <Badge variant="secondary" className={chipClass} title={ENCRYPTED_CREDENTIAL_HINT}>
-          {ENCRYPTED_CREDENTIAL_LABEL}
+        <Badge variant="secondary" className={chipClass} title={credential.hint}>
+          {credential.label}
         </Badge>
       ),
     });
