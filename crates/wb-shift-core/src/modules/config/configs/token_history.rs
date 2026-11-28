@@ -53,7 +53,10 @@ pub fn load_token_history_config_with_defaults() -> Value {
 
 /// 可注入路径版本（沙箱 / 单测）。
 pub(crate) fn load_token_history_config_with_defaults_at(path: &Path) -> Value {
-    with_defaults(load_token_history_config_at(path), default_token_history_config())
+    with_defaults(
+        load_token_history_config_at(path),
+        default_token_history_config(),
+    )
 }
 
 /// 可注入路径的读取实现（单测用临时文件）。

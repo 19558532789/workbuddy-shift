@@ -21,9 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::modules::locks;
-use crate::modules::usage_origin::{
-    self, key_of, namespace_for_variant, OriginIndex,
-};
+use crate::modules::usage_origin::{self, key_of, namespace_for_variant, OriginIndex};
 use crate::modules::variant::{HostOs, WbVariant};
 
 /// 某档位的候选 jsonl 根（顺序固定；纯函数，便于单测）。
@@ -262,12 +260,8 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
     // CLI 日志不按账号分目录、也没有账号字段 → 全部归「未归属」，指纹集合独立
     // （不记录账号，和 WorkBuddy 共用只会少计）。
     let cli_complete = roots.codebuddy_cli.is_dir();
-    let (mut cli, cli_sessions) = source_with_sessions(
-        roots.codebuddy_cli,
-        "codebuddy-cli",
-        cutoff,
-        true,
-    );
+    let (mut cli, cli_sessions) =
+        source_with_sessions(roots.codebuddy_cli, "codebuddy-cli", cutoff, true);
     history::record_and_merge(
         &mut history,
         "codebuddy-cli",
@@ -345,7 +339,6 @@ fn backfill_once_at(store_root: &Path) {
 // ---------------------------------------------------------------------------
 // 历史库（R9-01）：写入 + 合并，全部 fail-open
 // ---------------------------------------------------------------------------
-
 
 // 一次扫描内的共享上下文（归属索引 / 存活键 / 跨来源指纹集合）见 `attribution.rs`。
 

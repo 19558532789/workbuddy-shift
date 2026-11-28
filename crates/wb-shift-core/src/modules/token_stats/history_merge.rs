@@ -291,7 +291,10 @@ fn merge_account(root: &mut Map<String, Value>, session: &HistoricalSession) {
         push_grouped(account, "hours", hour, totals);
     }
     push_grouped(account, "projects", &session.project, &session.totals);
-    if let Some(map) = account.get_mut("dailyByModel").and_then(Value::as_object_mut) {
+    if let Some(map) = account
+        .get_mut("dailyByModel")
+        .and_then(Value::as_object_mut)
+    {
         for (date, model, totals) in &session.daily_models {
             let series = map
                 .entry(model.clone())
@@ -355,7 +358,10 @@ fn add_totals(target: Option<&mut Value>, extra: &Value) {
     let input = target.get("input").and_then(Value::as_u64).unwrap_or(0);
     let read = target.get("cacheRead").and_then(Value::as_u64).unwrap_or(0);
     let output = target.get("output").and_then(Value::as_u64).unwrap_or(0);
-    let write = target.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
+    let write = target
+        .get("cacheWrite")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     target.insert(
         "total".to_string(),
         json!(input.saturating_add(output).saturating_add(write)),

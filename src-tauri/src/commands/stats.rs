@@ -49,11 +49,9 @@ pub async fn get_token_history_config() -> Result<Value, String> {
 /// POST /api/token-history/config —— 保存开关，回包与读取同形。
 #[tauri::command]
 pub async fn save_token_history_config(config: Value) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        token_stats::save_token_history_config(&config)
-    })
-    .await
-    .map_err(|error| format!("保存已删除会话统计设置失败: {error}"))?
+    tauri::async_runtime::spawn_blocking(move || token_stats::save_token_history_config(&config))
+        .await
+        .map_err(|error| format!("保存已删除会话统计设置失败: {error}"))?
 }
 
 /// POST /api/token-history/clear —— 清空已删除历史（只删 `deleted_at` 非空的会话）。

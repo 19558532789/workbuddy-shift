@@ -25,9 +25,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::modules::config::{
-    keep_deleted_enabled, store_dir_at, token_history_config_file_at,
-};
+use crate::modules::config::{keep_deleted_enabled, store_dir_at, token_history_config_file_at};
 
 use super::*;
 
@@ -186,7 +184,10 @@ impl Recorder {
             }),
             Err(error) => {
                 // 只报阶段与路径，不报任何会话内容。
-                eprintln!("[token-history] 本次不记录历史（{}）：{error}", path.display());
+                eprintln!(
+                    "[token-history] 本次不记录历史（{}）：{error}",
+                    path.display()
+                );
                 None
             }
         }
