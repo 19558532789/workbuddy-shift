@@ -1,6 +1,14 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-pub const SOURCES: [&str; 5] = ["codex", "workbuddy", "codebuddy-ide", "codeg", "dsh"];
+pub const SOURCES: [&str; 4] = ["codex", "workbuddy", "codebuddy-ide", "dsh"];
+
+/// 已下线的来源 ID。只用于**读入时迁移**旧配置，不参与任何校验或推送。
+///
+/// Codeg 在 0.5.5 下线（一次性彻底删除，不做 Codeg 侧 webhook 注销）。用户机上的
+/// `settings.json` 仍可能把工位钉在 `"codeg"`，`integrations.json` 也可能留着
+/// `"codeg": true`；两处都必须在读入时归一/丢弃，否则 `validate` 会判「工位配置
+/// 无效」、`Collector::new` 直接失败，升级后悬浮窗根本起不来。
+const RETIRED_SOURCES: [&str; 1] = ["codeg"];
 pub fn defaults() -> Value {
     let mut sources: serde_json::Map<String, Value> = SOURCES
         .iter()
@@ -103,6 +111,20 @@ pub fn validate(v: &Value) -> Result<Value, String> {
             return Err("配置选项无效".into());
         }
     }
+    // 旧配置迁移：把钉在已下线来源上的工位归一为 `"auto"`。
+    //
+    // 归一后的值随下一次保存自然写回 `settings.json`，用户的其它配置不受影响。
+    // 这里只处理「已下线」的 ID；真正未知的来源仍然按工位配置无效处理（不掩盖手改错）。
+    if let Some(seats) = d["monitor"]["seats"].as_array_mut() {
+        for seat in seats.iter_mut() {
+            if seat
+                .as_str()
+                .is_some_and(|id| RETIRED_SOURCES.contains(&id))
+            {
+                *seat = json!("auto");
+            }
+        }
+    }
     let seats = d["monitor"]["seats"].as_array().ok_or("工位配置无效")?;
     if seats.len() != 8
         || seats
@@ -168,13 +190,6 @@ pub fn paths(home: &Path, v: &Value, source: &str) -> Vec<PathBuf> {
         "codex" => vec![home.join(".codex")],
         "workbuddy" => vec![home.join(".workbuddy-ai"), home.join(".workbuddy")],
         "codebuddy-ide" => vec![home.join(".codebuddy"), home.join(".codebuddycn")],
-        "codeg" => [
-            "Library/Application Support/app.codeg/codeg.db",
-            "Library/Application Support/codeg/codeg.db",
-            ".local/share/codeg/codeg.db",
-        ]
-        .map(|p| home.join(p))
-        .to_vec(),
         // DSH 只读会话日志；根目录下由适配器再找 `sessions/`。
         "dsh" => vec![dsh_home(home)],
         _ => vec![home.join(".codebuddy")],
@@ -282,7 +297,23 @@ mod frame_rate_tests {
         value = defaults();
         value["monitor"]["seats"][0] = json!("dsh");
         assert_eq!(validate(&value).unwrap()["monitor"]["seats"][0], "dsh");
-        assert_eq!(SOURCES.len(), 5);
+        assert_eq!(SOURCES.len(), 4);
         assert!(SOURCES.contains(&"dsh"));
+    }
+    #[test]
+    fn retired_codeg_seats_migrate_to_auto() {
+        // v0.5.x 可能把工位钉在已下线的 codeg 上：读入必须归一为 auto，
+        // 而不是判「工位配置无效」（那会让 Collector::new 失败、悬浮窗起不来）。
+        let mut value = defaults();
+        value["monitor"]["seats"][0] = json!("codeg");
+        value["monitor"]["seats"][6] = json!("codeg");
+        let migrated = validate(&value).expect("旧配置必须仍能读入");
+        assert_eq!(migrated["monitor"]["seats"][0], "auto");
+        assert_eq!(migrated["monitor"]["seats"][6], "auto");
+        // 归一结果是幂等的：再校验一遍仍然通过（保存路径会写回 auto）。
+        assert!(validate(&migrated).is_ok());
+        // 迁移只针对已下线的 ID；真正的未知来源仍然报错，不掩盖手改错。
+        value["monitor"]["seats"][1] = json!("unknown-agent");
+        assert!(validate(&value).is_err());
     }
 }

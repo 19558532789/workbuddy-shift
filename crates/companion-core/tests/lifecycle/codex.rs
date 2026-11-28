@@ -55,12 +55,12 @@ fn rejects_stale_round_end_and_resolves_wait() {
     assert_eq!(h.sessions["codex:x"]["pending"], json!([]));
 }
 #[test]
-fn hosted_codex_is_hidden_but_wait_survives_staleness() {
+fn codex_wait_is_not_aged_out_by_staleness() {
     let mut h = Hub::new();
     h.ingest(json!({"source":"codex","sessionId":"x","type":"wait","callId":"q","ts":1}));
-    h.ingest(json!({"source":"codeg","sessionId":"y","externalId":"thr_x","type":"meta"}));
+    // A pending wait keeps the session visible and in `wait` even though its
+    // timestamps are far older than `STALE`; only an idle session goes stale.
     assert_eq!(h.snapshot()["sessions"].as_array().unwrap().len(), 1);
-    h.sessions.remove("codeg:y");
     assert_eq!(h.snapshot()["sessions"][0]["status"], "wait");
 }
 

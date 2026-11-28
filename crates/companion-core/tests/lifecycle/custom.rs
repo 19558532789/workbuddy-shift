@@ -92,27 +92,27 @@ fn session_monitor_close_targets_only_selected_source_session_and_round() {
 }
 
 #[test]
-fn session_monitor_close_handles_codeg_and_custom_without_disabling_sources() {
+fn session_monitor_close_handles_workbuddy_and_custom_without_disabling_sources() {
     let home = Home::new();
-    let mut collector = home.collector("codeg");
+    let mut collector = home.collector("workbuddy");
     collector.hub.ingest(
-        json!({"source":"codeg","sessionId":"one","type":"start","roundId":"r1","ts":now()}),
+        json!({"source":"workbuddy","sessionId":"one","type":"start","roundId":"r1","ts":now()}),
     );
     collector.hub.ingest(
-        json!({"source":"codeg","sessionId":"two","type":"start","roundId":"r2","ts":now()}),
+        json!({"source":"workbuddy","sessionId":"two","type":"start","roundId":"r2","ts":now()}),
     );
     assert_eq!(
         collector
             .request(
                 "session_monitor_close",
-                &json!({"source":"codeg","sessionId":"one","roundId":"r1"})
+                &json!({"source":"workbuddy","sessionId":"one","roundId":"r1"})
             )
             .unwrap(),
         json!({"closed":true})
     );
-    assert!(!collector.hub.sessions.contains_key("codeg:one"));
-    assert!(collector.hub.sessions.contains_key("codeg:two"));
-    assert_eq!(collector.settings["sources"]["codeg"]["enabled"], true);
+    assert!(!collector.hub.sessions.contains_key("workbuddy:one"));
+    assert!(collector.hub.sessions.contains_key("workbuddy:two"));
+    assert_eq!(collector.settings["sources"]["workbuddy"]["enabled"], true);
 
     collector.hub.ingest(json!({"source":"custom:sample","sessionId":"one","type":"start","roundId":"r1","ts":now()}));
     assert_eq!(

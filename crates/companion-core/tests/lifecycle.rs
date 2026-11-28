@@ -2,14 +2,14 @@ use companion_core::{adapters::Collector, atomic_json, settings};
 use serde_json::json;
 use std::path::PathBuf;
 
-#[path = "lifecycle/codeg.rs"]
-mod codeg;
 #[path = "lifecycle/codex.rs"]
 mod codex;
 #[path = "lifecycle/custom.rs"]
 mod custom;
 #[path = "lifecycle/ide.rs"]
 mod ide;
+#[path = "lifecycle/retired_config.rs"]
+mod retired_config;
 #[path = "lifecycle/workbuddy.rs"]
 mod workbuddy;
 
