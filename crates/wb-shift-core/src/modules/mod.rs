@@ -19,6 +19,7 @@ pub mod error_log;
 pub mod export_file;
 pub mod export_import;
 pub mod jetbrains;
+pub mod launcher;
 pub mod limits;
 #[cfg(target_os = "linux")]
 pub mod linux_keyring;
