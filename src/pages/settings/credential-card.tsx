@@ -110,7 +110,7 @@ export function CredentialCard() {
           toast.success(result.message);
         } else {
           toast.warning(result.message, {
-            description: "开关已保存。解密能力不可用时，加密凭据的账号仍按「凭据已加密」处理。",
+            description: "开关已保存。解密能力不可用时，加密凭据账号的积分查询会失败，积分区会给出原因。",
           });
         }
       } else {
@@ -199,7 +199,7 @@ export function CredentialCard() {
                     <p>
                       不会写回账号库、不会改动客户端登录态、不会进入导出备份；解出的令牌只保留
                       最多 5 分钟，refresh token 从不解密。客户端没有登录同一账号时，这些账号
-                      仍按原来的「凭据已加密」处理。
+                      的积分查询会失败，积分区会给出原因。
                     </p>
                     <Button
                       size="sm"

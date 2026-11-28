@@ -67,6 +67,7 @@ export function AccountCard(props: AccountCardProps) {
               autoCheckinAllowed={autoCheckinAllowed}
               compact={compact}
               creditPriority={creditPriority}
+              credentialConfig={props.credentialConfig}
               now={now}
               onEditMark={props.onShowMark ? () => props.onShowMark?.(props.account) : undefined}
               rateLimits={rateLimits}
