@@ -24,6 +24,9 @@ export default function AccountsPage() {
         status={page.status}
         clientStatus={page.clientStatus}
         enabledTools={page.enabledTools}
+        onOpenClient={page.onOpenClient}
+        openingKinds={page.openingKinds}
+        onRefreshClient={page.onRefreshClient}
       />
 
       <AccountMigrationPanel

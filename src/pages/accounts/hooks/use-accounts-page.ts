@@ -15,6 +15,7 @@ import {
 import { useAccountsStore } from "@/stores/accounts";
 
 import { DEFAULT_SORT, nextSortState, parseSort, serializeSort, sortAccounts, type SortKey, type SortState } from "../ordering";
+import { useClientOpen } from "./use-client-open";
 import { useCredentialConfig } from "./use-credential-config";
 import { fetchTodayCheckinMap } from "../signals/fetch-maps";
 import { useCheckinSignals } from "../signals/use-checkin-signals";
@@ -53,6 +54,7 @@ export function useAccountsPage() {
     loading,
     error,
     fetchAll,
+    refreshStatus,
     deleteAccount,
     creditMap,
     creditLoadingMap,
@@ -370,6 +372,9 @@ export function useAccountsPage() {
     }
   }
 
+  // R9-10：页头三个图标的打开 / 聚焦 / 重检（状态、toast、延迟刷新都在 use-client-open 里）。
+  const { openingKinds, onOpenClient, onRefreshClient } = useClientOpen({ variant, refreshStatus, refreshCodebuddyCnIdeStatus, refreshCodebuddyCliStatus });
+
   const current = status?.current;
   /**
    * 卡片顺序：按当前排序偏好计算。
@@ -482,6 +487,10 @@ export function useAccountsPage() {
     onSwitchCodebuddyCnIde,
     onInstallCodebuddyCli,
     confirmInstallCodebuddyCli,
+    // R9-10：页头三个状态图标的打开 / 重新探测动作（见 `use-client-open`）
+    onOpenClient,
+    onRefreshClient,
+    openingKinds,
   };
 }
 

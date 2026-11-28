@@ -6,7 +6,7 @@ use serde_json::json;
 use serde_json::Value;
 use wb_shift_core::modules::{
     account, codebuddy_cli, codebuddy_cn_ide, codebuddy_ide, codebuddy_ide_session,
-    codebuddy_ide_session_sync, config, jetbrains, session, vscode_ext, vscode_session,
+    codebuddy_ide_session_sync, config, jetbrains, launcher, session, vscode_ext, vscode_session,
     vscode_session_sync,
 };
 
@@ -39,6 +39,19 @@ pub async fn get_codebuddy_cli_status() -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(codebuddy_cli::status)
         .await
         .map_err(|error| format!("查询 CodeBuddy CLI 状态失败: {error}"))
+}
+
+/// POST /api/clients/open —— 打开 / 聚焦一个客户端（R9-10）。
+///
+/// 运行中只聚焦、未运行才启动（CLI 新开一个终端）；进程探测 / 启动可能阻塞，
+/// 放进 `spawn_blocking`，避免拖住 Tauri 主线程。
+#[tauri::command]
+pub async fn open_client(kind: String, variant: Option<String>) -> Result<Value, String> {
+    let kind = launcher::ClientKind::parse(&kind)?;
+    let variant = wb_shift_core::modules::variant::WbVariant::parse(variant.as_deref());
+    tauri::async_runtime::spawn_blocking(move || launcher::open(kind, variant))
+        .await
+        .map_err(|error| format!("打开客户端失败: {error}"))?
 }
 
 /// POST /api/codebuddy-cli/install-helper —— 显式安装/升级 CLI helper。

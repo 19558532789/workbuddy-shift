@@ -191,7 +191,12 @@ pub fn status() -> Value {
         expected_active.is_some(),
         account_store_written_within(ACCOUNTS_SYNC_GRACE_MS),
     );
+    // `installed` / `binaryPath` 是 R9-10 的加法式扩展：只表示「本机能否找到 codebuddy 可执行文件」，
+    // 与「是否已接入 helper」无关。旧前端读不到这两个字段时会忽略，不影响既有渲染。
+    let binary_path = crate::modules::launcher::resolve_codebuddy_binary();
     json!({
+        "installed": binary_path.is_some(),
+        "binaryPath": binary_path.as_ref().map(|p| p.to_string_lossy().to_string()),
         "configured": configured,
         "authMode": if cfg!(windows) { "settings-env" } else { "api-key-helper" },
         "environmentOverride": environment_override,

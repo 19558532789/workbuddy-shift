@@ -34,6 +34,24 @@ pub(crate) async fn api_codebuddy_cn_ide_status() -> Response {
     json_ok(codebuddy_cn_ide::status())
 }
 
+/// POST /api/clients/open —— 打开 / 聚焦一个客户端（R9-10）。
+///
+/// `kind` 由 core 校验；运行中只聚焦、未运行才启动（CLI 新开终端）。
+/// 进程探测与启动可能阻塞，放 `spawn_blocking` 执行。
+pub(crate) async fn api_open_client(Json(body): Json<OpenClientRequest>) -> Response {
+    let kind = match launcher::ClientKind::parse(&body.kind) {
+        Ok(kind) => kind,
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
+    let variant = variant::WbVariant::parse(body.variant.as_deref());
+    let result = tokio::task::spawn_blocking(move || launcher::open(kind, variant)).await;
+    match result {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(error.to_string(), StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
 pub(crate) async fn api_codebuddy_cn_ide_switch(Json(body): Json<Value>) -> Response {
     let account_id = body
         .get("accountId")

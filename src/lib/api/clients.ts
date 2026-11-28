@@ -4,6 +4,8 @@ import type {
   CodeBuddyCliSwitchResult,
   CodeBuddyCnIdeStatus,
   CodeBuddyCnIdeSwitchResult,
+  OpenClientKind,
+  OpenClientResult,
   SessionLinksPreview,
   SessionSyncSelection,
   VscodeExtStatus,
@@ -20,6 +22,20 @@ import { call, isWebui, requireCompanionDesktop, variantArgs } from "./core";
 
 export function getCodebuddyCliStatus(): Promise<CodeBuddyCliStatus> {
   return call("get_codebuddy_cli_status");
+}
+
+/**
+ * 打开客户端（R9-10）：运行中聚焦到前台、未运行启动、CLI 新开终端。
+ *
+ * 未安装时**不要**调用本接口（后端会返回可读错误）；账号页在未安装分支只重新探测。
+ * `variant` 只对 WorkBuddy / CodeBuddy IDE 有意义，CLI 传 `null`。
+ */
+export function openClient(
+  kind: OpenClientKind,
+  variant?: WbVariant | null,
+): Promise<OpenClientResult> {
+  if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
+  return call("open_client", { kind, variant: variant ?? null });
 }
 
 export function installCodebuddyCliHelper(): Promise<CodeBuddyCliInstallResult> {
