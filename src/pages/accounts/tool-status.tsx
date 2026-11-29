@@ -48,7 +48,6 @@ function StatusButton({ active, opening, disabled, label, onActivate, children }
     <button
       type="button"
       aria-label={label}
-      title={label}
       disabled={disabled}
       onClick={onActivate}
       className="group relative inline-flex cursor-pointer rounded-[22%] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed"
