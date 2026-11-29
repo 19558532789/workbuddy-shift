@@ -46,6 +46,8 @@ function makeSession(id: string, overrides: Partial<StorageSession> = {}): Stora
         bytes: 0,
         files: 0,
         exists: false,
+        // 不存在的子项不会被提交（`paths` 只收 `exists === true`），扫描对它也没有观测值；
+        // 这里的 0 只表示「没有观测」，不承载「0 = 未提供」的语义 —— 契约里 mtime 是硬指纹。
         mtimeMs: 0,
       },
     ],

@@ -91,6 +91,7 @@ const MISSING_ENTRY: StorageSession["entries"][number] = {
   bytes: 0,
   files: 0,
   exists: false,
+  // 缺失子项不会被提交进 `paths`，扫描也没有观测值；0 只表示「无观测」。
   mtimeMs: 0,
 };
 
