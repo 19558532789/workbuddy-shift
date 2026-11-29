@@ -5,7 +5,7 @@ import {
   writePreference,
   type PersistedPreferenceOptions,
 } from "@/lib/persisted-preference";
-import { toolViewVisible, type ToolId } from "@/lib/supported-tools";
+import { toolViewVisible, workbuddyViewVisible, type ToolId } from "@/lib/supported-tools";
 import type {
   SessionGroupClient,
   SessionGroupSummary,
@@ -47,15 +47,14 @@ export const CLIENTS: SessionClientEntry[] = [
  * 全部关闭时返回空数组，由页面渲染「未启用任何客户端」的空态，不硬塞一个默认客户端。
  *
  * WorkBuddy 是唯一一个「两个开关对应一个标签」的客户端：本页按客户端分组、不按档位，
- * 所以国内版或国际版任一**未被显式关闭**都要保留这个标签。
+ * 所以国内版或国际版任一**未被显式关闭**都要保留这个标签；国际版无有效记录时继承
+ * 国内版（口径与 `resolveToolState` 一致，见 `workbuddyViewVisible`）。
  */
 export function visibleClients(
   disables: Partial<Record<ToolId, boolean>> | undefined,
 ): SessionClientEntry[] {
   return CLIENTS.filter((item) =>
-    item.id === "workbuddy"
-      ? toolViewVisible(disables, "workbuddy") || toolViewVisible(disables, "workbuddyAi")
-      : toolViewVisible(disables, item.id),
+    item.id === "workbuddy" ? workbuddyViewVisible(disables) : toolViewVisible(disables, item.id),
   );
 }
 
