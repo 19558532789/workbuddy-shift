@@ -19,14 +19,20 @@ use wb_shift_core::modules::{checkin, diagnostics, error_log, locks, storage, up
 use crate::update_service::{UpdatePhase, UpdateSnapshot};
 
 mod actions;
+mod hints;
 mod icons;
+mod maintenance;
 mod menu;
 mod platform;
+mod spec;
 
 pub(crate) use actions::*;
+pub(crate) use hints::*;
 pub(crate) use icons::*;
+pub(crate) use maintenance::*;
 pub(crate) use menu::*;
 pub(crate) use platform::*;
+pub(crate) use spec::*;
 
 #[cfg(test)]
 mod tests;
