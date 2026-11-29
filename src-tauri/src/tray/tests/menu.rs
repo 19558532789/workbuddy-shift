@@ -91,6 +91,55 @@ fn tray_menu_structure_when_pending() {
     );
 }
 
+/// 轻量模式已激活：勾选项 `checked = Some(true)`，文案与 id 都不变。
+///
+/// 单一结构来源的守卫：勾选态只由 `MenuItemSpec.checked` 表达，
+/// 不允许为了「让它看得见」去改文案（行首加 ✓）或改 id。
+#[test]
+fn tray_menu_structure_when_lightweight_active() {
+    let state = super::super::TrayMenuState {
+        checkin: super::super::CheckinMenuItem {
+            checked: 4,
+            total: 4,
+            accounts: 4,
+            latest_clock: Some("13:08".to_string()),
+            busy: false,
+        },
+        update: idle_update(),
+        lightweight: true,
+        companion_enabled: true,
+        busy: super::super::TrayBusy::None,
+    };
+    let rows = super::super::tray_menu_rows(&state);
+
+    let lightweight = rows
+        .iter()
+        .find_map(|row| match row {
+            super::super::MenuRow::Item(item) if item.id == "lightweight-mode" => {
+                Some(item.clone())
+            }
+            _ => None,
+        })
+        .expect("菜单里必须有轻量模式项");
+    assert_eq!(lightweight.id, "lightweight-mode", "菜单 id 是契约，不得变");
+    assert_eq!(
+        lightweight.label, "轻量模式（释放主界面内存）",
+        "勾选只走原生 checked，文案不带任何记号"
+    );
+    assert_eq!(lightweight.checked, Some(true));
+    assert!(lightweight.enabled);
+
+    // 全菜单只有一个勾选项（勾选态不会被误用到别的行）。
+    let checked_rows: Vec<&str> = rows
+        .iter()
+        .filter_map(|row| match row {
+            super::super::MenuRow::Item(item) if item.checked.is_some() => Some(item.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(checked_rows, vec!["lightweight-mode"]);
+}
+
 /// 已签到：文案带「x/y · 时间」且不可点（纯信息项）。
 #[test]
 fn tray_menu_structure_when_all_checked_in() {
