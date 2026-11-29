@@ -8,11 +8,16 @@
  *
  * 路径级（带 `path`）：`missing-path` / `out-of-root` / `shape-mismatch` /
  * `kind-mismatch` / `missing` / `symlink` / `fingerprint-mismatch`。
- * 行级（带 `sessionId`）：`row-guard-mismatch` / `row-not-found` / `row-unavailable`。
+ * 行级（带 `sessionId`）：`row-guard-mismatch` / `row-guard-invalid` / `row-not-found` /
+ * `row-unavailable`。
  *
  * 一条最容易写错的措辞：`row-not-found` **不等于「什么都没做」** —— 它表示「行本来
  * 就没有」，文件通常是成功移走的（看 `movedSessionIds`）。写「未清理」会让用户以为
  * 点了没反应，所以按「文件是否真的移走」分成两句话。
+ *
+ * `row-guard-invalid`（调用方给的指纹畸形）与它**完全同构**，不许写成一刀切：
+ * 被跳过的永远只有「删数据库行」这一步，文件仍按三项指纹正常处理 —— 所以「文件已清理 /
+ * 未移动」也必须按 `movedSessionIds` 分两支，否则其中一支必然撒谎。
  */
 
 import type { StorageCleanResult, StorageCleanSkipped } from "@/lib/types";
@@ -21,12 +26,18 @@ import type { StorageCleanResult, StorageCleanSkipped } from "@/lib/types";
 const FINGERPRINT_MISMATCH = "fingerprint-mismatch";
 /** 行本来就不存在（孤儿行 / 已被客户端删掉）。 */
 const ROW_NOT_FOUND = "row-not-found";
+/**
+ * 调用方给的指纹畸形（缺 `updatedAt` / 不是整数），后端无法核对这一行。
+ * 语义：只跳过「删数据库行」，**文件仍按各项指纹正常移动**。
+ */
+const ROW_GUARD_INVALID = "row-guard-invalid";
 
 /**
  * `skipped[]` → 一句人话；没有跳过项返回 `null`。
  *
- * @param movedSessionIds `movedSessionIds`：用来判断 `row-not-found` 的那条会话
- *   文件到底移走了没有（移走了就该说「已清理」，而不是「未清理」）。
+ * @param movedSessionIds `movedSessionIds`：用来判断 `row-not-found` 与
+ *   `row-guard-invalid` 的那条会话文件到底移走了没有（移走了就该说「已清理」，
+ *   而不是「未清理」）。
  */
 export function summarizeSkipped(
   skipped: readonly StorageCleanSkipped[],
@@ -38,6 +49,8 @@ export function summarizeSkipped(
   let pathsBlocked = 0;
   let rowsGoneCleaned = 0;
   let rowsGoneStuck = 0;
+  let rowsInvalidCleaned = 0;
+  let rowsInvalidStuck = 0;
   let rowsChanged = 0;
 
   for (const item of skipped) {
@@ -49,6 +62,12 @@ export function summarizeSkipped(
     if (item.reason === ROW_NOT_FOUND) {
       if (moved.has(item.sessionId)) rowsGoneCleaned += 1;
       else rowsGoneStuck += 1;
+      continue;
+    }
+    if (item.reason === ROW_GUARD_INVALID) {
+      // 与 row-not-found 同构：只跳过删行，文件走自己的结果 —— 必须按「文件是否移走」分两支。
+      if (moved.has(item.sessionId)) rowsInvalidCleaned += 1;
+      else rowsInvalidStuck += 1;
       continue;
     }
     rowsChanged += 1;
@@ -66,6 +85,16 @@ export function summarizeSkipped(
   }
   if (rowsGoneStuck > 0) {
     parts.push(`${rowsGoneStuck} 条会话本来就没有数据库行，残留文件也未能移动`);
+  }
+  if (rowsInvalidCleaned > 0) {
+    parts.push(
+      `${rowsInvalidCleaned} 条会话的行指纹无效（列表数据异常），数据库行未删除，残留文件已清理`,
+    );
+  }
+  if (rowsInvalidStuck > 0) {
+    parts.push(
+      `${rowsInvalidStuck} 条会话的行指纹无效（列表数据异常），数据库行未删除，残留文件也未能移动`,
+    );
   }
   if (rowsChanged > 0) {
     parts.push(`${rowsChanged} 条会话在列表加载后被客户端改动或数据库不可读，未删除数据库行`);
