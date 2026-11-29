@@ -86,6 +86,65 @@ pub(super) fn is_existing_workbuddy_exe(path: &Path, variant: WbVariant) -> bool
     path.is_file() && is_workbuddy_exe_file_name(path, variant)
 }
 
+/// 把「版本目录里的运行程序」映射回启动器：`<root>\versions\<ver>\<Name>-app.exe`
+/// → `<root>\<Name>.exe`（启动器存在才返回）。
+///
+/// 只映射 `-app` 后缀的精确形态，且**要求中间目录就叫 `versions`**：
+/// - 非 `versions` 布局（例如 `D:\WorkBuddy\WorkBuddy-app.exe`）返回 `None`；
+/// - 启动器文件缺失也返回 `None`（调用方据此回退到缓存 / 注册表 / 兜底候选，
+///   绝不能把 `-app.exe` 当安装路径缓存下来）。
+///
+/// 纯字符串切分（同时接受 `\` 与 `/`），不依赖 `Path::file_name`——后者在非 Windows
+/// 宿主上不会按 `\` 切分，单测需要三平台都能跑；存在性检查才是唯一 I/O。
+pub(crate) fn launcher_from_running_exe(path: &Path) -> Option<PathBuf> {
+    let raw = path.to_string_lossy();
+    let sep = if raw.contains('\\') { '\\' } else { '/' };
+    let parts: Vec<&str> = raw.split(['\\', '/']).collect();
+    // 至少要到 `<root 段…>\versions\<ver>\<file>`：file / ver / versions 占最后三节。
+    if parts.len() < 4 {
+        return None;
+    }
+    let file = *parts.last()?;
+    let stem = image_stem(file);
+    let base = strip_app_suffix(stem)?;
+    if base.is_empty() {
+        return None;
+    }
+    // `versions` 是**文件往上第三节**（倒数第二是版本号目录）。
+    if !parts[parts.len() - 3].eq_ignore_ascii_case("versions") {
+        return None;
+    }
+    let root = parts[..parts.len() - 3].join(&sep.to_string());
+    if root.is_empty() {
+        return None;
+    }
+    let launcher = PathBuf::from(format!("{root}{sep}{base}.exe"));
+    if launcher.is_file() {
+        Some(launcher)
+    } else {
+        None
+    }
+}
+
+/// 去掉精确的 `-app` 后缀（大小写不敏感），其余一律不动。
+///
+/// 只匹配后缀，所以 `workbuddy-cu` / `workbuddy-cua` / `WorkBuddyAI` 都不会被改写。
+/// 用 `get(cut..)` 定位而不是字节切片：文件名可能含多字节字符，`-4` 处的字节切片
+/// 若落在字符中间会 panic（零 panic 约束）。
+fn strip_app_suffix(stem: &str) -> Option<&str> {
+    const SUFFIX: &str = "-app";
+    let cut = stem.len().checked_sub(SUFFIX.len())?;
+    if cut == 0 {
+        return None;
+    }
+    let tail = stem.get(cut..)?;
+    if tail.eq_ignore_ascii_case(SUFFIX) {
+        stem.get(..cut)
+    } else {
+        None
+    }
+}
+
 /// 记住已存在的 exe；缓存已是同一路径则不重复写。
 #[cfg(target_os = "windows")]
 pub(crate) fn persist_workbuddy_exe(path: &Path, variant: WbVariant) {

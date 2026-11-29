@@ -10,6 +10,9 @@ use super::registry::*;
 use super::*;
 
 /// 精确匹配本档位的 WorkBuddy 映像，禁止子串命中其它档位或 workbuddy-shift。
+///
+/// 这里是**安装/启动名**口径（`WorkBuddy` / `WorkBuddyAI`），用于 exe 文件名校验与
+/// 注册表条目解析：`-app` 不属于安装名，否则缓存会被写成版本目录里的子程序。
 pub(super) fn is_workbuddy_image_name(name: &str, variant: WbVariant) -> bool {
     let stem = image_stem(image_name_from_path_str(name));
     variant
@@ -18,10 +21,35 @@ pub(super) fn is_workbuddy_image_name(name: &str, variant: WbVariant) -> bool {
         .any(|candidate| stem.eq_ignore_ascii_case(candidate))
 }
 
-/// 本档位的 Windows 可执行文件名。
+/// 精确匹配本档位的**运行中**进程映像（含 `WorkBuddy-app`），禁止模糊匹配。
+///
+/// 只给「进程是否在运行」这条链路用（行过滤 → 页头 / 切号关进程 / 会话门禁 /
+/// 清理锁 / 诊断 / 托盘）。负向样本必须保持不命中：`workbuddy-cu`、`workbuddy-cua`、
+/// `workbuddy-shift-desktop`、`crashpad_handler`。
+pub(super) fn is_workbuddy_process_image_name(name: &str, variant: WbVariant) -> bool {
+    let stem = image_stem(image_name_from_path_str(name));
+    variant
+        .windows_process_image_names()
+        .iter()
+        .any(|candidate| stem.eq_ignore_ascii_case(candidate))
+}
+
+/// 本档位的 Windows 可执行文件名（安装/启动名）。
 pub(crate) fn windows_exe_names(variant: WbVariant) -> Vec<String> {
     variant
         .windows_image_names()
+        .iter()
+        .map(|name| format!("{name}.exe"))
+        .collect()
+}
+
+/// 本档位**运行中进程**的可执行文件名（含 `-app`），专供 tasklist 映像过滤。
+///
+/// 与 [`windows_exe_names`] 分开：后者是安装名，任何「拿它去 tasklist 查进程」或
+/// 「拿它当启动路径」的调用都不应该看到 `-app`。
+pub(crate) fn windows_process_exe_names(variant: WbVariant) -> Vec<String> {
+    variant
+        .windows_process_image_names()
         .iter()
         .map(|name| format!("{name}.exe"))
         .collect()
@@ -59,14 +87,38 @@ pub(crate) fn windows_tasklist_image_rows(image: &str) -> Vec<WindowsProcessRow>
 }
 
 /// 精确映像名收集本档位 WorkBuddy PID，排除本工具、自身 PID 与 crashpad。
+///
+/// 用**运行名**（含 `-app`）过滤：国内版真正运行的是 `versions\<ver>\WorkBuddy-app.exe`，
+/// 只查安装名会得到空集（本机 2026-11-29 实测）。
 #[cfg(target_os = "windows")]
 pub(crate) fn windows_workbuddy_process_rows(variant: WbVariant) -> Vec<WindowsProcessRow> {
     let self_pid = std::process::id();
     let mut rows = Vec::new();
-    for exe in windows_exe_names(variant) {
+    for exe in windows_process_exe_names(variant) {
         rows.extend(windows_tasklist_image_rows(&exe));
     }
     filter_windows_workbuddy_rows(&rows, variant)
+        .into_iter()
+        .filter(|r| r.pid != self_pid)
+        .collect()
+}
+
+/// PowerShell 侧再查一次进程（带 `Path`），供「tasklist 取不到」时兜底。
+///
+/// 两条独立来源是有意的：`tasklist /FI IMAGENAME` 在进程刚换代、权限受限或
+/// 本地化输出异常时可能为空，而关进程与取 exe 路径都仍然需要 PID。
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_ps_process_rows(variant: WbVariant) -> Vec<WindowsProcessRow> {
+    let names = variant.windows_process_image_names().join(",");
+    let script = format!(
+        "Get-Process -Name {names} -ErrorAction SilentlyContinue | \
+         ForEach-Object {{ $p = ''; try {{ $p = $_.Path }} catch {{}}; '{{0}}|{{1}}|{{2}}' -f $_.Id, $_.ProcessName, $p }}"
+    );
+    let Some(stdout) = ps_output(&script, 5) else {
+        return Vec::new();
+    };
+    let self_pid = std::process::id();
+    filter_windows_workbuddy_rows(&parse_windows_process_rows(&stdout), variant)
         .into_iter()
         .filter(|r| r.pid != self_pid)
         .collect()
@@ -109,19 +161,24 @@ pub(crate) fn existing_windows_drives() -> Vec<char> {
         .collect()
 }
 
+/// 运行中客户端的 exe 路径（**只返回安装/启动器路径**）。
+///
+/// 命中 `versions\<ver>\<Name>-app.exe` 时先映射回 `<root>\<Name>.exe` 再返回：
+/// 调用方会把它写进 `workbuddy_exe.json` 缓存，缓存若变成 `-app` 就绕过了启动器的
+/// 版本管理（升级后仍指向旧版本目录）。
+///
+/// 启动器缺失时映射返回 `None`，此处退回原路径继续走 [`is_existing_workbuddy_exe`]
+/// 的安装名校验——`-app` 不是安装名，因此该行被跳过，解析继续走缓存 / 注册表 / 兜底候选，
+/// **不会**把 `-app` 写进缓存。
 #[cfg(target_os = "windows")]
 pub(super) fn windows_running_workbuddy_exe(variant: WbVariant) -> Option<PathBuf> {
-    let names = variant.windows_image_names().join(",");
-    let script = format!(
-        "Get-Process -Name {names} -ErrorAction SilentlyContinue | \
-         ForEach-Object {{ $p = ''; try {{ $p = $_.Path }} catch {{}}; '{{0}}|{{1}}|{{2}}' -f $_.Id, $_.ProcessName, $p }}"
-    );
-    let stdout = ps_output(&script, 5)?;
-    for row in filter_windows_workbuddy_rows(&parse_windows_process_rows(&stdout), variant) {
-        if let Some(p) = row.exe_path {
-            if is_existing_workbuddy_exe(&p, variant) {
-                return Some(p);
-            }
+    for row in windows_ps_process_rows(variant) {
+        let Some(p) = row.exe_path else {
+            continue;
+        };
+        let resolved = launcher_from_running_exe(&p).unwrap_or(p);
+        if is_existing_workbuddy_exe(&resolved, variant) {
+            return Some(resolved);
         }
     }
     None
@@ -197,7 +254,12 @@ fn record_self_tree_guard(target_pid: u32) {
 
 #[cfg(target_os = "windows")]
 pub(crate) fn close_workbuddy_windows(variant: WbVariant, timeout_secs: i64) -> Result<(), String> {
-    let rows = windows_workbuddy_process_rows(variant);
+    let mut rows = windows_workbuddy_process_rows(variant);
+    if rows.is_empty() {
+        // 「tasklist 为空」不等于「没在运行」：切换账号时直接返回 Ok 会让客户端继续跑，
+        // 新认证写下去也不生效。这里再用 PowerShell 独立确认一次，仍为空才认定未运行。
+        rows = windows_ps_process_rows(variant);
+    }
     if rows.is_empty() {
         return Ok(());
     }

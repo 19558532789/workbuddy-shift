@@ -279,13 +279,21 @@ pub(crate) fn close_timeout_error_message(
     )
 }
 
+/// 去掉 `.exe` 后缀（忽略大小写）。非 `.exe` 结尾原样返回。
+///
+/// 用 `get(cut..)` 而不是直接切片：映像名可能来自外部进程列表，末 4 字节若落在
+/// 多字节字符中间（例如名为 `日日` 的程序），字节切片会 panic，违反零 panic 约束。
 fn image_stem(name: &str) -> &str {
     let name = name.trim();
-    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
-        name[..name.len() - 4].trim()
-    } else {
-        name
+    if let Some(cut) = name.len().checked_sub(4) {
+        if name
+            .get(cut..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(".exe"))
+        {
+            return name[..cut].trim();
+        }
     }
+    name
 }
 
 /// Windows 路径可能含 `\`；在非 Windows 上 `Path::file_name` 不会按 `\` 切分。

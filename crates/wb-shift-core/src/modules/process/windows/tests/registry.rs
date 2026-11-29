@@ -3,6 +3,9 @@
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_registry_probe_resolves_custom_dir_uninstall_entry() {
+        if !registry_tests_enabled() {
+            return;
+        }
         let _guard = REGISTRY_PROBE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -28,6 +31,9 @@
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_registry_probe_resolves_custom_dir_app_paths_entry() {
+        if !registry_tests_enabled() {
+            return;
+        }
         let _guard = REGISTRY_PROBE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -49,6 +55,9 @@
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_registry_probe_isolates_variants() {
+        if !registry_tests_enabled() {
+            return;
+        }
         let _guard = REGISTRY_PROBE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -98,6 +107,9 @@
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_registry_probe_excludes_self_entries() {
+        if !registry_tests_enabled() {
+            return;
+        }
         let _guard = REGISTRY_PROBE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -129,4 +141,92 @@
         );
 
         fx.cleanup_and_verify(&[WbVariant::Cn]);
+    }
+
+    // ------------------------------------------------------------------
+    // R7-01：版本目录里的运行程序 → 启动器映射（纯逻辑 + 临时目录，三平台可跑）
+    // ------------------------------------------------------------------
+
+    /// 每个用例独立的临时目录，Drop 时删除（不会互相踩）。
+    struct TempLayout {
+        dir: PathBuf,
+    }
+
+    impl TempLayout {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "wb-shift-r7-launcher-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("创建临时目录失败");
+            Self { dir }
+        }
+    }
+
+    impl Drop for TempLayout {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn launcher_from_running_exe_maps_versioned_app_back_to_launcher() {
+        let fx = TempLayout::new("hit");
+        let ver_dir = fx.dir.join("versions").join("5.12.1");
+        std::fs::create_dir_all(&ver_dir).expect("创建 versions 目录失败");
+        let app = ver_dir.join("WorkBuddy-app.exe");
+        std::fs::write(&app, b"").expect("写入合成 -app 失败");
+        let launcher = fx.dir.join("WorkBuddy.exe");
+        std::fs::write(&launcher, b"").expect("写入合成启动器失败");
+
+        assert_eq!(
+            launcher_from_running_exe(&app),
+            Some(launcher),
+            "versions 布局必须映射回启动器（否则缓存被写成 -app，绕过版本管理）"
+        );
+    }
+
+    #[test]
+    fn launcher_from_running_exe_returns_none_when_launcher_or_layout_missing() {
+        let fx = TempLayout::new("miss");
+        let ver_dir = fx.dir.join("versions").join("5.12.1");
+        std::fs::create_dir_all(&ver_dir).expect("创建 versions 目录失败");
+        let app = ver_dir.join("WorkBuddy-app.exe");
+        std::fs::write(&app, b"").expect("写入合成 -app 失败");
+        // 启动器不存在 → 返回 None（调用方回退到缓存 / 注册表 / 兜底候选）。
+        assert_eq!(launcher_from_running_exe(&app), None, "启动器缺失必须回退，不得返回 -app");
+
+        // 非 versions 布局（程序直接放在根目录）。
+        let flat = fx.dir.join("WorkBuddy-app.exe");
+        std::fs::write(&flat, b"").expect("写入合成 -app 失败");
+        assert_eq!(launcher_from_running_exe(&flat), None, "非 versions 布局不映射");
+
+        // 非 -app 后缀一律不映射（本机真实存在的近似名）。
+        assert_eq!(launcher_from_running_exe(&fx.dir.join("WorkBuddy.exe")), None);
+        assert_eq!(launcher_from_running_exe(&fx.dir.join("workbuddy-cua.exe")), None);
+        assert_eq!(
+            launcher_from_running_exe(&fx.dir.join("workbuddy-shift-desktop.exe")),
+            None
+        );
+    }
+
+    /// 多字节文件名不得触发字节切片 panic（零 panic 约束）。
+    ///
+    /// 映像名来自外部进程列表，理论上可以是任意 UTF-8；旧实现用 `[len - 4..]`
+    /// 直接切片，「日日.exe」这类名字会 panic 在 char boundary 上。
+    #[test]
+    fn launcher_from_running_exe_tolerates_multibyte_names() {
+        let fx = TempLayout::new("utf8");
+        let ver_dir = fx.dir.join("versions").join("1.0.0");
+        std::fs::create_dir_all(&ver_dir).expect("创建 versions 目录失败");
+        for name in ["日日.exe", "日日-app.exe", "日日-app", "app", "-app"] {
+            let p = ver_dir.join(name);
+            std::fs::write(&p, b"").expect("写入合成文件失败");
+            assert_eq!(
+                launcher_from_running_exe(&p),
+                None,
+                "{name} 不得映射（也没有对应启动器）"
+            );
+        }
     }

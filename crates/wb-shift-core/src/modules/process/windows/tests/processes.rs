@@ -40,6 +40,47 @@ D:\Users\Zhou\AppData\Local\Programs\WorkBuddy\WorkBuddy.exe
     #[cfg(target_os = "windows")]
     static REGISTRY_PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// 环境闸门：只有显式 `WB_SHIFT_REGISTRY_TESTS=1` 才允许写真实 HKCU。
+    ///
+    /// 这些用例会在 `App Paths\WorkBuddy.exe` 与 `Uninstall` 下建合成项；默认在
+    /// 开发机上跑就会污染作者自己的注册表（历史上还把 TEMP 假路径写进默认值，
+    /// 再被下一轮「恢复原值」永久传递）。CI 的 windows job 显式打开。
+    #[cfg(target_os = "windows")]
+    fn registry_gate_enabled(raw: Option<&str>) -> bool {
+        matches!(raw.map(str::trim), Some("1"))
+    }
+
+    /// 用例入口：闸门关闭时打印 skipped 原因并返回 `false`，调用方直接 return。
+    #[cfg(target_os = "windows")]
+    fn registry_tests_enabled() -> bool {
+        let raw = std::env::var("WB_SHIFT_REGISTRY_TESTS").ok();
+        if registry_gate_enabled(raw.as_deref()) {
+            return true;
+        }
+        eprintln!(
+            "skipped: 未设置 WB_SHIFT_REGISTRY_TESTS=1（当前 {:?}），跳过真实 HKCU 写入用例",
+            raw
+        );
+        false
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn registry_gate_requires_exactly_one() {
+        assert!(registry_gate_enabled(Some("1")));
+        assert!(registry_gate_enabled(Some(" 1 ")));
+        for raw in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("true"),
+            Some("01"),
+            Some("yes"),
+        ] {
+            assert!(!registry_gate_enabled(raw), "{raw:?} 不应打开闸门");
+        }
+    }
+
     /// 执行 reg.exe（best-effort，清理路径用：失败不 panic）。
     #[cfg(target_os = "windows")]
     fn reg_try(args: &[&str]) {
