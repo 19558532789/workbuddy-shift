@@ -8,7 +8,7 @@ use super::super::roots::StorageRoots;
 use crate::modules::variant::WbVariant;
 use rusqlite::Connection;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// 快照是**进程级**缓存，而 cargo 默认并行跑用例：一个用例的 `clean`（内部会
@@ -186,4 +186,58 @@ impl Drop for Sandbox {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.base);
     }
+}
+
+/// 按磁盘现状拼一条带指纹的路径子项（`sessionPaths.paths[]` 的单元素）。
+///
+/// 指纹必须来自真实磁盘：`bytes` + `files` + `mtimeMs` 三项是后端唯一的「这份资产没被
+/// 别人动过」依据，夹具里手写常量会让用例测不到真正的比对路径。
+pub(super) fn fingerprinted(path: &Path, kind: &str) -> Value {
+    let usage = super::super::roots::usage_of(path);
+    serde_json::json!({
+        "kind": kind,
+        "path": path.to_string_lossy(),
+        "bytes": usage.bytes,
+        "files": usage.files,
+        "mtimeMs": super::super::trash::mtime_ms(path),
+    })
+}
+
+/// 拼一个 `sessionPaths` 目标（`rowGuard` 为空时不写该键，覆盖「不做行级校验」的老口径）。
+pub(super) fn paths_target(
+    id: &str,
+    paths: Vec<Value>,
+    delete_row: bool,
+    guard: Option<Value>,
+) -> Value {
+    let mut target = serde_json::json!({
+        "kind": "sessionPaths",
+        "id": id,
+        "deleteRow": delete_row,
+        "paths": paths,
+    });
+    if let Some(guard) = guard {
+        target["rowGuard"] = guard;
+    }
+    target
+}
+
+/// 回收站之外的另一处落盘：`backups/storage/**/*.db`（备份去重断言用）。
+pub(super) fn list_backup_dbs(roots: &StorageRoots) -> Vec<String> {
+    let root = roots.storage_backup_root();
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .flat_map(|entry| {
+            std::fs::read_dir(entry.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|file| file.file_name().to_string_lossy().ends_with(".db"))
+                .map(|file| file.path().to_string_lossy().to_string())
+        })
+        .collect()
 }
