@@ -4,6 +4,12 @@
 //! 白名单根 → 形状 → 指纹三级串行，任何一级不过都只把**该项**记入 `skipped`，
 //! 绝不整批失败（否则一条被 `touch` 过的文件就能挡住另外 19 条）。
 //!
+//! 错误分成两档，界线是「调用方写错了请求，还是某一条数据变脏了」：
+//! - **整批 400**（上游 `Err`，交给宿主映射）：`targets` 不是数组 / 为空、`kind` 未知、
+//!   缺 `id`、缺 `paths`。这些是编程错误，静默降级只会让 bug 更难发现。
+//! - **仅该项 skipped**：路径越界 / 形状不符 / 指纹不符 / 行读不到 / 行守卫不一致 /
+//!   `rowGuard` 畸形（`row-guard-invalid`）。文件与行各自独立判定，互不连坐。
+//!
 //! 单独成文件的原因：`mod.rs` 只留分发，越过 500 行会被 `scripts/check-structure.mjs` 拦下。
 
 use super::plan::{Plan, RowWork, Work};
@@ -38,9 +44,12 @@ pub(super) fn plan_session_paths(
         .get("deleteRow")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // `rowGuard` 缺席（无键 / `null`）= 老口径「不做行级校验」；存在但读不出
+    // `updatedAt` = **本项**的 guard 无效。后者绝不能让整批 400：前端一条脏数据
+    // 就能把同批另外 107 条一起挡死（R7-06 实测过）。
     let guard = match target.get("rowGuard") {
-        Some(value) if !value.is_null() => Some(RowGuard::from_json(value)?),
-        _ => None,
+        Some(value) if !value.is_null() => GuardState::from_json(value),
+        _ => GuardState::Absent,
     };
     let paths = target
         .get("paths")
@@ -62,20 +71,31 @@ pub(super) fn plan_session_paths(
         // 读不到行（库被锁 / 该档位没有 sessions 表）时无法核对指纹：不删行，
         // 但文件仍按各项自身结果处理——与 `rowGuard` 不一致同一口径。
         let mut unreadable = false;
-        let row = match fetch_row(&root, id) {
-            Ok(row) => row,
-            Err(error) => {
-                unreadable = true;
-                plan.skipped.push(json!({
-                    "sessionId": id,
-                    "reason": "row-unavailable",
-                    "detail": error,
-                }));
-                None
+        // guard 本身无效时不必读行：反正不会删，少一次库读取与一条重复的 skipped。
+        let row = if matches!(guard, GuardState::Invalid) {
+            None
+        } else {
+            match fetch_row(&root, id) {
+                Ok(row) => row,
+                Err(error) => {
+                    unreadable = true;
+                    plan.skipped.push(json!({
+                        "sessionId": id,
+                        "reason": "row-unavailable",
+                        "detail": error,
+                    }));
+                    None
+                }
             }
         };
         let deletable = match (&row, &guard) {
-            (Some(row), Some(guard)) => {
+            // 畸形 guard 是调用方数据问题，与「行被客户端改过」（row-guard-mismatch）
+            // 语义不同：前者永远删不了，后者下次列举就能恢复，必须分开报。
+            (_, GuardState::Invalid) => {
+                plan.skipped.push(row_skip(id, "row-guard-invalid"));
+                false
+            }
+            (Some(row), GuardState::Valid(guard)) => {
                 if guard.matches(row) {
                     true
                 } else {
@@ -83,7 +103,7 @@ pub(super) fn plan_session_paths(
                     false
                 }
             }
-            (Some(_), None) => true,
+            (Some(_), GuardState::Absent) => true,
             _ => {
                 if !unreadable {
                     plan.skipped.push(row_skip(id, "row-not-found"));
@@ -232,19 +252,44 @@ struct RowGuard {
     deleted_at: i64,
 }
 
-impl RowGuard {
-    fn from_json(value: &Value) -> Result<Self, String> {
-        let updated_at = value
-            .get("updatedAt")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| "rowGuard 缺少 updatedAt".to_string())?;
-        let deleted_at = value.get("deletedAt").and_then(Value::as_i64).unwrap_or(0);
-        Ok(Self {
+/// `target.rowGuard` 的三种状态：没给 / 合法 / 畸形。
+///
+/// 畸形不返回 `Err`（那会让宿主把整批映射成 400、零写入）：清理是「多条目标一起提交」
+/// 的接口，一条脏 guard 不该让另外 107 条一条都删不掉。畸形只降级成**该项不删行**。
+enum GuardState {
+    /// 没有该键或是 `null`：老口径「省略即不做行级校验」。
+    Absent,
+    Valid(RowGuard),
+    /// 有该键但 `updatedAt` 缺失 / 不是整数，或 `deletedAt` 既不是整数也不是 null。
+    Invalid,
+}
+
+impl GuardState {
+    fn from_json(value: &Value) -> Self {
+        let Some(object) = value.as_object() else {
+            return Self::Invalid;
+        };
+        let Some(updated_at) = object.get("updatedAt").and_then(Value::as_i64) else {
+            return Self::Invalid;
+        };
+        // `deletedAt` 缺席或为 null 时按 0（与 `deleted_at_of` 对 NULL 的口径一致），
+        // 这是合法的老请求；只有「给了个非数字」才算畸形。
+        let deleted_at = match object.get("deletedAt") {
+            None | Some(Value::Null) => 0,
+            Some(raw) => match raw.as_i64() {
+                Some(value) => value,
+                None => return Self::Invalid,
+            },
+        };
+        Self::Valid(RowGuard {
             updated_at,
             deleted_at,
         })
     }
+}
 
+impl RowGuard {
+    /// 库里这一行是否仍是「列举时看到的那一行」。
     fn matches(&self, row: &Map<String, Value>) -> bool {
         updated_at_of(row) == self.updated_at && deleted_at_of(row) == self.deleted_at
     }
