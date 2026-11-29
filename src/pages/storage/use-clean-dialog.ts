@@ -10,7 +10,7 @@ import type {
 } from "@/lib/types";
 
 import { formatCleanSize } from "./format";
-import { softDeletedRowTargets } from "./clean-targets";
+import { softDeletedRowTargets, summarizeSkipped } from "./clean-targets";
 import { residualTargets, withDeleteRow } from "./residual";
 
 interface UseCleanDialogOptions {
@@ -179,6 +179,11 @@ export function useCleanDialog({
         });
       }
       for (const warning of result.warnings) toast.info(warning);
+      // 指纹 / 行校验被跳过的项必须说出来：静默跳过会让用户以为「清干净了」，实际没动。
+      const skippedNote = summarizeSkipped(result.skipped);
+      if (skippedNote !== null) {
+        toast.info("部分项未清理", { description: skippedNote });
+      }
       // R7-06：写请求返回后立即按响应摘行 / 更新子项，再解锁界面；后台静默刷新不阻塞。
       applyResult(result, pending);
       closeDialog();
