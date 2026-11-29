@@ -70,13 +70,13 @@ fn tray_menu_structure_when_pending() {
         flatten(&rows),
         vec![
             "[open-main-window] 打开主界面 (enabled=true, checked=None)".to_string(),
-            "[checkin-all] 一键签到（剩 2 个） (enabled=true, checked=None)".to_string(),
+            "[checkin-all] 一键签到（剩 2） (enabled=true, checked=None)".to_string(),
             "[check-update] 检查更新 (enabled=true, checked=None)".to_string(),
             "----".to_string(),
             "▸ 会话悬浮窗 (enabled=true)".to_string(),
             "  [companion-toggle] 显示 / 隐藏悬浮窗 (enabled=true)".to_string(),
             "  [companion-settings] 悬浮窗设置 (enabled=true)".to_string(),
-            "[lightweight-mode] 轻量模式（省内存） (enabled=true, checked=Some(false))".to_string(),
+            "[lightweight-mode] 轻量模式 (enabled=true, checked=Some(false))".to_string(),
             "----".to_string(),
             "▸ 更多 (enabled=true)".to_string(),
             "  [more-data-dir] 打开数据目录 (enabled=true)".to_string(),
@@ -122,7 +122,7 @@ fn tray_menu_structure_when_lightweight_active() {
         .expect("菜单里必须有轻量模式项");
     assert_eq!(lightweight.id, "lightweight-mode", "菜单 id 是契约，不得变");
     assert_eq!(
-        lightweight.label, "轻量模式（省内存）",
+        lightweight.label, "轻量模式",
         "勾选只走原生 checked，文案不带任何记号"
     );
     assert_eq!(lightweight.checked, Some(true));
@@ -220,7 +220,7 @@ fn tray_menu_structure_when_switching_blocks_quit() {
             _ => None,
         })
         .expect("菜单里必须有签到项");
-    assert_eq!(checkin.label, "一键签到（剩 2 个）");
+    assert_eq!(checkin.label, "一键签到（剩 2）");
     assert!(checkin.enabled);
 }
 
