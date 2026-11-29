@@ -69,14 +69,7 @@ D:\Users\Zhou\AppData\Local\Programs\WorkBuddy\WorkBuddy.exe
     fn registry_gate_requires_exactly_one() {
         assert!(registry_gate_enabled(Some("1")));
         assert!(registry_gate_enabled(Some(" 1 ")));
-        for raw in [
-            None,
-            Some(""),
-            Some("0"),
-            Some("true"),
-            Some("01"),
-            Some("yes"),
-        ] {
+        for raw in [None, Some(""), Some("0"), Some("true"), Some("01"), Some("yes")] {
             assert!(!registry_gate_enabled(raw), "{raw:?} 不应打开闸门");
         }
     }
@@ -214,10 +207,19 @@ D:\Users\Zhou\AppData\Local\Programs\WorkBuddy\WorkBuddy.exe
         }
 
         /// 写 App Paths 合成项（默认值 = exe 路径）；原默认值登记待恢复。
+        ///
+        /// 原默认值若是**上一轮 probe 残留**，先删键打断继承链，并登记成 `None`
+        /// （清理时只删不写回）——否则一次测试的垃圾会被反复「恢复」到下一轮。
         fn write_app_paths(&mut self, exe_name: &str, target: &str) {
             let prev = read_app_paths_default(exe_name);
-            self.app_paths.push((exe_name.to_string(), prev));
+            let inherited_leftover = prev.as_deref().is_some_and(is_probe_leftover);
             let key = app_paths_key(exe_name);
+            if inherited_leftover {
+                reg_try(&["delete", key.as_str(), "/f"]);
+                self.app_paths.push((exe_name.to_string(), None));
+            } else {
+                self.app_paths.push((exe_name.to_string(), prev));
+            }
             reg_try(&["delete", key.as_str(), "/f"]); // 重复运行时先清同名键
             reg_run(&[
                 "add",
@@ -240,12 +242,14 @@ D:\Users\Zhou\AppData\Local\Programs\WorkBuddy\WorkBuddy.exe
                 reg_try(&["delete", key.as_str(), "/f"]);
             }
             // 开发机可能真装了 WorkBuddy：App Paths 键不能一删了之，恢复原默认值。
+            // 但「原值」为 None 或上一轮 probe 残留时只删键（见 app_paths_cleanup_action）：
+            // 把残留写回去等于把垃圾永久传给下一轮。
             // 已知限制：只恢复默认值，原键若还带 `Path` 等值会被一并丢弃（CI 无真实安装，
             // 不受影响；开发机影响面为 App Paths 的按名解析，主程序仍可由默认值启动）。
             for (exe_name, prev) in &self.app_paths {
                 let key = app_paths_key(exe_name);
                 reg_try(&["delete", key.as_str(), "/f"]);
-                if let Some(value) = prev {
+                if let AppPathsCleanup::Restore(value) = app_paths_cleanup_action(prev.as_deref()) {
                     reg_try(&[
                         "add",
                         key.as_str(),
@@ -261,7 +265,7 @@ D:\Users\Zhou\AppData\Local\Programs\WorkBuddy\WorkBuddy.exe
             let _ = std::fs::remove_dir_all(&self.dir);
         }
 
-        /// 显式清理后重新探测：合成路径必须彻底消失（清理有效性的自检）。
+        /// 显式清理后重新探测：合成路径必须彻底消失，且 App Paths 不得留下 probe 残留。
         fn cleanup_and_verify(&mut self, variants: &[WbVariant]) {
             self.cleanup();
             for variant in variants {
@@ -271,6 +275,14 @@ D:\Users\Zhou\AppData\Local\Programs\WorkBuddy\WorkBuddy.exe
                     "清理后仍能探测到合成路径（{variant:?}）: {after:?}"
                 );
             }
+            for (exe_name, _) in &self.app_paths {
+                if let Some(value) = read_app_paths_default(exe_name) {
+                    assert!(
+                        !is_probe_leftover(&value),
+                        "清理后 App Paths\\{exe_name} 仍是 probe 残留: {value}"
+                    );
+                }
+            }
         }
     }
 
@@ -279,4 +291,62 @@ D:\Users\Zhou\AppData\Local\Programs\WorkBuddy\WorkBuddy.exe
         fn drop(&mut self) {
             self.cleanup();
         }
+    }
+
+    /// 继承链：上一轮残留的 TEMP 假路径不得被当作「原值」恢复。
+    ///
+    /// 会写真实 HKCU（`App Paths\WorkBuddy.exe`），因此同样受环境闸门控制；
+    /// 用合成 `-leftover-<pid>` 目录，不指向任何真实安装。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn cleanup_drops_inherited_probe_leftover_instead_of_restoring_it() {
+        if !registry_tests_enabled() {
+            return;
+        }
+        let _guard = REGISTRY_PROBE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut fx = RegistryProbeFixture::new("leftover-inherit");
+
+        // 模拟上一轮留下的假默认值（文件不存在，正像本机现状）。
+        let leftover = std::env::temp_dir()
+            .join(format!(
+                "workbuddy-shift-registry-probe-leftover-{}",
+                std::process::id()
+            ))
+            .join("WorkBuddy.exe");
+        let leftover_s = leftover.to_string_lossy().into_owned();
+        assert!(is_probe_leftover(&leftover_s), "前提：写入值必须是 probe 残留");
+        let key = app_paths_key("WorkBuddy.exe");
+        // 先登记待删：断言 panic 时 Drop 也会把这个键清掉。
+        fx.keys.push(key.clone());
+        reg_try(&["delete", key.as_str(), "/f"]);
+        reg_run(&[
+            "add",
+            key.as_str(),
+            "/ve",
+            "/t",
+            "REG_SZ",
+            "/d",
+            leftover_s.as_str(),
+            "/f",
+        ]);
+
+        let exe = fx.stub_exe(&fx.dir, "WorkBuddy.exe");
+        // write_app_paths 读到残留 → 登记 None（清理只删），并先删键打断继承。
+        fx.write_app_paths("WorkBuddy.exe", &exe.to_string_lossy());
+
+        fx.cleanup();
+        match read_app_paths_default("WorkBuddy.exe") {
+            None => {}
+            Some(value) => assert!(
+                !is_probe_leftover(&value),
+                "清理后不得把 probe 残留写回: {value}"
+            ),
+        }
+        let after = probe_candidates_for_test(WbVariant::Cn);
+        assert!(
+            !after.iter().any(|p| p.starts_with(&fx.dir)),
+            "清理后仍能探测到合成路径: {after:?}"
+        );
     }

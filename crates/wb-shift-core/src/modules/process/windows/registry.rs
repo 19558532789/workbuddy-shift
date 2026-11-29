@@ -145,6 +145,65 @@ fn strip_app_suffix(stem: &str) -> Option<&str> {
     }
 }
 
+/// 注册表测试写入的目录名前缀（`workbuddy-shift-registry-probe-<tag>-<pid>`）。
+#[cfg(test)]
+const REGISTRY_PROBE_PREFIX: &str = "workbuddy-shift-registry-probe-";
+
+/// 某个注册表默认值是否是**上一轮测试遗留**的假路径。
+///
+/// 判据必须同时成立：① 路径前缀在系统 TEMP 下；② 路径含
+/// [`REGISTRY_PROBE_PREFIX`]。只看前缀不够（真实安装也可能在自定义目录），
+/// 只看前缀包含也不够（`D:\Temp\…` 这类非系统 TEMP 目录不能算）。
+/// 路径比较按 Windows 语义归一：`/` → `\`、忽略大小写、去首尾引号与空白。
+#[cfg(test)]
+pub(super) fn is_probe_leftover(value: &str) -> bool {
+    is_probe_leftover_at(value, &std::env::temp_dir())
+}
+
+/// [`is_probe_leftover`] 的可注入版本（TEMP 目录由调用方给，单测才能三平台确定）。
+#[cfg(test)]
+pub(super) fn is_probe_leftover_at(value: &str, temp_dir: &Path) -> bool {
+    let value = value.trim().trim_matches('"').trim();
+    if value.is_empty() {
+        return false;
+    }
+    let normalized = value.replace('/', "\\").to_ascii_lowercase();
+    if !normalized.contains(REGISTRY_PROBE_PREFIX) {
+        return false;
+    }
+    let temp = temp_dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let temp = temp.trim_end_matches('\\');
+    if temp.is_empty() {
+        return false;
+    }
+    normalized == temp || normalized.starts_with(&format!("{temp}\\"))
+}
+
+/// 清理 App Paths 合成项时该拿「原默认值」怎么办。
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AppPathsCleanup {
+    /// 直接删键，不写回。
+    DeleteKey,
+    /// 写回真实原默认值（本机真装了客户端时不能把用户的键删掉）。
+    Restore(String),
+}
+
+/// 纯决策：`prev` 为 `None`（原本没有值）或 [`is_probe_leftover`] 命中的残留时只删键。
+///
+/// 把残留写回去等于把一轮测试的垃圾永久传给下一轮——本机
+/// `App Paths\WorkBuddy.exe` 的 TEMP 假路径就是这样被传了好几轮。
+#[cfg(test)]
+pub(super) fn app_paths_cleanup_action(prev: Option<&str>) -> AppPathsCleanup {
+    match prev.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) if !is_probe_leftover(value) => AppPathsCleanup::Restore(value.to_string()),
+        _ => AppPathsCleanup::DeleteKey,
+    }
+}
+
 /// 记住已存在的 exe；缓存已是同一路径则不重复写。
 #[cfg(target_os = "windows")]
 pub(crate) fn persist_workbuddy_exe(path: &Path, variant: WbVariant) {

@@ -230,3 +230,84 @@
             );
         }
     }
+
+    // ------------------------------------------------------------------
+    // R7-04：注册表测试残留判定与清理决策（纯函数，三平台可跑）
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn probe_leftover_requires_both_temp_prefix_and_probe_dir_name() {
+        let temp = Path::new(r"C:\Users\DELL\AppData\Local\Temp");
+        let real_leftover = r"C:\Users\DELL\AppData\Local\Temp\workbuddy-shift-registry-probe-app-paths-47220\WorkBuddy.exe";
+        assert!(is_probe_leftover_at(real_leftover, temp), "本机实测的残留形态必须命中");
+        assert!(
+            is_probe_leftover_at(&real_leftover.replace('\\', "/").to_ascii_lowercase(), temp),
+            "分隔符与大小写要归一"
+        );
+        assert!(
+            !is_probe_leftover_at(r#""C:\Users\DELL\AppData\Local\Temp\x\WorkBuddy.exe""#, temp),
+            "无 probe 目录名的带引号值不算残留"
+        );
+
+        // 只满足一个条件都不算：真实安装目录、非系统 TEMP、无 probe 前缀。
+        for not_leftover in [
+            r"C:\Program Files\WorkBuddy\WorkBuddy.exe",
+            r"D:\WorkBuddy\WorkBuddy.exe",
+            r"C:\Users\DELL\AppData\Local\Temp2\workbuddy-shift-registry-probe-x\WorkBuddy.exe",
+            r"D:\Temp\workbuddy-shift-registry-probe-x\WorkBuddy.exe",
+            r"C:\Users\DELL\AppData\Local\Temp\WorkBuddy\WorkBuddy.exe",
+        ] {
+            assert!(
+                !is_probe_leftover_at(not_leftover, temp),
+                "不得误判为残留: {not_leftover}"
+            );
+        }
+
+        // 非 Windows 宿主（CI ubuntu）的 TEMP 是 /tmp，同一套规则要成立。
+        assert!(is_probe_leftover_at(
+            "/tmp/workbuddy-shift-registry-probe-x/WorkBuddy.exe",
+            Path::new("/tmp")
+        ));
+        assert!(!is_probe_leftover_at(
+            "/tmp/WorkBuddy/WorkBuddy.exe",
+            Path::new("/tmp")
+        ));
+    }
+
+    #[test]
+    fn probe_leftover_uses_system_temp_dir_by_default() {
+        let probe_dir = std::env::temp_dir().join("workbuddy-shift-registry-probe-default");
+        let inside = probe_dir.join("WorkBuddy.exe");
+        assert!(
+            is_probe_leftover(&inside.to_string_lossy()),
+            "默认入口必须用系统 TEMP 判定: {}",
+            inside.display()
+        );
+    }
+
+    #[test]
+    fn cleanup_deletes_key_instead_of_restoring_leftover_default() {
+        let probe = std::env::temp_dir()
+            .join("workbuddy-shift-registry-probe-x")
+            .join("WorkBuddy.exe");
+        let probe_s = probe.to_string_lossy().into_owned();
+        assert!(is_probe_leftover(&probe_s));
+
+        assert_eq!(app_paths_cleanup_action(None), AppPathsCleanup::DeleteKey);
+        assert_eq!(
+            app_paths_cleanup_action(Some(&probe_s)),
+            AppPathsCleanup::DeleteKey,
+            "把残留写回去等于把垃圾永久传给下一轮"
+        );
+        assert_eq!(
+            app_paths_cleanup_action(Some("   ")),
+            AppPathsCleanup::DeleteKey
+        );
+        assert_eq!(
+            app_paths_cleanup_action(Some(r"C:\Program Files\WorkBuddy\WorkBuddy.exe")),
+            AppPathsCleanup::Restore(
+                r"C:\Program Files\WorkBuddy\WorkBuddy.exe".to_string()
+            ),
+            "真实安装的原值必须写回，不能一删了之"
+        );
+    }
