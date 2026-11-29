@@ -170,3 +170,11 @@ P4 · 已知问题收口轮完成（2026-11-29 14:55），已合并 `main`。
 
 - 本轮：`r7/track-a`…`r7/track-e`（均从 `main@6d0b01f`），集成 `D:/wb-shift-r7/integration`（`r7/integration` 在 `6d0b01f`）。
 - 旧 worktree `D:/wt-053` 原占用 `r7/integration` 且带未提交改动；为释放该分支名，仅把它的分支改为 `r7/legacy-wt053`（HEAD 不变、文件未动），`r7/integration` 重新用于本轮集成。
+
+## 发布（2026-11-29）
+
+- `v0.6.1` 已发布：tag 指向 `73a8314`，`build` run `46239024583` 9/9 绿，Release 20 个资产、`latest=true`。
+- npm：`workbuddy-shift@0.6.1` + 5 个平台包已发布（`dist-tags.latest = 0.6.1`）。
+- docker：run `46239024517` 绿（amd64 + arm64）。
+- 发版验收：`release-smoke` run `46243788998` 7/7 绿，Release 正文结论 **PASS**（五形态安装/升级 0.6.0→0.6.1）。
+- 远端分支只剩 `main`，多余分支 `r9/integration` 已删除（其独有提交为 0）。
