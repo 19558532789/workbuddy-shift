@@ -113,7 +113,9 @@ pub(super) fn keep_windows_workbuddy_row(row: &WindowsProcessRow, variant: WbVar
     if is_crashpad_helper_name(&row.name) || is_crashpad_helper_name(file_name) {
         return false;
     }
-    is_workbuddy_image_name(&row.name, variant) || is_workbuddy_image_name(file_name, variant)
+    // 进程行按**运行名**判定（含 `WorkBuddy-app`）；安装名口径留给 exe 文件校验。
+    is_workbuddy_process_image_name(&row.name, variant)
+        || is_workbuddy_process_image_name(file_name, variant)
 }
 
 pub(super) fn filter_windows_workbuddy_rows(

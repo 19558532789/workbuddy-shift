@@ -33,11 +33,9 @@ pub(crate) fn should_wake_main_window(button: MouseButton, button_state: MouseBu
 }
 
 pub(crate) fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
-    // Recreate if the WebView is gone even when the flag is already false
-    // (e.g. destroy() completed after a failed lightweight toggle).
-    if LIGHTWEIGHT_MODE.load(Ordering::Acquire)
-        || app.get_webview_window(MAIN_WINDOW_LABEL).is_none()
-    {
+    // 判定走事实来源（R7-09）：WebView 已经不存在（轻量模式释放过，或上一次
+    // `destroy()` 失败后窗口被别处收走）就必须重建，而不是只看缓存标志。
+    if lightweight_fact(app) {
         exit_lightweight(app);
         return;
     }
@@ -246,4 +244,139 @@ pub(crate) const PERSONALIZE_KEY: &str =
 #[cfg(windows)]
 pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+// ---------------------------------------------------------------------------
+// 剪贴板（「更多 ▸ 复制诊断信息」）
+//
+// 仓库没有剪贴板插件，也没有引入新依赖：Windows 直接调 user32/kernel32
+// （`windows-sys` 只开了注册表相关模块，剪贴板 API 在这里按需声明），
+// macOS 用系统自带的 `pbcopy`，Linux 依次尝试 `wl-copy` / `xclip` / `xsel`。
+// 失败一律返回可展示的原因，由调用方写日志 + 通知，不静默吞掉。
+// ---------------------------------------------------------------------------
+
+/// 把文本写进系统剪贴板。
+pub(crate) fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        clipboard_windows::set_text(text)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        pipe_to_command("pbcopy", &[], text)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Wayland 优先（`wl-copy` 也兼容 XWayland）；X11 退 `xclip` / `xsel`。
+        let mut last = String::new();
+        for (command, args) in [
+            ("wl-copy", &[][..]),
+            ("xclip", &["-selection", "clipboard"][..]),
+            ("xsel", &["--clipboard", "--input"][..]),
+        ] {
+            match pipe_to_command(command, args, text) {
+                Ok(()) => return Ok(()),
+                Err(detail) => last = detail,
+            }
+        }
+        Err(if last.is_empty() {
+            "系统里没有可用的剪贴板命令（wl-copy / xclip / xsel 都不可用）".to_string()
+        } else {
+            last
+        })
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = text;
+        Err("当前平台不支持写入剪贴板".to_string())
+    }
+}
+
+/// 把文本通过 stdin 交给 `command`（`pbcopy` / `wl-copy` / `xclip` / `xsel`）。
+#[cfg(not(windows))]
+fn pipe_to_command(command: &str, args: &[&str], text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(command)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("{command} 启动失败：{error}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| format!("{command} 无法写入标准输入"))?;
+    stdin
+        .write_all(text.as_bytes())
+        .map_err(|error| format!("写入 {command} 失败：{error}"))?;
+    drop(stdin);
+    let status = child
+        .wait()
+        .map_err(|error| format!("等待 {command} 失败：{error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{command} 退出码异常：{status}"))
+    }
+}
+
+/// Windows 剪贴板：`OpenClipboard` → `EmptyClipboard` → `GlobalAlloc` → `SetClipboardData`。
+///
+/// `SetClipboardData` 成功后内存所有权移交给系统，**不能**再 `GlobalFree`；
+/// 其它失败分支必须自己释放，否则每次复制失败都会漏一块全局内存。
+#[cfg(windows)]
+mod clipboard_windows {
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+
+    /// `CF_UNICODETEXT`：以 NUL 结尾的 UTF-16 文本。
+    const CF_UNICODETEXT: u32 = 13;
+
+    pub(super) fn set_text(text: &str) -> Result<(), String> {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = wide.len() * std::mem::size_of::<u16>();
+        // SAFETY: 所有句柄都来自本函数内的分配，长度由 `wide` 决定；
+        // `SetClipboardData` 成功后所有权移交系统，因此只在失败分支释放。
+        unsafe {
+            // `HWND` 传 0：把剪贴板关联到当前任务，`CloseClipboard` 时自动解除。
+            if OpenClipboard(0) == 0 {
+                return Err("无法打开系统剪贴板（可能被其它程序占用，请稍后重试）".to_string());
+            }
+            if EmptyClipboard() == 0 {
+                CloseClipboard();
+                return Err("清空系统剪贴板失败".to_string());
+            }
+            let handle: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if handle.is_null() {
+                CloseClipboard();
+                return Err("剪贴板缓冲区分配失败".to_string());
+            }
+            let target = GlobalLock(handle) as *mut u16;
+            if target.is_null() {
+                GlobalFree(handle);
+                CloseClipboard();
+                return Err("剪贴板缓冲区锁定失败".to_string());
+            }
+            ptr::copy_nonoverlapping(wide.as_ptr(), target, wide.len());
+            GlobalUnlock(handle);
+            // `SetClipboardData` 的句柄形参是 `HANDLE`（isize），而 `HGLOBAL` 是裸指针。
+            let stored: HANDLE = SetClipboardData(CF_UNICODETEXT, handle as HANDLE);
+            CloseClipboard();
+            if stored == 0 {
+                GlobalFree(handle);
+                return Err("写入系统剪贴板失败".to_string());
+            }
+        }
+        Ok(())
+    }
 }

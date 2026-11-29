@@ -35,16 +35,20 @@ describe("visibleSources（按显式关闭过滤）", () => {
     ]);
   });
 
-  it("WorkBuddy 两个来源各跟各的开关（关国内版不影响国际版）", () => {
-    expect(visibleSources({ workbuddy: true }).map((item) => item.key)).toEqual([
-      "workbuddy-ai",
-      "codebuddy-cli",
-      "vscode-ext",
-      "jetbrains",
-      "codebuddy-ide",
-    ]);
+  it("国际版单独关闭 → 国内版来源保留，国际版来源消失", () => {
     expect(visibleSources({ workbuddyAi: true }).map((item) => item.key)).toContain("workbuddy");
     expect(visibleSources({ workbuddyAi: true }).map((item) => item.key)).not.toContain("workbuddy-ai");
+  });
+
+  it("国内版关闭、国际版仍开启 → 国内版来源消失，国际版来源保留", () => {
+    expect(visibleSources({ workbuddy: true, workbuddyAi: false }).map((item) => item.key)).not.toContain("workbuddy");
+    expect(visibleSources({ workbuddy: true, workbuddyAi: false }).map((item) => item.key)).toContain("workbuddy-ai");
+  });
+
+  it("旧用户只剩 CN=0（国际版继承国内版）→ 两个 WorkBuddy 来源都消失", () => {
+    const keys = visibleSources({ workbuddy: true, workbuddyAi: true }).map((item) => item.key);
+    expect(keys).not.toContain("workbuddy");
+    expect(keys).not.toContain("workbuddy-ai");
   });
 
   it("全关：返回空数组（页面据此渲染空态，而不是留一个没有数据的标签）", () => {

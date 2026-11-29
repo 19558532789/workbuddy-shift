@@ -46,16 +46,24 @@ pub fn load_checkin_logs_with_variant() -> Vec<Value> {
     checkin_logs_with_variant(&load_checkin_logs(), &load_accounts())
 }
 
-pub(super) fn latest_today_result<'a>(
+/// 取某账号今日最近一条日志的结果与时间戳。
+///
+/// 日志按写入顺序追加，倒序查找命中即最新；时间戳缺失时回落 0（仅用于排序兜底）。
+pub(super) fn latest_today_entry<'a>(
     logs: &'a [Value],
     account_id: &str,
     today: &str,
-) -> Option<&'a str> {
+) -> Option<(&'a str, i64)> {
     logs.iter()
         .rev()
         .find(|entry| {
             entry.get("accountId").and_then(Value::as_str) == Some(account_id)
                 && date_str(entry.get("ts").and_then(Value::as_i64)) == today
         })
-        .and_then(|entry| entry.get("result").and_then(Value::as_str))
+        .map(|entry| {
+            (
+                entry.get("result").and_then(Value::as_str).unwrap_or(""),
+                entry.get("ts").and_then(Value::as_i64).unwrap_or(0),
+            )
+        })
 }

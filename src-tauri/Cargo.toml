@@ -63,5 +63,12 @@ libc = "0.2"
 
 # 托盘图标跟随「Windows 模式」：读 SystemUsesLightTheme，并监听该键变化。
 # 版本与依赖图里已有的那份一致（ring → rustls 链路），不引入新的下载。
+# DataExchange / Memory 只为托盘「复制诊断信息」写系统剪贴板（见 tray/platform.rs）；
+# 都是该 crate 已有的模块开关，不新增依赖、不改 Cargo.lock。
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Registry"] }
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+] }

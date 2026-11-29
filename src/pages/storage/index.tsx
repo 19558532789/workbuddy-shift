@@ -5,12 +5,18 @@ import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { DemoAction } from "@/components/demo-action";
 import type { StorageEntryKind } from "@/lib/types";
+import { normalizeVariant, variantLabel } from "@/lib/variant";
 
 import { CategoryTable } from "./category-table";
 import { ConfirmCleanDialog } from "./confirm-dialog";
 import { formatBytes } from "./format";
 import { StorageOverview } from "./overview";
-import { RESIDUAL_CLEAN_SCOPE_NOTE, residualBanner, residualSummary } from "./residual";
+import {
+  RESIDUAL_CLEAN_SCOPE_NOTE,
+  RESIDUAL_ROW_DELETE_SCOPE_NOTE,
+  residualBanner,
+  residualSummary,
+} from "./residual";
 import { SessionList, type StatusFilter } from "./session-list";
 import { TrashList } from "./trash-list";
 import { useStoragePage, type StorageTab } from "./use-storage-page";
@@ -36,6 +42,9 @@ export default function StoragePage() {
       page.scan.sessions.counts.softDeleted +
       page.scan.sessions.counts.orphan
     : 0;
+  /** R7-05：动作栏 / 提示条入口的 N 取扫描结果，且只代表**当前档位**。 */
+  const softDeletedCount = page.scan?.sessions.counts.softDeleted ?? 0;
+  const variantName = variantLabel(normalizeVariant(page.scan?.variant));
 
   const handleTabChange = (value: string) => {
     if (value === "categories" || value === "sessions" || value === "trash") {
@@ -63,6 +72,9 @@ export default function StoragePage() {
           </p>
         </div>
         <div className="flex items-center gap-2">
+          {page.refreshing ? (
+            <span className="text-xs text-muted-foreground">后台同步中…（可继续操作）</span>
+          ) : null}
           <DemoAction>
             <Button variant="outline" size="sm" onClick={() => void page.refresh()} disabled={page.busy}>
               <RefreshCw className={page.scanLoading ? "size-4 animate-spin" : "size-4"} />
@@ -127,14 +139,38 @@ export default function StoragePage() {
                           清理残留文件
                         </Button>
                       </DemoAction>
-                    ) : (
-                      <span className="text-xs">{residual.rowOnlyNote}</span>
-                    )}
+                    ) : null}
+                    {residual.showRowOnlyButton ? (
+                      <DemoAction>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="text-danger"
+                          disabled={page.busy || residual.rowOnlyDisabled}
+                          title={
+                            residual.rowOnlyDisabledReason ??
+                            residual.rowOnlyNote ??
+                            `删除${variantName}全部 ${residual.count} 条已删除行的数据库行（0 B，腾不出空间但能清掉脏数据）；不影响其它档位`
+                          }
+                          onClick={() => void page.previewSoftDeletedRowClean()}
+                        >
+                          <Trash2 className="size-3.5" />
+                          清理全部已删除行（{variantName} · {residual.count}）
+                        </Button>
+                      </DemoAction>
+                    ) : null}
                   </div>
-                  {residual.cleanDisabledReason ? (
-                    <div className="text-xs">{residual.cleanDisabledReason}</div>
+                  {residual.cleanDisabledReason ?? residual.rowOnlyDisabledReason ? (
+                    <div className="text-xs">
+                      {residual.cleanDisabledReason ?? residual.rowOnlyDisabledReason}
+                    </div>
                   ) : null}
-                  <div className="text-[11px] leading-5">{RESIDUAL_CLEAN_SCOPE_NOTE}</div>
+                  {residual.showCleanButton ? (
+                    <div className="text-[11px] leading-5">{RESIDUAL_CLEAN_SCOPE_NOTE}</div>
+                  ) : null}
+                  {residual.showRowOnlyButton ? (
+                    <div className="text-[11px] leading-5">{RESIDUAL_ROW_DELETE_SCOPE_NOTE}</div>
+                  ) : null}
                 </div>
               </div>
             </div>
@@ -187,6 +223,10 @@ export default function StoragePage() {
                   }
                   onCleanRedundant={() => void page.previewClean([{ kind: "redundantAll" }])}
                   onReveal={(path, mode, scope) => void page.reveal(path, mode, scope)}
+                  onBatchClean={(targets) => void page.previewClean(targets)}
+                  onCleanSoftDeleted={() => void page.previewSoftDeletedRowClean()}
+                  softDeletedCount={softDeletedCount}
+                  variantLabel={variantName}
                 />
               )}
             </TabsContent>

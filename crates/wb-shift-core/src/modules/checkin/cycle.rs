@@ -273,10 +273,39 @@ pub async fn run_checkin_cycle(_mode: CheckinCycleMode) -> Value {
     summary
 }
 
-/// True when every stored account has a today's log of `success` or `already`.
-///
-/// Empty account list is false so the tray keeps offering 一键签到.
-pub fn all_accounts_checked_in_today() -> bool {
+/// 今日签到进度（托盘菜单与轮询共用的纯数据，不含进程状态）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CheckinProgress {
+    /// 已签到（`success` / `already`）的应签账号数。
+    pub checked: usize,
+    /// 参与今日判定的账号总数（支持签到且未被排除）。
+    pub total: usize,
+    /// 今日最近一次成功 / 已签日志的时间戳（ms）；尚无签到记录时为 `None`。
+    pub latest_at: Option<i64>,
+    /// 账号库条目数。
+    ///
+    /// 只有它能区分「账号库为空」与「有账号但都不需要签到」（两者 `total` 都是 0）：
+    /// 前者要保留「一键签到」入口，后者才该显示「无需签到」。
+    pub accounts: usize,
+}
+
+impl CheckinProgress {
+    /// 是否已无需签到：有账号，且没有应签账号（仅国际版 / 全部排除）或应签账号均已签到。
+    ///
+    /// 与旧版布尔口径逐字一致（旧实现：账号库为空 → false；无待签到项 → true）。
+    /// 账号库为空时返回 false，调用方据此保留「一键签到」入口。
+    pub fn is_complete(&self) -> bool {
+        self.accounts > 0 && (self.total == 0 || self.checked == self.total)
+    }
+
+    /// 尚未签到的应签账号数。
+    pub fn pending(&self) -> usize {
+        self.total.saturating_sub(self.checked)
+    }
+}
+
+/// 读取今日签到进度（账号库 → 日志 → 配置的现场聚合）。
+pub fn all_accounts_checked_in_today() -> CheckinProgress {
     accounts_checked_in_today(
         &load_accounts(),
         &load_checkin_logs(),
@@ -285,36 +314,52 @@ pub fn all_accounts_checked_in_today() -> bool {
     )
 }
 
-/// 判定「今天是否所有应签到的账号都已签到」。
+/// 判定「今天应签账号的签到进度」。
 ///
 /// 只有允许自动签到的账号（见 `allows_auto_checkin`）参与判定：国际版没有签到接口，
 /// 关闭自动签到的账号也不会产生签到日志，若把它们算进来，托盘会永远显示「可签到」。
-/// 有账号但没有任何账号需要签到（例如只装了国际版、或全部关闭自动签到）时视为无需
-/// 签到，返回 true；账号库为空仍返回 false，保留「一键签到」入口。
+/// 有账号但没有任何账号需要签到（例如只装了国际版、或全部关闭自动签到）时
+/// `total = 0` 且 `accounts > 0`；账号库为空时两者都是 0，调用方按未签到保留
+/// 「一键签到」入口。
 pub fn accounts_checked_in_today(
     accounts: &[Value],
     logs: &[Value],
     today: &str,
     cfg: &Value,
-) -> bool {
+) -> CheckinProgress {
     if accounts.is_empty() {
-        return false;
+        return CheckinProgress::default();
     }
     let pending: Vec<&Value> = accounts
         .iter()
         .filter(|account| allows_auto_checkin(account, cfg))
         .collect();
     if pending.is_empty() {
-        return true;
-    }
-    pending.iter().all(|account| {
-        let Some(id) = account.get("id").and_then(Value::as_str) else {
-            return false;
+        return CheckinProgress {
+            accounts: accounts.len(),
+            ..CheckinProgress::default()
         };
-        latest_today_result(logs, id, today)
-            .map(|result| result == "success" || result == "already")
-            .unwrap_or(false)
-    })
+    }
+    let mut checked = 0usize;
+    let mut latest_at: Option<i64> = None;
+    for account in &pending {
+        let Some(id) = account.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some((result, ts)) = latest_today_entry(logs, id, today) else {
+            continue;
+        };
+        if result == "success" || result == "already" {
+            checked += 1;
+            latest_at = Some(latest_at.map_or(ts, |previous| previous.max(ts)));
+        }
+    }
+    CheckinProgress {
+        checked,
+        total: pending.len(),
+        latest_at,
+        accounts: accounts.len(),
+    }
 }
 
 /// 对全部账号批量签到（前端「刷新并签到」/ 一键签到）。

@@ -9,10 +9,13 @@ use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
+mod backup_reuse;
 mod bench;
 mod fixture;
+mod payload_fingerprint;
 mod redundant;
 mod reveal;
+mod session_paths;
 mod snapshot;
 mod soft_deleted;
 

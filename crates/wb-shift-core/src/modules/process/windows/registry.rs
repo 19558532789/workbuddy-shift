@@ -86,6 +86,124 @@ pub(super) fn is_existing_workbuddy_exe(path: &Path, variant: WbVariant) -> bool
     path.is_file() && is_workbuddy_exe_file_name(path, variant)
 }
 
+/// 把「版本目录里的运行程序」映射回启动器：`<root>\versions\<ver>\<Name>-app.exe`
+/// → `<root>\<Name>.exe`（启动器存在才返回）。
+///
+/// 只映射 `-app` 后缀的精确形态，且**要求中间目录就叫 `versions`**：
+/// - 非 `versions` 布局（例如 `D:\WorkBuddy\WorkBuddy-app.exe`）返回 `None`；
+/// - 启动器文件缺失也返回 `None`（调用方据此回退到缓存 / 注册表 / 兜底候选，
+///   绝不能把 `-app.exe` 当安装路径缓存下来）。
+///
+/// 纯字符串切分（同时接受 `\` 与 `/`），不依赖 `Path::file_name`——后者在非 Windows
+/// 宿主上不会按 `\` 切分，单测需要三平台都能跑；存在性检查才是唯一 I/O。
+pub(crate) fn launcher_from_running_exe(path: &Path) -> Option<PathBuf> {
+    let raw = path.to_string_lossy();
+    let sep = if raw.contains('\\') { '\\' } else { '/' };
+    let parts: Vec<&str> = raw.split(['\\', '/']).collect();
+    // 至少要到 `<root 段…>\versions\<ver>\<file>`：file / ver / versions 占最后三节。
+    if parts.len() < 4 {
+        return None;
+    }
+    let file = *parts.last()?;
+    let stem = image_stem(file);
+    let base = strip_app_suffix(stem)?;
+    if base.is_empty() {
+        return None;
+    }
+    // `versions` 是**文件往上第三节**（倒数第二是版本号目录）。
+    if !parts[parts.len() - 3].eq_ignore_ascii_case("versions") {
+        return None;
+    }
+    let root = parts[..parts.len() - 3].join(&sep.to_string());
+    if root.is_empty() {
+        return None;
+    }
+    let launcher = PathBuf::from(format!("{root}{sep}{base}.exe"));
+    if launcher.is_file() {
+        Some(launcher)
+    } else {
+        None
+    }
+}
+
+/// 去掉精确的 `-app` 后缀（大小写不敏感），其余一律不动。
+///
+/// 只匹配后缀，所以 `workbuddy-cu` / `workbuddy-cua` / `WorkBuddyAI` 都不会被改写。
+/// 用 `get(cut..)` 定位而不是字节切片：文件名可能含多字节字符，`-4` 处的字节切片
+/// 若落在字符中间会 panic（零 panic 约束）。
+fn strip_app_suffix(stem: &str) -> Option<&str> {
+    const SUFFIX: &str = "-app";
+    let cut = stem.len().checked_sub(SUFFIX.len())?;
+    if cut == 0 {
+        return None;
+    }
+    let tail = stem.get(cut..)?;
+    if tail.eq_ignore_ascii_case(SUFFIX) {
+        stem.get(..cut)
+    } else {
+        None
+    }
+}
+
+/// 注册表测试写入的目录名前缀（`workbuddy-shift-registry-probe-<tag>-<pid>`）。
+#[cfg(test)]
+const REGISTRY_PROBE_PREFIX: &str = "workbuddy-shift-registry-probe-";
+
+/// 某个注册表默认值是否是**上一轮测试遗留**的假路径。
+///
+/// 判据必须同时成立：① 路径前缀在系统 TEMP 下；② 路径含
+/// [`REGISTRY_PROBE_PREFIX`]。只看前缀不够（真实安装也可能在自定义目录），
+/// 只看前缀包含也不够（`D:\Temp\…` 这类非系统 TEMP 目录不能算）。
+/// 路径比较按 Windows 语义归一：`/` → `\`、忽略大小写、去首尾引号与空白。
+#[cfg(test)]
+pub(super) fn is_probe_leftover(value: &str) -> bool {
+    is_probe_leftover_at(value, &std::env::temp_dir())
+}
+
+/// [`is_probe_leftover`] 的可注入版本（TEMP 目录由调用方给，单测才能三平台确定）。
+#[cfg(test)]
+pub(super) fn is_probe_leftover_at(value: &str, temp_dir: &Path) -> bool {
+    let value = value.trim().trim_matches('"').trim();
+    if value.is_empty() {
+        return false;
+    }
+    let normalized = value.replace('/', "\\").to_ascii_lowercase();
+    if !normalized.contains(REGISTRY_PROBE_PREFIX) {
+        return false;
+    }
+    let temp = temp_dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let temp = temp.trim_end_matches('\\');
+    if temp.is_empty() {
+        return false;
+    }
+    normalized == temp || normalized.starts_with(&format!("{temp}\\"))
+}
+
+/// 清理 App Paths 合成项时该拿「原默认值」怎么办。
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AppPathsCleanup {
+    /// 直接删键，不写回。
+    DeleteKey,
+    /// 写回真实原默认值（本机真装了客户端时不能把用户的键删掉）。
+    Restore(String),
+}
+
+/// 纯决策：`prev` 为 `None`（原本没有值）或 [`is_probe_leftover`] 命中的残留时只删键。
+///
+/// 把残留写回去等于把一轮测试的垃圾永久传给下一轮——本机
+/// `App Paths\WorkBuddy.exe` 的 TEMP 假路径就是这样被传了好几轮。
+#[cfg(test)]
+pub(super) fn app_paths_cleanup_action(prev: Option<&str>) -> AppPathsCleanup {
+    match prev.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) if !is_probe_leftover(value) => AppPathsCleanup::Restore(value.to_string()),
+        _ => AppPathsCleanup::DeleteKey,
+    }
+}
+
 /// 记住已存在的 exe；缓存已是同一路径则不重复写。
 #[cfg(target_os = "windows")]
 pub(crate) fn persist_workbuddy_exe(path: &Path, variant: WbVariant) {

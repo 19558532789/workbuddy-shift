@@ -51,6 +51,10 @@ jobs:
       # 交叉编译 x86_64，跑测试需要 Rosetta，不适用于本 job。
       - name: Run tests
         run: cargo test -p wb-shift-core
+        env:
+          # 注册表用例（App Paths / Uninstall 合成项）默认在开发机上跳过，避免污染作者
+          # 自己的 HKCU；CI 的 windows runner 是一次性的，显式打开以保留这组覆盖。
+          WB_SHIFT_REGISTRY_TESTS: ${{ runner.os == 'Windows' && '1' || '0' }}
 
       # companion-core / companion-runtime 不依赖 tauri/webkit，三平台都能跑。
       # 此前 CI 从未执行这 90+ 个测试；设置/适配器的回归只有这里能拦住。

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 
 import {
-  readPreference,
+  parseStoredBoolean,
   subscribePreferenceChanges,
   writePreference,
   type PersistedPreferenceOptions,
@@ -23,7 +23,8 @@ import type { WbVariant } from "@/lib/types";
  * - 默认值：现有的各个端默认开启；JetBrains 端默认关闭（作者要求的灰度策略）。
  *
  * 持久化在 localStorage（与 `workbuddy-shift.compact` / `workbuddy-shift.theme` 同风格），
- * 键名 `workbuddy-shift.tools.<id>`，值 `"1"` / `"0"`；缺省时取 `defaultEnabled`。
+ * 键名 `workbuddy-shift.tools.<id>`，值 `"1"` / `"0"`；键缺失或值不是 `"0"`/`"1"`
+ * （损坏）视为无有效记录，按 `defaultEnabled` 兜底。
  */
 export type ToolId = "workbuddy" | "workbuddyAi" | "codebuddyIde" | "codebuddyCli" | "vscodeExt" | "jetbrains";
 
@@ -85,16 +86,49 @@ function toolStorageKey(id: ToolId): string {
   return `workbuddy-shift.tools.${id}`;
 }
 
+/** 读取原始存储值；存储不可用（隐私模式等）时返回 `null`，与「键缺失」同处理。 */
+function readStoredRaw(id: ToolId): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return localStorage.getItem(toolStorageKey(id));
+  } catch {
+    return null;
+  }
+}
+
+/** 某个工具开关解析后的完整状态：入口是否可见 + 是否被用户显式关闭。 */
+export interface ToolState {
+  enabled: boolean;
+  explicitDisabled: boolean;
+}
+
 /**
- * 构造某个工具开关的持久化选项。
+ * 开关统一解析出口：入口判定与数据视图判定共用这一份结果，避免两套口径分叉。
  *
- * 读取语义与拆分前一致：键缺失才用 `fallback`，其余非 `"1"` 文本一律视为关闭。
+ * - 原始值 `"1"` → 开启；`"0"` → 显式关闭；
+ * - 键缺失 / 值损坏（空串、`"true"`、大小写、带空格等）/ 存储不可用 → 视为无有效记录；
+ * - `workbuddyAi` 无有效记录时继承旧的单一 `workbuddy` 开关（拆分前那个开关控制的是
+ *   整个 WorkBuddy 工具）；其余工具回退到 `defaultEnabled`，且不算显式关闭。
+ */
+export function resolveToolState(id: ToolId): ToolState {
+  const raw = readStoredRaw(id);
+  if (raw === "1") return { enabled: true, explicitDisabled: false };
+  if (raw === "0") return { enabled: false, explicitDisabled: true };
+  if (id === "workbuddyAi") return resolveToolState("workbuddy");
+  const def = SUPPORTED_TOOLS.find((tool) => tool.id === id);
+  return { enabled: def?.defaultEnabled ?? true, explicitDisabled: false };
+}
+
+/**
+ * 构造某个工具开关的持久化选项（写路径用；读取已统一走 `resolveToolState`）。
+ *
+ * 键缺失 / 非 `"0"`/`"1"` 的损坏值都视为无有效记录，回退默认值，不把损坏值当成关闭。
  */
 function buildToolPreference(id: ToolId, fallback: boolean): PersistedPreferenceOptions<boolean> {
   return {
     key: toolStorageKey(id),
     fallback,
-    parse: (raw: string) => raw === "1",
+    parse: parseStoredBoolean,
     serialize: (enabled: boolean) => (enabled ? "1" : "0"),
     eventName: TOOLS_CHANGED_EVENT,
   };
@@ -108,17 +142,7 @@ function buildToolPreference(id: ToolId, fallback: boolean): PersistedPreference
  * `defaultEnabled` 默认开启。
  */
 function legacyWorkbuddyEnabled(): boolean {
-  const def = SUPPORTED_TOOLS.find((tool) => tool.id === "workbuddy");
-  return readPreference(buildToolPreference("workbuddy", def?.defaultEnabled ?? true));
-}
-
-function toolPreference(id: ToolId): PersistedPreferenceOptions<boolean> {
-  if (id === "workbuddyAi") {
-    // 国际版专用的键一旦写过就不再走回退（见下面的 migrateWorkbuddySplit）。
-    return buildToolPreference("workbuddyAi", legacyWorkbuddyEnabled());
-  }
-  const def = SUPPORTED_TOOLS.find((tool) => tool.id === id);
-  return buildToolPreference(id, def?.defaultEnabled ?? true);
+  return resolveToolState("workbuddy").enabled;
 }
 
 /**
@@ -140,6 +164,11 @@ function migrateWorkbuddySplit(): void {
   }
   const resolved = legacyWorkbuddyEnabled();
   writePreference(buildToolPreference("workbuddyAi", resolved), resolved);
+}
+
+function toolPreference(id: ToolId): PersistedPreferenceOptions<boolean> {
+  const def = SUPPORTED_TOOLS.find((tool) => tool.id === id);
+  return buildToolPreference(id, def?.defaultEnabled ?? true);
 }
 
 /**
@@ -169,7 +198,7 @@ export function workbuddyEntryEnabled(
 }
 
 export function isToolEnabled(id: ToolId): boolean {
-  return readPreference(toolPreference(id));
+  return resolveToolState(id).enabled;
 }
 
 export function setToolEnabled(id: ToolId, enabled: boolean): void {
@@ -181,22 +210,16 @@ export function setToolEnabled(id: ToolId, enabled: boolean): void {
 
 /**
  * 用户是否**显式关闭**了某个工具。数据视图（关联会话 / Token 统计 / 积分统计）
- * 的过滤只认这一条判定，与入口判定 `isToolEnabled` 刻意分开：
+ * 的过滤只认这一条判定；与入口判定 `isToolEnabled` 同出 `resolveToolState`，
+ * 保证「入口隐藏 ⇔ 视图隐藏」。
  *
  * - `defaultEnabled: false`（JetBrains 的灰度策略）**不算关闭**：入口默认不出现，
  *   但它的历史数据仍要能看——否则用户装过 JetBrains 插件却默认看不到任何统计；
  * - 键缺失、值既不是 `"1"` 也不是 `"0"`（损坏）、存储不可用（隐私模式）一律不算关闭；
- * - 只读原始存储，不走 `toolPreference` 的回退链：`workbuddyAi` 键缺失时那条回退是给
- *   入口用的（旧用户关掉 WorkBuddy 后国际版入口别复活），而「国际版数据视图是否保留」
- *   要按用户对国际版的显式操作为准。
+ * - `workbuddyAi` 无有效记录时继承 `workbuddy` 的显式关闭状态。
  */
 export function isToolExplicitlyDisabled(id: ToolId): boolean {
-  if (typeof window === "undefined") return false;
-  try {
-    return localStorage.getItem(toolStorageKey(id)) === "0";
-  } catch {
-    return false;
-  }
+  return resolveToolState(id).explicitDisabled;
 }
 
 /** 显式关闭的快照：`true` = 用户在设置页把它关掉了（只有这种情况才隐藏数据视图）。 */
@@ -215,8 +238,9 @@ function readExplicitDisables(): ExplicitToolDisables {
 /**
  * 订阅「显式关闭」快照；设置页改动后（同页事件 + 其它标签页 storage 事件）立即同步。
  *
- * 与 `useSupportedTools` 分开而不是复用：两者的判定源不同（回退链 vs 原始存储），
- * 混用会让 JetBrains 这类默认关闭的工具在视图里被误删。
+ * 与 `useSupportedTools` 分开而不是复用：入口快照回答「开关是否开着」，视图快照回答
+ * 「是否被显式关闭」——`defaultEnabled: false` 的 JetBrains 两项结论不同，混在一起
+ * 会把它的历史数据误删。
  */
 export function useExplicitToolDisables(): ExplicitToolDisables {
   const [state, setState] = useState<ExplicitToolDisables>(readExplicitDisables);
@@ -233,6 +257,20 @@ export function toolViewVisible(
   id: ToolId,
 ): boolean {
   return disables?.[id] !== true;
+}
+
+/**
+ * WorkBuddy 聚合条目是否保留（关联会话标签 / 积分筛选项共用一个 WorkBuddy 条目）。
+ *
+ * 与 `resolveToolState` 同一口径：国际版快照缺失时继承国内版——旧用户遗留的 `workbuddy=0`
+ * 不能被国际版的「未显式操作」抵消。两档都显式关闭才移除；任一档未被显式关闭即保留。
+ */
+export function workbuddyViewVisible(
+  disables: Partial<Record<ToolId, boolean>> | undefined,
+): boolean {
+  const cnDisabled = disables?.workbuddy === true;
+  const aiDisabled = disables?.workbuddyAi ?? cnDisabled;
+  return !cnDisabled || !aiDisabled;
 }
 
 function readAll(): Record<ToolId, boolean> {

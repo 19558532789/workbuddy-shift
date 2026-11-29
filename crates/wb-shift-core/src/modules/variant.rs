@@ -35,8 +35,24 @@ const AI_AUTH_FILE_NAME: &str = "workbuddy-desktop-ai.info";
 const CN_DATA_ROOT: &str = ".workbuddy";
 const AI_DATA_ROOT: &str = ".workbuddy-ai";
 
+/// Windows **安装/启动名**：启动器与注册表 probe、兜底候选、默认路径都用它。
 const CN_WINDOWS_IMAGES: [&str; 1] = ["WorkBuddy"];
 const AI_WINDOWS_IMAGES: [&str; 1] = ["WorkBuddyAI"];
+
+/// Windows **运行中进程映像名**（与安装名分开，见 [`WbVariant::windows_process_image_names`]）。
+///
+/// 国内版客户端由启动器 `WorkBuddy.exe` 拉起，真正持续运行的是
+/// `<root>\versions\<ver>\WorkBuddy-app.exe`（2026-11-29 本机实测：8 个进程全部是 `-app`，
+/// `tasklist /FI "IMAGENAME eq WorkBuddy.exe"` 为空集）。只认安装名会让
+/// 「运行中」判定全线失灵（页头、切号关进程、会话复制门禁、存储清理锁、诊断、托盘）。
+///
+/// 只做**精确等价**匹配，不得改成前缀/子串：本机同时存在 `workbuddy-cu`、
+/// `workbuddy-cua`（computer-use 插件）与 `workbuddy-shift-desktop`（本工具），
+/// 模糊匹配会把它们当成客户端。
+///
+/// 国际版的 `-app` 形态**未实测**，本轮不猜 `WorkBuddyAI-app`（见清单「待实测」）。
+const CN_WINDOWS_PROCESS_IMAGES: [&str; 2] = ["WorkBuddy", "WorkBuddy-app"];
+const AI_WINDOWS_PROCESS_IMAGES: [&str; 1] = ["WorkBuddyAI"];
 
 const CN_MACOS_APPS: [&str; 1] = ["WorkBuddy.app"];
 const AI_MACOS_APPS: [&str; 1] = ["WorkBuddy AI.app"];
@@ -324,11 +340,27 @@ impl WbVariant {
     // 应用身份
     // -----------------------------------------------------------------------
 
-    /// Windows 映像名（精确等价匹配，忽略 `.exe` 与大小写）。
+    /// Windows **安装/启动名**（精确等价匹配，忽略 `.exe` 与大小写）。
+    ///
+    /// 只用于「启动哪个程序、去哪找安装」：`launch_workbuddy` 的默认 exe、
+    /// 注册表 probe、兜底候选目录、默认安装路径。**不要**用它判断进程是否在运行，
+    /// 运行中的映像名见 [`Self::windows_process_image_names`]。
     pub fn windows_image_names(self) -> &'static [&'static str] {
         match self {
             Self::Cn => &CN_WINDOWS_IMAGES,
             Self::Ai => &AI_WINDOWS_IMAGES,
+        }
+    }
+
+    /// Windows **运行中进程**的映像名（精确等价匹配，忽略 `.exe` 与大小写）。
+    ///
+    /// 与 [`Self::windows_image_names`] 分开是有意的：国内版真正运行的是
+    /// `versions\<ver>\WorkBuddy-app.exe`，但缓存、注册表与候选路径必须仍指向启动器
+    /// `WorkBuddy.exe`——把 `-app` 写进缓存会绕过启动器的版本管理。
+    pub fn windows_process_image_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Cn => &CN_WINDOWS_PROCESS_IMAGES,
+            Self::Ai => &AI_WINDOWS_PROCESS_IMAGES,
         }
     }
 
@@ -626,6 +658,32 @@ mod tests {
         assert_ne!(WbVariant::Cn.data_root(), WbVariant::Ai.data_root());
         assert_eq!(WbVariant::Cn.exe_cache_key(), "cn");
         assert_eq!(WbVariant::Ai.exe_cache_key(), "ai");
+    }
+
+    /// 运行名与安装名必须分开：`-app` 只进「进程识别」，不进「启动/安装」。
+    ///
+    /// 否则缓存与注册表候选会写成 `versions\<ver>\WorkBuddy-app.exe`，绕过启动器
+    /// 的版本管理；反过来只留安装名，则「运行中」判定永远为假（本机实测）。
+    #[test]
+    fn windows_process_images_include_versioned_app_without_touching_install_names() {
+        assert_eq!(
+            WbVariant::Cn.windows_process_image_names(),
+            ["WorkBuddy", "WorkBuddy-app"].as_slice()
+        );
+        assert_eq!(
+            WbVariant::Ai.windows_process_image_names(),
+            ["WorkBuddyAI"].as_slice(),
+            "国际版 -app 形态未实测，本轮不得臆造"
+        );
+        // 安装名保持启动器：`launch_workbuddy` 的 [0]、注册表 probe、默认路径都靠它。
+        assert_eq!(
+            WbVariant::Cn.windows_image_names(),
+            ["WorkBuddy"].as_slice()
+        );
+        assert_eq!(
+            WbVariant::Ai.windows_image_names(),
+            ["WorkBuddyAI"].as_slice()
+        );
     }
 
     #[test]

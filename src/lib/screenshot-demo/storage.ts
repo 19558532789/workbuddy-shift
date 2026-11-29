@@ -146,12 +146,12 @@ function sessions(): StorageSessionsPayload {
     bytes: 18 * MB,
     files: 42,
     entries: [
-      { kind: "body", label: "会话正文", path: `${cwd}/projects/ws/${id}.jsonl`, bytes: 12 * MB, files: 1, exists: presence !== "bodyMissing" },
-      { kind: "sidecar", label: "附属目录", path: `${cwd}/projects/ws/${id}/`, bytes: 4 * MB, files: 30, exists: true },
-      { kind: "artifact-index", label: "产物索引", path: `${cwd}/artifact-index/${id}.json`, bytes: 20 * 1024, files: 1, exists: true },
-      { kind: "file-history", label: "文件历史", path: `${cwd}/file-history/${id}/`, bytes: 1.8 * MB, files: 9, exists: true },
-      { kind: "changes-index", label: "变更索引", path: `${cwd}/changes-index/${id}.json`, bytes: 8 * 1024, files: 1, exists: true },
-      { kind: "changes-detail", label: "变更明细", path: `${cwd}/changes-detail/${id}/`, bytes: 120 * 1024, files: 2, exists: presence === "present" },
+      { kind: "body", label: "会话正文", path: `${cwd}/projects/ws/${id}.jsonl`, bytes: 12 * MB, files: 1, exists: presence !== "bodyMissing", mtimeMs: now - 3600_000 },
+      { kind: "sidecar", label: "附属目录", path: `${cwd}/projects/ws/${id}/`, bytes: 4 * MB, files: 30, exists: true, mtimeMs: now - 3600_000 },
+      { kind: "artifact-index", label: "产物索引", path: `${cwd}/artifact-index/${id}.json`, bytes: 20 * 1024, files: 1, exists: true, mtimeMs: now - 3900_000 },
+      { kind: "file-history", label: "文件历史", path: `${cwd}/file-history/${id}/`, bytes: 1.8 * MB, files: 9, exists: true, mtimeMs: now - 4200_000 },
+      { kind: "changes-index", label: "变更索引", path: `${cwd}/changes-index/${id}.json`, bytes: 8 * 1024, files: 1, exists: true, mtimeMs: now - 4500_000 },
+      { kind: "changes-detail", label: "变更明细", path: `${cwd}/changes-detail/${id}/`, bytes: 120 * 1024, files: 2, exists: presence === "present", mtimeMs: now - 4800_000 },
     ],
   }));
   // 演示数据里同组同账号有 3 份存活副本 → 留 1 份，可清理 2 条。

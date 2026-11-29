@@ -263,12 +263,11 @@
             json!({"accountId": "b", "result": "already", "ts": 1_700_000_100_000_i64}),
         ];
         let today = date_str(Some(1_700_000_000_000));
-        assert!(accounts_checked_in_today(
-            &accounts,
-            &logs,
-            &today,
-            &json!({})
-        ));
+        let progress = accounts_checked_in_today(&accounts, &logs, &today, &json!({}));
+        assert!(progress.is_complete());
+        assert_eq!(progress.checked, 2);
+        assert_eq!(progress.total, 2);
+        assert_eq!(progress.latest_at, Some(1_700_000_100_000_i64));
     }
 
     #[test]
@@ -279,29 +278,22 @@
             json!({"accountId": "a", "result": "error", "ts": 1_700_000_200_000_i64}),
         ];
         let today = date_str(Some(1_700_000_200_000));
-        assert!(!accounts_checked_in_today(
-            &accounts,
-            &logs,
-            &today,
-            &json!({})
-        ));
+        let progress = accounts_checked_in_today(&accounts, &logs, &today, &json!({}));
+        assert!(!progress.is_complete());
+        assert_eq!(progress.checked, 0);
+        assert_eq!(progress.total, 1);
     }
 
     #[test]
     fn checked_in_today_false_when_empty_or_missing() {
-        assert!(!accounts_checked_in_today(
-            &[],
-            &[],
-            "2026-08-19",
-            &json!({})
-        ));
+        let empty = accounts_checked_in_today(&[], &[], "2026-08-19", &json!({}));
+        assert!(!empty.is_complete());
+        assert_eq!(empty.total, 0);
         let accounts = vec![json!({"id": "a"})];
-        assert!(!accounts_checked_in_today(
-            &accounts,
-            &[],
-            "2026-08-19",
-            &json!({})
-        ));
+        let missing = accounts_checked_in_today(&accounts, &[], "2026-08-19", &json!({}));
+        assert!(!missing.is_complete());
+        assert_eq!(missing.checked, 0);
+        assert_eq!(missing.total, 1);
     }
 
     /// 国际版账号不会有签到日志，不得让托盘永远显示「可签到」。
@@ -316,26 +308,21 @@
 
         // 仅国际版账号：没有待签到项，不再提示「可签到」。
         let ai_only = vec![json!({"id": "ai-1", "variant": "ai"})];
-        assert!(accounts_checked_in_today(&ai_only, &[], &today, &json!({})));
+        assert!(accounts_checked_in_today(&ai_only, &[], &today, &json!({})).is_complete());
 
         // 国内版已签 + 国际版无日志：国际版不拖累判定。
         let mixed = vec![
             json!({"id": "cn-1", "variant": "cn"}),
             json!({"id": "ai-1", "variant": "ai"}),
         ];
-        assert!(accounts_checked_in_today(&mixed, &logs, &today, &json!({})));
+        assert!(accounts_checked_in_today(&mixed, &logs, &today, &json!({})).is_complete());
 
         // 国内版未签 + 国际版无日志：仍需签到。
         let pending_cn = vec![
             json!({"id": "cn-2", "variant": "cn"}),
             json!({"id": "ai-1", "variant": "ai"}),
         ];
-        assert!(!accounts_checked_in_today(
-            &pending_cn,
-            &logs,
-            &today,
-            &json!({})
-        ));
+        assert!(!accounts_checked_in_today(&pending_cn, &logs, &today, &json!({})).is_complete());
     }
 
     /// 关闭自动签到的账号同样不参与判定；全部关闭时视为无需签到。
@@ -355,7 +342,7 @@
             &[],
             &today,
             &json!({"excluded_account_ids": ["cn-1"]})
-        ));
+        ).is_complete());
 
         // 关闭的账号不参与判定，未关闭的账号未签时仍提示「可签到」。
         let mixed_excluded = vec![
@@ -367,7 +354,7 @@
             &logs,
             &today,
             &json!({"excluded_account_ids": ["cn-1"]})
-        ));
+        ).is_complete());
     }
 
     #[test]

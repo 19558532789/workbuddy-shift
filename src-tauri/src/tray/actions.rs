@@ -1,54 +1,107 @@
-//! 托盘点击/轻量模式/签到与更新动作。
+//! 托盘点击 / 轻量模式 / 签到 / 排障入口与更新动作。
 
 use super::*;
 
+/// 切换进度的最长静默间隔（ms）：超过这个时间没有任何 `switch-progress` 事件，
+/// 就认为这次切换已经结束或已异常中断，把「退出应用」解禁。
+///
+/// 切换的几个长阶段（关进程、复制会话）会安静几十秒，因此不能取得太短；
+/// 取 20 秒既能覆盖阶段间隙，又不会在一次失败切换后把退出项锁住太久。
+const SWITCH_BUSY_LEASE_MS: i64 = 20_000;
+
+/// 轻量模式成功后的 tooltip（含实测释放量，见清单 R7-09）。
+pub(crate) const LIGHTWEIGHT_TOOLTIP: &str = "轻量模式：已释放主界面（约 548 MB）";
+
+/// 轻量模式切换失败的通知标题。
+pub(crate) const LIGHTWEIGHT_FAILED_TITLE: &str = "轻量模式切换失败";
+/// 主界面重建失败的通知标题。
+pub(crate) const REBUILD_FAILED_TITLE: &str = "主界面重建失败";
+/// 主界面重建失败的通知正文（重试一次后仍失败才会出现）。
+pub(crate) const REBUILD_FAILED_BODY: &str = "主界面重建失败，请退出应用后重开";
+
+/// 主窗口重建的尝试次数：第一次失败后立即重试一次（WebView2 首次创建偶发失败）。
+const REBUILD_ATTEMPTS: usize = 2;
+
+// ---------------------------------------------------------------------------
+// 轻量模式
+// ---------------------------------------------------------------------------
+
+/// 轻量模式的状态推导结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LightweightState {
+    /// 事实：主界面是否已释放（`get_webview_window("main").is_none()`）。
+    pub(crate) active: bool,
+    /// 缓存是否已经与事实脱节（脱节时调用方必须回写缓存）。
+    pub(crate) cache_stale: bool,
+}
+
+/// 轻量模式状态推导（**纯函数**）：窗口是否存在 × 缓存标志四象限。
+///
+/// R7-09 的判定口径：`active` 只看事实（窗口不在 = 已释放），
+/// `cache_stale` 用于发现「缓存说的和事实不一致」——此时勾选必须跟着事实走，
+/// 缓存被覆盖，而不是反过来。
+pub(crate) fn lightweight_state(window_exists: bool, cached: bool) -> LightweightState {
+    let active = !window_exists;
+    LightweightState {
+        active,
+        cache_stale: active != cached,
+    }
+}
+
+/// 事实来源：主窗口的 WebView 是否已经不存在。
+pub(crate) fn lightweight_fact<R: Runtime>(app: &AppHandle<R>) -> bool {
+    app.get_webview_window(MAIN_WINDOW_LABEL).is_none()
+}
+
+/// 轻量模式失败时的用户文案（固定前缀 + 原始错误）。
+pub(crate) fn lightweight_failure_message(detail: &str) -> String {
+    format!("{LIGHTWEIGHT_FAILED_TITLE}：{detail}")
+}
+
 pub(crate) fn toggle_lightweight<R: Runtime>(app: &AppHandle<R>) {
-    if LIGHTWEIGHT_MODE.load(Ordering::Acquire) {
+    // 判定走事实来源，缓存只作展示；窗口被别处销毁（含上一次失败的 destroy，
+    // 或用户点过 ✕）时也能得到正确方向。
+    if lightweight_fact(app) {
         exit_lightweight(app);
     } else {
         enter_lightweight(app);
     }
 }
 
+/// 释放主界面：`destroy()` 掉 main 窗口，失败则回退 `hide()` 并如实报告。
 pub(crate) fn enter_lightweight<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        if window.destroy().is_err() {
-            // CheckMenuItem may have already toggled visually; restore it.
-            refresh_tray_menu(app);
+        if let Err(error) = window.destroy() {
+            // 不再静默：至少把界面从屏幕上收走（hide 不会释放 WebView2），
+            // 再把真实原因写进 error.log 并弹通知。
+            let _ = window.hide();
+            lightweight_failed(app, &error.to_string());
             return;
         }
     }
     apply_dock_visible(app, false);
-    LIGHTWEIGHT_MODE.store(true, Ordering::Release);
-    refresh_tray_menu(app);
+    emit_main_window_visible(app, false);
+    sync_lightweight_state(app);
+    show_lightweight_tooltip(app);
+    hint_lightweight_once(app);
 }
 
+/// 恢复主界面：按配置重建（失败重试一次），再 show / unminimize / focus。
 pub(crate) fn exit_lightweight<R: Runtime>(app: &AppHandle<R>) {
-    // Regular / dock first so a from_config window is not created while Accessory.
+    // Regular / dock 先恢复：否则 from_config 建出来的窗口可能落在 Accessory 态。
     apply_dock_visible(app, true);
     if app.get_webview_window(MAIN_WINDOW_LABEL).is_none() {
-        let Some(config) = app
-            .config()
-            .app
-            .windows
-            .iter()
-            .find(|window| window.label == MAIN_WINDOW_LABEL)
-            .cloned()
-        else {
+        if let Err(detail) = rebuild_main_window(app) {
+            error_log::record("tray", REBUILD_FAILED_TITLE, &detail);
+            notify_user(app, REBUILD_FAILED_TITLE, REBUILD_FAILED_BODY);
+            // 窗口没建起来：把任务栏 / Dock 入口退回托盘形态，避免留一个点不开的空项。
             apply_dock_visible(app, false);
-            refresh_tray_menu(app);
-            return;
-        };
-        if WebviewWindowBuilder::from_config(app, &config)
-            .and_then(|builder| builder.build())
-            .is_err()
-        {
-            apply_dock_visible(app, false);
+            sync_lightweight_state(app);
             refresh_tray_menu(app);
             return;
         }
     }
-    // Window exists now: Windows skip_taskbar was a no-op before recreate.
+    // 窗口已存在：Windows 的 skip_taskbar 在重建前是空操作，这里再恢复一次。
     apply_dock_visible(app, true);
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = window.show();
@@ -56,21 +109,144 @@ pub(crate) fn exit_lightweight<R: Runtime>(app: &AppHandle<R>) {
         let _ = window.set_focus();
     }
     emit_main_window_visible(app, true);
-    LIGHTWEIGHT_MODE.store(false, Ordering::Release);
+    sync_lightweight_state(app);
     refresh_tray_menu(app);
 }
 
-pub(crate) fn open_github<R: Runtime>(app: &AppHandle<R>) {
-    let url = format!(
-        "https://github.com/{}/{}",
-        update::GITHUB_OWNER,
-        update::GITHUB_REPO
-    );
-    let _ = app.opener().open_url(url, None::<&str>);
+/// 按 `tauri.conf.json` 里的 `main` 配置重建主窗口；失败重试一次。
+fn rebuild_main_window<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == MAIN_WINDOW_LABEL)
+        .cloned()
+        .ok_or_else(|| "配置里没有 label = main 的窗口定义".to_string())?;
+    let mut last_error = String::new();
+    for _ in 0..REBUILD_ATTEMPTS {
+        match WebviewWindowBuilder::from_config(app, &config).and_then(|builder| builder.build()) {
+            Ok(_) => return Ok(()),
+            Err(error) => last_error = error.to_string(),
+        }
+    }
+    Err(last_error)
 }
+
+/// 轻量模式切换失败：日志 + 通知 + 勾选回到事实。
+fn lightweight_failed<R: Runtime>(app: &AppHandle<R>, detail: &str) {
+    let message = lightweight_failure_message(detail);
+    error_log::record("tray", LIGHTWEIGHT_FAILED_TITLE, detail);
+    notify_user(app, LIGHTWEIGHT_FAILED_TITLE, &message);
+    sync_lightweight_state(app);
+    refresh_tray_menu(app);
+}
+
+/// 成功进入轻量模式后的 tooltip：8 秒后由 `restore_tooltip_after` 复位。
+fn show_lightweight_tooltip<R: Runtime>(app: &AppHandle<R>) {
+    let generation = bump_tooltip_generation();
+    set_tray_tooltip(app, LIGHTWEIGHT_TOOLTIP);
+    restore_tooltip_after(app.clone(), generation);
+}
+
+// ---------------------------------------------------------------------------
+// 忙态（「退出应用」保护）
+// ---------------------------------------------------------------------------
+
+/// 切换是否仍在进行（`switch-progress` 租约未过期）。
+pub(crate) fn switch_busy() -> bool {
+    let until = SWITCH_BUSY_UNTIL_MS.load(Ordering::Acquire);
+    until > 0 && crate::modules::config::now_ms() < until
+}
+
+/// 当前忙态：切换 > 签到 > 清理 > 更新下载（同一时刻只可能有一项真正在跑）。
+pub(crate) fn current_busy() -> TrayBusy {
+    if switch_busy() {
+        return TrayBusy::Switch;
+    }
+    if CHECKIN_BUSY.load(Ordering::Acquire) {
+        return TrayBusy::Checkin;
+    }
+    // 清理请求的在飞计数由 `commands::storage` 维护（见 `CleanBusyGuard`）：
+    // 中途退出会留下半完成的库与回收站，所以清理期间同样禁用退出。
+    if crate::commands::clean_in_flight() {
+        return TrayBusy::Clean;
+    }
+    if matches!(
+        crate::update_service::snapshot().phase,
+        UpdatePhase::Downloading
+    ) {
+        return TrayBusy::Update;
+    }
+    TrayBusy::None
+}
+
+/// 记录一次切换进度：续租「切换进行中」，并在租约到期后解禁退出项。
+///
+/// 切换没有「结束」事件（`commands/switch.rs` 只推进度），因此用**租约**建模：
+/// 每条进度把截止时间推到 20 秒后；到期仍无新进度就重新计算菜单。
+/// 每条进度都会登记一个带代际的清理任务，被后续进度顶掉的任务直接返回，
+/// 不会提前解禁。
+pub(crate) fn mark_switch_busy<R: Runtime>(app: &AppHandle<R>) {
+    let generation = SWITCH_BUSY_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    let was_busy = switch_busy();
+    SWITCH_BUSY_UNTIL_MS.store(
+        crate::modules::config::now_ms() + SWITCH_BUSY_LEASE_MS,
+        Ordering::Release,
+    );
+    if !was_busy {
+        refresh_tray_menu(app);
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(SWITCH_BUSY_LEASE_MS as u64)).await;
+        if SWITCH_BUSY_GENERATION.load(Ordering::Acquire) != generation {
+            return;
+        }
+        SWITCH_BUSY_UNTIL_MS.store(0, Ordering::Release);
+        refresh_tray_menu(&app);
+    });
+}
+
+/// 订阅宿主的 `switch-progress` 事件（`commands/switch.rs` 已在推，托盘只读）。
+pub(crate) fn watch_switch_progress<R: Runtime>(app: &AppHandle<R>) {
+    let handle = app.clone();
+    let _ = app.listen("switch-progress", move |_event| {
+        mark_switch_busy(&handle);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 退出
+// ---------------------------------------------------------------------------
+
+/// 退出应用；忙态下不退出（菜单项已禁用，这里再兜一层并说明原因）。
+pub(crate) fn quit_app<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(reason) = current_busy().reason() {
+        // 兜底：菜单项本该是灰的，走到这里说明状态刚刚变化，顺手把菜单同步一次。
+        refresh_tray_menu(app);
+        let generation = bump_tooltip_generation();
+        set_tray_tooltip(app, &format!("{reason}，暂不能退出"));
+        restore_tooltip_after(app.clone(), generation);
+        return;
+    }
+    app.exit(0);
+}
+
+// ---------------------------------------------------------------------------
+// 签到 / 更新
+// ---------------------------------------------------------------------------
 
 pub(crate) struct CheckinBusyGuard<R: Runtime> {
     pub(crate) app: AppHandle<R>,
+}
+
+impl<R: Runtime> Drop for CheckinBusyGuard<R> {
+    fn drop(&mut self) {
+        CHECKIN_BUSY.store(false, Ordering::Release);
+        // 原地改文案，不重建整张菜单：签到结束时用户很可能正开着菜单。
+        sync_checkin_items(&self.app);
+    }
 }
 
 pub(crate) fn start_checkin_all<R: Runtime>(app: &AppHandle<R>) {
@@ -85,7 +261,7 @@ pub(crate) fn start_checkin_all<R: Runtime>(app: &AppHandle<R>) {
         return;
     }
     bump_tooltip_generation();
-    refresh_tray_menu(app);
+    sync_checkin_items(app);
     set_tray_tooltip(app, "正在签到…");
 
     let app = app.clone();
@@ -144,12 +320,12 @@ pub(crate) fn start_update_restart<R: Runtime>(app: &AppHandle<R>) {
 }
 
 pub(crate) fn notify_checkin<R: Runtime>(app: &AppHandle<R>, body: &str) {
-    let _ = app
-        .notification()
-        .builder()
-        .title("WorkBuddy Shift")
-        .body(body)
-        .show();
+    notify_user(app, "WorkBuddy Shift", body);
+}
+
+/// 投递一条系统通知（标题 + 正文）。
+pub(crate) fn notify_user<R: Runtime>(app: &AppHandle<R>, title: &str, body: &str) {
+    let _ = app.notification().builder().title(title).body(body).show();
 }
 
 /// 是否应弹签到完成通知。
@@ -201,16 +377,6 @@ pub(crate) fn set_update_tooltip<R: Runtime>(app: &AppHandle<R>, text: &str) {
 pub(crate) fn reset_tray_tooltip<R: Runtime>(app: &AppHandle<R>) {
     bump_tooltip_generation();
     set_tray_tooltip(app, DEFAULT_TOOLTIP);
-}
-
-impl UpdateMenuAction {
-    pub(crate) fn id(self) -> &'static str {
-        match self {
-            Self::Check => "check-update",
-            Self::Download => "update-now",
-            Self::Restart => "update-restart",
-        }
-    }
 }
 
 pub(crate) fn format_checkin_tooltip(value: &Value) -> String {

@@ -1,29 +1,38 @@
 //! Desktop tray: menu-bar icon, dock visibility, lightweight mode, and check-in.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::Value;
 use tauri::menu::{CheckMenuItem, Menu, MenuBuilder, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
-    AppHandle, Emitter, Manager, RunEvent, Runtime, WebviewWindowBuilder, Window, WindowEvent,
+    AppHandle, Emitter, Listener, Manager, RunEvent, Runtime, WebviewWindowBuilder, Window,
+    WindowEvent,
 };
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
-use wb_shift_core::modules::{checkin, update};
+use wb_shift_core::modules::{checkin, diagnostics, error_log, locks, storage, update};
 
 use crate::update_service::{UpdatePhase, UpdateSnapshot};
 
 mod actions;
+mod hints;
 mod icons;
+mod maintenance;
 mod menu;
 mod platform;
+mod spec;
 
 pub(crate) use actions::*;
+pub(crate) use hints::*;
 pub(crate) use icons::*;
+pub(crate) use maintenance::*;
 pub(crate) use menu::*;
 pub(crate) use platform::*;
+pub(crate) use spec::*;
 
 #[cfg(test)]
 mod tests;
@@ -42,17 +51,33 @@ const CHECKIN_TOOLTIP_RESTORE_SECS: u64 = 8;
 /// 系统自启注册的启动参数：仅携带该精确参数的启动进入静默托盘模式。
 pub const SILENT_STARTUP_ARG: &str = "--hidden";
 
+/// 轻量模式的**派生缓存**：事实来源是 `get_webview_window("main").is_none()`。
+///
+/// R7-09 之后这个标志不再参与判定（判定一律走 [`lightweight_fact`]），
+/// 只保留给需要「上次已知状态」的地方；每次事实变化都由
+/// [`sync_lightweight_state`] 回写，避免出现「缓存说已释放、窗口其实还在」。
 static LIGHTWEIGHT_MODE: AtomicBool = AtomicBool::new(false);
 
 static CHECKIN_BUSY: AtomicBool = AtomicBool::new(false);
 
 static TOOLTIP_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// 切换进度租约（ms）：`> now` 表示「切换进行中」。见 [`mark_switch_busy`]。
+static SWITCH_BUSY_UNTIL_MS: AtomicI64 = AtomicI64::new(0);
+
+/// 切换进度代际：只有最新一条进度的清理任务可以解禁退出项。
+static SWITCH_BUSY_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// 可原地更新的菜单项句柄（随每次菜单重建整体覆盖）。
+static TRAY_SETTERS: Mutex<Option<TraySetters>> = Mutex::new(None);
+
 #[cfg(target_os = "macos")]
 static DOCK_ICON_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
-    let menu = build_tray_menu(app)?;
+    // 先按当前事实算一份状态，再用它建菜单（结构单一来源，见 `tray_menu_rows`）。
+    let state = current_menu_state(app.handle());
+    let menu = build_tray_menu(app, &state)?;
 
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(tray_icon())
@@ -76,20 +101,28 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
                 }
             }
         })
+        // 菜单 id 契约（R7-10）：全部 id 只在这里的 match 中使用。
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "open-main-window" => show_main_window(app),
-            "open-github" => open_github(app),
-            "checkin-all" => start_checkin_all(app),
-            "check-update" => start_update_check(app),
-            "update-now" => start_update_download(app),
-            "update-restart" => start_update_restart(app),
-            "lightweight-mode" => toggle_lightweight(app),
-            "companion-toggle" => crate::companion::toggle_rail(app),
-            "companion-settings" => crate::companion::open_settings_from_tray(app),
-            "quit-app" => app.exit(0),
+            ID_OPEN_MAIN => show_main_window(app),
+            ID_CHECKIN => start_checkin_all(app),
+            ID_UPDATE_CHECK => start_update_check(app),
+            ID_UPDATE_DOWNLOAD => start_update_download(app),
+            ID_UPDATE_RESTART => start_update_restart(app),
+            ID_LIGHTWEIGHT => toggle_lightweight(app),
+            ID_COMPANION_TOGGLE => crate::companion::toggle_rail(app),
+            ID_COMPANION_SETTINGS => crate::companion::open_settings_from_tray(app),
+            ID_MORE_DATA_DIR => open_data_dir(app),
+            ID_MORE_LOGS => open_logs(app),
+            ID_MORE_DIAGNOSTICS => copy_diagnostics(app),
+            ID_OPEN_GITHUB => open_github(app),
+            ID_QUIT => quit_app(app),
+            // 版本号 / 未知 id：不响应（版本项本身就是禁用态）。
             _ => {}
         })
         .build(app)?;
+
+    // 切换进行中要禁用「退出应用」：订阅宿主既有的 switch-progress 事件。
+    watch_switch_progress(app.handle());
 
     #[cfg(windows)]
     watch_taskbar_theme(app.handle().clone());
@@ -145,7 +178,7 @@ pub fn on_second_instance<R: Runtime>(app: &AppHandle<R>, args: Vec<String>) {
 /// - 普通启动（无 `--hidden`）：走既有 `show_main_window` 路径，
 ///   先恢复 Regular / Dock，再 show / unminimize / focus。
 /// - 静默启动（`--hidden`）：窗口保持隐藏，隐藏 Dock / 任务栏入口，
-///   只保留托盘；不设置 `LIGHTWEIGHT_MODE`（WebView 仍然存在）。
+///   只保留托盘；不进入轻量模式（WebView 仍然存在）。
 ///
 /// 之后从托盘「打开主界面」仍走 `show_main_window`，与隐藏窗口完全一致。
 pub fn setup_startup_visibility<R: Runtime>(app: &AppHandle<R>, silent: bool) {

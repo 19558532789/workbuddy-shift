@@ -17,7 +17,7 @@ mod move_;
 mod tests;
 
 use move_::remove_source;
-pub(crate) use move_::{copy_recursive, move_unit, new_entry_id};
+pub(crate) use move_::{copy_recursive, move_unit, mtime_ms, new_entry_id};
 
 pub const MANIFEST_NAME: &str = "manifest.json";
 pub const TRASH_VERSION: i64 = 1;
