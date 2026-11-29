@@ -76,8 +76,7 @@ fn tray_menu_structure_when_pending() {
             "▸ 会话悬浮窗 (enabled=true)".to_string(),
             "  [companion-toggle] 显示 / 隐藏悬浮窗 (enabled=true)".to_string(),
             "  [companion-settings] 悬浮窗设置 (enabled=true)".to_string(),
-            "[lightweight-mode] 轻量模式（释放主界面内存） (enabled=true, checked=Some(false))"
-                .to_string(),
+            "[lightweight-mode] 轻量模式（省内存） (enabled=true, checked=Some(false))".to_string(),
             "----".to_string(),
             "▸ 更多 (enabled=true)".to_string(),
             "  [more-data-dir] 打开数据目录 (enabled=true)".to_string(),
@@ -123,7 +122,7 @@ fn tray_menu_structure_when_lightweight_active() {
         .expect("菜单里必须有轻量模式项");
     assert_eq!(lightweight.id, "lightweight-mode", "菜单 id 是契约，不得变");
     assert_eq!(
-        lightweight.label, "轻量模式（释放主界面内存）",
+        lightweight.label, "轻量模式（省内存）",
         "勾选只走原生 checked，文案不带任何记号"
     );
     assert_eq!(lightweight.checked, Some(true));
@@ -162,7 +161,7 @@ fn tray_menu_structure_when_all_checked_in() {
             _ => None,
         })
         .expect("菜单里必须有签到项");
-    assert_eq!(checkin.label, "今日已签到 4/4 · 09:12");
+    assert_eq!(checkin.label, "已签到 4/4 · 09:12");
     assert!(!checkin.enabled, "已签到不应再可点");
 }
 
@@ -184,7 +183,7 @@ fn tray_menu_structure_when_checkin_busy() {
     assert_eq!(label, "正在签到…");
     assert!(!enabled);
     let (quit_label, quit_enabled) = super::super::quit_item_spec(state.busy);
-    assert_eq!(quit_label, "退出应用（正在签到，请稍候）");
+    assert_eq!(quit_label, "退出应用（签到中）");
     assert!(!quit_enabled, "签到中退出会打断流程");
 }
 
@@ -210,7 +209,7 @@ fn tray_menu_structure_when_switching_blocks_quit() {
             _ => None,
         })
         .expect("菜单里必须有退出项");
-    assert_eq!(quit.label, "退出应用（正在切换账号，请稍候）");
+    assert_eq!(quit.label, "退出应用（切换中）");
     assert!(!quit.enabled);
 
     // 同一状态下签到项不受影响。
@@ -247,8 +246,8 @@ fn tray_menu_structure_when_clean_in_flight_blocks_quit() {
             _ => None,
         })
         .expect("菜单里必须有退出项");
-    assert_eq!(quit.label, "退出应用（正在清理存储，请稍候）");
-    assert!(quit.label.contains("正在清理"));
+    assert_eq!(quit.label, "退出应用（清理中）");
+    assert!(quit.label.contains("清理中"));
     assert!(!quit.enabled, "清理中退出会中断写库");
 }
 
@@ -262,14 +261,14 @@ fn quit_item_spec_covers_every_busy_source() {
         ("退出应用".to_string(), true)
     );
     for (busy, reason) in [
-        (TrayBusy::Switch, "正在切换账号"),
-        (TrayBusy::Checkin, "正在签到"),
-        (TrayBusy::Clean, "正在清理存储"),
-        (TrayBusy::Update, "正在下载更新"),
+        (TrayBusy::Switch, "切换中"),
+        (TrayBusy::Checkin, "签到中"),
+        (TrayBusy::Clean, "清理中"),
+        (TrayBusy::Update, "下载更新中"),
     ] {
         let (label, enabled) = quit_item_spec(busy);
         assert!(!enabled, "{busy:?} 期间不应允许退出");
-        assert_eq!(label, format!("退出应用（{reason}，请稍候）"));
+        assert_eq!(label, format!("退出应用（{reason}）"));
     }
 }
 
@@ -317,7 +316,7 @@ fn checkin_item_spec_omits_clock_when_unknown() {
     };
     assert_eq!(
         super::super::checkin_item_spec(&item),
-        ("今日已签到 3/3".to_string(), false)
+        ("已签到 3/3".to_string(), false)
     );
 }
 
