@@ -7,7 +7,7 @@
 use super::super::sessions::Bundle;
 use super::super::trash::{self, RowSnapshot, TrashEntry};
 use super::super::{invalidate_scan_cache, roots::Usage};
-use super::{backup_db, delete_row, remove_group_members, CleanContext};
+use super::{backup_db, delete_rows, remove_group_members, CleanContext};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -172,7 +172,7 @@ pub(super) fn execute(ctx: &CleanContext, plan: Plan) -> Result<Value, String> {
             }));
             continue;
         }
-        match trash::move_unit(
+        let outcome = trash::move_unit(
             &ctx.roots,
             &stamp,
             work.root_id,
@@ -180,7 +180,8 @@ pub(super) fn execute(ctx: &CleanContext, plan: Plan) -> Result<Value, String> {
             &work.path,
             &work.category,
             work.session_id.as_deref(),
-        ) {
+        );
+        match outcome {
             Ok(item) => {
                 if let Some(session_id) = &work.session_id {
                     if moved_set.insert(session_id.clone()) {
@@ -204,19 +205,23 @@ pub(super) fn execute(ctx: &CleanContext, plan: Plan) -> Result<Value, String> {
 
     let mut deleted_rows = 0_usize;
     let mut deleted_ids: Vec<String> = Vec::new();
-    for row in &plan.rows {
-        if !row.deletable() {
-            continue;
-        }
-        match delete_row(&ctx.data_root, row.id()) {
-            Ok(()) => {
-                deleted_rows += 1;
-                deleted_ids.push(row.id().to_string());
+    // 一个事务删完整批（逐行自动提交会把一次清理变成 N 次 fsync）；结果仍按行对账。
+    let deletable_ids: Vec<String> = plan
+        .rows
+        .iter()
+        .filter(|row| row.deletable())
+        .map(|row| row.id().to_string())
+        .collect();
+    if !deletable_ids.is_empty() {
+        let outcomes = delete_rows(&ctx.data_root, &deletable_ids);
+        for (id, outcome) in deletable_ids.iter().zip(outcomes) {
+            match outcome {
+                Ok(()) => {
+                    deleted_rows += 1;
+                    deleted_ids.push(id.clone());
+                }
+                Err(error) => failures.push(json!({ "sessionId": id, "error": error })),
             }
-            Err(error) => failures.push(json!({
-                "sessionId": row.id(),
-                "error": error,
-            })),
         }
     }
     if !deleted_ids.is_empty() {

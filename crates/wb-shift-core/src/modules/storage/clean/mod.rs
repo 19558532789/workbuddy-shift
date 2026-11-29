@@ -19,7 +19,7 @@ mod paths;
 mod plan;
 mod redundant;
 
-pub(crate) use db::{backup_db, delete_row, fetch_row, remove_group_members};
+pub(crate) use db::{backup_db, delete_rows, fetch_row, remove_group_members};
 use paths::plan_session_paths;
 use plan::{execute, Plan, RowWork, Work};
 
