@@ -4,17 +4,24 @@
 //! 1. 任何目标校验失败都在**写入之前**返回错误（失败零写入）；
 //! 2. 会话类操作（含单文件勾选）要求客户端退出，运行中直接拒绝并给原因；
 //! 3. 删 DB 行前整库备份 + 整行快照，结果提示「云端可能重新拉回」。
+//!
+//! 分工：本文件只做「目标 → 计划」的分发；`paths` 是唯一「按路径删」的入口（R7-06 的
+//! 形状 + 指纹校验），`plan` 是计划数据结构与执行阶段，`db` 是数据库写入面，
+//! `redundant` 是冗余副本的取舍规则。
 
 use super::catalog::{self, Category};
-use super::roots::{ensure_within, StorageRoots, Usage};
+use super::roots::{ensure_within, StorageRoots};
 use super::sessions::{scan_sessions, Bundle};
-use super::trash::{self, RowSnapshot, TrashEntry};
 use crate::modules::variant::WbVariant;
 use serde_json::{json, Value};
 mod db;
+mod paths;
+mod plan;
 mod redundant;
 
-pub(crate) use db::{backup_db, delete_row, remove_group_members};
+pub(crate) use db::{backup_db, delete_row, fetch_row, remove_group_members};
+use paths::plan_session_paths;
+use plan::{execute, Plan, RowWork, Work};
 
 use std::path::{Path, PathBuf};
 
@@ -59,44 +66,6 @@ impl CleanContext {
 
     fn store(&self) -> &Path {
         &self.roots.store
-    }
-}
-
-/// 计划里的一项（文件或目录）。
-#[derive(Clone, Debug)]
-struct Work {
-    root_id: &'static str,
-    root: PathBuf,
-    path: PathBuf,
-    usage: Usage,
-    category: String,
-    session_id: Option<String>,
-}
-
-/// 要删的 DB 行。
-#[derive(Clone, Debug)]
-struct RowWork {
-    bundle: Bundle,
-}
-
-#[derive(Default)]
-struct Plan {
-    works: Vec<Work>,
-    rows: Vec<RowWork>,
-    warnings: Vec<String>,
-    labels: Vec<String>,
-    /// 计划阶段的说明（「将删除 N 条…」）：一键清理冗余副本用它讲清保留规则。
-    note: Option<String>,
-    /// 执行阶段的同一条说明（「已删除 N 条…」）：只改时态，数字与计划一致。
-    note_done: Option<String>,
-}
-
-impl Plan {
-    fn totals(&self) -> Usage {
-        self.works.iter().fold(Usage::default(), |mut acc, work| {
-            acc.add(work.usage);
-            acc
-        })
     }
 }
 
@@ -156,6 +125,7 @@ pub fn clean(ctx: &CleanContext, dry_run: bool, targets: &Value) -> Result<Value
                 plan.labels.push(category.label.clone());
             }
             "session" => {
+                // 旧分支完全保留：老前端只传 id / entries，这里仍走全量扫描（兼容口径）。
                 let id = target
                     .get("id")
                     .and_then(Value::as_str)
@@ -219,9 +189,7 @@ pub fn clean(ctx: &CleanContext, dry_run: bool, targets: &Value) -> Result<Value
                     });
                 }
                 if delete_row {
-                    plan.rows.push(RowWork {
-                        bundle: bundle.clone(),
-                    });
+                    plan.rows.push(RowWork::bundle(bundle.clone()));
                     plan.warnings.push(format!(
                         "「{}」已从本机删除；云端同步可能重新拉回该会话",
                         bundle.title
@@ -237,6 +205,7 @@ pub fn clean(ctx: &CleanContext, dry_run: bool, targets: &Value) -> Result<Value
                     }
                 ));
             }
+            "sessionPaths" => plan_session_paths(ctx, target, &mut plan)?,
             "redundant" => {
                 let group_id = target
                     .get("groupId")
@@ -282,128 +251,38 @@ pub fn clean(ctx: &CleanContext, dry_run: bool, targets: &Value) -> Result<Value
                 "exists": work.path.exists(),
             })).collect::<Vec<_>>(),
             "rows": plan.rows.iter().map(|row| json!({
-                "sessionId": row.bundle.id,
-                "title": row.bundle.title,
-                "variant": row.bundle.variant,
-                "rowStatus": row.bundle.row_status,
+                "sessionId": row.id(),
+                "title": row.snapshot().and_then(|s| s.get("title")).and_then(Value::as_str).unwrap_or_default(),
+                "variant": row.variant(),
+                "rowStatus": row.snapshot().map(|_| "present").unwrap_or_default(),
             })).collect::<Vec<_>>(),
             "labels": plan.labels,
             "bytes": plan.totals().bytes,
             "files": plan.totals().files,
             "warnings": plan.warnings,
             "note": plan.note,
+            "sessionIds": json!([]),
+            "movedSessionIds": json!([]),
+            "skipped": plan.skipped,
+            "reusedBackup": Value::Null,
         }));
     }
 
     execute(ctx, plan)
 }
 
-fn execute(ctx: &CleanContext, plan: Plan) -> Result<Value, String> {
-    let stamp = trash::new_entry_id(&ctx.roots);
-    // 删行前先做整库备份；备份失败 → 零写入。
-    let db_backups = if plan.rows.is_empty() {
-        Vec::new()
-    } else {
-        vec![backup_db(ctx, &stamp)?]
-    };
-
-    let mut entry = TrashEntry {
-        id: stamp.clone(),
-        created_at: trash::now_ms(),
-        items: Vec::new(),
-        rows: plan
-            .rows
-            .iter()
-            .filter_map(|row| {
-                row.bundle.row.as_ref().map(|snapshot| RowSnapshot {
-                    variant: row.bundle.variant.clone(),
-                    table: "sessions".to_string(),
-                    db_path: ctx
-                        .data_root
-                        .join("workbuddy.db")
-                        .to_string_lossy()
-                        .to_string(),
-                    row: snapshot.clone(),
-                })
-            })
-            .collect(),
-        db_backups,
-    };
-
-    let mut failures: Vec<Value> = Vec::new();
-    for work in &plan.works {
-        if !work.path.exists() {
-            continue;
-        }
-        match trash::move_unit(
-            &ctx.roots,
-            &stamp,
-            work.root_id,
-            &work.root,
-            &work.path,
-            &work.category,
-            work.session_id.as_deref(),
-        ) {
-            Ok(item) => entry.items.push(item),
-            Err(error) => {
-                failures.push(json!({
-                    "path": work.path.to_string_lossy(),
-                    "error": error,
-                }));
-                break;
-            }
-        }
-    }
-
-    // 文件已移动的项先落盘清单，保证中断也能恢复。
-    trash::write_manifest(&ctx.roots, &entry)?;
-    let mut deleted_rows = 0_usize;
-    let mut deleted_ids: Vec<String> = Vec::new();
-    if failures.is_empty() {
-        for row in &plan.rows {
-            match delete_row(&ctx.data_root, &row.bundle.id) {
-                Ok(()) => {
-                    deleted_rows += 1;
-                    deleted_ids.push(row.bundle.id.clone());
-                }
-                Err(error) => failures.push(json!({
-                    "sessionId": row.bundle.id,
-                    "error": error,
-                })),
-            }
-        }
-        if !deleted_ids.is_empty() {
-            let _ = remove_group_members(ctx.store(), ctx.variant, &deleted_ids);
-        }
-        trash::write_manifest(&ctx.roots, &entry)?;
-    }
-
-    let moved = entry.items.iter().fold(Usage::default(), |mut acc, item| {
-        acc.add(item.usage);
-        acc
-    });
-    super::invalidate_scan_cache();
-
-    Ok(json!({
-        "dryRun": false,
-        "trashId": stamp,
-        "moved": entry.items.len(),
-        "deletedRows": deleted_rows,
-        "bytes": moved.bytes,
-        "files": moved.files,
-        "failures": failures,
-        "warnings": plan.warnings,
-        "labels": plan.labels,
-        "note": plan.note_done.or(plan.note),
-        "manifest": trash::entry_dir(&ctx.roots, &stamp)?.join(trash::MANIFEST_NAME).to_string_lossy(),
-    }))
-}
-
-fn variant_root_id(variant: WbVariant) -> &'static str {
+pub(super) fn variant_root_id(variant: WbVariant) -> &'static str {
     if variant.as_str() == "ai" {
         "ai"
     } else {
         "cn"
+    }
+}
+
+pub(super) fn root_for_variant(ctx: &CleanContext, variant: WbVariant) -> (&'static str, PathBuf) {
+    match variant {
+        WbVariant::Ai => ("ai", ctx.roots.client_ai.clone()),
+        _ => ("cn", ctx.roots.client_cn.clone()),
     }
 }
 

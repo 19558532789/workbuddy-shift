@@ -135,9 +135,7 @@ fn apply(
                     session_id: Some(bundle.id.clone()),
                 });
             }
-            plan.rows.push(RowWork {
-                bundle: (*bundle).clone(),
-            });
+            plan.rows.push(RowWork::bundle((*bundle).clone()));
             copies += 1;
         }
         plan.labels.push(format!(

@@ -9,7 +9,7 @@ use crate::modules::storage::roots::{
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-pub(super) fn mtime_ms(path: &Path) -> i64 {
+pub(crate) fn mtime_ms(path: &Path) -> i64 {
     std::fs::symlink_metadata(path)
         .ok()
         .and_then(|meta| meta.modified().ok())
