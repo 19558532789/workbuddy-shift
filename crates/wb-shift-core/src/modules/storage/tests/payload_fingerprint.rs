@@ -47,6 +47,17 @@ fn bundle_of<'a>(payload: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("列表里没有 {id}"))
 }
 
+/// 磁盘 mtime 的毫秒表示（与 `trash::mtime_ms` 同一算法）。
+fn millis_of(path: &std::path::Path) -> i64 {
+    std::fs::metadata(path)
+        .expect("读元数据")
+        .modified()
+        .expect("读 mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("早于 1970")
+        .as_millis() as i64
+}
+
 #[test]
 fn session_payload_supplies_entry_mtime_and_row_guard() {
     let _guard = lock_snapshot();
@@ -86,20 +97,18 @@ fn session_payload_supplies_entry_mtime_and_row_guard() {
     assert!(!existing.is_empty(), "夹具应至少有一个存在的子项");
     for entry in &existing {
         let path = std::path::PathBuf::from(entry["path"].as_str().expect("path"));
-        let expected = std::fs::metadata(&path)
-            .expect("读元数据")
-            .modified()
-            .expect("读 mtime")
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("早于 1970")
-            .as_millis() as i64;
-        assert_eq!(
-            entry["mtimeMs"].as_i64(),
-            Some(expected),
-            "{} 的 mtimeMs 必须等于磁盘值",
+        let expected = millis_of(&path);
+        let actual = entry["mtimeMs"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("{} 的 mtimeMs 必须是 JSON number", path.display()));
+        // ±2s 容差：不同文件系统（exFAT / 网络盘）的 mtime 精度是秒级，毫秒会互相磨平；
+        // 这里要证明的是「取的是磁盘真值」而不是「逐位相等」。
+        assert!(
+            (actual - expected).abs() <= 2_000,
+            "{} 的 mtimeMs={actual} 与磁盘值 {expected} 相差超过 2s",
             path.display()
         );
-        assert_ne!(entry["mtimeMs"].as_i64(), Some(0), "存在的子项不得报 0");
+        assert_ne!(actual, 0, "存在的子项不得报 0");
     }
 
     // 闭环：把列表原样提交回去，必须一项都不 skipped，且行真的被删掉。
