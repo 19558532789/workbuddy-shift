@@ -75,6 +75,18 @@ export function rowStatusHint(status: StorageSession["rowStatus"], files: number
 }
 
 /**
+ * 行副标签（R7-07）：把「仅剩数据库行 · 0 B」与「正文缺失」分开标注。
+ *
+ * 现状两者都落到「正文缺失」文案，0 B 软删行看不出区别。这里只给纯数据库行 / 纯残留
+ * 文件两类补充标签；正文缺失仍由状态列的 presence 徽标表达，不重复写。
+ */
+export function rowSubLabel(session: Pick<StorageSession, "rowStatus" | "files">): string | null {
+  if (session.rowStatus === "softDeleted" && session.files === 0) return "仅数据库行 · 0 B";
+  if (session.rowStatus === "none") return "仅残留文件";
+  return null;
+}
+
+/**
  * 资产完整度的语义底色：完整 → success，部分缺失 → warning，
  * 正文缺失 → danger（比「部分缺失」更严重：会话主体已不可用），孤儿残留 → 中性。
  */

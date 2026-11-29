@@ -18,8 +18,15 @@ import { formatBytes } from "./format";
 export const RESIDUAL_CLEAN_BLOCKED =
   "客户端正在运行：请先退出 WorkBuddy 再清理残留文件（运行中删除会被客户端写回）";
 
-/** 无残留时的说明：只剩数据库行，没有可释放空间，因此不给按钮。 */
-export const RESIDUAL_ROW_ONLY_NOTE = "仅数据库行，无需清理";
+/**
+ * R7-07：一条残留文件都没有时的文案（带条数）。
+ *
+ * 这种情况没有可释放空间，但行本身是可清理的脏数据 —— 所以文案从 R9-06 的
+ * 「无需清理」改成「可一键清理」，并配一个删数据库行的按钮。
+ */
+export function residualRowOnlyNote(count: number): string {
+  return `${count} 条仅剩数据库行（0 B），可一键清理`;
+}
 
 /**
  * 会话资产还没加载完时的禁用原因。
@@ -32,6 +39,15 @@ export const RESIDUAL_SESSIONS_LOADING = "正在读取会话资产：读完才�
 /** 清理范围说明：说清「只清文件、不删行、不改删除状态」，避免用户以为在恢复会话。 */
 export const RESIDUAL_CLEAN_SCOPE_NOTE =
   "清理只移除残留正文与索引，保留数据库行；不会改变 WorkBuddy 的删除状态";
+
+/**
+ * 「清理全部已删除行」的范围说明（R7-05 改法 4 / R7-07）。
+ *
+ * 这条入口与「清理残留文件」语义相反：它会删数据库行，所以必须单独说明，
+ * 并提示「0 B、腾不出空间」——否则用户以为能释放体积。
+ */
+export const RESIDUAL_ROW_DELETE_SCOPE_NOTE =
+  "「清理全部已删除行」删除的是数据库行本身（这些行已经没有文件，0 B、腾不出空间），只清本档位；云端同步开启时可能被重新拉回";
 
 /** 这条会话是否有可清理的残留：客户端已删除，且盘上还有文件。 */
 export function isResidualSession(session: StorageSession): boolean {
@@ -76,12 +92,16 @@ export interface ResidualBannerView {
   withFiles: number;
   /** X：残留体积（只含存在的子项）。 */
   bytes: number;
-  /** 有残留才给按钮；「仅数据库行」没有可释放的东西。 */
+  /** 有残留才给「清理残留文件」按钮；「仅数据库行」没有可释放的东西。 */
   showCleanButton: boolean;
   cleanDisabled: boolean;
   cleanDisabledReason: string | null;
-  /** 无残留时代替按钮的一句说明。 */
+  /** R7-07：`withFiles === 0` 时的说明文案（「N 条仅剩数据库行（0 B），可一键清理」）。 */
   rowOnlyNote: string | null;
+  /** R7-07：`withFiles === 0` 时给「一键清理已删除行」入口（删数据库行）。 */
+  showRowOnlyButton: boolean;
+  rowOnlyDisabled: boolean;
+  rowOnlyDisabledReason: string | null;
 }
 
 /** 派生提示条所需的额外输入（扫描结果之外的部分）。 */
@@ -110,10 +130,23 @@ export function residualBanner(
   const bytes = counts?.softDeletedBytes ?? 0;
   const visible = count > 0;
   const showCleanButton = visible && withFiles > 0;
+  /**
+   * R7-07 / R7-05 改法 4：`withFiles === 0` 时入口从「清文件」换成「清已删除行」；
+   * 但这条入口在有残留时也要留着（清单要求「残留提示条 + 动作栏」两个入口），
+   * 所以只要有已删除行就一直给按钮，只是文案不同。
+   */
+  const showRowOnlyButton = visible;
   const running = scan?.clientRunning === true;
   const sessionsLoaded = input.sessionsLoaded ?? true;
   // 客户端运行中的原因优先：那是硬约束，加载中只是还没好。
-  const reason = !showCleanButton
+  const cleanReason = !showCleanButton
+    ? null
+    : running
+      ? RESIDUAL_CLEAN_BLOCKED
+      : sessionsLoaded
+        ? null
+        : RESIDUAL_SESSIONS_LOADING;
+  const rowOnlyReason = !showRowOnlyButton
     ? null
     : running
       ? RESIDUAL_CLEAN_BLOCKED
@@ -126,13 +159,22 @@ export function residualBanner(
     withFiles,
     bytes,
     showCleanButton,
-    cleanDisabled: reason !== null,
-    cleanDisabledReason: reason,
-    rowOnlyNote: visible && !showCleanButton ? RESIDUAL_ROW_ONLY_NOTE : null,
+    cleanDisabled: cleanReason !== null,
+    cleanDisabledReason: cleanReason,
+    // R7-07：只剩数据库行时不是「无需清理」，而是「可一键清理」，文案必须带条数。
+    rowOnlyNote: visible && withFiles === 0 ? residualRowOnlyNote(count) : null,
+    showRowOnlyButton,
+    rowOnlyDisabled: rowOnlyReason !== null,
+    rowOnlyDisabledReason: rowOnlyReason,
   };
 }
 
-/** 提示条正文：N 条已删除 / M 条有残留 / 占用 X。 */
+/**
+ * 提示条正文：
+ * - 有残留 → 「检测到 N 个会话已删除；其中 M 个仍有残留文件，占用 X」；
+ * - 只剩数据库行 → 「N 条仅剩数据库行（0 B），可一键清理」（R7-07）。
+ */
 export function residualSummary(view: ResidualBannerView): string {
+  if (view.withFiles === 0) return residualRowOnlyNote(view.count);
   return `检测到 ${view.count} 个会话已在 WorkBuddy 中删除；其中 ${view.withFiles} 个仍有残留文件，占用 ${formatBytes(view.bytes)}`;
 }
