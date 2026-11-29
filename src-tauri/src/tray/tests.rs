@@ -425,3 +425,351 @@ fn update_menu_spec_maps_each_phase_to_its_entry() {
         "未知版本 → 重试的是检查"
     );
 }
+
+// ---------------------------------------------------------------------------
+// R7-09：轻量模式状态机
+// ---------------------------------------------------------------------------
+
+/// 四象限：勾选只跟事实走，缓存与事实不一致时必须被发现（随后回写缓存）。
+#[test]
+fn lightweight_state_follows_window_fact_in_all_four_quadrants() {
+    use super::lightweight_state;
+
+    // 窗口在、缓存 false：都已释放为假，缓存一致。
+    assert_eq!(
+        lightweight_state(true, false),
+        super::LightweightState {
+            active: false,
+            cache_stale: false
+        }
+    );
+    // 窗口在、缓存 true：缓存谎报「已释放」，必须标记陈旧。
+    assert_eq!(
+        lightweight_state(true, true),
+        super::LightweightState {
+            active: false,
+            cache_stale: true
+        },
+        "窗口还在就不能显示 ✓"
+    );
+    // 窗口不在、缓存 false：真实已释放但缓存没跟上。
+    assert_eq!(
+        lightweight_state(false, false),
+        super::LightweightState {
+            active: true,
+            cache_stale: true
+        }
+    );
+    // 窗口不在、缓存 true：一致。
+    assert_eq!(
+        lightweight_state(false, true),
+        super::LightweightState {
+            active: true,
+            cache_stale: false
+        }
+    );
+}
+
+/// 失败分支的用户文案必须带固定前缀（通知与 error.log 用同一份措辞）。
+///
+/// 这里只断言**纯函数**：宿主侧 `AppHandle` 无法在单测里构造（tauri 的 `test`
+/// feature 未启用），所以不断言「通知被调用」这种无法落地的事实。
+#[test]
+fn lightweight_failure_message_keeps_prefix_and_detail() {
+    use super::lightweight_failure_message;
+
+    assert_eq!(
+        lightweight_failure_message("窗口正在被销毁"),
+        "轻量模式切换失败：窗口正在被销毁"
+    );
+    assert_eq!(
+        super::REBUILD_FAILED_BODY,
+        "主界面重建失败，请退出应用后重开"
+    );
+}
+
+/// 一次性提示标记：损坏 → 空对象；打标记保留既有键（两个提示互不覆盖）。
+#[test]
+fn hint_marker_merges_without_dropping_existing_keys() {
+    use super::{read_hints, with_hint_marked};
+
+    assert_eq!(read_hints(None), json!({}));
+    assert_eq!(read_hints(Some("not json")), json!({}));
+    assert_eq!(read_hints(Some("[]")), json!({}), "非对象一律按空处理");
+
+    let existing = json!({ "otherHint": true });
+    let merged = with_hint_marked(&existing, "lightweightHintShown");
+    assert_eq!(
+        merged,
+        json!({ "otherHint": true, "lightweightHintShown": true })
+    );
+    // 重复打同一个键是幂等的。
+    assert_eq!(with_hint_marked(&merged, "lightweightHintShown"), merged);
+    // 输入不是对象时也要能落盘成对象。
+    assert_eq!(
+        with_hint_marked(&json!("oops"), "lightweightHintShown"),
+        json!({ "lightweightHintShown": true })
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R7-10：菜单结构（给定状态 → 文案 / 是否可点）
+// ---------------------------------------------------------------------------
+
+fn menu_state(
+    checkin: super::CheckinMenuItem,
+    busy: super::TrayBusy,
+    update: super::UpdateMenuItem,
+) -> super::TrayMenuState {
+    super::TrayMenuState {
+        checkin,
+        update,
+        lightweight: false,
+        companion_enabled: true,
+        busy,
+    }
+}
+
+fn idle_update() -> super::UpdateMenuItem {
+    super::UpdateMenuItem {
+        action: super::UpdateMenuAction::Check,
+        label: "检查更新".to_string(),
+        enabled: true,
+    }
+}
+
+/// 把菜单结构拍平成便于断言的字符串序列（子项写成 `子菜单 > 子项`）。
+fn flatten(rows: &[super::MenuRow]) -> Vec<String> {
+    let mut out = Vec::new();
+    for row in rows {
+        match row {
+            super::MenuRow::Separator => out.push("----".to_string()),
+            super::MenuRow::Item(item) => out.push(format!(
+                "[{}] {} (enabled={}, checked={:?})",
+                item.id, item.label, item.enabled, item.checked
+            )),
+            super::MenuRow::Submenu {
+                label,
+                enabled,
+                children,
+            } => {
+                out.push(format!("▸ {label} (enabled={enabled})"));
+                for child in children {
+                    out.push(format!(
+                        "  [{}] {} (enabled={})",
+                        child.id, child.label, child.enabled
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 未签到：签到项带剩余数量并可点；结构符合清单目标（含「更多」子菜单与底部版本号）。
+#[test]
+fn tray_menu_structure_when_pending() {
+    let state = menu_state(
+        super::CheckinMenuItem {
+            checked: 2,
+            total: 4,
+            accounts: 4,
+            latest_clock: Some("09:12".to_string()),
+            busy: false,
+        },
+        super::TrayBusy::None,
+        idle_update(),
+    );
+    let rows = super::tray_menu_rows(&state);
+    let version = format!("v{}", wb_shift_core::modules::update::APP_VERSION);
+    assert_eq!(
+        flatten(&rows),
+        vec![
+            "[open-main-window] 打开主界面 (enabled=true, checked=None)".to_string(),
+            "[checkin-all] 一键签到（剩 2 个） (enabled=true, checked=None)".to_string(),
+            "[check-update] 检查更新 (enabled=true, checked=None)".to_string(),
+            "----".to_string(),
+            "▸ 会话悬浮窗 (enabled=true)".to_string(),
+            "  [companion-toggle] 显示 / 隐藏悬浮窗 (enabled=true)".to_string(),
+            "  [companion-settings] 悬浮窗设置 (enabled=true)".to_string(),
+            "[lightweight-mode] 轻量模式（释放主界面内存） (enabled=true, checked=Some(false))"
+                .to_string(),
+            "----".to_string(),
+            "▸ 更多 (enabled=true)".to_string(),
+            "  [more-data-dir] 打开数据目录 (enabled=true)".to_string(),
+            "  [more-logs] 打开日志 (enabled=true)".to_string(),
+            "  [more-diagnostics] 复制诊断信息 (enabled=true)".to_string(),
+            "  [open-github] 打开 GitHub (enabled=true)".to_string(),
+            "----".to_string(),
+            "[quit-app] 退出应用 (enabled=true, checked=None)".to_string(),
+            format!("[tray-version] {version} (enabled=false, checked=None)"),
+        ]
+    );
+}
+
+/// 已签到：文案带「x/y · 时间」且不可点（纯信息项）。
+#[test]
+fn tray_menu_structure_when_all_checked_in() {
+    let state = menu_state(
+        super::CheckinMenuItem {
+            checked: 4,
+            total: 4,
+            accounts: 4,
+            latest_clock: Some("09:12".to_string()),
+            busy: false,
+        },
+        super::TrayBusy::None,
+        idle_update(),
+    );
+    let rows = super::tray_menu_rows(&state);
+    let checkin = rows
+        .iter()
+        .find_map(|row| match row {
+            super::MenuRow::Item(item) if item.id == "checkin-all" => Some(item.clone()),
+            _ => None,
+        })
+        .expect("菜单里必须有签到项");
+    assert_eq!(checkin.label, "今日已签到 4/4 · 09:12");
+    assert!(!checkin.enabled, "已签到不应再可点");
+}
+
+/// 签到忙：文案「正在签到…」且禁用，避免重复触发。
+#[test]
+fn tray_menu_structure_when_checkin_busy() {
+    let state = menu_state(
+        super::CheckinMenuItem {
+            checked: 1,
+            total: 4,
+            accounts: 4,
+            latest_clock: Some("09:12".to_string()),
+            busy: true,
+        },
+        super::TrayBusy::Checkin,
+        idle_update(),
+    );
+    let (label, enabled) = super::checkin_item_spec(&state.checkin);
+    assert_eq!(label, "正在签到…");
+    assert!(!enabled);
+    let (quit_label, quit_enabled) = super::quit_item_spec(state.busy);
+    assert_eq!(quit_label, "退出应用（正在签到，请稍候）");
+    assert!(!quit_enabled, "签到中退出会打断流程");
+}
+
+/// 切换中：退出项禁用并给出原因，其它项保持可用。
+#[test]
+fn tray_menu_structure_when_switching_blocks_quit() {
+    let state = menu_state(
+        super::CheckinMenuItem {
+            checked: 0,
+            total: 2,
+            accounts: 2,
+            latest_clock: None,
+            busy: false,
+        },
+        super::TrayBusy::Switch,
+        idle_update(),
+    );
+    let rows = super::tray_menu_rows(&state);
+    let quit = rows
+        .iter()
+        .find_map(|row| match row {
+            super::MenuRow::Item(item) if item.id == "quit-app" => Some(item.clone()),
+            _ => None,
+        })
+        .expect("菜单里必须有退出项");
+    assert_eq!(quit.label, "退出应用（正在切换账号，请稍候）");
+    assert!(!quit.enabled);
+
+    // 同一状态下签到项不受影响。
+    let checkin = rows
+        .iter()
+        .find_map(|row| match row {
+            super::MenuRow::Item(item) if item.id == "checkin-all" => Some(item.clone()),
+            _ => None,
+        })
+        .expect("菜单里必须有签到项");
+    assert_eq!(checkin.label, "一键签到（剩 2 个）");
+    assert!(checkin.enabled);
+}
+
+/// 没有应签账号（账号库为空 / 全是国际版）：保留「一键签到」入口。
+#[test]
+fn checkin_item_spec_without_accounts_keeps_entry() {
+    let item = super::CheckinMenuItem {
+        checked: 0,
+        total: 0,
+        accounts: 0,
+        latest_clock: None,
+        busy: false,
+    };
+    assert_eq!(
+        super::checkin_item_spec(&item),
+        ("一键签到".to_string(), true)
+    );
+}
+
+/// 有账号但今天没有应签账号（只有国际版 / 全部关闭自动签到）：纯信息项。
+#[test]
+fn checkin_item_spec_when_no_account_needs_checkin() {
+    let item = super::CheckinMenuItem {
+        checked: 0,
+        total: 0,
+        accounts: 2,
+        latest_clock: None,
+        busy: false,
+    };
+    assert_eq!(
+        super::checkin_item_spec(&item),
+        ("今日无需签到".to_string(), false)
+    );
+}
+
+/// 已签到但没有时间戳（历史日志缺 ts）时不显示半截时间。
+#[test]
+fn checkin_item_spec_omits_clock_when_unknown() {
+    let item = super::CheckinMenuItem {
+        checked: 3,
+        total: 3,
+        accounts: 3,
+        latest_clock: None,
+        busy: false,
+    };
+    assert_eq!(
+        super::checkin_item_spec(&item),
+        ("今日已签到 3/3".to_string(), false)
+    );
+}
+
+/// 时刻截取：只接受 `YYYY-MM-DD HH:MM:SS ...` 形态，其余一律 `None`。
+#[test]
+fn clock_hh_mm_accepts_only_full_timestamps() {
+    use super::{clock_hh_mm, format_clock};
+
+    assert_eq!(
+        clock_hh_mm("2026-11-29 09:12:33 +08:00"),
+        Some("09:12".to_string())
+    );
+    assert_eq!(
+        clock_hh_mm("2026-11-29 23:59:00 -05:00"),
+        Some("23:59".to_string())
+    );
+    // core 在时间戳越界时会返回 `1234ms` 这种降级形态。
+    assert_eq!(clock_hh_mm("1234ms"), None);
+    assert_eq!(clock_hh_mm(""), None);
+    assert_eq!(clock_hh_mm("2026-11-29"), None);
+
+    // 固定 offset 的纯函数版本（不读本机时区）：UTC 00:00 在 +08:00 是 08:00。
+    assert_eq!(
+        format_clock(1_785_801_600_000, 8 * 3600),
+        Some("08:00".to_string())
+    );
+}
+
+/// 版本项文案只取 crate 版本，不允许写死。
+#[test]
+fn version_label_uses_crate_version() {
+    assert_eq!(
+        super::version_label(),
+        format!("v{}", wb_shift_core::modules::update::APP_VERSION)
+    );
+}
