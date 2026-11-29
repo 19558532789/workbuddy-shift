@@ -164,6 +164,12 @@ fn session_paths_failure_one_item_does_not_block_row_deletion() {
         true,
         Some(json!({"updatedAt": 2, "deletedAt": 0})),
     );
+    // 计划项数与执行结果必须能完整对账（前端「确认框内容 = 提交内容」依赖这条）。
+    let plan = sandbox
+        .session_clean(Value::Array(vec![target.clone()]), true)
+        .expect("dry-run 成功");
+    let planned = plan["items"].as_array().map(Vec::len).unwrap_or(0) as u64;
+
     let result = sandbox
         .session_clean(Value::Array(vec![target]), false)
         .expect("执行成功");
@@ -176,6 +182,25 @@ fn session_paths_failure_one_item_does_not_block_row_deletion() {
     assert!(!history.exists(), "其余项必须照删");
     assert_eq!(result["deletedRows"].as_u64(), Some(1), "有失败仍必须删行");
     assert_eq!(result["sessionIds"], json!(["s1"]), "{result}");
+
+    // moved + failures + 「执行前已消失」= 计划项数，不留无声黑洞。
+    let moved = result["moved"].as_u64().unwrap_or(0);
+    let failed = result["failures"].as_array().map(Vec::len).unwrap_or(0) as u64;
+    let vanished = result["skipped"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item["reason"] == "missing")
+                .count()
+        })
+        .unwrap_or(0) as u64;
+    assert_eq!(
+        planned,
+        moved + failed + vanished,
+        "计划项必须对账：{result}"
+    );
+    assert_eq!(vanished, 0, "本用例没有让文件在执行前消失");
 }
 
 #[test]

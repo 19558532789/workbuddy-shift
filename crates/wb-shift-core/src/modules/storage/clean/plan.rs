@@ -160,8 +160,16 @@ pub(super) fn execute(ctx: &CleanContext, plan: Plan) -> Result<Value, String> {
     let mut failures: Vec<Value> = Vec::new();
     let mut moved_session_ids: Vec<String> = Vec::new();
     let mut moved_set: HashSet<String> = HashSet::new();
+    // 计划阶段被判 skipped 的项，加上「计划后、执行前被外部删掉」的项：后者既没移动也
+    // 没失败，如果静默丢掉，调用方会看到「dry-run 说有 5 项 / 实际只动了 4 项」却查不到
+    // 原因（客户端在跑时日志轮转就会这样）。
+    let mut skipped = plan.skipped;
     for work in &plan.works {
         if !work.path.exists() {
+            skipped.push(json!({
+                "path": work.path.to_string_lossy(),
+                "reason": "missing",
+            }));
             continue;
         }
         match trash::move_unit(
@@ -229,7 +237,7 @@ pub(super) fn execute(ctx: &CleanContext, plan: Plan) -> Result<Value, String> {
         "trashId": stamp,
         "sessionIds": deleted_ids,
         "movedSessionIds": moved_session_ids,
-        "skipped": plan.skipped,
+        "skipped": skipped,
         "reusedBackup": reused_backup.map(Value::String).unwrap_or(Value::Null),
         "moved": entry.items.len(),
         "deletedRows": deleted_rows,
