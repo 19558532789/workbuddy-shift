@@ -8,6 +8,7 @@
 
 use super::redundancy::{apply_live_copy_counts, group_index_from_text};
 use super::roots::{usage_of, Usage};
+use super::sessions_scan::{asset_ids, project_index, ProjectIndex};
 use crate::modules::variant::WbVariant;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::Connection;
@@ -23,6 +24,11 @@ pub struct Entry {
     pub path: PathBuf,
     pub usage: Usage,
     pub exists: bool,
+    /// 子项 mtime（毫秒，取不到为 `0`），**与 `usage` 同一时刻**落定。
+    ///
+    /// 前端做 `sessionPaths` 的指纹基准：`bytes` + `files` + `mtimeMs` 三项必须来自
+    /// 同一次扫描，否则「列举后被改动」无法识别（见 `clean::paths`）。
+    pub mtime_ms: i64,
 }
 
 /// 一条会话的资产包与状态。
@@ -76,6 +82,12 @@ impl Bundle {
             "title": self.title,
             "cwd": self.cwd,
             "updatedAt": self.updated_at,
+            // 行指纹：前端原样放进 `sessionPaths.rowGuard`，后端据此判断「列举之后这行
+            // 有没有被客户端改过」。`deleted_at` 为 NULL 时与前端一致按 0 处理。
+            "rowGuard": {
+                "updatedAt": self.updated_at,
+                "deletedAt": self.deleted_at(),
+            },
             "variant": self.variant,
             "rowStatus": self.row_status,
             "presence": self.presence,
@@ -90,91 +102,20 @@ impl Bundle {
                 "path": entry.path.to_string_lossy(),
                 "bytes": entry.usage.bytes,
                 "files": entry.usage.files,
+                "mtimeMs": entry.mtime_ms,
                 "exists": entry.exists,
             })).collect::<Vec<_>>(),
         })
     }
-}
 
-/// `projects/` 的一次扫描结果：正文文件与同名附属目录。
-#[derive(Default)]
-struct ProjectIndex {
-    bodies: HashMap<String, PathBuf>,
-    sidecars: HashMap<String, PathBuf>,
-}
-
-fn project_index(data_root: &Path) -> ProjectIndex {
-    let mut index = ProjectIndex::default();
-    let projects = data_root.join("projects");
-    let Ok(entries) = std::fs::read_dir(&projects) else {
-        return index;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if super::roots::is_link(&meta) {
-            continue;
-        }
-        if meta.is_dir() {
-            let Ok(children) = std::fs::read_dir(&path) else {
-                continue;
-            };
-            for child in children.flatten() {
-                let child_path = child.path();
-                let Ok(child_meta) = std::fs::symlink_metadata(&child_path) else {
-                    continue;
-                };
-                if super::roots::is_link(&child_meta) {
-                    continue;
-                }
-                let name = child.file_name().to_string_lossy().to_string();
-                if child_meta.is_file() {
-                    if let Some(stem) = name.strip_suffix(".jsonl") {
-                        index.bodies.insert(stem.to_string(), child_path);
-                    }
-                } else if child_meta.is_dir() {
-                    index.sidecars.insert(name, child_path);
-                }
-            }
-            continue;
-        }
-        let name = path.file_name().map(|n| n.to_string_lossy().to_string());
-        if let Some(stem) = name.as_deref().and_then(|n| n.strip_suffix(".jsonl")) {
-            index.bodies.insert(stem.to_string(), path);
-        }
+    /// 行快照里的 `deleted_at`（无行或 `NULL` 按 0）。
+    ///
+    /// 与 [`deleted_at_of`] 同一口径：软删行的 `rowGuard.deletedAt` 必须等于库里的
+    /// 真实值，否则 R7-07「清理全部已删除行」的每一次请求都会被 `row-guard-mismatch`
+    /// 拦下。
+    pub fn deleted_at(&self) -> i64 {
+        self.row.as_ref().map(deleted_at_of).unwrap_or(0)
     }
-    index
-}
-
-fn asset_ids(root: &Path, sub: &str, extension: Option<&str>) -> HashSet<String> {
-    let mut ids = HashSet::new();
-    let Ok(entries) = std::fs::read_dir(root.join(sub)) else {
-        return ids;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        // 链接不算存在：删除会拒绝，展示上也不能计入体积（与 `Entry::exists` 同口径）。
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if super::roots::is_link(&meta) {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        match extension {
-            Some(ext) => {
-                if let Some(stem) = name.strip_suffix(ext) {
-                    ids.insert(stem.to_string());
-                }
-            }
-            None => {
-                ids.insert(name);
-            }
-        }
-    }
-    ids
 }
 
 /// 只读打开库（`busy_timeout` 与 `session::query` 同口径；本模块不复用它的私有 helper，
@@ -241,6 +182,14 @@ fn text_of(row: &Map<String, Value>, key: &str) -> String {
 
 fn int_of(row: &Map<String, Value>, key: &str) -> i64 {
     row.get(key).and_then(Value::as_i64).unwrap_or(0)
+}
+
+/// `deleted_at` 的唯一口径：库里是 `NULL`（从未删除）时等于前端的 `0`。
+///
+/// `clean` 的行指纹校验与 `to_json` 的 `rowGuard.deletedAt` 都用这一份，避免出现
+/// 「列表说 0、校验认为不等于 0」的整批 `row-guard-mismatch`。
+pub(crate) fn deleted_at_of(row: &Map<String, Value>) -> i64 {
+    int_of(row, "deleted_at")
 }
 
 /// 读关联主表原文（`session_links.json`）。
@@ -367,9 +316,7 @@ fn build_bundle(
     changes_index_ids: &HashSet<String>,
     changes_detail_ids: &HashSet<String>,
 ) -> Bundle {
-    let deleted_at = row
-        .map(|row| int_of(row, "deleted_at"))
-        .filter(|value| *value != 0);
+    let deleted_at = row.map(deleted_at_of).filter(|value| *value != 0);
     let row_status = match (row.is_some(), deleted_at) {
         (false, _) => "none",
         (true, Some(value)) if value > 0 => "softDeleted",
@@ -471,11 +418,18 @@ fn entry(kind: &'static str, label: &str, path: Option<PathBuf>, present: bool) 
     } else {
         Usage::default()
     };
+    // 与 `usage_of` 同一时刻取：指纹三项必须同源，否则「列举后被改动」判不出来。
+    let mtime_ms = if present {
+        super::trash::mtime_ms(&path)
+    } else {
+        0
+    };
     Entry {
         kind,
         label: label.to_string(),
         path,
         usage,
         exists: present,
+        mtime_ms,
     }
 }

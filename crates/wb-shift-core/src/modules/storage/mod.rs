@@ -20,6 +20,7 @@ mod revalidate;
 mod reveal;
 mod roots;
 mod sessions;
+mod sessions_scan;
 mod snapshot;
 mod trash;
 

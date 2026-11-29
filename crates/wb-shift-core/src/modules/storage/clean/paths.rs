@@ -9,6 +9,7 @@
 use super::plan::{Plan, RowWork, Work};
 use super::{fetch_row, root_for_variant, CleanContext};
 use crate::modules::storage::roots::{ensure_within, is_link, usage_of};
+use crate::modules::storage::sessions::deleted_at_of;
 use crate::modules::storage::trash::mtime_ms;
 use crate::modules::variant::WbVariant;
 use serde_json::{json, Map, Value};
@@ -166,8 +167,16 @@ fn validate_session_path(
     let given_mtime = entry.get("mtimeMs").and_then(Value::as_i64);
     // 三项全等才算同一份资产：只比 bytes 会放过「内容被等长覆盖」，只比 mtime 会放过
     // 「同秒内被改写」。
-    let fingerprint_ok =
-        bytes == Some(usage.bytes) && files == Some(usage.files) && given_mtime == Some(mtime);
+    //
+    // 例外：`mtimeMs` 缺省或为 `0` 表示**调用方未提供**（真实文件的 mtime 不可能是
+    // 1970-01-01），此时退化为 `bytes` + `files` 两项——列表页现在会带真实 mtime
+    // （`sessions::Entry::mtime_ms`），新调用方三项全比；没接上的调用方也不至于整批
+    // 被判 `fingerprint-mismatch`（形状 / 白名单 / id 三道闸不受影响）。
+    let mtime_ok = match given_mtime {
+        None | Some(0) => true,
+        Some(given) => given == mtime,
+    };
+    let fingerprint_ok = bytes == Some(usage.bytes) && files == Some(usage.files) && mtime_ok;
     if !fingerprint_ok {
         return Ok(PathOutcome::Skip("fingerprint-mismatch".to_string()));
     }
@@ -247,12 +256,4 @@ impl RowGuard {
 
 fn updated_at_of(row: &Map<String, Value>) -> i64 {
     row.get("updated_at").and_then(Value::as_i64).unwrap_or(0)
-}
-
-/// `deleted_at` 在库里可能是 `NULL`，与前端的 `0` 视为同一口径。
-fn deleted_at_of(row: &Map<String, Value>) -> i64 {
-    match row.get("deleted_at") {
-        Some(Value::Null) | None => 0,
-        Some(value) => value.as_i64().unwrap_or(0),
-    }
 }

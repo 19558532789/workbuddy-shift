@@ -12,6 +12,7 @@ use std::path::Path;
 mod backup_reuse;
 mod bench;
 mod fixture;
+mod payload_fingerprint;
 mod redundant;
 mod reveal;
 mod session_paths;
