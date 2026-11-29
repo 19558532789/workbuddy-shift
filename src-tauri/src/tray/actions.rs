@@ -12,14 +12,6 @@ const SWITCH_BUSY_LEASE_MS: i64 = 20_000;
 /// 轻量模式成功后的 tooltip（含实测释放量，见清单 R7-09）。
 pub(crate) const LIGHTWEIGHT_TOOLTIP: &str = "轻量模式：已释放主界面（约 548 MB）";
 
-/// 首次开启轻量模式的一次性说明（只弹一次）。
-const LIGHTWEIGHT_HINT_TITLE: &str = "轻量模式已开启";
-/// 一次性说明正文。
-const LIGHTWEIGHT_HINT_BODY: &str =
-    "主界面已从内存释放（约 548 MB）。托盘「打开主界面」可随时恢复，恢复后不影响任何数据。";
-/// 一次性标记在 `tray-hints.json` 里的键。
-const LIGHTWEIGHT_HINT_KEY: &str = "lightweightHintShown";
-
 /// 轻量模式切换失败的通知标题。
 pub(crate) const LIGHTWEIGHT_FAILED_TITLE: &str = "轻量模式切换失败";
 /// 主界面重建失败的通知标题。
@@ -158,65 +150,6 @@ fn show_lightweight_tooltip<R: Runtime>(app: &AppHandle<R>) {
 }
 
 // ---------------------------------------------------------------------------
-// 一次性提示（`~/.workbuddy-shift/tray-hints.json`）
-// ---------------------------------------------------------------------------
-
-/// 一次性提示标记文件（与签到日志同目录；**不放** localStorage——托盘必须能独立判断）。
-fn tray_hints_path() -> PathBuf {
-    crate::modules::config::store_dir().join("tray-hints.json")
-}
-
-/// 读取标记文件；缺失 / 损坏 / 非对象一律按空对象处理（提示再弹一次无害）。
-pub(crate) fn read_hints(raw: Option<&str>) -> Value {
-    raw.and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| serde_json::json!({}))
-}
-
-/// 在既有标记上打一个 `true`（保留其它键，避免两次提示互相覆盖）。
-pub(crate) fn with_hint_marked(current: &Value, key: &str) -> Value {
-    let mut next = current.clone();
-    if !next.is_object() {
-        next = serde_json::json!({});
-    }
-    if let Some(map) = next.as_object_mut() {
-        map.insert(key.to_string(), Value::Bool(true));
-    }
-    next
-}
-
-/// 该一次性提示是否已经展示过。
-fn hint_shown(path: &Path, key: &str) -> bool {
-    let raw = std::fs::read_to_string(path).ok();
-    read_hints(raw.as_deref()).get(key).and_then(Value::as_bool) == Some(true)
-}
-
-/// 写入标记（失败只记日志：提示标记丢一次最多再弹一次）。
-fn mark_hint_shown(path: &Path, key: &str) {
-    let raw = std::fs::read_to_string(path).ok();
-    let next = with_hint_marked(&read_hints(raw.as_deref()), key);
-    if let Some(parent) = path.parent() {
-        if let Err(error) = std::fs::create_dir_all(parent) {
-            error_log::record("tray", "创建托盘提示目录失败", &error.to_string());
-            return;
-        }
-    }
-    if let Err(error) = std::fs::write(path, next.to_string()) {
-        error_log::record("tray", "写入托盘提示标记失败", &error.to_string());
-    }
-}
-
-/// 首次进入轻量模式弹一次说明，并落一次性标记。
-fn hint_lightweight_once<R: Runtime>(app: &AppHandle<R>) {
-    let path = tray_hints_path();
-    if hint_shown(&path, LIGHTWEIGHT_HINT_KEY) {
-        return;
-    }
-    notify_user(app, LIGHTWEIGHT_HINT_TITLE, LIGHTWEIGHT_HINT_BODY);
-    mark_hint_shown(&path, LIGHTWEIGHT_HINT_KEY);
-}
-
-// ---------------------------------------------------------------------------
 // 忙态（「退出应用」保护）
 // ---------------------------------------------------------------------------
 
@@ -226,13 +159,18 @@ pub(crate) fn switch_busy() -> bool {
     until > 0 && crate::modules::config::now_ms() < until
 }
 
-/// 当前忙态：切换 > 签到 > 更新下载（同一时刻只可能有一项真正在跑）。
+/// 当前忙态：切换 > 签到 > 清理 > 更新下载（同一时刻只可能有一项真正在跑）。
 pub(crate) fn current_busy() -> TrayBusy {
     if switch_busy() {
         return TrayBusy::Switch;
     }
     if CHECKIN_BUSY.load(Ordering::Acquire) {
         return TrayBusy::Checkin;
+    }
+    // 清理请求的在飞计数由 `commands::storage` 维护（见 `CleanBusyGuard`）：
+    // 中途退出会留下半完成的库与回收站，所以清理期间同样禁用退出。
+    if crate::commands::clean_in_flight() {
+        return TrayBusy::Clean;
     }
     if matches!(
         crate::update_service::snapshot().phase,
@@ -293,71 +231,6 @@ pub(crate) fn quit_app<R: Runtime>(app: &AppHandle<R>) {
         return;
     }
     app.exit(0);
-}
-
-// ---------------------------------------------------------------------------
-// 排障入口（更多 ▸）
-// ---------------------------------------------------------------------------
-
-/// 「更多 ▸ 打开数据目录」：定位 `~/.workbuddy-shift`。
-pub(crate) fn open_data_dir<R: Runtime>(app: &AppHandle<R>) {
-    reveal_path(app, &crate::modules::config::store_dir());
-}
-
-/// 「更多 ▸ 打开日志」：定位 `~/.workbuddy-shift/error.log`（未生成时定位目录）。
-pub(crate) fn open_logs<R: Runtime>(app: &AppHandle<R>) {
-    reveal_path(app, &error_log::error_log_path());
-}
-
-/// 复用 core 的 `storage::reveal`（`scope=storage`，白名单内定位）。
-fn reveal_path<R: Runtime>(app: &AppHandle<R>, target: &Path) {
-    let roots = storage::StorageRoots::resolve();
-    let mode = if target.is_file() { "select" } else { "open" };
-    if let Err(detail) = storage::reveal(
-        &roots,
-        &target.to_string_lossy(),
-        mode,
-        Some(storage::SCOPE_STORAGE),
-    ) {
-        error_log::record("tray", "打开目录失败", &detail);
-        notify_user(app, "打开失败", &detail);
-    }
-}
-
-/// 「更多 ▸ 复制诊断信息」：复用既有诊断入口 `get_diagnostics_report` 生成脱敏报告，
-/// 再写进系统剪贴板。
-///
-/// 报告生成可能耗时（客户探测有 800ms 超时），必须在后台任务里跑，不能卡住菜单线程。
-pub(crate) fn copy_diagnostics<R: Runtime>(app: &AppHandle<R>) {
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let report = crate::commands::get_diagnostics_report(None, None).await;
-        let text = report
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        match copy_to_clipboard(&text) {
-            Ok(()) => {
-                let generation = bump_tooltip_generation();
-                set_tray_tooltip(&app, "诊断信息已复制到剪贴板");
-                restore_tooltip_after(app.clone(), generation);
-            }
-            Err(detail) => {
-                error_log::record("tray", "复制诊断信息失败", &detail);
-                notify_user(&app, "复制诊断信息失败", &detail);
-            }
-        }
-    });
-}
-
-pub(crate) fn open_github<R: Runtime>(app: &AppHandle<R>) {
-    let url = format!(
-        "https://github.com/{}/{}",
-        update::GITHUB_OWNER,
-        update::GITHUB_REPO
-    );
-    let _ = app.opener().open_url(url, None::<&str>);
 }
 
 // ---------------------------------------------------------------------------

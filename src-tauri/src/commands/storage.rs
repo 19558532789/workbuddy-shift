@@ -4,8 +4,55 @@
 //! `wb_shift_core::modules::storage`。破坏性接口默认 `dryRun: true`。
 
 use serde_json::Value;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use wb_shift_core::modules::storage::{self, CleanContext, StorageRoots};
 use wb_shift_core::modules::variant::WbVariant;
+
+// ---------------------------------------------------------------------------
+// 清理进行中的进程内计数（托盘「退出应用」据此禁用）
+//
+// 清理是「移动文件 + 写库」的多步写操作，中途退出会留下半完成的库与回收站。
+// core 侧没有可观测的运行标志（`storage::clean` 是同步纯函数），宿主这里用
+// `AtomicUsize` + RAII 计数：count > 0 即「有清理请求在飞」。
+// 计数而非常量布尔：并发请求（理论上 UI 已互斥，但 HTTP 侧不保证）不会互相
+// 提前清零。dryRun 也计入——它同样要读库、且用户点退出时无法区分在跑哪一种。
+// ---------------------------------------------------------------------------
+
+static CLEAN_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// 清理请求的在飞守卫：构造即 +1，Drop 即 -1。
+///
+/// 挂在命令的 async fn 里（跨 `spawn_blocking` 的 await 存活），
+/// 因此请求被取消 / 任务 panic 时也会随 future 一起释放。
+///
+/// 进出各刷新一次托盘菜单：原生菜单只在重建时读取忙态，不刷新的话
+/// 「退出应用」永远不会在清理期间变灰（也不会在结束后恢复）。
+pub(crate) struct CleanBusyGuard {
+    app: tauri::AppHandle,
+}
+
+impl CleanBusyGuard {
+    /// 登记一次在飞清理，并让托盘立刻反映「清理中」。
+    pub(crate) fn enter(app: tauri::AppHandle) -> Self {
+        CLEAN_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        #[cfg(desktop)]
+        crate::tray::refresh_tray_menu(&app);
+        Self { app }
+    }
+}
+
+impl Drop for CleanBusyGuard {
+    fn drop(&mut self) {
+        CLEAN_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        #[cfg(desktop)]
+        crate::tray::refresh_tray_menu(&self.app);
+    }
+}
+
+/// 是否有清理请求在飞（托盘菜单的唯一事实来源）。
+pub(crate) fn clean_in_flight() -> bool {
+    CLEAN_IN_FLIGHT.load(Ordering::Acquire) > 0
+}
 
 /// GET /api/storage/scan —— 总览与分类明细（60 秒快照）。
 ///
@@ -37,12 +84,15 @@ pub async fn storage_sessions(variant: Option<String>) -> Result<Value, String> 
 /// POST /api/storage/clean —— 清理（`dryRun` 缺省 true）。
 #[tauri::command(rename_all = "camelCase")]
 pub async fn storage_clean(
+    app: tauri::AppHandle,
     variant: Option<String>,
     dry_run: Option<bool>,
     targets: Value,
 ) -> Result<Value, String> {
     let variant = WbVariant::parse(variant.as_deref());
     let dry_run = dry_run.unwrap_or(true);
+    // 覆盖整个写请求（含 dryRun）：托盘「退出应用」在清理期间禁用并给出原因。
+    let _busy = CleanBusyGuard::enter(app);
     tauri::async_runtime::spawn_blocking(move || {
         let ctx = CleanContext::for_variant(StorageRoots::resolve(), variant);
         storage::clean(&ctx, dry_run, &targets)
