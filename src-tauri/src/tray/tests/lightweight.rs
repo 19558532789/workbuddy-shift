@@ -42,6 +42,27 @@ fn lightweight_state_follows_window_fact_in_all_four_quadrants() {
     );
 }
 
+/// 菜单勾选口径：事实表 ∨ 权威缓存（四象限）。
+///
+/// R7-09 实机缺陷的回归点：`destroy()` 之后的一轮派发里事实表仍说「窗口还在」，
+/// 此时必须靠权威缓存把勾选撑住；反过来「表里没有窗口」永远必须显示勾选。
+#[test]
+fn menu_lightweight_active_covers_all_four_quadrants() {
+    use super::super::menu_lightweight_active;
+
+    // 窗口还在、没人说已释放：不显示勾选。
+    assert!(!menu_lightweight_active(false, false));
+    // 刚销毁完、表还没追平（R7-09 缺陷场景）：必须显示勾选。
+    assert!(
+        menu_lightweight_active(false, true),
+        "权威缓存说已释放，勾选不能被延迟一轮的事实表盖掉"
+    );
+    // 表已追平、缓存没跟上：照样显示勾选。
+    assert!(menu_lightweight_active(true, false));
+    // 两处一致。
+    assert!(menu_lightweight_active(true, true));
+}
+
 /// 失败分支的用户文案必须带固定前缀（通知与 error.log 用同一份措辞）。
 ///
 /// 这里只断言**纯函数**：宿主侧 `AppHandle` 无法在单测里构造（tauri 的 `test`

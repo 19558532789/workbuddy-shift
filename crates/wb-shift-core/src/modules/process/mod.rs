@@ -24,7 +24,7 @@ use self::windows::persist_workbuddy_exe;
 #[cfg(target_os = "windows")]
 use self::windows::windows_exe_names;
 #[cfg(target_os = "windows")]
-use self::windows::windows_workbuddy_process_rows;
+use self::windows::windows_workbuddy_running;
 #[cfg(not(target_os = "macos"))]
 use crate::modules::auth_file;
 use crate::modules::variant::WbVariant;
@@ -317,7 +317,7 @@ pub(crate) fn is_crashpad_helper_name(name: &str) -> bool {
         .contains("crashpad_handler")
 }
 
-/// WorkBuddy 是否在运行（按档位判定，两档位互不命中）。
+/// WorkBuddy 是否在运行（按档位判定，两档位互不命中）。Windows 的 tasklist 假阴性兜底见 `windows_workbuddy_running`（tasklist 优先，仅未命中时才起 PowerShell，3s 预算，失败即回落）。
 pub fn is_workbuddy_running(variant: WbVariant) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -329,7 +329,7 @@ pub fn is_workbuddy_running(variant: WbVariant) -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        !windows_workbuddy_process_rows(variant).is_empty()
+        windows_workbuddy_running(variant)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {

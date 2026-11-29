@@ -12,8 +12,8 @@ const SUBMENU_COMPANION: &str = "会话悬浮窗";
 /// 子菜单标题：更多（排障入口）。
 const SUBMENU_MORE: &str = "更多";
 
-/// 签到项文案里「今日已签到」的前缀。
-const CHECKIN_DONE_PREFIX: &str = "今日已签到";
+/// 签到项文案前缀：已全部签到（菜单宽度由最长项决定，这里刻意不用「今日」）。
+const CHECKIN_DONE_PREFIX: &str = "已签到";
 /// 签到项可点时的前缀（括号里补剩余数量）。
 const CHECKIN_PENDING_PREFIX: &str = "一键签到";
 /// 签到进行中的文案。
@@ -115,13 +115,15 @@ pub(crate) enum TrayBusy {
 
 impl TrayBusy {
     /// 忙碌原因（用于「退出应用」文案）；空闲返回 `None`。
+    ///
+    /// 文案尽量短：原生菜单宽度由最长项决定，`退出应用（原因）` 会直接撑宽整张菜单。
     pub(crate) fn reason(self) -> Option<&'static str> {
         match self {
             Self::None => None,
-            Self::Switch => Some("正在切换账号"),
-            Self::Checkin => Some("正在签到"),
-            Self::Clean => Some("正在清理存储"),
-            Self::Update => Some("正在下载更新"),
+            Self::Switch => Some("切换中"),
+            Self::Checkin => Some("签到中"),
+            Self::Clean => Some("清理中"),
+            Self::Update => Some("下载更新中"),
         }
     }
 }
@@ -204,8 +206,8 @@ pub(crate) enum MenuRow {
 /// - 进行中 → 「正在签到…」（禁用，避免重复触发）；
 /// - 账号库为空 → 「一键签到」（可点，保留入口）；
 /// - 有账号但没有应签账号（只装了国际版 / 全部关闭自动签到）→ 「今日无需签到」（禁用）；
-/// - 已全部签到 → 「今日已签到 x/y · HH:MM」（禁用，纯信息）；
-/// - 还有剩余 → 「一键签到（剩 N 个）」（可点）。
+/// - 已全部签到 → 「已签到 x/y · HH:MM」（禁用，纯信息）；
+/// - 还有剩余 → 「一键签到（剩 N）」（可点）。
 pub(crate) fn checkin_item_spec(item: &CheckinMenuItem) -> (String, bool) {
     if item.busy {
         return (CHECKIN_BUSY_LABEL.to_string(), false);
@@ -233,7 +235,7 @@ pub(crate) fn checkin_item_spec(item: &CheckinMenuItem) -> (String, bool) {
     }
     (
         format!(
-            "{CHECKIN_PENDING_PREFIX}（剩 {pending} 个）",
+            "{CHECKIN_PENDING_PREFIX}（剩 {pending}）",
             pending = item.total - item.checked
         ),
         true,
@@ -243,7 +245,7 @@ pub(crate) fn checkin_item_spec(item: &CheckinMenuItem) -> (String, bool) {
 /// 退出项文案：忙碌时隔断并说明原因，空闲时保持原文案。
 pub(crate) fn quit_item_spec(busy: TrayBusy) -> (String, bool) {
     match busy.reason() {
-        Some(reason) => (format!("退出应用（{reason}，请稍候）"), false),
+        Some(reason) => (format!("退出应用（{reason}）"), false),
         None => ("退出应用".to_string(), true),
     }
 }
@@ -324,7 +326,7 @@ pub(crate) fn tray_menu_rows(state: &TrayMenuState) -> Vec<MenuRow> {
         },
         MenuRow::Item(MenuItemSpec {
             id: ID_LIGHTWEIGHT,
-            label: "轻量模式（释放主界面内存）".to_string(),
+            label: "轻量模式".to_string(),
             enabled: true,
             checked: Some(state.lightweight),
         }),

@@ -51,11 +51,15 @@ const CHECKIN_TOOLTIP_RESTORE_SECS: u64 = 8;
 /// 系统自启注册的启动参数：仅携带该精确参数的启动进入静默托盘模式。
 pub const SILENT_STARTUP_ARG: &str = "--hidden";
 
-/// 轻量模式的**派生缓存**：事实来源是 `get_webview_window("main").is_none()`。
+/// 轻量模式的权威状态（`true` = 主界面已释放）。
 ///
-/// R7-09 之后这个标志不再参与判定（判定一律走 [`lightweight_fact`]），
-/// 只保留给需要「上次已知状态」的地方；每次事实变化都由
-/// [`sync_lightweight_state`] 回写，避免出现「缓存说已释放、窗口其实还在」。
+/// 由**真正改变窗口存在性**的代码直接落账（[`apply_lightweight_active`]：
+/// 销毁成功后写 `true`，重建成功后写 `false`），失败分支由
+/// [`sync_lightweight_state`] 按事实表纠偏。
+///
+/// 菜单勾选取「事实表 ∨ 本标志」（[`menu_lightweight_active`]）：`destroy()` 之后
+/// tauri 要等事件循环下一轮处理 `WindowEvent::Destroyed` 才把窗口从 manager 的表里
+/// 摘掉，那一轮里事实表仍是旧值——只读表会把勾选写回 false（R7-09 缺陷根因）。
 static LIGHTWEIGHT_MODE: AtomicBool = AtomicBool::new(false);
 
 static CHECKIN_BUSY: AtomicBool = AtomicBool::new(false);

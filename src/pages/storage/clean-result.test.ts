@@ -10,7 +10,8 @@ import { describeCleanResult, describeOrphanRisk, summarizeSkipped } from "./cle
  * 原因码全部来自 B 轨 `76f0734` 的实现清单：
  * - 路径级：missing-path / out-of-root / shape-mismatch / kind-mismatch / missing /
  *   symlink / fingerprint-mismatch
- * - 行级：row-guard-mismatch / row-not-found / row-unavailable
+ * - 行级：row-guard-mismatch / row-not-found / row-unavailable，以及 R7-05 收口新增的
+ *   row-guard-invalid（调用方指纹畸形；只跳过删行，文件仍正常处理）
  */
 
 function result(overrides: Partial<StorageCleanResult> = {}): StorageCleanResult {
@@ -101,6 +102,65 @@ describe("summarizeSkipped", () => {
     expect(
       summarizeSkipped([{ sessionId: "s9", reason: "brand-new-reason" }]),
     ).toBe("1 条会话在列表加载后被客户端改动或数据库不可读，未删除数据库行");
+  });
+});
+
+/**
+ * `row-guard-invalid`（调用方给的指纹畸形，core 侧并行实现）。
+ *
+ * 语义与 `row-not-found` **完全同构**：只跳过「删数据库行」，文件仍按三项指纹正常处理。
+ * 所以文案必须按 `id` 是否在 `movedSessionIds` 分两支 —— 一刀切写「文件已清理」会让
+ * 「文件根本没动」的那一批用户以为已经腾出了空间。
+ */
+describe("row-guard-invalid 文案（行级，按文件是否移走分两支）", () => {
+  it("文件已移走 → 数据库行未删除、残留文件已清理", () => {
+    expect(
+      summarizeSkipped([{ sessionId: "s1", reason: "row-guard-invalid" }], ["s1"]),
+    ).toBe("1 条会话的行指纹无效（列表数据异常），数据库行未删除，残留文件已清理");
+  });
+
+  it("文件也没移走 → 不能说「已清理」", () => {
+    const note = summarizeSkipped([{ sessionId: "s1", reason: "row-guard-invalid" }], []);
+    expect(note).toBe("1 条会话的行指纹无效（列表数据异常），数据库行未删除，残留文件也未能移动");
+    expect(note).not.toContain("已清理");
+  });
+
+  it("与 fingerprint-mismatch 混合时顺序稳定，且不并进「行被客户端改动」那句", () => {
+    expect(
+      summarizeSkipped(
+        [
+          { sessionId: "s1", reason: "row-guard-invalid" },
+          { path: "projects/ws/s2.jsonl", reason: "fingerprint-mismatch" },
+          { sessionId: "s3", reason: "row-guard-mismatch" },
+        ],
+        ["s1"],
+      ),
+    ).toBe(
+      "1 个文件已变化（列表加载后被改动过），未清理；1 条会话的行指纹无效（列表数据异常），数据库行未删除，残留文件已清理；1 条会话在列表加载后被客户端改动或数据库不可读，未删除数据库行",
+    );
+  });
+
+  it("两支同时出现时各占一句，条数分别计数", () => {
+    expect(
+      summarizeSkipped(
+        [
+          { sessionId: "moved", reason: "row-guard-invalid" },
+          { sessionId: "stuck", reason: "row-guard-invalid" },
+        ],
+        ["moved"],
+      ),
+    ).toBe(
+      "1 条会话的行指纹无效（列表数据异常），数据库行未删除，残留文件已清理；1 条会话的行指纹无效（列表数据异常），数据库行未删除，残留文件也未能移动",
+    );
+  });
+
+  it("row-not-found 既有文案不回归（两支都不受新原因码影响）", () => {
+    expect(summarizeSkipped([{ sessionId: "orphan", reason: "row-not-found" }], ["orphan"])).toBe(
+      "1 条会话本来就没有数据库行，残留文件已清理",
+    );
+    expect(summarizeSkipped([{ sessionId: "orphan", reason: "row-not-found" }], [])).toBe(
+      "1 条会话本来就没有数据库行，残留文件也未能移动",
+    );
   });
 });
 
