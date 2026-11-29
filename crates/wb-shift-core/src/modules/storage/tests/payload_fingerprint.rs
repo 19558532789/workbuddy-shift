@@ -129,26 +129,36 @@ fn session_payload_supplies_entry_mtime_and_row_guard() {
     );
 }
 
+/// 清单 5.1 是严格三项：`mtimeMs` 为 0 / 缺失都不算「未提供」，一律 `fingerprint-mismatch`。
 #[test]
-fn missing_mtime_falls_back_to_bytes_and_files() {
+fn zero_or_missing_mtime_is_fingerprint_mismatch() {
     let _guard = lock_snapshot();
-    let sandbox = Sandbox::new("mtime-absent");
+    let sandbox = Sandbox::new("mtime-strict");
     sandbox.make_db(&[("s1", None)]);
     sandbox.write_session_assets("s1");
 
     let body = sandbox.data_root.join("projects/ws/s1.jsonl");
     let index = sandbox.data_root.join("artifact-index/s1.json");
-    let mut without_mtime = super::fixture::fingerprinted(&body, "body");
-    without_mtime["mtimeMs"] = json!(0);
-    let mut wrong_bytes = super::fixture::fingerprinted(&index, "artifact-index");
-    wrong_bytes["mtimeMs"] = json!(0);
-    wrong_bytes["bytes"] = json!(1);
+    let history = sandbox.data_root.join("file-history/s1");
+
+    // 1. bytes/files 正确但 mtimeMs=0 → 拒绝（0 不是哨兵）。
+    let mut zero_mtime = super::fixture::fingerprinted(&body, "body");
+    zero_mtime["mtimeMs"] = json!(0);
+    // 2. mtimeMs 整个缺失 → 同样拒绝。
+    let mut no_mtime = super::fixture::fingerprinted(&index, "artifact-index");
+    no_mtime.as_object_mut().expect("对象").remove("mtimeMs");
+    // 3. mtime 有值但不符 → 拒绝。
+    let mut stale_mtime = super::fixture::fingerprinted(&history, "file-history");
+    let real_mtime = stale_mtime["mtimeMs"].as_i64().expect("mtime");
+    stale_mtime["mtimeMs"] = json!(real_mtime - 60_000);
+    // 4. 三项全对 → 唯一被接受的项（反证前面的拒绝不是「全部拒绝」）。
+    let ok = super::fixture::fingerprinted(&index, "artifact-index");
 
     let result = sandbox
         .session_clean(
             Value::Array(vec![paths_target(
                 "s1",
-                vec![without_mtime, wrong_bytes],
+                vec![zero_mtime, no_mtime, stale_mtime, ok],
                 false,
                 None,
             )]),
@@ -156,13 +166,15 @@ fn missing_mtime_falls_back_to_bytes_and_files() {
         )
         .expect("执行成功");
 
-    // mtime 缺省 → 只比 bytes + files：正文一致所以照删。
-    assert!(!body.exists(), "mtimeMs=0 不该挡住 bytes/files 一致的项");
-    // bytes 不一致仍然拒绝（退化为两项不等于不校验）。
     let skipped = result["skipped"].as_array().expect("skipped");
-    assert_eq!(skipped.len(), 1, "{result}");
-    assert_eq!(skipped[0]["reason"], "fingerprint-mismatch");
-    assert!(index.exists(), "bytes 不符的索引不得移动");
+    assert_eq!(skipped.len(), 3, "{result}");
+    for item in skipped {
+        assert_eq!(item["reason"], "fingerprint-mismatch", "{skipped:?}");
+    }
+    assert!(body.exists(), "mtimeMs=0 不得被当成「未提供」放行");
+    assert!(history.exists(), "mtime 不符的目录不得移动");
+    assert!(!index.exists(), "三项全对的索引必须照删");
+    assert_eq!(result["moved"].as_u64(), Some(1), "{result}");
 }
 
 #[test]

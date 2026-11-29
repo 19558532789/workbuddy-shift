@@ -165,18 +165,14 @@ fn validate_session_path(
     let bytes = entry.get("bytes").and_then(Value::as_u64);
     let files = entry.get("files").and_then(Value::as_u64);
     let given_mtime = entry.get("mtimeMs").and_then(Value::as_i64);
-    // 三项全等才算同一份资产：只比 bytes 会放过「内容被等长覆盖」，只比 mtime 会放过
-    // 「同秒内被改写」。
+    // 三项全等才算同一份资产（清单 5.1：`bytes` + `files` + `mtimeMs` 与磁盘一致）：
+    // 只比 bytes 会放过「内容被等长覆盖」，只比 mtime 会放过「同秒内被改写」。
     //
-    // 例外：`mtimeMs` 缺省或为 `0` 表示**调用方未提供**（真实文件的 mtime 不可能是
-    // 1970-01-01），此时退化为 `bytes` + `files` 两项——列表页现在会带真实 mtime
-    // （`sessions::Entry::mtime_ms`），新调用方三项全比；没接上的调用方也不至于整批
-    // 被判 `fingerprint-mismatch`（形状 / 白名单 / id 三道闸不受影响）。
-    let mtime_ok = match given_mtime {
-        None | Some(0) => true,
-        Some(given) => given == mtime,
-    };
-    let fingerprint_ok = bytes == Some(usage.bytes) && files == Some(usage.files) && mtime_ok;
+    // `mtimeMs` **必填且不做「0 = 未提供」的豁免**：清单 5.1 是严格三项，把 0 当哨兵
+    // 会让任何一批全 0 的请求把校验降级成两项；而列表接口（`sessions::Entry::mtime_ms`）
+    // 已经给出真实毫秒值，`exists: false` 的子项本来就不该进 `paths`。
+    let fingerprint_ok =
+        bytes == Some(usage.bytes) && files == Some(usage.files) && given_mtime == Some(mtime);
     if !fingerprint_ok {
         return Ok(PathOutcome::Skip("fingerprint-mismatch".to_string()));
     }
