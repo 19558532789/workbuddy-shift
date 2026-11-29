@@ -1,6 +1,9 @@
 //! 进程枚举与关闭：镜像名判定、tasklist/PowerShell 行查询、PID 等待与 close。
 
 #[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(target_os = "windows")]
 use super::super::{
     close_timeout_error_message, close_wait_targets, force_kill_targets,
     post_close_to_visible_windows, utf8_script, visible_window_pids, window_titles,
@@ -103,25 +106,139 @@ pub(crate) fn windows_workbuddy_process_rows(variant: WbVariant) -> Vec<WindowsP
         .collect()
 }
 
+/// PowerShell 进程探测脚本：`Id|ProcessName|Path`，一行一个进程。
+///
+/// **`-Name` 必须是精确名字列表**（[`WbVariant::windows_process_image_names`]，国内版即
+/// `WorkBuddy,WorkBuddy-app`）。**不得**写成 `-like "workbuddy*"` / `Where-Object Name -match`
+/// 之类的前缀或正则：本机同时存在 `workbuddy-cu`、`workbuddy-cua`（computer-use 插件）、
+/// `workbuddy-shift` / `workbuddy-shift-desktop`（本工具）与 `crashpad_handler`，模糊匹配会把
+/// 它们当成客户端，进而误判「正在运行」——页头常亮、切号去关别人的进程、会话复制被误拦。
+///
+/// 抽成独立函数是为了让「脚本里到底写了什么名字」可以被单测断言（真跑 PowerShell 的
+/// 探针无法在非 Windows 上执行）。
+pub(super) fn windows_ps_process_rows_script(variant: WbVariant) -> String {
+    let names = variant.windows_process_image_names().join(",");
+    format!(
+        "Get-Process -Name {names} -ErrorAction SilentlyContinue | \
+         ForEach-Object {{ $p = ''; try {{ $p = $_.Path }} catch {{}}; '{{0}}|{{1}}|{{2}}' -f $_.Id, $_.ProcessName, $p }}"
+    )
+}
+
+/// 解析 PowerShell 进程探测输出并做精确过滤（含排除本进程）。
+///
+/// 生产与单测共用这一份：单测喂合成的 `pid|name|path` 行即可覆盖「精确名字命中」与
+/// 全部负向样本（`workbuddy-cu` / `workbuddy-cua` / `workbuddy-shift` /
+/// `workbuddy-shift-desktop` / `crashpad_handler` / `MyWorkBuddy-app` /
+/// `notworkbuddy-app` / `WorkBuddy Helper`），不需要真的起 PowerShell。
+pub(super) fn workbuddy_rows_from_ps_stdout(
+    stdout: &str,
+    variant: WbVariant,
+) -> Vec<WindowsProcessRow> {
+    let self_pid = std::process::id();
+    filter_windows_workbuddy_rows(&parse_windows_process_rows(stdout), variant)
+        .into_iter()
+        .filter(|r| r.pid != self_pid)
+        .collect()
+}
+
+/// 「WorkBuddy 是否在运行」的两段式判定：tasklist 优先，**仅在未命中时**用 PowerShell 兜底。
+///
+/// # 为什么只在未命中时兜底
+///
+/// 页头每几秒轮询一次这条链路。`tasklist` 命中时（绝大多数情况）再挂一个 PowerShell 冷启动
+/// （实测 200~600ms）纯属浪费，会让页头明显变慢。而要修的故障只有一边：`tasklist`
+/// 在部分机器 / 负载下偶发返回**空集** → 假阴性（页头误报「未运行」；更严重的是切号据此
+/// 跳过「关闭客户端」，随后的会话文件复制会在客户端持锁时失败）。所以只补假阴性，
+/// 「运行中」的判定路径一字未改。
+///
+/// # 可测性
+///
+/// 外部进程调用通过 `ps_stdout` 闭包注入：`None` = PowerShell 不可用 / 超时 / 起不来；
+/// `Some(stdout)` = 原始输出，走与生产完全相同的解析 + 精确过滤
+/// （[`workbuddy_rows_from_ps_stdout`]）。三种必须覆盖的情形都在单测里：
+/// tasklist 空 + PS 命中 → `true`；tasklist 空 + PS 失败 → `false`（回落 tasklist 结论）；
+/// tasklist 命中 → 不调用 PS。
+///
+/// 任何情况下都不返回 `Err`、不 panic、不阻塞调用方超过 `ps_stdout` 自身的超时。
+pub(super) fn workbuddy_running_with(
+    variant: WbVariant,
+    tasklist_rows: &[WindowsProcessRow],
+    ps_stdout: impl FnOnce() -> Option<String>,
+) -> bool {
+    if !tasklist_rows.is_empty() {
+        return true;
+    }
+    match ps_stdout() {
+        Some(stdout) => !workbuddy_rows_from_ps_stdout(&stdout, variant).is_empty(),
+        // PowerShell 不可用 / 超时 / 起不来 → 回落 tasklist 的结论（未运行）。
+        None => false,
+    }
+}
+
 /// PowerShell 侧再查一次进程（带 `Path`），供「tasklist 取不到」时兜底。
 ///
 /// 两条独立来源是有意的：`tasklist /FI IMAGENAME` 在进程刚换代、权限受限或
 /// 本地化输出异常时可能为空，而关进程与取 exe 路径都仍然需要 PID。
 #[cfg(target_os = "windows")]
-pub(crate) fn windows_ps_process_rows(variant: WbVariant) -> Vec<WindowsProcessRow> {
-    let names = variant.windows_process_image_names().join(",");
-    let script = format!(
-        "Get-Process -Name {names} -ErrorAction SilentlyContinue | \
-         ForEach-Object {{ $p = ''; try {{ $p = $_.Path }} catch {{}}; '{{0}}|{{1}}|{{2}}' -f $_.Id, $_.ProcessName, $p }}"
-    );
-    let Some(stdout) = ps_output(&script, 5) else {
+pub(crate) fn windows_ps_process_rows_with_timeout(
+    variant: WbVariant,
+    timeout_secs: u64,
+) -> Vec<WindowsProcessRow> {
+    let Some(stdout) = ps_output(&windows_ps_process_rows_script(variant), timeout_secs) else {
         return Vec::new();
     };
-    let self_pid = std::process::id();
-    filter_windows_workbuddy_rows(&parse_windows_process_rows(&stdout), variant)
-        .into_iter()
-        .filter(|r| r.pid != self_pid)
-        .collect()
+    workbuddy_rows_from_ps_stdout(&stdout, variant)
+}
+
+/// 兜底探测的默认时间预算（秒）：关进程 / 取 exe 路径这条链路可以等满 5s。
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_ps_process_rows(variant: WbVariant) -> Vec<WindowsProcessRow> {
+    windows_ps_process_rows_with_timeout(variant, 5)
+}
+
+/// 「运行中」判定专用时间预算（秒）。
+///
+/// **硬上限 3s**：页头轮询走这条路径（tasklist 假阴性时每轮都会起一个 PowerShell），
+/// 再长会把页头渲染拖到秒级。`run_cmd_timeout` 到点即 kill 子进程并返回 `None`，
+/// 不会留下挂死的 PowerShell。
+#[cfg(target_os = "windows")]
+pub(super) const PS_RUNNING_PROBE_TIMEOUT_SECS: u64 = 3;
+
+/// 同一进程内只记一次「tasklist 假阴性被兜住」的日志：页头轮询会让它每几秒触发一次，
+/// 不加闸门会把 `error.log`（环形 200 行）刷满。
+#[cfg(target_os = "windows")]
+static PS_RUNNING_RESCUE_LOGGED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+fn log_ps_running_rescue(variant: WbVariant) {
+    if PS_RUNNING_RESCUE_LOGGED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    crate::modules::error_log::record(
+        "backend",
+        "tasklist 未命中，PowerShell 兜底确认 WorkBuddy 正在运行",
+        &format!("variant={variant:?}（本进程内只记一次，供事后解释页头延迟）"),
+    );
+}
+
+/// Windows「WorkBuddy 是否在运行」：tasklist 优先，未命中时才用 PowerShell 兜底。
+///
+/// 与 [`workbuddy_running_with`] 的关系：这里负责真的起进程，判定逻辑全在那边。
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_workbuddy_running(variant: WbVariant) -> bool {
+    let tasklist_rows = windows_workbuddy_process_rows(variant);
+    let running = workbuddy_running_with(variant, &tasklist_rows, || {
+        ps_output(
+            &windows_ps_process_rows_script(variant),
+            PS_RUNNING_PROBE_TIMEOUT_SECS,
+        )
+    });
+    // 只有「tasklist 空 → PowerShell 命中」值得记：它证明假阴性真实发生过，
+    // 正是此前页头误报未运行 / 切号跳过关客户端的原因。
+    if running && tasklist_rows.is_empty() {
+        log_ps_running_rescue(variant);
+    }
+    running
 }
 
 #[cfg(target_os = "windows")]
