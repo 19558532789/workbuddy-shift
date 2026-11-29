@@ -301,6 +301,19 @@ pub(super) fn windows_running_workbuddy_exe(variant: WbVariant) -> Option<PathBu
     None
 }
 
+/// 对 `target_pid` 用 `/T` 会不会把本进程一起杀掉。
+///
+/// 判据：`target_pid` 出现在本进程的祖先链上。
+///
+/// **注意这只是第二道闸门**：真正决定「要不要在动手之前放弃」的是
+/// [`self_tree_risk`]（fail-closed，见 `windows::self_guard`）。历史上这里曾是**唯一**
+/// 的保护，且祖先链取不到时返回空集（fail-open）——2026-11-23 与 2026-11-29 两次
+/// 「WorkBuddy 与 WorkBuddy Shift 一起消失」都发生在那一版上。现在即使走到这里，
+/// 目标也已被证明不在祖先链上，命中只可能是探测期间进程树发生了变化，宁可少杀。
+pub(super) fn tree_kill_hits_self(target_pid: u32, ancestors: &[u32]) -> bool {
+    ancestors.contains(&target_pid)
+}
+
 /// 优雅关闭 WorkBuddy → 超时只强杀无窗口残留 → 报错点名残留 PID（+ 窗口标题）。
 ///
 /// **为什么不是对每个 PID 直接 `taskkill /PID /T`**：不带 `/F` 时它只对「有窗口」的进程
@@ -312,63 +325,9 @@ pub(super) fn windows_running_workbuddy_exe(variant: WbVariant) -> Option<PathBu
 ///
 /// 超时后的 `/F` **只允许**打给「此刻仍没有可见窗口」的残留 PID（[`force_kill_targets`]）：
 /// 对有窗口的进程强杀会丢用户未保存的内容，宁可超时报错让用户自己处理。
-/// 本进程的祖先 PID 链（父 → 祖父 → …，不含自身）。
 ///
-/// 用途只有一个：`taskkill /T` 会连子树一起收，如果某个待杀目标是我们的祖先，
-/// 整棵树就把本工具也杀了。见 [`tree_kill_hits_self`]。
-///
-/// 用 `Win32_Process` 逐级上溯而不是一次性拉全表：只读几条记录，代价可忽略；
-/// 取不到（PowerShell 不可用、超时）时返回空集，等价于「不做保护、维持旧行为」。
-#[cfg(target_os = "windows")]
-fn own_ancestor_pids() -> Vec<u32> {
-    let self_pid = std::process::id();
-    let script = format!(
-        "$p = Get-CimInstance Win32_Process -Filter \"ProcessId = {self_pid}\" -ErrorAction SilentlyContinue; \
-         for ($i = 0; $i -lt 32 -and $p; $i++) {{ \
-           $parent = $p.ParentProcessId; \
-           if (-not $parent) {{ break }}; \
-           $parent; \
-           $p = Get-CimInstance Win32_Process -Filter \"ProcessId = $parent\" -ErrorAction SilentlyContinue \
-         }}"
-    );
-    let Some(stdout) = ps_output(&script, 5) else {
-        return Vec::new();
-    };
-    parse_pid_lines(&stdout)
-}
-
-/// 从「一行一个 PID」的输出里取 PID（去重、丢 0、忽略非数字噪声）。
-fn parse_pid_lines(stdout: &str) -> Vec<u32> {
-    let mut out = Vec::new();
-    for token in stdout.split_whitespace() {
-        if let Ok(pid) = token.trim().parse::<u32>() {
-            if pid != 0 && !out.contains(&pid) {
-                out.push(pid);
-            }
-        }
-    }
-    out
-}
-
-/// 对 `target_pid` 用 `/T` 会不会把本进程一起杀掉。
-///
-/// 判据：`target_pid` 出现在本进程的祖先链上。命中时必须退化成「只杀该 PID」，
-/// 否则切换会在关 WorkBuddy 那一步把自己也结束，留下「两个应用一起消失」的现象
-/// （2026-11-23 从 WorkBuddy 内置终端启动本工具时实际发生）。
-pub(super) fn tree_kill_hits_self(target_pid: u32, ancestors: &[u32]) -> bool {
-    ancestors.contains(&target_pid)
-}
-
-/// 记录一次「为避免自杀而降级」的处置，便于事后从 error.log 解释行为差异。
-#[cfg(target_os = "windows")]
-fn record_self_tree_guard(target_pid: u32) {
-    crate::modules::error_log::record(
-        "backend",
-        "关闭 WorkBuddy 时命中自我保护：改为只杀目标进程，不带 /T",
-        &format!("target_pid={target_pid}（本进程在它的子树里）"),
-    );
-}
-
+/// **第一件事是自我安全检查**（[`inspect_self`]）：证明不了「关这些目标不会把本进程也
+/// 结束」就在动任何进程之前返回可读错误，见 `windows::self_guard` 的文件头。
 #[cfg(target_os = "windows")]
 pub(crate) fn close_workbuddy_windows(variant: WbVariant, timeout_secs: i64) -> Result<(), String> {
     let mut rows = windows_workbuddy_process_rows(variant);
@@ -381,27 +340,50 @@ pub(crate) fn close_workbuddy_windows(variant: WbVariant, timeout_secs: i64) -> 
         return Ok(());
     }
     let pids: Vec<u32> = rows.iter().map(|r| r.pid).collect();
+    let product = product_name(variant);
+
+    // ---------------- 自我保护：先证明「关这些目标不会把本进程也关掉」，再动手 ----------
+    //
+    // **必须在任何破坏性动作之前**：旧实现把祖先链判定放在 SC_CLOSE 之后，判定再准也
+    // 来不及 —— 真正致命的是「目标正常退出 → 它持有的 Job / 控制台会话被关」，
+    // 那条链与我们用不用 `/T` 无关（详见 `windows::self_guard` 文件头）。
+    let guard = inspect_self(&pids);
+    match &guard.risk {
+        SelfTreeRisk::InTargetTree { target_pid } => {
+            let ancestors = guard.ancestors_or_empty();
+            record_refusal_in_target_tree(*target_pid, ancestors, guard.in_job);
+            return Err(in_target_tree_message(product, *target_pid));
+        }
+        SelfTreeRisk::Unknown { reason } => {
+            record_refusal_unknown(reason, guard.in_job);
+            return Err(unknown_ancestors_message(product, reason));
+        }
+        // 已证明安全：继续按原策略关进程。在 Job 内时降级为「只结束目标进程本身」。
+        SelfTreeRisk::Clear => {
+            if guard.in_job {
+                record_in_job_degrade(guard.ancestors_or_empty());
+            }
+        }
+    }
+    let tree_kill = guard.allow_tree_kill();
 
     let window_pids = visible_window_pids(&pids);
     for pid in &window_pids {
         // 返回值只表示「有没有命中窗口」：集合已经算过，这里忽略即可。
         let _ = post_close_to_visible_windows(*pid);
     }
-    // `/T` 会连子进程一起收。若本进程恰好是某个目标的**子孙**（例如从 WorkBuddy
-    // 内置终端启动本工具），整棵树就把自己也杀了 —— 切换会停在半路，用户看到的是
-    // 「WorkBuddy 和 WorkBuddy Shift 一起消失」。这种情形退化为只杀目标 PID 本身：
-    // 目标仍是同一个进程，只是不连带它的子树，我们至少能活到把认证写完。
-    let ancestors = own_ancestor_pids();
-    let tree_kills_self = |pid: u32| tree_kill_hits_self(pid, &ancestors);
+    // `/T` 会连子进程一起收。上面已证明目标都不在我们的祖先链上，这里再兜一层：
+    // 探测与投递之间进程树可能变化，命中就只杀目标 PID 本身。
+    let ancestors = guard.ancestors_or_empty();
+    let tree_kills_self = |pid: u32| tree_kill_hits_self(pid, ancestors);
     // 没有可见窗口的 PID 走旧行为（不带 `/F` 的 `/T`）。集合与「允许强杀的 PID」同源，
     // 故复用 [`force_kill_targets`]，不另写一份「pids - window_pids」。
     for pid in force_kill_targets(&pids, &window_pids) {
         let pid_s = pid.to_string();
-        if tree_kills_self(pid) {
-            record_self_tree_guard(pid);
-            let _ = run_cmd_timeout("taskkill", &["/PID", &pid_s], 10);
-        } else {
+        if tree_kill && !tree_kills_self(pid) {
             let _ = run_cmd_timeout("taskkill", &["/PID", &pid_s, "/T"], 10);
+        } else {
+            let _ = run_cmd_timeout("taskkill", &["/PID", &pid_s], 10);
         }
     }
 
@@ -420,10 +402,10 @@ pub(crate) fn close_workbuddy_windows(variant: WbVariant, timeout_secs: i64) -> 
     let still_windowed = visible_window_pids(&remaining);
     for pid in force_kill_targets(&remaining, &still_windowed) {
         let pid_s = pid.to_string();
-        if tree_kills_self(pid) {
-            let _ = run_cmd_timeout("taskkill", &["/PID", &pid_s, "/F"], 10);
-        } else {
+        if tree_kill && !tree_kills_self(pid) {
             let _ = run_cmd_timeout("taskkill", &["/PID", &pid_s, "/T", "/F"], 10);
+        } else {
+            let _ = run_cmd_timeout("taskkill", &["/PID", &pid_s, "/F"], 10);
         }
     }
     let rest = timeout
@@ -433,11 +415,6 @@ pub(crate) fn close_workbuddy_windows(variant: WbVariant, timeout_secs: i64) -> 
     if leftover.is_empty() {
         return Ok(());
     }
-    let product = variant
-        .windows_image_names()
-        .first()
-        .copied()
-        .unwrap_or("WorkBuddy");
     let titles = window_titles(&leftover);
     Err(close_timeout_error_message(product, &leftover, &titles))
 }
@@ -446,7 +423,11 @@ pub(crate) fn close_workbuddy_windows(variant: WbVariant, timeout_secs: i64) -> 
 mod self_tree_guard_tests {
     use super::*;
 
-    /// `/T` 只在目标**不是**我们的祖先时才允许：否则杀树会连本进程一起收。
+    /// `/T` 的二次闸门：只在目标**不是**我们的祖先时才允许。
+    ///
+    /// 主判定已经前移到 [`self_tree_risk`]（fail-closed，`windows::self_guard`），
+    /// 这里保留的是「探测与投递之间进程树变化」的兜底。空祖先链在走到这里之前就会被
+    /// [`self_tree_risk`] 判成 `Unknown` 并拒绝，所以这里的空集分支只表示「没有已知祖先」。
     #[test]
     fn tree_kill_is_refused_only_when_target_is_our_ancestor() {
         let ancestors = [4242, 1000, 4];
@@ -458,18 +439,7 @@ mod self_tree_guard_tests {
         );
         assert!(
             !tree_kill_hits_self(4242, &[]),
-            "取不到祖先链时维持旧行为（不做保护），不能因为查询失败就放弃关进程"
+            "空链只表示没有已知祖先；拒绝决策不在这里做"
         );
-    }
-
-    /// 上溯命令的输出可能带空行、重复 PID 与非数字噪声，解析要稳。
-    #[test]
-    fn parse_pid_lines_dedupes_and_drops_noise() {
-        assert_eq!(
-            parse_pid_lines("1234\r\n5678\r\n\r\n1234\r\nabc\r\n0\r\n"),
-            vec![1234, 5678]
-        );
-        assert_eq!(parse_pid_lines(""), Vec::<u32>::new());
-        assert_eq!(parse_pid_lines("not-a-pid"), Vec::<u32>::new());
     }
 }

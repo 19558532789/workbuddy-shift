@@ -15,8 +15,18 @@ use std::time::{Duration, Instant};
 mod parsing;
 mod processes;
 mod registry;
+mod self_guard;
 
 pub(crate) use parsing::{parse_windows_display_icon, parse_windows_process_rows};
+// 关进程前的自我保护（判定 + 拒绝文案 + 日志）：判定是纯函数与平台无关，
+// 只有真正起 PowerShell / 问 Win32 的部分带 Windows cfg。
+pub(crate) use self_guard::{
+    in_target_tree_message, product_name, unknown_ancestors_message, SelfTreeRisk,
+};
+#[cfg(target_os = "windows")]
+pub(crate) use self_guard::{
+    inspect_self, record_in_job_degrade, record_refusal_in_target_tree, record_refusal_unknown,
+};
 // 跨平台部分（映像名、行结构）在非 Windows 上也要参与单测；
 // 真正调用系统能力的函数只在 Windows 编译，避免 Linux/macOS 出现 unresolved import。
 #[cfg(target_os = "windows")]
@@ -38,8 +48,10 @@ mod tests {
     use super::parsing::*;
     use super::processes::*;
     use super::registry::*;
+    use super::self_guard::*;
     include!("tests/parsing.rs");
     include!("tests/processes.rs");
     include!("tests/registry.rs");
     include!("tests/running.rs");
+    include!("tests/self_guard.rs");
 }
