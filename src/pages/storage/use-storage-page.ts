@@ -14,6 +14,7 @@ import {
 } from "@/lib/storage-cache";
 import type {
   StorageCleanPlan,
+  StorageCleanResult,
   StorageCleanTarget,
   StorageScan,
   StorageSession,
@@ -54,7 +55,10 @@ interface UseStoragePage {
   sessionsError: string | null;
   /** 回收站错误：tab 内提示 + 重试。 */
   trashError: string | null;
+  /** 写入请求进行中：只有它禁用操作按钮（R7-06）。 */
   busy: boolean;
+  /** 后台静默刷新进行中：不阻塞交互，不禁用按钮（R7-06）。 */
+  refreshing: boolean;
   presence: Record<string, string>;
   lastRevalidatedAt: number | null;
   plan: StorageCleanPlan | null;
@@ -72,6 +76,8 @@ interface UseStoragePage {
   previewClean: (targets: StorageCleanTarget[]) => Promise<void>;
   /** 「清理残留文件」：只勾 `softDeleted && files > 0` 的会话，默认不删数据库行。 */
   previewResidualClean: () => Promise<void>;
+  /** 「清理全部已删除行」（R7-07）：只勾当前档位 `softDeleted` 行，一律删数据库行。 */
+  previewSoftDeletedRowClean: () => Promise<void>;
   /** 切换「同时删除数据库行」：勾上会重算 dry-run 计划，让确认框里的行数跟着变。 */
   changeDeleteRow: (deleteRow: boolean) => Promise<void>;
   closeDialog: () => void;
@@ -109,6 +115,7 @@ export function useStoragePage(): UseStoragePage {
   const [sessionsError, setSessionsError] = useState<string | null>(null);
   const [trashError, setTrashError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [presence, setPresence] = useState<Record<string, string>>({});
   const [lastRevalidatedAt, setLastRevalidatedAt] = useState<number | null>(null);
   const sessionsRef = useRef<StorageSession[]>([]);
@@ -118,45 +125,62 @@ export function useStoragePage(): UseStoragePage {
   /** 已加载过的 scope：决定「重新扫描」要不要顺便拉会话 / 回收站。 */
   const loadedRef = useRef({ sessions: false, trash: false });
 
-  const loadScan = useCallback(async (force: boolean) => {
-    setScanLoading(true);
-    setError(null);
+  /**
+   * 拉总览。
+   *
+   * `silent` 为真时不碰任何 loading / error 状态（R7-06 的后台静默刷新）：
+   * 刷新失败只由调用方写日志，界面保留旧数字，不弹错、不阻塞。
+   */
+  const loadScan = useCallback(async (force: boolean, silent = false) => {
+    if (!silent) {
+      setScanLoading(true);
+      setError(null);
+    }
     try {
       const nextScan = await loadStorageScan({ force });
       setScan(nextScan);
     } catch (cause) {
+      // 静默模式把错误抛给后台刷新（由它只写日志）；非静默模式转成界面错误，不再外抛，
+      // 避免 `void loadScan()` 这类调用产生未处理的 rejection。
+      if (silent) throw cause;
       setError(api.asError(cause));
     } finally {
-      setScanLoading(false);
+      if (!silent) setScanLoading(false);
     }
   }, []);
 
-  const loadSessions = useCallback(async (force: boolean) => {
-    setSessionsLoading(true);
-    setSessionsError(null);
+  const loadSessions = useCallback(async (force: boolean, silent = false) => {
+    if (!silent) {
+      setSessionsLoading(true);
+      setSessionsError(null);
+    }
     try {
       const payload = await loadStorageSessions({ force });
       setSessions(payload.sessions);
       setRedundantCleanable(payload.redundantCleanable ?? 0);
       loadedRef.current.sessions = true;
     } catch (cause) {
+      if (silent) throw cause;
       setSessionsError(api.asError(cause));
     } finally {
-      setSessionsLoading(false);
+      if (!silent) setSessionsLoading(false);
     }
   }, []);
 
-  const loadTrash = useCallback(async (force: boolean) => {
-    setTrashLoading(true);
-    setTrashError(null);
+  const loadTrash = useCallback(async (force: boolean, silent = false) => {
+    if (!silent) {
+      setTrashLoading(true);
+      setTrashError(null);
+    }
     try {
       const payload = await loadStorageTrash({ force });
       setTrash(payload);
       loadedRef.current.trash = true;
     } catch (cause) {
+      if (silent) throw cause;
       setTrashError(api.asError(cause));
     } finally {
-      setTrashLoading(false);
+      if (!silent) setTrashLoading(false);
     }
   }, []);
 
@@ -301,12 +325,85 @@ export function useStoragePage(): UseStoragePage {
     // `scan.categories` 只用于拼 targets；分类数量变化时重新挂载监听没有副作用。
   }, [scan?.categories]);
 
-  /** 破坏性操作成功后：客户端缓存全丢，服务端快照已被 core 作废。 */
+  /**
+   * 写入成功后的后台静默刷新（R7-06）：
+   * - 不置 `busy`：刷新期间操作按钮仍可点，交互不被阻塞；
+   * - 串行 `loadSessions(true)` → `loadScan(true)`，回收站只在当前页签是回收站时刷；
+   * - 失败只写日志，不弹错、不抛给调用方。
+   *
+   * 乐观摘行 / 子项存在性更新由 [`applyCleanResult`] 在写请求返回后立即完成，不等这次刷新。
+   */
   const refreshAfterWrite = useCallback(async () => {
     invalidateStorageCache("all");
-    loadedRef.current = { sessions: true, trash: true };
-    await Promise.all([loadScan(true), loadSessions(true), loadTrash(true)]);
+    loadedRef.current.sessions = true;
+    setRefreshing(true);
+    try {
+      // 静默：不置 loading、不写 error 状态，失败只落到下面的 console.error。
+      await loadSessions(true, true);
+      await loadScan(true, true);
+      if (tabRef.current === "trash") {
+        // 回收站只在用户正看着它时刷新：否则白扫一遍备份目录。
+        loadedRef.current.trash = true;
+        await loadTrash(true, true);
+      }
+    } catch (cause) {
+      // 静默刷新失败不打扰用户：保留上一次本地状态，下次「重新扫描」或切页签再校正。
+      console.error("[storage] 写入后后台静默刷新失败", cause);
+    } finally {
+      setRefreshing(false);
+    }
   }, [loadScan, loadSessions, loadTrash]);
+
+  /**
+   * 清理结果的乐观落表（R7-06）：写请求一返回就按 `sessionIds` 摘行、按
+   * `movedSessionIds` 把子项标记为不存在，并就地扣减总览数字，不等后台刷新。
+   *
+   * `targets` 是这一批实际提交的目标：整分类清理成功时把该分类的 bytes / files 直接置零，
+   * 用户不用等重扫就能看到「已经空了」。（`categories` 的精确值仍由后台静默刷新校正。）
+   */
+  const applyCleanResult = useCallback((result: StorageCleanResult, targets: StorageCleanTarget[]) => {
+    const cleanedCategoryIds = new Set(
+      targets.flatMap((target) => (target.kind === "category" ? [target.id] : [])),
+    );
+    // 有失败项时分类可能只删掉一部分，置零会撒谎；这时只靠后台刷新校正。
+    const zeroCategories = result.failures.length === 0;
+    setSessions((current) => {
+      if (current === null) return null;
+      const removed = new Set(result.sessionIds);
+      const moved = new Set(result.movedSessionIds);
+      return current
+        .filter((session) => !removed.has(session.id))
+        .map((session) => {
+          if (!moved.has(session.id)) return session;
+          return {
+            ...session,
+            bytes: 0,
+            files: 0,
+            entries: session.entries.map((entry) => ({ ...entry, exists: false })),
+          };
+        });
+    });
+    setScan((previous) => {
+      if (previous === null) return null;
+      const totals = {
+        bytes: Math.max(0, previous.totals.bytes - result.bytes),
+        files: Math.max(0, previous.totals.files - result.files),
+      };
+      const sessionsUsage = {
+        bytes: Math.max(0, previous.sessions.bytes - result.bytes),
+        files: Math.max(0, previous.sessions.files - result.files),
+      };
+      const categories =
+        zeroCategories && cleanedCategoryIds.size > 0
+          ? previous.categories.map((category) =>
+              cleanedCategoryIds.has(category.id)
+                ? { ...category, bytes: 0, files: 0, units: 0 }
+                : category,
+            )
+          : previous.categories;
+      return { ...previous, totals, categories, sessions: { ...previous.sessions, ...sessionsUsage } };
+    });
+  }, []);
 
   /**
    * 清理确认流程（dry-run → 确认 → 执行 → 回收站）。
@@ -318,6 +415,7 @@ export function useStoragePage(): UseStoragePage {
   const clean = useCleanDialog({
     sessions: sessions ?? [],
     onDone: refreshAfterWrite,
+    applyResult: applyCleanResult,
     setBusy,
   });
 
@@ -334,12 +432,14 @@ export function useStoragePage(): UseStoragePage {
         } else {
           toast.success(`已恢复 ${result.restoredFiles} 个文件 / ${result.restoredRows} 行`);
         }
-        await refreshAfterWrite();
       } catch (cause) {
         toast.error("恢复失败", { description: api.asError(cause) });
+        return;
       } finally {
+        // R7-06：写请求一返回就解锁界面，后台静默刷新不阻塞交互。
         setBusy(false);
       }
+      void refreshAfterWrite();
     },
     [refreshAfterWrite],
   );
@@ -350,12 +450,13 @@ export function useStoragePage(): UseStoragePage {
       try {
         const result = await api.storageTrashPurge(id);
         toast.success(`已彻底删除，释放 ${formatCleanSize(result.bytes)}`);
-        await refreshAfterWrite();
       } catch (cause) {
         toast.error("彻底删除失败", { description: api.asError(cause) });
+        return;
       } finally {
         setBusy(false);
       }
+      void refreshAfterWrite();
     },
     [refreshAfterWrite],
   );
@@ -365,12 +466,13 @@ export function useStoragePage(): UseStoragePage {
     try {
       await api.storageTrashPurge();
       toast.success("回收站已清空");
-      await refreshAfterWrite();
     } catch (cause) {
       toast.error("清空回收站失败", { description: api.asError(cause) });
+      return;
     } finally {
       setBusy(false);
     }
+    void refreshAfterWrite();
   }, [refreshAfterWrite]);
 
   /**
@@ -411,6 +513,7 @@ export function useStoragePage(): UseStoragePage {
     sessionsError,
     trashError,
     busy,
+    refreshing,
     presence,
     lastRevalidatedAt,
     ...clean,
