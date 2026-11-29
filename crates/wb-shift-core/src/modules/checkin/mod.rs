@@ -49,7 +49,7 @@ mod window;
 
 pub use cycle::{
     accounts_checked_in_today, all_accounts_checked_in_today, checkin_account, run_checkin_all,
-    run_checkin_cycle, CheckinCycleMode, CHECKIN_RECOVERY_INTERVAL,
+    run_checkin_cycle, CheckinCycleMode, CheckinProgress, CHECKIN_RECOVERY_INTERVAL,
 };
 pub use logs::{checkin_logs_with_variant, date_str, load_checkin_logs_with_variant};
 pub use status::{get_checkin_status, get_checkin_status_for_display, perform_checkin};
