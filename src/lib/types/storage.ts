@@ -198,6 +198,17 @@ export interface StorageCleanPlan {
   note?: string | null;
 }
 
+/**
+ * 被跳过的项（5.2 契约）：**两种形状**，按 `reason` / 判别字段分支，不要假设 `path` 一定存在。
+ *
+ * - 路径级：`{ path, reason }` —— 形状校验或指纹（bytes/files/mtime）不符；
+ * - 行级：`{ sessionId, reason }` —— `row-guard-mismatch` / `row-not-found` /
+ *   `row-unavailable`（最后一种带 `detail`，常见于国际版库没有 `sessions` 表）。
+ */
+export type StorageCleanSkipped =
+  | { path: string; reason: string }
+  | { sessionId: string; reason: string; detail?: string };
+
 export interface StorageCleanResult {
   dryRun: false;
   trashId: string;
@@ -215,8 +226,8 @@ export interface StorageCleanResult {
   sessionIds: string[];
   /** 5.2 契约：文件被移走的会话 id，前端据此更新子项存在性。 */
   movedSessionIds: string[];
-  /** 5.2 契约：指纹 / 形状校验未过而跳过的路径及原因。 */
-  skipped: { path: string; reason: string }[];
+  /** 5.2 契约：形状 / 指纹校验未过的项（路径级与行级两种形状，见 `StorageCleanSkipped`）。 */
+  skipped: StorageCleanSkipped[];
   /** 5.2 契约：备份去重命中时复用的既有备份路径；未命中为 `null`。 */
   reusedBackup: string | null;
 }

@@ -9,6 +9,7 @@ import {
   hasCleanableTarget,
   sessionPathsTarget,
   softDeletedRowTargets,
+  summarizeSkipped,
 } from "./clean-targets";
 import { selectAllInFilter } from "./selection";
 
@@ -185,6 +186,21 @@ describe("batchSessionPathsTargets", () => {
   it("空选择 → 空目标（调用方据此提示，不发请求）", () => {
     expect(batchSessionPathsTargets(sessions, new Set(), "deleteRow")).toEqual([]);
   });
+
+  it("孤儿行（无数据库行）不被静默丢弃：提交过去是「移文件、删行 0 条」", () => {
+    // B 轨口径：rowStatus === "none" 的 target 会记 skipped{reason:"row-not-found"}，
+    // 文件照常进回收站。前端若在这里把它过滤掉，用户全选后就会少删一批且无提示。
+    const orphan = makeSession("orphan", { rowStatus: "none", presence: "orphan", files: 1 });
+    const targets = batchSessionPathsTargets([orphan], new Set(["orphan"]), "deleteRow");
+    expect(targets).toHaveLength(1);
+    expect(targets[0]).toMatchObject({
+      kind: "sessionPaths",
+      id: "orphan",
+      deleteRow: true,
+      // 没有行 → 没有 rowGuard，回退 deletedAt: 0（后端据此判 row-not-found）。
+      rowGuard: { updatedAt: 1_700_000_000_000, deletedAt: 0 },
+    });
+  });
 });
 
 describe("200 条渲染截断下的「全选筛选结果」", () => {
@@ -249,5 +265,38 @@ describe("禁用原因", () => {
     expect(hasCleanableTarget(rowOnly, "deleteRow")).toBe(true);
     expect(hasCleanableTarget(rowOnly, "filesOnly")).toBe(false);
     expect(hasCleanableTarget(makeSession("s2"), "filesOnly")).toBe(true);
+  });
+});
+
+describe("skipped 提示（5.2 的两种形状）", () => {
+  it("没有跳过项时返回 null（不弹多余提示）", () => {
+    expect(summarizeSkipped([])).toBeNull();
+  });
+
+  it("路径级：指纹不符的文件数", () => {
+    expect(
+      summarizeSkipped([
+        { path: "projects/ws/s1.jsonl", reason: "fingerprint-mismatch" },
+        { path: "file-history/s1/", reason: "fingerprint-mismatch" },
+      ]),
+    ).toBe("2 个文件已变化（指纹不符，未清理）");
+  });
+
+  it("行级：row-not-found / row-unavailable 也算「行未删除」", () => {
+    expect(
+      summarizeSkipped([
+        { sessionId: "orphan", reason: "row-not-found" },
+        { sessionId: "s9", reason: "row-unavailable", detail: "no sessions table" },
+      ]),
+    ).toBe("2 条数据库行未删除（已被客户端改动或本就不存在）");
+  });
+
+  it("两种形状混在一起时分别计数（不要假设 path 一定存在）", () => {
+    expect(
+      summarizeSkipped([
+        { path: "projects/ws/s1.jsonl", reason: "fingerprint-mismatch" },
+        { sessionId: "s2", reason: "row-guard-mismatch" },
+      ]),
+    ).toBe("1 个文件已变化（指纹不符，未清理）；1 条数据库行未删除（已被客户端改动或本就不存在）");
   });
 });

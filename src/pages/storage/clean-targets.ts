@@ -11,7 +11,7 @@
  */
 
 import { normalizeVariant } from "@/lib/variant";
-import type { StorageCleanTarget, StorageSession } from "@/lib/types";
+import type { StorageCleanSkipped, StorageCleanTarget, StorageSession } from "@/lib/types";
 
 /** 两种已拍板的批量语义：删会话（含数据库行）/ 只清残留文件。 */
 export type SessionCleanMode = "deleteRow" | "filesOnly";
@@ -91,4 +91,25 @@ export function filesOnlyBatchDisabledReason(filesOnlyCount: number): string | n
   return filesOnlyCount === 0
     ? "选中的会话都只剩数据库行（0 B），没有可清理的残留文件；如需删行请用「删除会话（含数据库行）」"
     : null;
+}
+
+/**
+ * 把响应里的 `skipped[]` 翻成一句人话（5.2 契约：路径级与行级两种形状）。
+ *
+ * 为什么必须说出来：指纹不符意味着「列表看到的内容」与「磁盘现状」已经不一致
+ * （多半是客户端在跑、改写了文件）。静默跳过会让用户以为清干净了，实际没动。
+ * 空数组返回 `null`，调用方据此决定要不要弹提示。
+ */
+export function summarizeSkipped(skipped: readonly StorageCleanSkipped[]): string | null {
+  if (skipped.length === 0) return null;
+  let pathLevel = 0;
+  let rowLevel = 0;
+  for (const item of skipped) {
+    if ("path" in item) pathLevel += 1;
+    else rowLevel += 1;
+  }
+  const parts: string[] = [];
+  if (pathLevel > 0) parts.push(`${pathLevel} 个文件已变化（指纹不符，未清理）`);
+  if (rowLevel > 0) parts.push(`${rowLevel} 条数据库行未删除（已被客户端改动或本就不存在）`);
+  return parts.join("；");
 }
