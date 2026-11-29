@@ -96,6 +96,14 @@ export interface StorageSessionEntry {
   bytes: number;
   files: number;
   exists: boolean;
+  /**
+   * 子项最后修改时间（毫秒）。
+   *
+   * 必填：契约 5.1 的 `paths[].mtimeMs` 直接取它做指纹比对（后端严格比对
+   * `given == 磁盘 mtime`），缺失即等于「每条路径都会被判 fingerprint-mismatch」。
+   * 不存在的子项也给值（扫描时的观测值或 0），避免「有没有这个字段」再被当作缺省语义。
+   */
+  mtimeMs: number;
 }
 
 /** 行指纹（5.3 契约）：删除行前后端据此复核 `updated_at` / `deleted_at`，防止误删已变更的行。 */

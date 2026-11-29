@@ -81,6 +81,7 @@ const BODY_ENTRY: StorageSession["entries"][number] = {
   bytes: RESIDUAL_BYTES,
   files: 1,
   exists: true,
+  mtimeMs: 1_700_000_111_111,
 };
 
 const MISSING_ENTRY: StorageSession["entries"][number] = {
@@ -90,6 +91,7 @@ const MISSING_ENTRY: StorageSession["entries"][number] = {
   bytes: 0,
   files: 0,
   exists: false,
+  mtimeMs: 0,
 };
 
 /** 样本：一条已删除且有残留、一条已删除但只剩数据库行、一条孤儿、一条存活。 */

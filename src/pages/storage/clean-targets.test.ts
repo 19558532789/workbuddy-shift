@@ -36,6 +36,8 @@ function makeSession(id: string, overrides: Partial<StorageSession> = {}): Stora
         bytes: 2048,
         files: 1,
         exists: true,
+        // 指纹：必须原样带到 target 里（后端严格比对，填 0 会被判 fingerprint-mismatch）。
+        mtimeMs: 1_700_000_123_456,
       },
       {
         kind: "artifact-index",
@@ -44,6 +46,7 @@ function makeSession(id: string, overrides: Partial<StorageSession> = {}): Stora
         bytes: 0,
         files: 0,
         exists: false,
+        mtimeMs: 0,
       },
     ],
     ...overrides,
@@ -64,10 +67,42 @@ describe("sessionPathsTarget 形状（清单 5.1）", () => {
         path: "projects/ws/s1.jsonl",
         bytes: 2048,
         files: 1,
-        // 列表不持有 mtime：交给后端按 bytes/files 兜底比对。
-        mtimeMs: 0,
+        // 指纹来自 entry.mtimeMs（后端严格比对），不是常量 0。
+        mtimeMs: 1_700_000_123_456,
       },
     ]);
+  });
+
+  it("paths[].mtimeMs 来自 entry，不是常量 0（每条子项各自的 mtime）", () => {
+    const target = sessionPathsTarget(
+      makeSession("s1", {
+        entries: [
+          {
+            kind: "body",
+            label: "正文",
+            path: "projects/ws/s1.jsonl",
+            bytes: 10,
+            files: 1,
+            exists: true,
+            mtimeMs: 1_700_000_111_111,
+          },
+          {
+            kind: "file-history",
+            label: "文件历史",
+            path: "file-history/s1/",
+            bytes: 20,
+            files: 3,
+            exists: true,
+            mtimeMs: 1_700_000_222_222,
+          },
+        ],
+      }),
+      "deleteRow",
+    );
+    expect(target.paths.map((path) => path.mtimeMs)).toEqual([
+      1_700_000_111_111, 1_700_000_222_222,
+    ]);
+    expect(target.paths.every((path) => path.mtimeMs !== 0)).toBe(true);
   });
 
   it("只清文件模式：deleteRow=false，路径同上", () => {
@@ -81,12 +116,24 @@ describe("sessionPathsTarget 形状（清单 5.1）", () => {
     expect(target.paths.map((path) => path.kind)).toEqual(["body"]);
   });
 
-  it("服务端回传的 rowGuard 优先（5.3 契约）", () => {
+  it("服务端回传的 rowGuard 原样透传（5.3 契约）", () => {
     const target = sessionPathsTarget(
       makeSession("s1", { rowGuard: { updatedAt: 1795873544502, deletedAt: 1795873544600 } }),
       "deleteRow",
     );
     expect(target.rowGuard).toEqual({ updatedAt: 1795873544502, deletedAt: 1795873544600 });
+  });
+
+  it("软删行的 rowGuard.deletedAt 不被改写为 0（回退只在字段缺失时生效）", () => {
+    const withGuard = sessionPathsTarget(
+      makeSession("s1", { rowGuard: { updatedAt: 1, deletedAt: 1795873544600 } }),
+      "filesOnly",
+    );
+    expect(withGuard.rowGuard?.deletedAt).toBe(1795873544600);
+
+    const withoutGuard = sessionPathsTarget(makeSession("s1"), "filesOnly");
+    // 旧服务端 / 字段缺失时才回退：updatedAt 取列表值，deletedAt 按「不确定」写 0。
+    expect(withoutGuard.rowGuard).toEqual({ updatedAt: 1_700_000_000_000, deletedAt: 0 });
   });
 
   it("档位归一：未知 / 缺省按国内版，`ai` 原样透传", () => {

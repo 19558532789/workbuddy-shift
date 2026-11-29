@@ -36,8 +36,8 @@ export function sessionPathsTarget(
         path: entry.path,
         bytes: entry.bytes,
         files: entry.files,
-        // 前端列表不持有每个子项的 mtime；指纹比对以 bytes/files 为主，mtime 交给后端兜底。
-        mtimeMs: 0,
+        // 指纹必须来自扫描结果本身：后端严格比对 mtime，填常量会让每一条路径都被跳过。
+        mtimeMs: entry.mtimeMs,
       })),
   };
 }
