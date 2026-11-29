@@ -5,25 +5,46 @@
 
 ## 当前阶段
 
-P3 · 集成与实机验收已完成，待合并 `main` 与最终交付。五轨全部合入 `r7/integration`，零冲突。
+P4 · 已知问题收口轮完成（2026-11-29 14:55），已合并 `main`。
 
-### 最终门禁（集成树，2026-11-29 13:52 实测）
+### 收口轮（第二轮）处置
+
+| 原已知问题 | 结论 | commit |
+| --- | --- | --- |
+| execute 固定 ~7.7s | 根因 = 备份节流 153×50ms；改自管步进 + 删行单事务，单条 **7909→150ms** | `4d8b302` |
+| 畸形 rowGuard → 400 整批 | 改单项 `skipped(row-guard-invalid)`，文件仍按指纹处理 | `cc4add7` |
+| rowGuard builder 未窄化 | 三入口返回 `ResolvedSessionPathsTarget` + `Number.isFinite` 防御 + 新原因码文案 | `b882c41` |
+| 托盘勾选记号未显示 | 根因 = `destroy()` 后窗口注销事件延迟一轮；改直接落账 + 菜单取「事实 ∨ 缓存」 | `b9c92d2` |
+| 托盘菜单过宽 | 文案收窄（三段），实测 **310px → 190px** | `6f0d324` + `a6697bf` |
+| is_workbuddy_running 假阴性 | tasklist 空集时 PowerShell 兜底（正常路径 PS 调用 0 次） | `ee37ca6` |
+| check-structure 4 处历史偏差 | 全部登记/更新到 `docs/ARCHITECTURE.md` 豁免表，门禁转绿 | 本轮 docs commit |
+
+明确不做：存储页档位切换（若做需同时串 sessions/scan/clean）。保留记录：大库 1.4 GB 外推 ~4.2s、备份去重真实序列不命中、`WorkBuddyAI-app.exe` 常量无机器可验。
+
+### 收口轮门禁（集成树实测）
 
 | 项 | 结果 |
 | --- | --- |
-| `cargo fmt --all -- --check` | ✅ |
-| `cargo clippy -p wb-shift-core -p wb-shift-server --all-targets -- -D warnings` | ✅ 0 warning |
-| `cargo test -p wb-shift-core` | ✅ 1687 passed / 1 ignored（+ 集成 5/1/1） |
+| `cargo test -p wb-shift-core` | ✅ 1696 passed / 1 ignored（+ 5/1/1） |
 | `cargo test -p wb-shift-server` | ✅ 73 passed |
-| `pnpm run typecheck` | ✅ 0 error |
-| `pnpm run lint` | ✅ 9 warnings（历史棘轮） |
-| `pnpm test` | ✅ 939 passed（基线 830） |
+| `cargo test -p workbuddy-shift-desktop tray::` | ✅ 35 passed（临时 manifest 对象，未入库） |
+| `pnpm run typecheck` / `lint` | ✅ 0 error / 9 warnings（棘轮未调高） |
+| `pnpm test` | ✅ 951 passed（初版 939） |
+| `check-structure` / `check-rust-locks` / `check-command-routes` / `check-api-contract` | ✅ 全 PASS |
+
+### 第一轮（十项交付）门禁留档
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo test -p wb-shift-core` | 1687 passed / 1 ignored（+ 集成 5/1/1） |
+| `cargo test -p wb-shift-server` | 73 passed |
+| `pnpm run typecheck` / `lint` | 0 error / 9 warnings |
+| `pnpm test` | 939 passed（基线 830） |
 
 ### 实机结论
 
-- 已取证：R7-02、R7-03、R7-05、R7-07、R7-08、R7-09、R7-10（菜单）、R7-06（零扫描 + 批量）。
-- 未取证：R7-01 的「未运行/切号」、R7-10 的「清理中禁用退出」瞬时态。
-- 未达标：R7-06 execute 固定 ~7.76s（DoD <500ms/<3s）。
+- 已取证：R7-02、R7-03、R7-05、R7-06（含修复后耗时）、R7-07、R7-08、R7-09（含勾选态）、R7-10（含收窄后菜单）。
+- 未取证：R7-01 的「未运行/切号」、R7-10 的「清理中禁用退出」瞬时态（窗口已从 7.9s 压到 150ms，抓拍不可行）。
 - 详见 `docs/r7/R7-REPORT.md`。
 
 ## 恢复核对（2026-11-29 11:45 实测，与账本初版不一致处已修正）
