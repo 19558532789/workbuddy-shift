@@ -5,6 +5,8 @@
  * 都带真实字节数与文件数，页面只做展示与排序，不自行估算。
  */
 
+import type { WbVariant } from "./account";
+
 export type StorageCategoryGroup = "tool" | "client";
 
 export interface StorageRoot {
@@ -96,6 +98,12 @@ export interface StorageSessionEntry {
   exists: boolean;
 }
 
+/** 行指纹（5.3 契约）：删除行前后端据此复核 `updated_at` / `deleted_at`，防止误删已变更的行。 */
+export interface StorageRowGuard {
+  updatedAt: number;
+  deletedAt: number;
+}
+
 export interface StorageSession {
   id: string;
   uid: string;
@@ -113,6 +121,8 @@ export interface StorageSession {
   bytes: number;
   files: number;
   entries: StorageSessionEntry[];
+  /** 行指纹（5.3）：后端尚未回传时缺省，前端构建 `sessionPaths` target 时回退到 `{ updatedAt, deletedAt: 0 }`。 */
+  rowGuard?: StorageRowGuard;
 }
 
 export interface StorageSessionsPayload {
@@ -130,13 +140,34 @@ export interface StorageSessionsPayload {
   sessions: StorageSession[];
 }
 
-/** 清理目标：分类 / 会话子项 / 冗余副本（单组或一键全部）。 */
+/** 按已知路径 + 指纹清理的子项条目（5.1 契约）。 */
+export interface StorageSessionPathTarget {
+  kind: StorageEntryKind;
+  path: string;
+  bytes: number;
+  files: number;
+  mtimeMs: number;
+}
+
+/** 清理目标：分类 / 会话子项 / 冗余副本（单组或一键全部）/ 按路径指纹清理整条会话。 */
 export type StorageCleanTarget =
   | { kind: "category"; id: string }
   | { kind: "session"; id: string; entries?: StorageEntryKind[]; deleteRow?: boolean }
   | { kind: "redundant"; groupId: string; keepSessionId?: string }
   /** 一键清理：所有「同组同账号多份」的副本，每组每账号保留最新一条（跨账号副本不删）。 */
-  | { kind: "redundantAll" };
+  | { kind: "redundantAll" }
+  /**
+   * R7-05 批量清理：整条会话按路径 + 指纹一次提交；`deleteRow` 决定是否同时删数据库行，
+   * `rowGuard` 是行指纹，`paths` 只列实际存在的子项。
+   */
+  | {
+      kind: "sessionPaths";
+      id: string;
+      variant?: WbVariant;
+      deleteRow: boolean;
+      rowGuard?: StorageRowGuard;
+      paths: StorageSessionPathTarget[];
+    };
 
 export interface StorageCleanPlanItem {
   path: string;
@@ -172,6 +203,14 @@ export interface StorageCleanResult {
   /** 与计划里同一条说明：删了几条重复副本、按什么规则保留。 */
   note?: string | null;
   manifest: string;
+  /** 5.2 契约：真正删掉数据库行的会话 id，前端据此精确摘行。 */
+  sessionIds: string[];
+  /** 5.2 契约：文件被移走的会话 id，前端据此更新子项存在性。 */
+  movedSessionIds: string[];
+  /** 5.2 契约：指纹 / 形状校验未过而跳过的路径及原因。 */
+  skipped: { path: string; reason: string }[];
+  /** 5.2 契约：备份去重命中时复用的既有备份路径；未命中为 `null`。 */
+  reusedBackup: string | null;
 }
 
 export interface StorageTrashItem {
