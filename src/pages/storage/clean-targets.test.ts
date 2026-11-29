@@ -9,7 +9,6 @@ import {
   hasCleanableTarget,
   sessionPathsTarget,
   softDeletedRowTargets,
-  summarizeSkipped,
 } from "./clean-targets";
 import { selectAllInFilter } from "./selection";
 
@@ -265,38 +264,5 @@ describe("禁用原因", () => {
     expect(hasCleanableTarget(rowOnly, "deleteRow")).toBe(true);
     expect(hasCleanableTarget(rowOnly, "filesOnly")).toBe(false);
     expect(hasCleanableTarget(makeSession("s2"), "filesOnly")).toBe(true);
-  });
-});
-
-describe("skipped 提示（5.2 的两种形状）", () => {
-  it("没有跳过项时返回 null（不弹多余提示）", () => {
-    expect(summarizeSkipped([])).toBeNull();
-  });
-
-  it("路径级：指纹不符的文件数", () => {
-    expect(
-      summarizeSkipped([
-        { path: "projects/ws/s1.jsonl", reason: "fingerprint-mismatch" },
-        { path: "file-history/s1/", reason: "fingerprint-mismatch" },
-      ]),
-    ).toBe("2 个文件已变化（指纹不符，未清理）");
-  });
-
-  it("行级：row-not-found / row-unavailable 也算「行未删除」", () => {
-    expect(
-      summarizeSkipped([
-        { sessionId: "orphan", reason: "row-not-found" },
-        { sessionId: "s9", reason: "row-unavailable", detail: "no sessions table" },
-      ]),
-    ).toBe("2 条数据库行未删除（已被客户端改动或本就不存在）");
-  });
-
-  it("两种形状混在一起时分别计数（不要假设 path 一定存在）", () => {
-    expect(
-      summarizeSkipped([
-        { path: "projects/ws/s1.jsonl", reason: "fingerprint-mismatch" },
-        { sessionId: "s2", reason: "row-guard-mismatch" },
-      ]),
-    ).toBe("1 个文件已变化（指纹不符，未清理）；1 条数据库行未删除（已被客户端改动或本就不存在）");
   });
 });

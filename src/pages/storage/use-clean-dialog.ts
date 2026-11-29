@@ -10,7 +10,8 @@ import type {
 } from "@/lib/types";
 
 import { formatCleanSize } from "./format";
-import { softDeletedRowTargets, summarizeSkipped } from "./clean-targets";
+import { softDeletedRowTargets } from "./clean-targets";
+import { describeCleanResult } from "./clean-result";
 import { residualTargets, withDeleteRow } from "./residual";
 
 interface UseCleanDialogOptions {
@@ -165,9 +166,12 @@ export function useCleanDialog({
     try {
       const result = (await api.storageClean(pending, false)) as StorageCleanResult;
       const failed = result.failures.length;
+      // 指纹 / 行校验被跳过的项、以及「行删了但文件没移走」的风险，都必须说出来：
+      // 静默跳过会让用户以为「清干净了」，实际没动或留下了孤儿。
+      const notes = describeCleanResult(result);
       if (failed > 0) {
         toast.warning(`已清理 ${result.moved} 项，${failed} 项失败`, {
-          description: result.failures[0]?.error,
+          description: [result.failures[0]?.error, ...notes].filter(Boolean).join("\n"),
         });
       } else {
         const detail = `${formatCleanSize(result.bytes)} 已移入回收站 ${
@@ -177,13 +181,11 @@ export function useCleanDialog({
           // 一键清理冗余副本会带一句「删了几条、按什么规则保留」的说明，优先展示它。
           description: result.note ? `${result.note} · ${detail}` : detail,
         });
+        if (notes.length > 0) {
+          toast.info("部分项需要留意", { description: notes.join("\n") });
+        }
       }
       for (const warning of result.warnings) toast.info(warning);
-      // 指纹 / 行校验被跳过的项必须说出来：静默跳过会让用户以为「清干净了」，实际没动。
-      const skippedNote = summarizeSkipped(result.skipped);
-      if (skippedNote !== null) {
-        toast.info("部分项未清理", { description: skippedNote });
-      }
       // R7-06：写请求返回后立即按响应摘行 / 更新子项，再解锁界面；后台静默刷新不阻塞。
       applyResult(result, pending);
       closeDialog();
