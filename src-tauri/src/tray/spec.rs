@@ -207,7 +207,7 @@ pub(crate) enum MenuRow {
 /// - 账号库为空 → 「一键签到」（可点，保留入口）；
 /// - 有账号但没有应签账号（只装了国际版 / 全部关闭自动签到）→ 「今日无需签到」（禁用）；
 /// - 已全部签到 → 「已签到 x/y · HH:MM」（禁用，纯信息）；
-/// - 还有剩余 → 「一键签到（剩 N 个）」（可点）。
+/// - 还有剩余 → 「一键签到（剩 N）」（可点）。
 pub(crate) fn checkin_item_spec(item: &CheckinMenuItem) -> (String, bool) {
     if item.busy {
         return (CHECKIN_BUSY_LABEL.to_string(), false);
@@ -235,7 +235,7 @@ pub(crate) fn checkin_item_spec(item: &CheckinMenuItem) -> (String, bool) {
     }
     (
         format!(
-            "{CHECKIN_PENDING_PREFIX}（剩 {pending} 个）",
+            "{CHECKIN_PENDING_PREFIX}（剩 {pending}）",
             pending = item.total - item.checked
         ),
         true,
@@ -326,7 +326,7 @@ pub(crate) fn tray_menu_rows(state: &TrayMenuState) -> Vec<MenuRow> {
         },
         MenuRow::Item(MenuItemSpec {
             id: ID_LIGHTWEIGHT,
-            label: "轻量模式（省内存）".to_string(),
+            label: "轻量模式".to_string(),
             enabled: true,
             checked: Some(state.lightweight),
         }),
