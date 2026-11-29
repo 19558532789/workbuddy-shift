@@ -36,9 +36,13 @@ describe("clientFilterVisible", () => {
     expect(clientFilterVisible(allDisabled, "unknown")).toBe(true);
   });
 
-  it("WorkBuddy：任一档开着就保留（只关国内版 / 只关国际版都保留）", () => {
-    expect(clientFilterVisible({ workbuddy: true }, "workbuddy")).toBe(true);
+  it("WorkBuddy：任一档开着就保留（国际版单独关闭 / 国内版关闭但国际版开着）", () => {
     expect(clientFilterVisible({ workbuddyAi: true }, "workbuddy")).toBe(true);
+    expect(clientFilterVisible({ workbuddy: true, workbuddyAi: false }, "workbuddy")).toBe(true);
+  });
+
+  it("旧用户只剩 CN=0（国际版继承国内版）→ WorkBuddy 筛选项移除", () => {
+    expect(clientFilterVisible({ workbuddy: true }, "workbuddy")).toBe(false);
   });
 
   it("WorkBuddy：两档都显式关闭才移除", () => {

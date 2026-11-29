@@ -152,6 +152,13 @@ describe("ToolStatusMarks", () => {
     expect(markup).toContain("点击切换到前台");
   });
 
+  it("可点击图标不再渲染原生 title（避免与自定义气泡重复），aria-label 仍是完整文案", () => {
+    const markup = render();
+    // 整棵标记里不允许出现原生 title 属性；提示只由自定义气泡 + aria-label 承担。
+    expect(markup).not.toMatch(/\stitle=/);
+    expect(markup).toContain('aria-label="WorkBuddy：运行中 · 点击切换到前台 · 当前账号：本机账号"');
+  });
+
   it("CLI 未安装 aria-label 写「未检测到 CodeBuddy CLI · 点击重新检测」", () => {
     const markup = render({
       clientStatus: clientStatus({

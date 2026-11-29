@@ -1,4 +1,4 @@
-import { toolViewVisible, type ToolId } from "@/lib/supported-tools";
+import { toolViewVisible, workbuddyViewVisible, type ToolId } from "@/lib/supported-tools";
 
 import type { ClientViewOption, CreditClientKey } from "./data";
 
@@ -8,9 +8,9 @@ import type { ClientViewOption, CreditClientKey } from "./data";
  * 「全部 / 未知」不属于任何客户端，永远保留：未知是明细里 `client` 缺失的行，
  * 跟开关无关，去掉会让「全部」与各客户端条目之和对不上。
  *
- * WorkBuddy 不在表里（见 `WORKBUDDY_TOOLS`）：官方明细与账本里的 `client` 只有
- * `WorkBuddy` 一个值，分不出国内版 / 国际版（档位由账号决定，另有「档位」筛选），
- * 所以两档都**显式关闭**才隐藏这一项，任一档开着就保留。
+ * WorkBuddy 不在表里：官方明细与账本里的 `client` 只有 `WorkBuddy` 一个值，分不出
+ * 国内版 / 国际版（档位由账号决定，另有「档位」筛选），所以两档都**显式关闭**才隐藏
+ * 这一项，任一档开着就保留；国际版无有效记录时继承国内版（见 `workbuddyViewVisible`）。
  */
 const CLIENT_TOOL: Partial<Record<CreditClientKey, ToolId>> = {
   vscode: "vscodeExt",
@@ -18,9 +18,6 @@ const CLIENT_TOOL: Partial<Record<CreditClientKey, ToolId>> = {
   ide: "codebuddyIde",
   cli: "codebuddyCli",
 };
-
-/** WorkBuddy 一个筛选项对应两个开关（国内版 / 国际版）。 */
-const WORKBUDDY_TOOLS: ToolId[] = ["workbuddy", "workbuddyAi"];
 
 /**
  * 某个客户端筛选项是否保留。
@@ -32,7 +29,7 @@ export function clientFilterVisible(
   disables: Partial<Record<ToolId, boolean>> | undefined,
   key: CreditClientKey,
 ): boolean {
-  if (key === "workbuddy") return WORKBUDDY_TOOLS.some((tool) => toolViewVisible(disables, tool));
+  if (key === "workbuddy") return workbuddyViewVisible(disables);
   const tool = CLIENT_TOOL[key];
   return tool === undefined || toolViewVisible(disables, tool);
 }

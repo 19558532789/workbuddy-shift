@@ -133,12 +133,12 @@ describe("会话页客户端偏好（readSessionClientPreference / persistSessio
 });
 
 /**
- * `visibleClients`（P-03b）：入参是「显式关闭」快照，`true` = 用户在设置页关掉了它。
+ * `visibleClients`（R7-03）：入参是「显式关闭」快照，`true` = 用户在设置页关掉了它。
  *
  * 四种组合必须都钉住，因为这里有两个容易写错的地方：
  * 1. **JetBrains 默认关闭**（`defaultEnabled: false`）不能当成关闭——它的历史会话还要能看；
- * 2. **WorkBuddy 两个开关对一个标签**——国内版 / 国际版任一开着就保留，否则关国际版会把
- *    国内版会话一起藏起来。
+ * 2. **WorkBuddy 两个开关对一个标签**——国内版 / 国际版任一开着就保留；国际版快照缺失时
+ *    继承国内版，旧 `workbuddy=0` 不能被国际版的「未显式操作」抵消。
  */
 describe("visibleClients（按显式关闭过滤）", () => {
   it("全开：四个客户端都在，顺序与 CLIENTS 一致", () => {
@@ -164,9 +164,15 @@ describe("visibleClients（按显式关闭过滤）", () => {
     ]);
   });
 
-  it("只显式关闭国内版 → WorkBuddy 标签保留（国际版还开着）", () => {
-    expect(visibleClients({ workbuddy: true }).map((item) => item.id)).toContain("workbuddy");
-    expect(visibleClients({ workbuddy: true })).toHaveLength(4);
+  it("国内版关闭、国际版仍开启 → WorkBuddy 标签保留", () => {
+    expect(
+      visibleClients({ workbuddy: true, workbuddyAi: false }).map((item) => item.id),
+    ).toContain("workbuddy");
+    expect(visibleClients({ workbuddy: true, workbuddyAi: false })).toHaveLength(4);
+  });
+
+  it("旧用户只剩 CN=0（国际版快照缺失，继承国内版）→ WorkBuddy 标签消失", () => {
+    expect(visibleClients({ workbuddy: true }).map((item) => item.id)).not.toContain("workbuddy");
   });
 
   it("只显式关闭国际版 → WorkBuddy 标签同样保留", () => {
