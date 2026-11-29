@@ -60,7 +60,12 @@ pub(crate) fn current_menu_state<R: Runtime>(app: &AppHandle<R>) -> TrayMenuStat
             label: update_label,
             enabled: update_enabled,
         },
-        lightweight: lightweight_fact(app),
+        // 勾选口径见 `menu_lightweight_active`：事实表 ∨ 权威缓存。不能只读事实表——
+        // 销毁窗口后的那一轮派发里表还是旧值，任何一次重建都会把勾选改回未激活。
+        lightweight: menu_lightweight_active(
+            lightweight_fact(app),
+            LIGHTWEIGHT_MODE.load(Ordering::Acquire),
+        ),
         companion_enabled: !crate::is_screenshot_demo() && companion_desktop::is_enabled(app),
         busy: current_busy(),
     }
@@ -71,6 +76,9 @@ pub(crate) type LabelSetter = Box<dyn Fn(&str, bool) + Send + Sync>;
 
 /// 原地更新勾选状态的菜单项句柄。
 pub(crate) type CheckedSetter = Box<dyn Fn(bool) + Send + Sync>;
+
+/// 回读勾选状态（自检用：`None` = 读不到）。
+pub(crate) type CheckedReader = Box<dyn Fn() -> Option<bool> + Send + Sync>;
 
 /// 可原地更新的菜单项句柄集合。
 ///
@@ -83,6 +91,8 @@ pub(crate) struct TraySetters {
     pub(crate) checkin: LabelSetter,
     /// 轻量模式勾选。
     pub(crate) lightweight: CheckedSetter,
+    /// 轻量模式勾选的**回读**（验证原生后端是否接受了 `set_checked`）。
+    pub(crate) lightweight_checked: CheckedReader,
     /// 退出项：`(文案, 是否可点)`。
     pub(crate) quit: LabelSetter,
 }
@@ -97,10 +107,12 @@ pub(crate) fn with_setters<T>(apply: impl FnOnce(&TraySetters) -> T) -> Option<T
     guard.as_ref().map(apply)
 }
 
-/// 把「主界面是否存在」这个事实同步到缓存与菜单勾选。
+/// 按**事实表**同步缓存与菜单勾选（纠偏用），返回事实值（`true` = 主界面已释放）。
 ///
-/// R7-09 的核心：勾选只跟着事实走，缓存（`LIGHTWEIGHT_MODE`）降级为派生缓存。
-/// 返回事实值（`true` = 主界面已释放）。
+/// **调用时机有讲究**：它在 `destroy()` 之后立刻回读事实表会读到旧值（tauri 要等
+/// 事件循环下一轮才注销窗口，见 [`menu_lightweight_active`]），因此「刚销毁 / 刚建出
+/// 窗口」的路径不要用它，改用 [`apply_lightweight_active`]。这里留给**失败分支**
+/// （没有任何窗口被销毁或建出来的那些路径）以及「按事实纠偏」的场合。
 pub(crate) fn sync_lightweight_state<R: Runtime>(app: &AppHandle<R>) -> bool {
     let window_exists = app.get_webview_window(MAIN_WINDOW_LABEL).is_some();
     let state = lightweight_state(window_exists, LIGHTWEIGHT_MODE.load(Ordering::Acquire));
@@ -238,6 +250,9 @@ fn install_setters<R: Runtime>(
     let (Some(checkin), Some(quit), Some(lightweight)) = (checkin, quit, lightweight) else {
         return;
     };
+    // `CheckMenuItem` 内部是 `Arc`，clone 出来的句柄指向同一个原生项：
+    // 一个用于写入，一个用于回读自检。
+    let lightweight_readback = lightweight.clone();
     let setters = TraySetters {
         checkin: Box::new(move |label: &str, enabled: bool| {
             let _ = checkin.set_text(label);
@@ -250,6 +265,7 @@ fn install_setters<R: Runtime>(
         lightweight: Box::new(move |checked: bool| {
             let _ = lightweight.set_checked(checked);
         }),
+        lightweight_checked: Box::new(move || lightweight_readback.is_checked().ok()),
     };
     *locks::recover(&TRAY_SETTERS) = Some(setters);
 }

@@ -49,8 +49,58 @@ pub(crate) fn lightweight_state(window_exists: bool, cached: bool) -> Lightweigh
 }
 
 /// 事实来源：主窗口的 WebView 是否已经不存在。
+///
+/// **只在「用户刚点了某个入口」这类已经不可能落在派发中途的场合使用**（判定方向、
+/// 决定要不要重建窗口）。刚 `destroy()` 完就回读它会读到旧值，原因见
+/// [`menu_lightweight_active`]；那种场合改用 [`apply_lightweight_active`]。
 pub(crate) fn lightweight_fact<R: Runtime>(app: &AppHandle<R>) -> bool {
     app.get_webview_window(MAIN_WINDOW_LABEL).is_none()
+}
+
+/// 菜单勾选的取值口径（**纯函数**）：事实表 × 权威缓存。
+///
+/// 为什么不是只用 [`lightweight_fact`] —— R7-09 首次实机的唯一缺陷就出在这里：
+/// 窗口的**登记是同步的**（`tauri/src/manager/window.rs` 的 `attach_window` 直接把
+/// 窗口插进 windows 表），而**注销是事件驱动的**：`destroy()` 只是把窗口销毁并要求
+/// 事件循环稍后派发 `WindowEvent::Destroyed`，tauri 要等那一轮才调
+/// `manager.on_window_close`（`tauri/src/app.rs:2544` 的 `on_event_loop_event`）把
+/// label 摘掉；tao 在回调内部还会把新事件**缓冲**到本轮结束再派发
+/// （`tao/src/platform_impl/windows/event_loop/runner.rs:143` 的 `should_buffer`）。
+/// 所以「在菜单回调里 `destroy()` 之后立刻读表」一定读到「窗口还在」，
+/// 勾选被写成 false，之后再没有任何代码去纠正 —— 用户看到的就是「轻量模式明明已激活，
+/// 菜单里却没有勾」。
+///
+/// 取「事实 ∨ 缓存」而不是只取缓存：两者的偏差只可能来自上面那段延迟派发
+/// （表说窗口还在、缓存说已释放），此时缓存才是刚亲手做完那件事的人写下的事实；
+/// 反过来「表里没有窗口」也必须立刻显示勾选，任何人都不能把它盖掉。
+pub(crate) fn menu_lightweight_active(fact: bool, cached: bool) -> bool {
+    fact || cached
+}
+
+/// 写入权威状态：**只有真正改变「窗口是否存在」的代码**才调用它。
+///
+/// 与 [`sync_lightweight_state`] 的区别是数据来源：这里不信事实表的回读，直接落账——
+/// 调用方刚亲手销毁 / 刚亲手建出窗口，比一张延迟一轮派发的表可信（见
+/// [`menu_lightweight_active`]）。
+///
+/// 落账后回读一次原生 `CheckMenuItem` 的勾选：平台后端若没接受这次写入，
+/// 会留下一条 error.log，避免「勾选看不见」再次只能靠肉眼猜。
+pub(crate) fn apply_lightweight_active(active: bool) {
+    LIGHTWEIGHT_MODE.store(active, Ordering::Release);
+    let readback = with_setters(|setters| {
+        (setters.lightweight)(active);
+        (setters.lightweight_checked)()
+    })
+    // 外层 `None` = 句柄还没登记，内层 `None` = 回读不到：两种都不构成「写入失败」的证据。
+    .flatten();
+    match readback {
+        Some(state) if state != active => error_log::record(
+            "tray",
+            "托盘勾选写入未生效",
+            &format!("期望 {active}，回读 {state}"),
+        ),
+        _ => {}
+    }
 }
 
 /// 轻量模式失败时的用户文案（固定前缀 + 原始错误）。
@@ -81,7 +131,10 @@ pub(crate) fn enter_lightweight<R: Runtime>(app: &AppHandle<R>) {
     }
     apply_dock_visible(app, false);
     emit_main_window_visible(app, false);
-    sync_lightweight_state(app);
+    // `destroy()` 已经返回 Ok = 窗口确实没了，直接落账；**不要**在这里回读事实表：
+    // tauri 要等事件循环下一轮才把窗口从表里摘掉，此刻回读一定是旧值（R7-09 缺陷根因，
+    // 详见 `menu_lightweight_active` 的注释）。
+    apply_lightweight_active(true);
     show_lightweight_tooltip(app);
     hint_lightweight_once(app);
 }
@@ -109,7 +162,9 @@ pub(crate) fn exit_lightweight<R: Runtime>(app: &AppHandle<R>) {
         let _ = window.set_focus();
     }
     emit_main_window_visible(app, true);
-    sync_lightweight_state(app);
+    // 窗口刚建出来（登记是同步的），勾选直接落账为「未激活」；随后整张重建一次，
+    // 让更新 / 退出项也跟上最新状态。
+    apply_lightweight_active(false);
     refresh_tray_menu(app);
 }
 
