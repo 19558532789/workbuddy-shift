@@ -258,3 +258,88 @@ INFO: No tasks are running which match the specified criteria.
         let kept = filter_windows_workbuddy_rows(&parse_tasklist_csv(csv), WbVariant::Cn);
         assert_eq!(kept.iter().map(|r| r.pid).collect::<Vec<_>>(), vec![1234]);
     }
+
+    /// 国内版真正运行的是 `versions\<ver>\WorkBuddy-app.exe`：进程行必须认它，
+    /// 但档位之间仍严格隔离。
+    #[test]
+    fn running_process_rows_accept_cn_versioned_app_and_stay_variant_scoped() {
+        let stdout = "\
+2001|WorkBuddy-app|D:\\WorkBuddy\\versions\\5.12.1\\WorkBuddy-app.exe
+2002|WorkBuddy|D:\\WorkBuddy\\WorkBuddy.exe
+2003|WorkBuddyAI|D:\\Programs\\WorkBuddyAI\\WorkBuddyAI.exe
+2004|WorkBuddyAI-app|D:\\Programs\\WorkBuddyAI\\versions\\9.9\\WorkBuddyAI-app.exe
+";
+        let rows = parse_windows_process_rows(stdout);
+        let cn: Vec<u32> = filter_windows_workbuddy_rows(&rows, WbVariant::Cn)
+            .iter()
+            .map(|r| r.pid)
+            .collect();
+        let ai: Vec<u32> = filter_windows_workbuddy_rows(&rows, WbVariant::Ai)
+            .iter()
+            .map(|r| r.pid)
+            .collect();
+        assert_eq!(cn, vec![2001, 2002], "国内版必须认 -app，且不吞国际版");
+        assert_eq!(
+            ai,
+            vec![2003],
+            "国际版 -app 形态未实测，不得凭猜测命中 2004"
+        );
+    }
+
+    /// 本机同时存在这些映像（各有多实例），任何一个被当成客户端都会误关 / 误拦。
+    #[test]
+    fn lookalike_images_never_match_any_variant() {
+        for variant in WbVariant::ALL {
+            for name in [
+                "workbuddy-cu.exe",
+                "workbuddy-cua.exe",
+                "workbuddy-cua",
+                "workbuddy-shift.exe",
+                "workbuddy-shift-desktop.exe",
+                "WORKBUDDY-SHIFT-DESKTOP.EXE",
+                "crashpad_handler.exe",
+                "WorkBuddy Helper.exe",
+                "MyWorkBuddy-app.exe",
+                "notworkbuddy-app.exe",
+            ] {
+                assert!(
+                    !is_workbuddy_process_image_name(name, variant),
+                    "{name} 不得命中 {variant:?} 的运行中判定"
+                );
+            }
+        }
+        // 正向对照：证明上面的负例集合确实能命中该命中的那一档。
+        assert!(is_workbuddy_process_image_name("WorkBuddy-app.exe", WbVariant::Cn));
+        assert!(is_workbuddy_process_image_name(
+            r"D:\WorkBuddy\versions\5.12.1\WorkBuddy-app.exe",
+            WbVariant::Cn
+        ));
+    }
+
+    /// tasklist 过滤器要用运行名；启动路径 / 注册表 / 兜底候选仍只认安装名。
+    #[test]
+    fn process_exe_names_include_app_while_install_names_stay_launcher() {
+        assert_eq!(
+            windows_process_exe_names(WbVariant::Cn),
+            vec!["WorkBuddy.exe".to_string(), "WorkBuddy-app.exe".to_string()]
+        );
+        assert_eq!(
+            windows_process_exe_names(WbVariant::Ai),
+            vec!["WorkBuddyAI.exe".to_string()]
+        );
+        assert_eq!(
+            windows_exe_names(WbVariant::Cn),
+            vec!["WorkBuddy.exe".to_string()],
+            "启动/安装名不得含 -app（否则绕过启动器版本管理）"
+        );
+    }
+
+    /// `-app` 不是安装名：注册表条目 / exe 文件校验 / 缓存写入都不得接受它。
+    #[test]
+    fn versioned_app_exe_is_not_an_install_path() {
+        assert!(!is_workbuddy_exe_file_name(
+            Path::new(r"D:\WorkBuddy\versions\5.12.1\WorkBuddy-app.exe"),
+            WbVariant::Cn
+        ));
+        assert!(!is_workbuddy_image_name("WorkBuddy-app.exe", WbVariant::Cn));
+    }
