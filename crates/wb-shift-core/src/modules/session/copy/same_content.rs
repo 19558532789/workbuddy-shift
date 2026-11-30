@@ -201,6 +201,8 @@ pub(in crate::modules::session) fn link_existing_member(
         cleanup_state: None,
         last_error: None,
         aux_skipped: false,
+        // 内容已一致直接登记成员：本次没有写正文，也不可能跳过任何行。
+        dropped_lines: Vec::new(),
         created_at: now_ms(),
         updated_at: now_ms(),
     };

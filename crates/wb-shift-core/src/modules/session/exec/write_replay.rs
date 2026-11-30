@@ -235,6 +235,8 @@ pub(in crate::modules::session) fn execute_sync_item(
         last_error: None,
         // 重放/同步写入不搬会话账本：本字段只对复制操作有意义。
         aux_skipped: false,
+        // 同步/重放写入的正文来自已验证的计划，不存在「显式跳过」。
+        dropped_lines: Vec::new(),
         created_at: now_ms(),
         updated_at: now_ms(),
     };

@@ -138,6 +138,9 @@ pub(in crate::modules::session) fn copy_one_session(
         last_error: None,
         // 显式忽略要落盘：恢复重放读同一个标记，不会每次恢复都在同一处再失败一次。
         aux_skipped: context.ignore_aux,
+        // 只有用户确认「跳过并继续」并真的跳过了行，这里才非空：这是事后核对
+        // 「副本到底少了哪一行、少了多少字节」的唯一持久依据。
+        dropped_lines: snapshot.repairs.dropped.clone(),
         created_at: now_ms(),
         updated_at: now_ms(),
     };

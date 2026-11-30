@@ -58,6 +58,7 @@ fn operation(id: &str, phase: OpPhase, error: Option<&str>, created_at: i64) -> 
         cleanup_state: None,
         last_error: error.map(str::to_string),
         aux_skipped: false,
+        dropped_lines: Vec::new(),
         created_at,
         updated_at: created_at,
     }

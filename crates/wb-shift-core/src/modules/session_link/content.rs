@@ -125,13 +125,21 @@ pub struct MergedSpan {
 }
 
 /// 一行被显式跳过的坏行：行号 + 字节数 + 脱敏摘要，供报告与操作日志记账。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// 带 `Serialize` / `Deserialize` 是为了让操作日志（`session-links/operations/*.json`）
+/// 与前端载荷共用同一份 `{line, bytes, excerpt}` 形态：两处各写一份结构，迟早会分叉。
+/// 字段全部 `#[serde(default)]`：日后加字段时旧记录仍能反序列化。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DroppedLine {
     /// 行号（1-based，与用户在编辑器里看到的一致）。
+    #[serde(default)]
     pub line: usize,
     /// 该行字节数（不是字符数）。
+    #[serde(default)]
     pub bytes: usize,
     /// 该行前若干字符，控制字符已转义（见 [`line_excerpt`]）。
+    #[serde(default)]
     pub excerpt: String,
 }
 

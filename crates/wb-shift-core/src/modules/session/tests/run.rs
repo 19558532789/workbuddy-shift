@@ -491,6 +491,7 @@ fn cross_recovery_reads_source_from_operation_variant() {
             cleanup_state: None,
             last_error: None,
             aux_skipped: false,
+            dropped_lines: Vec::new(),
             created_at: 1,
             updated_at: 1,
         },

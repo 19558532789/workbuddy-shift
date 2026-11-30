@@ -91,6 +91,7 @@ fn operation(id: &str, phase: OpPhase, target_uid: &str, target_session: &str) -
         cleanup_state: None,
         last_error: None,
         aux_skipped: false,
+        dropped_lines: Vec::new(),
         created_at: 1,
         updated_at: 1,
     }
@@ -125,6 +126,8 @@ include!("content_repair_qa3.rs");
 include!("link_store.rs");
 
 include!("operation_log.rs");
+
+include!("operation_log_drop.rs");
 
 include!("sync_decision.rs");
 

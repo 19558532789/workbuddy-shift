@@ -1,5 +1,6 @@
 //! 会话操作日志、跨进程互斥与恢复记录。
 
+use super::content::DroppedLine;
 use crate::modules::session::SessionPaths;
 use crate::modules::session_backup;
 use crate::modules::variant::WbVariant;
@@ -52,6 +53,13 @@ pub struct Operation {
     /// 旧记录没有这个字段，按 `false` 读——即旧副本仍按「应当带账本」处理。
     #[serde(default)]
     pub aux_skipped: bool,
+    /// 本次复制**显式跳过**的坏行（行号 / 字节数 / 脱敏摘要）。
+    ///
+    /// 只增键、不改既有键：`#[serde(default)]` + `skip_serializing_if` 让旧记录（没有这个
+    /// 键）照常反序列化成空列表，新记录在没发生跳过时也不写这个键，因此**零迁移**、
+    /// 也不会让「正常复制」的记录多出一个空数组。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_lines: Vec<DroppedLine>,
     pub created_at: i64,
     pub updated_at: i64,
 }
