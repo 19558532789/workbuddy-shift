@@ -881,35 +881,18 @@ pub(super) fn content_state_name(content: &ContentState) -> &'static str {
 
 /// 修复计数的载荷形态：`{"merged": n, "dropped": m}`；**没有修复时返回 `None`**（不下发）。
 ///
-/// 为什么只下发计数而不是 `MergedSpan` / `DroppedLine` 全量：列表要装配上百个组，
-/// 展示只需要「几处」，明细留在操作日志与复制报告里。没有修复就不下发，
-/// 老前端与未升级的后端互相兼容（缺字段 = 没有修复）。
+/// 实现放在 `session_link` 里：列表/详情与同步预览必须下发同一个形态，否则前端要按视图
+/// 各写一份解析逻辑，「同一份数据两处说法不同」就会从这里长出来。
 pub(super) fn repairs_payload(content: &ContentState) -> Option<Value> {
     let ContentState::Ready(snapshot) = content else {
         return None;
     };
-    if snapshot.repairs.is_empty() {
-        return None;
-    }
-    Some(json!({
-        "merged": snapshot.repairs.merged_count(),
-        "dropped": snapshot.repairs.dropped_count(),
-    }))
+    snapshot.repairs.to_payload()
 }
 
 /// 诊断的载荷形态（camelCase，与前端 `SessionContentDiagnostic` 一一对应）。
-///
-/// 路径按原样下发：它是用户「在文件夹中显示」的目标，任何裁剪或相对化都会让按钮失效。
 pub(super) fn diagnostic_payload(diagnostic: &session_link::ContentDiagnostic) -> Value {
-    json!({
-        "reason": diagnostic.reason,
-        "path": diagnostic.path.to_string_lossy(),
-        "line": diagnostic.line,
-        "column": diagnostic.column,
-        "bytes": diagnostic.bytes,
-        "excerpt": diagnostic.excerpt,
-        "isLast": diagnostic.is_last,
-    })
+    diagnostic.to_payload()
 }
 
 pub(super) fn summary_text(status: &str) -> &'static str {

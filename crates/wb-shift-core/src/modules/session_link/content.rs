@@ -98,6 +98,21 @@ impl RepairSummary {
     pub fn dropped_count(&self) -> usize {
         self.dropped.len()
     }
+
+    /// 前端展示用的计数载荷：`{"merged": n, "dropped": m}`；**没有修复时为 `None`**（不下发）。
+    ///
+    /// 只下发计数、不下发明细：列表要装配上百个组，展示只需要「几处」；明细留在
+    /// 复制报告与操作日志里。`None` 而不是 `{"merged":0,"dropped":0}`，让载荷对正常会话
+    /// 保持零增长，「缺字段 = 没有修复」也就成了天然兼容约定。
+    pub fn to_payload(&self) -> Option<serde_json::Value> {
+        if self.is_empty() {
+            return None;
+        }
+        Some(serde_json::json!({
+            "merged": self.merged_count(),
+            "dropped": self.dropped_count(),
+        }))
+    }
 }
 
 /// 一段被无损合并的跨行记录（pretty-printed 对象被换行拆成多行写入）。
@@ -179,6 +194,25 @@ pub struct ContentDiagnostic {
     pub excerpt: String,
     /// 该行是否为最后一个非空行：末行截断与中间行损坏的处置方式完全不同。
     pub is_last: bool,
+}
+
+impl ContentDiagnostic {
+    /// 前端载荷（camelCase，与 `SessionContentDiagnostic` 一一对应）。
+    ///
+    /// 路径按原样下发：它是用户「在文件夹中显示」的目标，任何裁剪或相对化都会让按钮失效。
+    /// 三个视图（列表卡 / 组详情 / 同步预览）共用这一份形态，才不会出现同一个诊断在两处
+    /// 字段名或层级不同、前端漏接一半的情况。
+    pub fn to_payload(&self) -> serde_json::Value {
+        serde_json::json!({
+            "reason": self.reason,
+            "path": self.path.to_string_lossy(),
+            "line": self.line,
+            "column": self.column,
+            "bytes": self.bytes,
+            "excerpt": self.excerpt,
+            "isLast": self.is_last,
+        })
+    }
 }
 
 /// 一行正文的可安全外发摘要：前 80 个字符，控制字符转义。
