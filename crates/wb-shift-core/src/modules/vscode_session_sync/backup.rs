@@ -4,12 +4,16 @@ use super::*;
 
 // --- 快进（design §6.1） ---------------------------------------------------
 
-/// 备份根目录：`<工具存储根>/backups/<backup_kind>/<utc_iso>/`（与复制路径同布局）。
+/// 备份根目录：`<工具存储根>/backups/<backup_kind>/<本次操作唯一的目录>/`（与复制路径同布局）。
 ///
 /// 从 [`SessionPaths::backup_root`] 派生（而不是直接取 [`backup_dir`]），
 /// 单测才能注入临时存储根而不污染真实 `~/.workbuddy-shift`。
-pub(super) fn backup_root(paths: &SessionPaths, backup_kind: &str) -> PathBuf {
-    paths.backup_root().join(backup_kind).join(utc_iso())
+///
+/// 末级目录由 [`crate::modules::backup::new_backup_dir`] 生成：**每次操作唯一**。同一秒内
+/// 连做两次同步必须留下两份互不覆盖的索引备份，否则第二次会把「进入第一次操作前的
+/// 原始索引」覆盖掉，用户回滚时拿到的是已被污染的中间态。
+pub(super) fn backup_root(paths: &SessionPaths, backup_kind: &str) -> Result<PathBuf, String> {
+    crate::modules::backup::new_backup_dir(&paths.backup_root().join(backup_kind))
 }
 
 /// 备份目标会话索引，返回备份目录。
@@ -17,7 +21,7 @@ pub(super) fn begin_index_backup(
     paths: &SessionPaths,
     plan: &SyncItemPlan,
 ) -> Result<PathBuf, String> {
-    let dir = backup_root(paths, plan.backup_kind)
+    let dir = backup_root(paths, plan.backup_kind)?
         .join(&plan.workspace_hash)
         .join(&plan.target_conversation_id);
     std::fs::create_dir_all(&dir).map_err(|error| format!("创建索引备份目录失败：{error}"))?;

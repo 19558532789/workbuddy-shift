@@ -43,7 +43,10 @@ pub fn copy_vscode_sessions(target_uid: &str, items: &[CopyItem]) -> Result<Valu
     }
     let root = ext_data_root()
         .ok_or_else(|| "未找到 VS Code CodeBuddy 插件数据目录，无法复制会话".to_string())?;
-    let backup_root = backup_dir().join(VSCODE_STORE.backup_kind).join(utc_iso());
+    // 每次复制一份**唯一命名**的备份根：同一秒内连做两次必须留下两份索引备份，
+    // 否则第二次会把「进入第一次操作前的原始索引」覆盖成第一次操作之后的内容。
+    let backup_root =
+        crate::modules::backup::new_backup_dir(&backup_dir().join(VSCODE_STORE.backup_kind))?;
     copy_sessions_in(&root, &backup_root, &source_uid, target_uid, items)
 }
 

@@ -222,3 +222,68 @@ fn memory_not_checked_never_reads_source() {
     // 失败只落报告字段：正文复制结果不受影响。
     assert_eq!(on["copied"].as_array().map(Vec::len), Some(1), "{on}");
 }
+
+/// `<root>/backups/memory` 下的子目录（按名字排序；不存在时返回空）。
+fn memory_backup_dirs(store_root: &Path) -> Vec<PathBuf> {
+    let kind_root = store_root.join("backups").join("memory");
+    let Ok(entries) = std::fs::read_dir(&kind_root) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+/// 同一秒内连做两次工作记忆同步：两份 `<uid>-MEMORY.md` 备份都要留下，
+/// 且各是**各自操作前**的目标原件。
+///
+/// 走的是**生产接线** `sync_memory`（备份根由 `target_paths.backup_root()` 推出），而不是
+/// 注入版 `sync_memory_with_backup_root`：QA 的 M7 反证证明「自己调 `new_backup_dir` 再把
+/// 结果传进去」只能证明 helper 的契约，抓不到调用点被改回秒级目录。这条通道后果最重——
+/// 备份文件名固定是 `<uid>-MEMORY.md`，目录一旦复用就是**直接覆盖用户的记忆文件**。
+#[test]
+fn two_memory_syncs_in_the_same_second_keep_both_backups() {
+    let root = memory_root("same-second-backup");
+    write_memory(&root, "u-src", "# 偏好\n\n- 第一条\n");
+    write_memory(&root, "u-dst", "# 偏好\n\n- 目标自己的\n");
+    let paths = memory_paths(&root);
+    let original_target = read_memory(&root, "u-dst");
+
+    let first = sync_memory(&paths, "u-src", &paths, "u-dst");
+    assert_eq!(first.appended_lines, 1, "{first:?}");
+    let after_first = read_memory(&root, "u-dst");
+    assert_ne!(after_first, original_target, "第一次同步必须真的写过目标文件");
+
+    // 源端再追加一行，让第二次同步真的有内容要搬（否则会 no-op、不产生备份）。
+    write_memory(&root, "u-src", "# 偏好\n\n- 第一条\n- 第二条\n");
+    let second = sync_memory(&paths, "u-src", &paths, "u-dst");
+    assert_eq!(second.appended_lines, 1, "{second:?}");
+
+    let dirs = memory_backup_dirs(&paths.store_root);
+    assert_eq!(
+        dirs.len(),
+        2,
+        "同一秒内两次同步必须留下两份备份目录：{dirs:?}"
+    );
+    let mut contents: Vec<String> = dirs
+        .iter()
+        .map(|dir| {
+            std::fs::read_to_string(dir.join("u-dst-MEMORY.md")).unwrap_or_else(|error| {
+                panic!("备份文件必须存在（{}）：{error}", dir.display())
+            })
+        })
+        .collect();
+    contents.sort();
+    let mut expected = vec![original_target, after_first];
+    expected.sort();
+    assert_eq!(
+        contents, expected,
+        "两份备份必须分别是「第一次操作前」与「第二次操作前」的原件，不得互相覆盖"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

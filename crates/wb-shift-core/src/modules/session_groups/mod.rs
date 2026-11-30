@@ -18,8 +18,8 @@ use crate::modules::vscode_session::{
     CopyItem, SessionStoreSpec, CODEBUDDY_IDE_STORE, JETBRAINS_STORE, VSCODE_STORE,
 };
 use crate::modules::{
-    account, codebuddy_ide_session, codebuddy_ide_session_sync, config, jetbrains, process,
-    session, session_link, variant::WbVariant, vscode_ext, vscode_session, vscode_session_sync,
+    account, codebuddy_ide_session, codebuddy_ide_session_sync, jetbrains, process, session,
+    session_link, variant::WbVariant, vscode_ext, vscode_session, vscode_session_sync,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

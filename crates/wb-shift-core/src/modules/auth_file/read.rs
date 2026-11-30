@@ -18,6 +18,11 @@ pub fn read_auth_file_at(path: &Path) -> Option<Value> {
 }
 
 /// 切换前备份当前认证文件，返回备份路径。对照 server.py `backup_auth_file`。
+///
+/// 文件名里的时间戳带**唯一后缀**（[`crate::modules::backup::unique_stamp`]）：秒级
+/// `utc_iso()` 在同一秒内连做两次切换时会撞名，`fs::copy` 会把第一次那份「切换前登录态」
+/// 直接覆盖成第一次切换之后的内容，回滚点就没了。目录可以共用（各档位文件名不同），
+/// 所以这里只需唯一**文件名**，不需要独立目录。
 pub fn backup_auth_file(variant: WbVariant) -> Option<PathBuf> {
     let path = variant.auth_file_path();
     if !path.exists() {
@@ -25,7 +30,7 @@ pub fn backup_auth_file(variant: WbVariant) -> Option<PathBuf> {
     }
     let dir = backup_dir();
     std::fs::create_dir_all(&dir).ok()?;
-    let ts = utc_iso();
+    let ts = crate::modules::backup::unique_stamp();
     let dest = dir.join(variant.backup_file_name(&ts));
     std::fs::copy(&path, &dest).ok()?;
     Some(dest)

@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::modules::account;
-use crate::modules::config::{now_ms, utc_iso};
+use crate::modules::config::now_ms;
 use crate::modules::session::{SessionPaths, SyncSelection, REASON_PREVIEW_STALE};
 use crate::modules::session_backup;
 use crate::modules::session_link::{
@@ -33,7 +33,7 @@ use crate::modules::vscode_session_link;
 
 /// 派生 id 冲突时的 salt 重试上限（design §6.1）。
 const SALT_LIMIT: u32 = 8;
-/// 整目录备份的后缀：`<utc_iso>/<workspaceHash>/<targetConvId>-overwrite/`。
+/// 整目录备份的后缀：`<本次操作唯一的目录>/<workspaceHash>/<targetConvId>-overwrite/`。
 const OVERWRITE_SUFFIX: &str = "-overwrite";
 
 use backup::*;

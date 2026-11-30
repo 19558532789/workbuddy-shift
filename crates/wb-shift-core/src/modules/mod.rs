@@ -2,6 +2,7 @@ pub mod account;
 pub mod at_rest;
 pub mod auth_file;
 pub mod automation_sync;
+pub mod backup;
 pub mod checkin;
 pub mod codebuddy_cli;
 pub mod codebuddy_cn_ide;

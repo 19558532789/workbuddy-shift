@@ -20,7 +20,11 @@ use std::collections::HashSet;
 
 use super::*;
 
-/// 写前备份的相对目录：`<工具存储根>/backups/memory/<utc_iso>/`。
+/// 写前备份的相对目录：`<工具存储根>/backups/memory/<本次操作唯一的目录>/`。
+///
+/// 末级目录每次同步唯一（[`crate::modules::backup::new_backup_dir`]）：备份文件名固定为
+/// `<uid>-MEMORY.md`，目录若不唯一，同一秒内的第二次同步会把第一份（唯一能回滚的那份）
+/// 直接覆盖掉。
 const BACKUP_KIND: &str = "memory";
 
 /// 账号工作记忆的固定文件名（客户端按此名字读取，不可改）。
@@ -120,9 +124,16 @@ pub(in crate::modules::session) fn sync_memory(
     target_paths: &SessionPaths,
     target_uid: &str,
 ) -> MemoryOutcome {
-    let backup_root = crate::modules::config::backup_dir()
-        .join(BACKUP_KIND)
-        .join(crate::modules::config::utc_iso());
+    // 备份根从**目标**的存储根推导（`<store_root>/backups/memory`），与
+    // `config::backup_dir()` 在生产上同一个位置（`SessionPaths::store_root` 就是
+    // `config::store_dir()`），但这样单测能注入临时存储根、真正跑一遍这条接线——
+    // 否则「调用点被改回秒级目录」永远无人感知。
+    let backup_root =
+        match crate::modules::backup::new_backup_dir(&target_paths.backup_root().join(BACKUP_KIND))
+        {
+            Ok(dir) => dir,
+            Err(error) => return MemoryOutcome::skipped(error),
+        };
     sync_memory_with_backup_root(
         source_paths,
         source_uid,

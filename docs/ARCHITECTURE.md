@@ -292,7 +292,10 @@ WorkBuddy 的会话复制需要「正文 + `workbuddy.db` sessions 表」同时�
 
 ### 备份与恢复
 
-- **登录态**：切换前把客户端登录态文件复制到 `backups/workbuddy-desktop[-ai].<时间>.info`。
+- **登录态**：切换前把客户端登录态文件复制到
+  `backups/workbuddy-desktop[-ai].<时间>-<纳秒>-<序号>.info`。
+  时间戳的秒级前缀仍是 `YYYY-MM-DDTHH-MM-SSZ`（旧备份逐字同前缀，**旧文件仍可读**），
+  后缀用来保证同一秒内连做两次切换不会互相覆盖；`backups/` 下按文件名排序即写入顺序。
 - **会话复制**：在操作专属目录 `backups/session-transactions/<variant>/<operationId>/`
   逐文件复制 `workbuddy.db`（含 `-wal` / `-shm`）并校验大小；备份不可信就不写业务数据。
 - **会话同步**：同一目录布局下用 rusqlite 在线备份 API 生成数据库一致性快照，逐文件备份
@@ -318,7 +321,11 @@ WorkBuddy 的会话复制需要「正文 + `workbuddy.db` sessions 表」同时�
   会被静默改写，而 `session_link` 的摘要把 id 归一成占位符，写后自检抓不到这类破坏。
   `codebuddy_ide_session` 与 `session` 都只是调用方，不得各自留一份实现。
 - **VS Code / CodeBuddy IDE 会话**：复制 / 同步前把索引与正文备份到
-  `backups/{vscode-sessions,codebuddy-ide-sessions}/<utc>/`。
+  `backups/{vscode-sessions,jetbrains-sessions,codebuddy-ide-sessions,codebuddy-ide-db,codebuddy-ide-body}/<YYYY-MM-DDTHH-MM-SSZ>-<纳秒>-<序号>/`。
+  末级目录**每次操作唯一**（`modules/backup.rs` 的 `new_backup_dir`）：秒级时间戳只做
+  人眼可读的排序前缀，唯一性靠纳秒 + 进程内序号，撞名换名重试、绝不删除已有备份。
+  **旧目录（形如 `<kind>/<YYYY-MM-DDTHH-MM-SSZ>/`）仍然可读**，只是新操作不再写进这种名字；
+  同一工作区 / 会话的备份在各自目录下互不覆盖，回滚时按时间挑最近的正确那一份。
 - **hook 配置**：安装限额 hook 前把三处客户端 `settings.json` 备份到 `hook-backups/`，
   卸载时在「除本工具条目外没有其它改动」的前提下逐字节还原。
 - **hook 脚本归属**：安装 / 卸载只动「本工具生成的正文」——`Current`（当前模板）与
@@ -375,7 +382,7 @@ WorkBuddy 的会话复制需要「正文 + `workbuddy.db` sessions 表」同时�
 
 本轮（Round 3）已完成的拆分：
 
-- `wb-shift-core` 的生产模块全部目录化：`session/`、`session_link/`（含 `tests/`）、`process/{windows/}`、`config/{paths,store,http,configs/}`、`limits/{scan,parse/,ledger/,payload}`、`rate_limit_events/`、`rate_limit_hook/`、`credits/`、`token_stats/`、`checkin/`、`session_groups/`、`session_backup/`、`travel/`、`account/`、`official_usage/`、`credit_usage/`、`rotate/`、`export_import/`、`auth_file/`、`switch/`、`codebuddy_cli/`、`codebuddy_ide/`、`codebuddy_cn_ide/`、`codebuddy_ide_session{,_sync}/`、`vscode_session{,_sync,_link}/`、`vscode_ext/`、`vscode_cn_inject/`、`jetbrains/`；仅 `variant.rs`、`oauth.rs`、`refresh.rs`、`notifications.rs`、`error_log.rs`、`update.rs`、`linux_keyring.rs`、`session/link` 的少量入口文件保持单文件。
+- `wb-shift-core` 的生产模块全部目录化：`session/`、`session_link/`（含 `tests/`）、`process/{windows/}`、`config/{paths,store,http,configs/}`、`limits/{scan,parse/,ledger/,payload}`、`rate_limit_events/`、`rate_limit_hook/`、`credits/`、`token_stats/`、`checkin/`、`session_groups/`、`session_backup/`、`travel/`、`account/`、`official_usage/`、`credit_usage/`、`rotate/`、`export_import/`、`auth_file/`、`switch/`、`codebuddy_cli/`、`codebuddy_ide/`、`codebuddy_cn_ide/`、`codebuddy_ide_session{,_sync}/`、`vscode_session{,_sync,_link}/`、`vscode_ext/`、`vscode_cn_inject/`、`jetbrains/`；仅 `variant.rs`、`oauth.rs`、`refresh.rs`、`notifications.rs`、`error_log.rs`、`update.rs`、`backup.rs`（备份目录唯一命名的唯一实现，三套通道共用）、`linux_keyring.rs`、`session/link` 的少量入口文件保持单文件。
 - 宿主：`src-tauri/src/commands/`、`src-tauri/src/tray/`、`src-tauri/src/update_service/`、`crates/wb-shift-server/src/api/{handlers/,router,host_guard,response,state,static_assets}`。
 - Companion：`companion-desktop/src/{plugin/,rail_settings/autostart/,rail_position/,session/}`、`companion-core/src/adapters/{workbuddy/,codeg/{events,child}}/`、`companion-core/src/custom/engine/`、`companion-runtime/src/serve.rs`、`companion-core/tests/lifecycle/`。
 - 前端：`pages/sessions`、`pages/accounts`、`settings/auto-*`、`screenshot-demo/`、`App.tsx`、`switch-account-dialog/`、`client-switch-account-*`、`app-shell/`、`persisted-preference` 等；主界面 `src/` 已无 >500 行手写文件，`companion-ui/` 只剩 `desktop/rail-controller.ts`（见表）。
@@ -415,7 +422,7 @@ WorkBuddy 的会话复制需要「正文 + `workbuddy.db` sessions 表」同时�
 | `crates/wb-shift-server/src/api/tests.rs` | 725 | 测试 | api 层边界测试集中在一个文件（SPA 回退 / Host 边界与 `WB_SHIFT_ALLOWED_HOSTS` 白名单 / Origin 口径选择 `origin_policy` / 请求体 DTO 契约 / 切换运行标记 / 清理接口的破坏性默认），共享 `router_request`、`post_json`、`router_status` 三个 helper，按域拆文件会把它们复制到每个子文件。 | 保留；边界层测试再显著膨胀时，先把三个 helper 抽到 `api/tests/support.rs` 再按域拆。 |
 | `crates/wb-shift-core/src/modules/session_groups/tests/plugin_liveness.rs` | 931 | 测试 | 插件 / IDE 的存活判定主题测试组（会话目录证据、空工作区分母、`Partial` 判不了时清理入口的 `pruneBlocked`、隐藏集合 ≡ 清理集合、客户端与档位隔离、**新版会话库的三态存活判定**），共用 `tests/editor.rs` 的 `TempStore` 造数夹具；按主题分组而非按行数拆分。本轮从 823 涨到 931：审计 F5 修掉「正文瞬时读不到被交回旧索引 → 纯新库会话必然缺席 → 判成 `Gone`」后补了 3 条用例（库里该行 + 正文半截 → `Unknown`、行在 → `Alive`、行不在 → 仍按索引判 `Gone`），它们必须与另外几条「隐藏集合 ≡ 清理集合」的用例同文件，才能一眼对上「哪些态会阻塞清理」。 | 继续膨胀时把 `pruneBlocked` 相关用例拆到 `tests/prune_blocked.rs`，新库三态用例拆到 `tests/db_liveness.rs`。 |
 | `crates/wb-shift-core/src/modules/session_groups/view.rs` | 1665 | 视图装配 | 列表/详情/卡片载荷共用一份成员快照与判定矩阵；拆开会让「同一份摘要口径」跨文件传递，先保持单文件。列表的存活过滤按客户端分派（WorkBuddy 读库、插件/IDE 走 `liveness`），与清理共用同一份组级汇总。本轮为「组徽标能不能被测试」抽出 `detail_at`（显式注入关联存储根 + 成员路径解析器 `PayloadContext`）：判定、聚合与徽标合成必须仍与生产同一份实现，否则「纯函数测到了、真实载荷没接上」的缺口会重演。跨组批量同步需要的 `behindMemberCount` 也从同一份判定矩阵派生（issue #231：前端据此显示「同步 N 个待同步组」并汇总副本数），不再单独数一遍成员状态。 | 继续增长时把卡片载荷装配（`group_payload`）与共用口径（`member_snapshot`/`summary_text`）按职责再拆；`detail`/`detail_at` 的转发关系保持单文件。 |
-| `crates/wb-shift-core/src/modules/vscode_session_sync/tests/sync.rs` | 625 | 测试 | 插件侧同步/预览主题测试分组（含代表成员与存活过滤用例）。 | 保留；测试继续膨胀时按「复制登记」「预览」「同步执行」再拆。 |
+| `crates/wb-shift-core/src/modules/vscode_session_sync/tests/sync.rs` | 684 | 测试 | 插件侧同步/预览主题测试分组（含代表成员与存活过滤用例）。本轮 625→684：新增「同一秒内连做两次快进同步，两份索引备份都留下且各自是各自操作前的原件」（备份目录唯一命名的回归锁），它必须与既有的快进/幂等用例同文件，才能共用 `sync_fast_forward` 与 `copy_and_register` 这套造数-登记-预览-同步链路。 | 保留；测试继续膨胀时按「复制登记」「预览」「同步执行」再拆。 |
 | `crates/wb-shift-core/src/modules/session_groups/tests/maintenance.rs` | 1131 | 测试 | 失效组清理与列表过滤的判定/备份/拒绝语义共用一套造数夹具（临时工具存储根、`sessions` 表、插件工作区索引）；补齐插件与 IDE 的清理、索引部分损坏（`Partial`）的拒绝与放行、无失效组时不重写主表、两客户端互不串用等用例后超过阈值，属测试分组而非生产逻辑。 | 继续膨胀时按「WorkBuddy（`sessions` 表）」与「插件 / IDE（工作区索引）」两个主题拆成 `maintenance.rs` + `plugin_prune.rs`。 |
 | `crates/wb-shift-core/src/modules/session_groups/tests/editor.rs` | 571 | 测试 | 管理页/客户端作用域/目标兼容性测试与共享夹具 `TempStore`（临时工具存储根、`sessions` 表、插件工作区索引造数）集中在一个文件；夹具被同模块多个 `include!` 的测试共用，按行数拆开只会把同一份造数逻辑复制多份。 | 夹具继续增长时抽到 `tests/support.rs`（与 `vscode_session_sync/tests/fixtures.rs` 同构）。 |
 | `scripts/smoke/assert-update-log.py` | 728 | 脚本（断言库） | `--smoke-self-update` 日志的断言入口：`phase` 词表必须与 `src-tauri/src/update_service/smoke.rs` 的 `PHASES` 逐字对照，所以词表、读取、分组、判定、CLI 刻意放同一个文件（拆开会出现第二份词表）；行数的六成是「为什么这样断言」的文档与 `--selftest` 内联的 3 份 JSONL 夹具（正常 / 缺阶段 / 含 error），`--selftest` 必须能在无网络、无 CI 环境的机器上一条命令跑完。 | 词表与断言口径稳定后，把 3 份夹具移到 `scripts/smoke/fixtures/update-log/` 下的 `.jsonl` 文件，正文可降到 500 行以内。 |
@@ -450,7 +457,8 @@ WorkBuddy 的会话复制需要「正文 + `workbuddy.db` sessions 表」同时�
 | `crates/wb-shift-core/src/modules/settings_sync/apply.rs` | 704 | 同步执行 | 预览/应用/二次确认/备份/还原共用同一份 merge 结果与备份命名（stamp）；拆开会让「预览承诺」与「实际写入」跨文件传递。 | 下一轮把备份列表与还原抽到 settings_sync/backup.rs。 |
 | `crates/wb-shift-core/src/modules/settings_sync/tests.rs` | 562 | 测试 | 三个 P0（自动同步写状态、纯 revision 过滤、工作区配置计数）与还原/二次确认用例共用同一套临时目录夹具。 | 保留；继续膨胀时按「预览」「应用」「还原」拆三组。 |
 | `crates/wb-shift-core/src/modules/token_stats/tests/ide_roots.rs` | 610 | 测试 | IDE 目录布局（含按客户端拆 source）与副本并集去重用例共用造数函数。 | 保留；膨胀时按「客户端拆分」「副本并集」拆两组。 |
-| `crates/wb-shift-core/src/modules/vscode_session/copy.rs` | 601 | 复制 | JetBrains 复制要同时处理 projectKey / bucket / 会话 id 三层路径，且与 VS Code 分支共享同一套索引重写；拆开会让两条路径的校验分叉。 | 下一轮把 JetBrains 路径解析抽到 vscode_session/jetbrains_paths.rs。 |
+| `crates/wb-shift-core/src/modules/vscode_session/copy.rs` | 604 | 复制 | JetBrains 复制要同时处理 projectKey / bucket / 会话 id 三层路径，且与 VS Code 分支共享同一套索引重写；拆开会让两条路径的校验分叉。601→604 是备份根改成「每次操作唯一目录」时多出的三行注释（说明为什么不能再用秒级 `utc_iso()` 当末级目录）。 | 下一轮把 JetBrains 路径解析抽到 vscode_session/jetbrains_paths.rs。 |
+| `crates/wb-shift-core/src/modules/vscode_session/tests/copy.rs` | 534 | 测试 | 复制内核的回归用例（索引备份、逐条失败隔离、id 重映射、`current` 兜底、归属交接）共用 `Fixture` + `seed_source` / `seed_target_index` 这套造数与断言口径。本轮新增「同一秒内连做两次复制，两份索引备份都留下且各自是各自操作前的原件」，它与「备份写到备份根」「空工作区写 `current`」必须共用同一份造数才看得出差异；按行数再拆只会把造数复制成两份。 | 继续膨胀时把「备份与回滚」相关用例拆到 `tests/backup.rs`。 |
 | `crates/wb-shift-core/src/modules/token_stats/tests/origin.rs` | 508 | 测试 | R6-07 归属测试（segments/链式/反向同步/共享指纹/回填）需要同一批造数函数与临时 home。 | 保留；继续膨胀时按「读取侧」「写入侧」拆两组。 |
 | `crates/wb-shift-core/src/modules/usage_origin/mod.rs` | 573 | 归属索引 | 索引的读写、段合并/截断、复制与同步交接、GC、回填一次性标记共享同一份不变量（段按 untilMs 升序、相邻同 uid 合并、尾部回退文件 uid）；拆开会让「合并」与「查询」的边界条件在两处漂移。 | 下一轮把回填（已在 `backfill.rs`）与 `record_handoff` 之外的纯查询抽到 `query.rs`。 |
 | `crates/wb-shift-core/src/modules/at_rest/mod.rs` | 689 | 解密通道 | 平台闸门、双开关求值、密钥/临时副本缓存与 `usable_account` 唯一入口共享同一份「谁能用这份凭据」的判断；拆开会让「开关关闭」与「平台未启用」的短路顺序在两处漂移（顺序错就等于把解密能力漏给写操作）。R9-05 的「保存 + 可选探测」组合函数（`save_switches_and_probe`）也必须与闸门同处一文件：它的顺序约束（save → probe → reload）就是闸门对 `credential.json` 的读写顺序，拆开就会出现两份「谁先谁后」。 | 下一轮把平台探测与 `credential.json` 读写抽到 `at_rest/gate.rs`。 |

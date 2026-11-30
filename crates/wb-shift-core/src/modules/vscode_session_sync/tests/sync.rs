@@ -623,3 +623,62 @@
             "跳过不得写入"
         );
     }
+
+    /// 回归（同秒覆盖，与 F3 同类）：同一秒内连做两次快进同步，必须留下**两份**索引备份，
+    /// 且**每一份都是各自那次操作前的原件**。
+    ///
+    /// 旧实现末级备份目录是秒级 `utc_iso()`：第二次同步复用同一目录，
+    /// `begin_index_backup` 的 `fs::copy` 把第一份「进入第一次同步前的原始索引」覆盖成
+    /// 「第一次同步之后」的索引——用户回滚时拿到的是被污染的快照。
+    ///
+    /// 这条用例走的是**生产路径**（`sync_selected_at` → `backup_root` → `new_backup_dir`），
+    /// 备份目录从报告里取，不自己拼路径。
+    #[test]
+    fn two_syncs_in_the_same_second_keep_both_index_backups() {
+        let fixture = Fixture::new("same-second-sync");
+        seed_source(&fixture);
+        let target_conv = copy_and_register(&fixture);
+        let target_index = fixture.dst_conv_dir(&target_conv).join("index.json");
+
+        // 第一轮：追加内容 → 记下「进入本轮同步前」的索引 → 同步。
+        append_round(&fixture, MSG_3, MSG_4, REQ_2, "第一轮新增");
+        let before_first = std::fs::read(&target_index).expect("读操作前索引");
+        let first = sync_fast_forward(&fixture);
+        let first_backup = PathBuf::from(
+            first["synced"][0]["backup"]
+                .as_str()
+                .expect("报告必须带备份目录"),
+        );
+        assert_eq!(
+            std::fs::read(first_backup.join("index.json")).expect("第一份备份必须存在"),
+            before_first,
+            "第一份备份必须是进入第一次同步前的原件"
+        );
+
+        // 第二轮：紧接在同一秒内（不 sleep 跨秒），内容再追加一轮。
+        append_round(&fixture, MSG_5, MSG_6, REQ_3, "第二轮新增");
+        let before_second = std::fs::read(&target_index).expect("读操作前索引");
+        assert_ne!(before_first, before_second, "目标索引必须真的被第一次同步改过");
+        let second = sync_fast_forward(&fixture);
+        let second_backup = PathBuf::from(
+            second["synced"][0]["backup"]
+                .as_str()
+                .expect("报告必须带备份目录"),
+        );
+
+        assert_ne!(
+            first_backup, second_backup,
+            "同一秒内两次同步不得复用同一个备份目录"
+        );
+        assert_eq!(
+            std::fs::read(second_backup.join("index.json")).expect("第二份备份必须存在"),
+            before_second,
+            "第二份备份必须是进入第二次同步前的原件"
+        );
+        // 第一份没有被第二次同步改写（回滚点仍然可用）。
+        assert_eq!(
+            std::fs::read(first_backup.join("index.json")).expect("第一份备份必须还在"),
+            before_first,
+            "第二次同步不得覆盖第一份备份"
+        );
+    }
