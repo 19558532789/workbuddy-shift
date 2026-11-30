@@ -226,6 +226,7 @@ channel 由 `scripts/check-companion-contract.mjs` 校验。
 | --- | --- |
 | `accounts.json` | 账号库（含凭据字段；原子写） |
 | `backups/` | 切换前登录态备份 + 会话操作备份（见「备份与恢复」） |
+| `backups/settings/<uid>/<YYYYMMDD-HHMMSS>[-序号]/` | 设置同步前的目标文件副本 + `manifest.json`（含毫秒 `createdAt`）。序号只在同一秒撞名时追加（`-1` 起、不定宽、最多 8 次尝试），列表按 `createdAt` 排序；旧的 15 位目录仍可列举、可还原 |
 | `auto_checkin_config.json`、`auto_checkin_logs.json`、`auto_travel_config.json`、`travel_cache.json` | 自动签到 / 自动旅行 |
 | `auto_rotate_config.json`、`auto_rotate_logs.json`、`auto_rotate_notify.json` | CodeBuddy CLI 自动轮换 |
 | `rate_limit_config.json`、`rate_limit_state.json`、`hook-events.jsonl` | 限额配置、入账状态、hook 事件追加文件 |
@@ -444,7 +445,7 @@ WorkBuddy 的会话复制需要「正文 + `workbuddy.db` sessions 表」同时�
 | `crates/wb-shift-core/src/modules/update.rs` | 872 | 更新清单与状态 | 清单 URL 优先级、semver 比较、检查缓存键与失败退避共享同一组常量与状态；第三轮加入代理/并发/负缓存，第四轮加入 `notes` 截断与 `autoCheck` 配置后超过阈值。 | 下一轮把清单获取与解析抽 `update/manifest.rs`（`fetch_manifest`/`manifest_urls`/`manifest_notes`），状态机与配置留在 `update.rs`。 |
 | `src-tauri/src/update_service/mod.rs` | 711 | 更新状态机 | 检查（single-flight + 20s 预算）、阶段流转入口与单测共用同一份进程级状态（快照 / BUSY / 上次检查结果）；测试必须与状态机同文件才能复用 `TEST_LOCK` 串行化，拆开会引入跨文件竞态。第五轮 R5-03 在 `check()` 里加了「发现新版本」系统通知（前台判定 + 版本去重，判定逻辑在 `state.rs`，投递在 `tray_bridge.rs`），四组新单测也落在本文件；发版后验收新增 `mod smoke`（2 行）。0.3.1 为唯一漏锁的 `snapshot_serializes_camel_case_contract` 补上 `lock()`，并在 `TEST_LOCK` 上写明「会写全局状态的函数」完整清单防复发（含 `PACKAGE` 的三个写入口，+20 行）。 | 下一轮把检查编排抽 `update_service/check.rs`，测试随之迁移。 |
 | `src/pages/accounts/hooks/use-accounts-page.ts` | 521 | 页面装配 | 账号库、档位、四路信号 hooks 与二十余个动作集中在这里，页面与网格/弹窗各自消费同一份控制器；拆开会让「某个动作之后该刷新哪些信号」分散到多个文件，而这正是历史上多次漏刷新的来源。本轮加入「可切换档位 / 生效档位」派生（跟随支持工具开关）与客户端打开状态后越过阈值。 | 下一轮把「切换账号动作组」（四个目标的打开与完成回调）抽到 `hooks/use-switch-targets.ts`，档位与信号留本文件。 |
-| `src/pages/settings/settings-sync-card.tsx` | 850 | 页面卡片 | 设置同步的预览/二次确认/备份还原/未登录账号出口共用同一份 `plan` 与 `config` 状态；拆成多个子组件会把「当前选中备份」「待确认计划」跨文件传递。第四轮补 3 个 P0 与还原入口后超过阈值。 | 下一轮把「备份列表 + 还原对话框」抽到 `settings/settings-backup-section.tsx`，主卡片只保留状态与动作。 |
+| `src/pages/settings/settings-sync-card.tsx` | 855 | 页面卡片 | 设置同步的预览/二次确认/备份还原/未登录账号出口共用同一份 `plan` 与 `config` 状态；拆成多个子组件会把「当前选中备份」「待确认计划」跨文件传递。第四轮补 3 个 P0 与还原入口后超过阈值。 | 下一轮把「备份列表 + 还原对话框」抽到 `settings/settings-backup-section.tsx`，主卡片只保留状态与动作。 |
 
 | `crates/wb-shift-core/src/modules/limits/vscode_ext.rs` | 542 | 探针 | VS Code 插件日志的增量采样（偏移/大小/mtime、强信号、脱敏样本）与四个单测共用同一组信号判定；拆开会让「什么算限额」出现第二份定义。 | 保持单文件；若接入正式 ScanSource，把解析抽到 limits/parse/vscode.rs。 |
 | `crates/wb-shift-core/src/modules/process/mod.rs` | 582 | 平台代码 | Windows 关闭路径的「等待集合」与「允许强杀集合」必须同源判定（`close_wait_targets` / `force_kill_targets`），拆开会让两条判据在窗口状态变化时分叉，正是丢未保存内容的入口。R6 新增 `mod version`（客户端版本读取唯一实现）后行数 563→566；R7-01 再补 `is_workbuddy_running` 的 PowerShell 兜底接线（判定本体与用例在 `windows/processes.rs`）后 566→574；三条 CodeBuddy 关闭路径接入 `self_guard` 判定后 574→582（只增重导出与说明，`WindowsProcessRow` 仍在 cfg 之外参与非 Windows 解析单测）。 | 下一轮把 `cfg(windows)` 助手与其单测迁到 `process/win_close.rs`，`mod.rs` 只留公共出口。 |
@@ -454,8 +455,8 @@ WorkBuddy 的会话复制需要「正文 + `workbuddy.db` sessions 表」同时�
 | `crates/wb-shift-core/src/modules/account/tests/display.rs` | 578 | 测试 | 展示对象、本机字段继承与「最近切换」三组用例共用同一套账号夹具；拆开要复制夹具。 | 测试继续膨胀时按「展示字段」「本机字段继承」「最近切换」拆。 |
 | `crates/wb-shift-core/src/modules/export_import/tests/import.rs` | 1046 | 测试 | 导入合并的不变量用例（本机字段保留、备份字段采信、旧备份兼容）互为前提，分开后容易只测一个方向；issue #232 的第三方号池兼容用例（camelCase 别名归一化、`{accounts:[]}` 包装、`enc:v1:` 密文）与合并语义共用同一份 `record` / 断言口径，因此同文件分组。QA 复核轮补的边界用例（真实号池形态的字段保真、别名回退的 null/数字/普通对象、顶层标量拒绝、`enc:v2:` 不误判、密文不覆盖本地同 uid 账号、`domain` 决定档位的端到端口径）与同一批断言口径共用 `preview_accounts` / `merge_import_records`，拆开会让「预览说有凭据」与「真的能入库」这对断言分裂。 | 同上，保留；第三方格式再增加（例如别的号池工具的字段命名）时按「本工具格式」与「第三方格式」拆两组。 |
 | `src/pages/accounts/ordering.test.ts` | 535 | 测试 | 九种排序维度共用同一组账号样本与「默认口径不变」的对照断言，拆开会让默认排序的回归保护分裂；第六轮补了一条 `lastUsedAt: 0` 的口径用例后超过原登记值。 | 超过 600 行时按「默认排序」「最后使用」「创建时间」拆。 |
-| `crates/wb-shift-core/src/modules/settings_sync/apply.rs` | 704 | 同步执行 | 预览/应用/二次确认/备份/还原共用同一份 merge 结果与备份命名（stamp）；拆开会让「预览承诺」与「实际写入」跨文件传递。 | 下一轮把备份列表与还原抽到 settings_sync/backup.rs。 |
-| `crates/wb-shift-core/src/modules/settings_sync/tests.rs` | 562 | 测试 | 三个 P0（自动同步写状态、纯 revision 过滤、工作区配置计数）与还原/二次确认用例共用同一套临时目录夹具。 | 保留；继续膨胀时按「预览」「应用」「还原」拆三组。 |
+| `crates/wb-shift-core/src/modules/settings_sync/apply.rs` | 789 | 同步执行 | 预览/应用/二次确认/备份/还原共用同一份 merge 结果与备份命名（stamp 含同秒撞名的序号后缀）；拆开会让「预览承诺」与「实际写入」跨文件传递。 | 下一轮把备份列表与还原抽到 settings_sync/backup.rs。 |
+| `crates/wb-shift-core/src/modules/settings_sync/tests.rs` | 876 | 测试 | 三个 P0（自动同步写状态、纯 revision 过滤、工作区配置计数）与还原/二次确认用例共用同一套临时目录夹具。 | 保留；继续膨胀时按「预览」「应用」「还原」拆三组。 |
 | `crates/wb-shift-core/src/modules/token_stats/tests/ide_roots.rs` | 610 | 测试 | IDE 目录布局（含按客户端拆 source）与副本并集去重用例共用造数函数。 | 保留；膨胀时按「客户端拆分」「副本并集」拆两组。 |
 | `crates/wb-shift-core/src/modules/vscode_session/copy.rs` | 604 | 复制 | JetBrains 复制要同时处理 projectKey / bucket / 会话 id 三层路径，且与 VS Code 分支共享同一套索引重写；拆开会让两条路径的校验分叉。601→604 是备份根改成「每次操作唯一目录」时多出的三行注释（说明为什么不能再用秒级 `utc_iso()` 当末级目录）。 | 下一轮把 JetBrains 路径解析抽到 vscode_session/jetbrains_paths.rs。 |
 | `crates/wb-shift-core/src/modules/vscode_session/tests/copy.rs` | 534 | 测试 | 复制内核的回归用例（索引备份、逐条失败隔离、id 重映射、`current` 兜底、归属交接）共用 `Fixture` + `seed_source` / `seed_target_index` 这套造数与断言口径。本轮新增「同一秒内连做两次复制，两份索引备份都留下且各自是各自操作前的原件」，它与「备份写到备份根」「空工作区写 `current`」必须共用同一份造数才看得出差异；按行数再拆只会把造数复制成两份。 | 继续膨胀时把「备份与回滚」相关用例拆到 `tests/backup.rs`。 |
