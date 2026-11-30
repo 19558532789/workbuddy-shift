@@ -24,6 +24,8 @@ import type {
 import { accountVariant, variantLabel } from "@/lib/variant";
 import { useAccountsStore } from "@/stores/accounts";
 import { LINKED_TREE_MIN_H } from "./constants";
+import { shouldAskToDrop, skippedLineNotes, type DamagedLineHint } from "./damaged-line-confirm";
+import { SkipDamagedLineDialog } from "./skip-damaged-line-dialog";
 import {
   linkedSessionAccountLabel,
   linkedSessionCopyFailureToast,
@@ -89,6 +91,14 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
    * 不勾时后端连源文件都不读，报告里也不会出现 `memory` 字段。
    */
   const [copyMemory, setCopyMemory] = useState(false);
+  /**
+   * 「跳过坏行」的二次确认（方案 T1d 第 3 条）：`null` = 没有待确认项。
+   *
+   * 只有后端诊断能被 `parseDamagedLine` 解析出**行号 + 该行字节数**且不是末行时才置位；
+   * 解析不出来就不弹框（保持原来的错误提示），宁可少一个入口也不要误导用户去丢数据。
+   * `retry` 是「同一次复制 + dropDamagedLines」的闭包，取消时直接丢弃、不发任何请求。
+   */
+  const [dropConfirm, setDropConfirm] = useState<{ hint: DamagedLineHint; retry: () => void } | null>(null);
   const requestId = useRef(0);
   /** 复制请求代号。关窗换代后，晚到的结果不得再关闭或改写当前这次弹窗。 */
   const copyRequestId = useRef(0);
@@ -296,25 +306,39 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
       if (copyRequestId.current === copyId) setBusy(false);
     }
   }
-  async function copyAndLinkWorkbuddy(ignoreAux = false) {
+  async function copyAndLinkWorkbuddy(ignoreAux = false, dropDamagedLines = false) {
     if (!sourceAccount || !targetAccountId || sourceAccount.id === targetAccountId || selected.size === 0 || busy) return;
     const copyId = ++copyRequestId.current;
     setBusy(true);
     setAuxBlocked(null);
     try {
-      const report = await api.copySessionsCross(sourceAccount.id, targetAccountId, [...selected], ignoreAux, copyMemory);
+      const report = await api.copySessionsCross(sourceAccount.id, targetAccountId, [...selected], ignoreAux, copyMemory, dropDamagedLines);
       const copied = report.copied?.length ?? 0;
       const alreadyLinked = report.alreadyLinked?.length ?? 0;
       const errors = report.errors ?? [];
       const targetName = targetAccount ? displayName(targetAccount) : "目标账号";
+      // 拦路的坏行：只有本次**没有**带跳过开关时才问一次。带过开关还失败说明问题不在
+      // 这一行（例如跳过之后记录数仍对不上），继续问只会变成死循环。
+      const dropHit = shouldAskToDrop(errors.map((item) => item.error), dropDamagedLines);
+      if (dropHit) {
+        setDropConfirm({
+          hint: dropHit,
+          retry: () => void copyAndLinkWorkbuddy(ignoreAux, true),
+        });
+      }
       // 同一份报告可能同时含已复制、已存在与失败项：各分支各自提示，互不隐藏。
       if (copied > 0) toast.success(`已复制 ${copied} 个会话到「${targetName}」并建立关联`);
       if (alreadyLinked > 0) toast.info(`「${targetName}」已存在 ${alreadyLinked} 个会话的副本，未重复复制`);
-      if (errors.length > 0) {
+      if (errors.length > 0 && !dropHit) {
         const allFailed = copied === 0 && alreadyLinked === 0;
         toast.error(allFailed ? "复制失败" : "部分会话复制失败", {
           description: errors.map((item) => `${sessions.find((session) => session.id === item.id)?.title || item.id}：${item.error}`).join("；"),
         });
+      }
+      // 有损跳过的记账：复制成功也要说清「已跳过第 N 行（M 字节）」，否则等于把损失藏起来。
+      const skippedLines = skippedLineNotes(report);
+      if (skippedLines.length > 0) {
+        toast.warning("已跳过无法解析的行", { description: skippedLines.join("；") });
       }
       // 恢复重放补完的会话不会出现在 copied 里：不说明的话用户会以为「仍然复制」没生效。
       const recovered = report.recovered?.length ?? 0;
@@ -342,13 +366,23 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
         return;
       }
       // 有成功复制，或没有 errors 的已存在副本：关闭并刷新。纯失败留在弹窗。
-      if (copied > 0 || recovered > 0 || (alreadyLinked > 0 && errors.length === 0 && !report.canIgnoreAux)) {
+      // 有待确认的「跳过坏行」时先不关：确认框要压在同一个上下文上——关掉再弹，
+      // 用户会搞不清这一行是哪次复制的，取消后也没有可回退的位置。
+      if (!dropHit && (copied > 0 || recovered > 0 || (alreadyLinked > 0 && errors.length === 0 && !report.canIgnoreAux))) {
         closeAndConsume();
         onDone();
       }
     } catch (error) {
-      // 换代后也要报失败：请求已经发出，静默会让用户以为没执行。
-      toast.error("复制并关联失败", { description: api.asError(error) });
+      const message = api.asError(error);
+      const hint = shouldAskToDrop([message], dropDamagedLines);
+      if (hint) {
+        // 抛出的错误同样可能只是「中间一行读不出来」：给一次显式跳过的机会，
+        // 不再叠加一条「复制并关联失败」的 toast（否则同一次失败会被说两遍）。
+        setDropConfirm({ hint, retry: () => void copyAndLinkWorkbuddy(ignoreAux, true) });
+      } else {
+        // 换代后也要报失败：请求已经发出，静默会让用户以为没执行。
+        toast.error("复制并关联失败", { description: message });
+      }
     } finally {
       if (copyRequestId.current === copyId) setBusy(false);
     }
@@ -361,7 +395,8 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
       : selected.size > 0
         ? `复制并关联到「${displayName(targetAccount)}」`
         : `勾选要复制到「${displayName(targetAccount)}」的会话`;
-  return <Dialog open={open} onOpenChange={openChange}>
+  return <>
+    <Dialog open={open} onOpenChange={openChange}>
     <span className="inline-flex">
       <DialogTrigger asChild>
         <Button size="sm" className="shrink-0 bg-brand text-brand-foreground hover:bg-brand/90" disabled={disabled} title="新增关联会话"><Link2 />新增关联会话</Button>
@@ -452,7 +487,20 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
         </div>
       </DialogFooter>
     </DialogContent>
-  </Dialog>;
+    </Dialog>
+    {/* 「跳过坏行」的二次确认：默认焦点在「取消」上，Esc / 点遮罩 / 关窗都等于取消，
+        取消只清状态、不发任何请求（`retry` 闭包直接丢弃）。 */}
+    <SkipDamagedLineDialog
+      hint={dropConfirm?.hint ?? null}
+      busy={busy}
+      onCancel={() => setDropConfirm(null)}
+      onConfirm={() => {
+        const pending = dropConfirm;
+        setDropConfirm(null);
+        pending?.retry();
+      }}
+    />
+  </>;
 }
 
 /**
