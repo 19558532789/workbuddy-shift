@@ -123,7 +123,7 @@ macOS / Linux 直接 `pnpm run tauri dev` 即可；单实例锁在 macOS 上由
 | `check-rust-locks.mjs` | 生产 Rust 禁止 `lock().unwrap()` / `lock().expect(`（锁中毒必须返回错误或显式恢复） |
 | `check-structure.mjs` | 结构约束：>500 行文件必须与 ARCHITECTURE 豁免表一致、core 不得依赖 tauri/axum、旧产品名不得回流、capability 不含 fs/shell/process、`allow(unused_imports)` 不超过基线 |
 | `check-companion-contract.mjs` | 悬浮窗公开演示 postMessage channel 两端一致检查 |
-| `bump-version.sh` | 统一 bump 版本（单一版本源；同步 6 crate、前端/npm/tauri 清单与 Cargo.lock） |
+| `bump-version.sh` | 统一 bump 版本（单一版本源；同步 6 crate、前端/npm/tauri 清单与 Cargo.lock）。**前置依赖 `perl` 与 `node`**：脚本会在改动任何文件之前检查，缺失时打印补法并以非 0 退出、工作树保持不变（Windows Git Bash 的 `perl` 常不在 PATH 上，见 `docs/DEVELOPMENT.md` 的「发布新版本」） |
 | `publish-github-packages.sh` | 把 npmjs 上已发布的主包 + 5 个平台包重打包成 scoped 名（`@<scope>/…`）发到 GitHub Packages（备用渠道；`--dry-run` 只看差异。CI 由 `build.yml` 的发版 job 调用，历史版本用 `github-packages.yml` 回填） |
 | `build-companion.mjs` | 内置悬浮窗嵌入包 / 运行时 / 演示包构建（见 docs/companion.md） |
 | `gen-update-json.sh` / `merge-update-manifests.py` | 生成 / 合并 Tauri updater 清单（CI 发版流程使用；`notes` 口径见下节） |
