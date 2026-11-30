@@ -233,6 +233,8 @@
             content,
             // 用例构造的内容没有可操作诊断（诊断只来自真实读取失败）。
             diagnostic: None,
+            // 用例不走「严格读不出来、无损读得出来」的展示兜底。
+            display: None,
             reason: String::new(),
             version_status: "unknown",
         }

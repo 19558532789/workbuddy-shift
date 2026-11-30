@@ -577,7 +577,16 @@ pub fn read_content_snapshot_diag(
     match snapshot_with_policy(&text, own_session_id, policy) {
         Ok(snapshot) => (ContentState::Ready(snapshot), None),
         Err(failure) => {
-            let diagnostic = locate_failure(path, &failure.reason, &failure.text);
+            // 行号映射：合并会减少行数，诊断必须报**磁盘上**的行号（见
+            // `merged_line_to_original`）。
+            let diagnostic =
+                locate_failure(path, &failure.reason, &failure.text).map(|mut diagnostic| {
+                    diagnostic.line = super::content_repair::merged_line_to_original(
+                        &failure.merged,
+                        diagnostic.line,
+                    );
+                    diagnostic
+                });
             (ContentState::Unavailable(failure.reason), diagnostic)
         }
     }
@@ -590,6 +599,8 @@ pub fn read_content_snapshot_diag(
 struct SnapshotFailure {
     reason: String,
     text: String,
+    /// 失败发生在「合并后」的文本上时，合并段的原始行号（用于把行号映射回去）。
+    merged: Vec<MergedSpan>,
 }
 
 /// 按策略把正文转成快照（纯文本变换，不含 IO）。
@@ -601,11 +612,38 @@ fn snapshot_with_policy(
     // 三档策略共用同一份「严格校验」判定：即使 Lossless / AllowDrop 生效，也只有严格校验
     // 失败时才进入各自的补救路径，正常会话一次都不会多付代价。
     match policy {
-        // Lossless（跨行合并）与 AllowDrop（显式跳过）分别由各自的阶段接入，接入前与
-        // Strict 完全等价——它们不是「宽松默认」，而是必须显式传参的旁路。
-        ReadPolicy::Strict | ReadPolicy::Lossless | ReadPolicy::AllowDrop => {
-            snapshot_strict(text, own_session_id)
+        // 严格口径：所有写路径（复制 / 同步）与建立关联都用它。
+        ReadPolicy::Strict => snapshot_strict(text, own_session_id),
+        // 无损合并：只用于列表 / 详情展示（见 `content_repair::rejoin_wrapped_lines`）。
+        ReadPolicy::Lossless => snapshot_lossless(text, own_session_id),
+        // 有损跳过的策略接入见 T1d；接入前与 Strict 完全等价——它不是「宽松默认」，
+        // 而是必须显式传参的旁路。
+        ReadPolicy::AllowDrop => snapshot_strict(text, own_session_id),
+    }
+}
+
+/// `Lossless` 口径：先做跨行合并预扫描，再按严格口径校验合并后的文本。
+///
+/// 合并是**无损**的：被折叠的几行按原文逐字拼回，字节一个不丢、记录一条不少；因此
+/// 合并成功后产出的快照只多一点「哪里合并过」的记账，内容身份与严格口径完全一致。
+fn snapshot_lossless(text: &str, own_session_id: &str) -> Result<ContentSnapshot, SnapshotFailure> {
+    let (rejoined, merged) = super::content_repair::rejoin_wrapped_lines(text, own_session_id);
+    if merged.is_empty() {
+        // 没有可合并的段：一次多余的字符串拷贝都不做（正常会话必然走这里）。
+        return snapshot_strict(text, own_session_id);
+    }
+    match snapshot_strict(&rejoined, own_session_id) {
+        Ok(mut snapshot) => {
+            snapshot.repairs.merged = merged;
+            Ok(snapshot)
         }
+        // 合并后仍读不出来：诊断要在合并后的文本上定位（那才是这次解析用的文本），
+        // 行号稍后由 `merged_line_to_original` 映射回磁盘上的行。
+        Err(failure) => Err(SnapshotFailure {
+            reason: failure.reason,
+            text: rejoined,
+            merged,
+        }),
     }
 }
 
@@ -626,6 +664,7 @@ fn snapshot_strict(text: &str, own_session_id: &str) -> Result<ContentSnapshot, 
         Err(reason) => Err(SnapshotFailure {
             reason,
             text: text.to_string(),
+            merged: Vec::new(),
         }),
     }
 }

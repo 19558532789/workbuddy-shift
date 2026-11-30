@@ -25,37 +25,56 @@ fn list_snapshot_cache() -> &'static session_link::BoundedCache<
     CACHE.get_or_init(|| session_link::BoundedCache::with_capacity(LIST_SNAPSHOT_CACHE_CAPACITY))
 }
 
+/// 列表/详情一次读取的结果：判定口径 + 诊断 + 展示口径。
+///
+/// 为什么要有第三个字段：**判定与展示的口径不同**。判定必须 fail-closed（`Strict`），
+/// 否则会出现「列表说能同步、执行时被拒绝」；展示则允许无损还原跨行记录（`Lossless`），
+/// 否则一条被 pretty-print 成三行的记录就足以让整组显示成「无法确认」。
+/// 两者分开存，才不会为了让条数好看而放宽写入口径。
+pub(super) struct ListSnapshot {
+    /// 判定口径（`Strict`）：`canBeSource` / 同步判定矩阵 / 摘要都只用它。
+    pub(super) state: session_link::ContentState,
+    /// 读不出来时的可操作诊断（路径 + 坏行行号）。
+    pub(super) diagnostic: Option<session_link::ContentDiagnostic>,
+    /// 展示口径（`Lossless`）：只在 `Strict` 读不出来时补读一次，`text` 已清空。
+    ///
+    /// `Some` = 严格口径读不出来、但无损合并读得出来：UI 因此可以显示
+    /// 「N 条内容（M 处已合并）」，同时仍不允许把它当成同步来源。
+    pub(super) display: Option<session_link::ContentSnapshot>,
+}
+
 /// 列表专用正文读取：命中缓存时返回一个 `text` 为空、但 `list_facts` 与逐行指纹齐备的
 /// 快照；未命中走正常读取，算好 facts 后把「去掉 text」的版本放进缓存。
 ///
 /// 写路径（复制 / 同步）**不调用本函数**，仍用 `read_content_snapshot` 读全文，
 /// 因此缓存里没有文本不会被写回；列表与详情只消费 facts，不受影响。
-pub(super) fn read_list_snapshot(
-    path: &std::path::Path,
-    own_session_id: &str,
-) -> (
-    session_link::ContentState,
-    Option<session_link::ContentDiagnostic>,
-) {
-    use crate::modules::session_link::{
-        ContentDiagnostic, ContentSnapshot, ContentState, ListFacts,
-    };
+pub(super) fn read_list_snapshot(path: &std::path::Path, own_session_id: &str) -> ListSnapshot {
+    use crate::modules::session_link::{ContentSnapshot, ContentState, ListFacts, ReadPolicy};
     use std::sync::Arc;
 
     let stamp = session_link::stamp_content(path, own_session_id);
     if let Some(hit) = list_snapshot_cache().get(&stamp) {
-        // 缓存只存「可读」快照，因此命中时必然没有诊断。
-        return (hit, None);
+        // 缓存只存「可读」快照，因此命中时必然没有诊断，也不需要展示口径兜底。
+        return ListSnapshot {
+            state: hit,
+            diagnostic: None,
+            display: None,
+        };
     }
-    let (state, diagnostic): (ContentState, Option<ContentDiagnostic>) =
-        session_link::read_content_snapshot_diag(
-            path,
-            own_session_id,
-            session_link::ReadPolicy::Strict,
-        );
+    let (state, diagnostic) =
+        session_link::read_content_snapshot_diag(path, own_session_id, ReadPolicy::Strict);
+    // 展示口径：严格读不出来时才多读一次（坏会话是冷路径，正常会话一次都不多付）。
+    let display = match state {
+        ContentState::Ready(_) => None,
+        _ => lossless_display(path, own_session_id),
+    };
     let ContentState::Ready(snapshot) = &state else {
         // Missing / Unavailable 不缓存（文件可能马上出现或修复）。
-        return (state, diagnostic);
+        return ListSnapshot {
+            state,
+            diagnostic,
+            display,
+        };
     };
     let facts = ListFacts {
         excerpt: excerpt_of(&state),
@@ -73,7 +92,45 @@ pub(super) fn read_list_snapshot(
         repairs: snapshot.repairs.clone(),
     });
     list_snapshot_cache().insert(stamp, cached.clone());
-    (cached, diagnostic)
+    ListSnapshot {
+        state: cached,
+        diagnostic,
+        display,
+    }
+}
+
+/// 严格口径读不出来时的**展示口径**：再用 `Lossless` 读一次，`text` 清空、facts 保留。
+///
+/// 只用于展示（卡片条数、摘要与「M 处已合并」），不参与任何判定：判定仍用严格口径，
+/// 因此「展示读得出来」不会让一个不可验证的会话变成可同步。
+fn lossless_display(
+    path: &std::path::Path,
+    own_session_id: &str,
+) -> Option<session_link::ContentSnapshot> {
+    use crate::modules::session_link::{ContentSnapshot, ContentState, ListFacts, ReadPolicy};
+    use std::sync::Arc;
+
+    let (state, _) =
+        session_link::read_content_snapshot_diag(path, own_session_id, ReadPolicy::Lossless);
+    let state = match state {
+        ContentState::Ready(snapshot) => ContentState::Ready(snapshot),
+        _ => return None,
+    };
+    // 摘要与预览要在**带正文**的那一份上算好再清空 text：列表要装配上百个组，
+    // 留着全文等于把整库正文留在内存里（R5-16 的老结论）。
+    let facts = ListFacts {
+        excerpt: excerpt_of(&state),
+        preview: content_preview(&state),
+        record_count: content_count_view(&state),
+    };
+    let ContentState::Ready(mut snapshot) = state else {
+        return None;
+    };
+    snapshot.text = String::new();
+    snapshot.list_facts = Some(Arc::new(facts));
+    // 补一个类型标注，防止以后有人误把这里换成未清空 text 的快照。
+    let ready: ContentSnapshot = snapshot;
+    Some(ready)
 }
 
 /// 记录数（与 view.rs 的 `content_count` 同口径，避免跨模块循环引用）。
