@@ -16,6 +16,8 @@ import type { VscodeSession } from "@/lib/types";
 export interface SessionCopyTabProps {
   /** 会话列表加载中。 */
   loading: boolean;
+  /** 开关标题：VS Code 插件是「复制会话到目标账号」，CodeBuddy IDE 是「迁移会话到目标账号」。 */
+  title: string;
   /** 状态提示文案（未安装 / 未登录 / 无会话 / 可复制说明，由父组件计算）。 */
   hint: string;
   /** 是否有可复制（含正文）的会话；false 时开关禁用且提示按告警色渲染。 */
@@ -34,6 +36,7 @@ export interface SessionCopyTabProps {
 
 export function SessionCopyTab({
   loading,
+  title,
   hint,
   hasCopyable,
   enabled,
@@ -49,7 +52,7 @@ export function SessionCopyTab({
     <>
       <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2.5">
         <div className="min-w-0 flex-1">
-          <div className="text-sm font-medium">复制会话到目标账号</div>
+          <div className="text-sm font-medium">{title}</div>
           {loading ? (
             // 单行高度对齐真实提示文案（实测常见态折一行，16px），加载完成后不跳高度。
             <Skeleton className="h-4 w-3/4" aria-hidden="true" />
@@ -67,7 +70,7 @@ export function SessionCopyTab({
           checked={enabled}
           onCheckedChange={onEnabledChange}
           disabled={loading || !hasCopyable}
-          aria-label="复制会话到目标账号"
+          aria-label={title}
         />
       </div>
 

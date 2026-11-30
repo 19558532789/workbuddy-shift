@@ -111,16 +111,25 @@ impl IdeFlavor {
     }
 }
 
+mod backup;
+mod content;
+mod conversations;
 mod copy;
 mod list;
+mod liveness;
 mod paths;
 mod switch;
 
+pub(crate) use content::{
+    append_body, member_snapshot, read_content, replace_body, session_title, touch_conversation,
+};
+pub(crate) use conversations::conversation_account_uids;
 pub(crate) use copy::copy_codebuddy_ide_sessions_in;
 pub use list::{
     list_codebuddy_ide_sessions, list_current_codebuddy_ide_sessions,
     list_current_intl_ide_sessions,
 };
+pub(crate) use liveness::{member_liveness, DbMemberLiveness};
 pub use paths::ide_data_root;
 pub use switch::{switch_codebuddy_cn_ide_with_copy, switch_codebuddy_intl_ide_with_copy};
 
@@ -134,4 +143,8 @@ mod tests {
     use super::paths::*;
     include!("tests/switch.rs");
     include!("tests/copy.rs");
+    include!("tests/conversations.rs");
+    include!("tests/content.rs");
+    include!("tests/backup.rs");
+    include!("tests/liveness.rs");
 }

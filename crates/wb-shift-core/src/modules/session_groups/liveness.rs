@@ -1,7 +1,8 @@
 //! 插件 / IDE 侧的**关联组存活判定**：管理页列表与批量清理共用同一份结论与同一份原因。
 //!
 //! 「会话还在不在」只有一个判定点（`vscode_session_sync::liveness`：索引命中**或**会话目录
-//! 存在即存活）。这里负责三件事：
+//! 存在即存活），外加一条**新库证据**：库里有这一行也算存活（升级后的会话根本不在索引里，
+//! 见 [`DbMemberLiveness`]）。这里负责三件事：
 //!
 //! 1. 把会话级结论汇总成组级结论（[`GroupLiveness`]）；
 //! 2. 按账号缓存工作区扫描（[`LivenessJudge`]）——管理页一次可能判几十上百个组，同一账号
@@ -19,6 +20,7 @@
 //! 与清理能删的组严格同一集合**（隐藏的 = 可清理的）。
 
 use super::*;
+use crate::modules::codebuddy_ide_session::DbMemberLiveness;
 use crate::modules::session::{group_any_alive, LiveSessionRows};
 use crate::modules::vscode_session_sync::{ConversationIndexState, LivenessJudge, SessionLiveness};
 
@@ -61,26 +63,37 @@ fn client_label(client: SessionClient) -> &'static str {
     }
 }
 
-/// 某账号的索引不可判定时的可读原因：说清「哪个账号、为什么判不了」。
-fn unknown_member_reason(
-    client: SessionClient,
-    uid: &str,
-    state: &ConversationIndexState,
-) -> String {
-    let why = match state {
-        ConversationIndexState::Absent => "找不到该账号的会话历史目录",
-        ConversationIndexState::Partial(_) => {
-            "该账号的会话索引只有部分工作区可读，损坏的分片里可能还有该会话"
-        }
-        // `Available` 不会走到这里；当成「读不到」处理，保持文案与行为一致。
-        ConversationIndexState::Unavailable | ConversationIndexState::Available(_) => {
-            "该账号的会话索引无法解析（index.json 缺失或已损坏）"
+/// 某账号判不了时的可读原因：说清「哪个账号、为什么判不了」。
+fn unknown_member_reason(client: SessionClient, uid: &str, cause: &UnknownCause) -> String {
+    let why = match cause {
+        UnknownCause::Index(state) => match state {
+            ConversationIndexState::Absent => "找不到该账号的会话历史目录",
+            ConversationIndexState::Partial(_) => {
+                "该账号的会话索引只有部分工作区可读，损坏的分片里可能还有该会话"
+            }
+            // `Available` 不会走到这里；当成「读不到」处理，保持文案与行为一致。
+            ConversationIndexState::Unavailable | ConversationIndexState::Available(_) => {
+                "该账号的会话索引无法解析（index.json 缺失或已损坏）"
+            }
+        },
+        // 新版会话库里有这一行、正文却读不出来：客户端正在写该 JSONL，只能等它写完。
+        UnknownCause::DbContentUnconfirmed => {
+            "该会话的正文正在被客户端写入（内容暂时无法确认），此时无法判断它是否仍然存在"
         }
     };
     format!(
         "无法判定「{}」账号 {uid} 的会话：{why}，已取消清理。请先打开该客户端确认账号数据正常后重试。",
         client_label(client)
     )
+}
+
+/// 判不了的具体原因（决定拒绝文案，也决定「这一态该怎么处置」）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum UnknownCause {
+    /// 会话索引读不完整 / 不可用（附哪一态，供拒绝文案说明）。
+    Index(ConversationIndexState),
+    /// 新版会话库里**有这一行**，但正文此刻无法确认（客户端正在追加写该 JSONL）。
+    DbContentUnconfirmed,
 }
 
 /// 组内存活状态汇总（插件 / IDE 侧）。
@@ -91,15 +104,15 @@ pub(super) enum GroupLiveness {
     /// 所有成员的代表会话都已确认消失 → 隐藏、可清理。
     Gone,
     /// 无法判定（附「哪个账号、哪一态」供拒绝文案使用）→ 展示、拒绝清理。
-    Unknown {
-        uid: String,
-        state: ConversationIndexState,
-    },
+    Unknown { uid: String, cause: UnknownCause },
 }
 
 /// 插件 / IDE 的判定器封装：数据根或索引规格解析不到时就是 `None`。
 pub(super) struct IndexLiveness {
     judge: LivenessJudge,
+    /// 新版会话库的存活判定（生产固定为 `codebuddy_ide_session::member_liveness`；
+    /// 单测可注入，避免用例去读真实 `~/.codebuddy` —— AGENTS.md 第 8 节）。
+    db_member: fn(&str) -> DbMemberLiveness,
 }
 
 /// 按客户端与其数据根构造判定器；缺任一项（数据根 / 索引规格）返回 `None`。
@@ -111,28 +124,68 @@ pub(super) fn index_liveness(client: SessionClient, root: Option<&Path>) -> Opti
     let root = root?;
     Some(IndexLiveness {
         judge: LivenessJudge::new(spec, root),
+        db_member: codebuddy_ide_session::member_liveness,
     })
 }
 
 impl IndexLiveness {
+    /// 注入新库存活判定（仅单测使用）。
+    #[cfg(test)]
+    pub(super) fn with_db_member(
+        mut self,
+        db_member: fn(&str) -> DbMemberLiveness,
+    ) -> IndexLiveness {
+        self.db_member = db_member;
+        self
+    }
+
     /// 组内存活汇总：按 uid 排序逐个判定，任一个存活即整组存活（无需再判其余账号）。
     ///
     /// 判定顺序与存储顺序无关（[`group_uids`] 排序去重），因此同样的现场总是得到同样的
     /// 结论——包括「拒绝文案里报哪个账号」。
+    ///
+    /// 每个账号的代表成员先查新版会话库（[`Self::member_db_liveness`]）：
+    ///
+    /// - 新库证明「行还在」→ `Alive`，不再看索引（升级后的会话根本不在索引里）；
+    /// - 新库说「正文此刻读不出来」→ **判不了**：仍然问一次索引（索引可能另有证据），
+    ///   但索引给 `Gone` 时**不得**降级成 `Gone`，必须落 `Unknown`；
+    /// - 新库查不到这一行 → 交回索引（旧格式会话就是这样）。
     pub(super) fn group(&mut self, group: &LinkGroup) -> GroupLiveness {
-        let mut unknown: Option<(String, ConversationIndexState)> = None;
+        let mut unknown: Option<(String, UnknownCause)> = None;
         for uid in group_uids(group) {
+            let db_state = self.member_db_liveness(group, uid);
+            match db_state {
+                DbMemberLiveness::Alive => return GroupLiveness::Alive,
+                DbMemberLiveness::Uncertain => {
+                    unknown.get_or_insert_with(|| {
+                        (uid.to_string(), UnknownCause::DbContentUnconfirmed)
+                    });
+                }
+                DbMemberLiveness::Absent => {}
+            }
             match self.judge.member_liveness(group, uid) {
                 SessionLiveness::Alive => return GroupLiveness::Alive,
+                // 新库说「判不了」时，索引的 `Gone` 不是结论：纯新库会话在旧索引里必然缺席。
                 SessionLiveness::Gone => {}
-                // 保留最后一次「判不了」的账号：与改造前的拒绝文案口径一致。
-                SessionLiveness::Unknown(state) => unknown = Some((uid.to_string(), state)),
+                SessionLiveness::Unknown(state) => {
+                    // 新库的「正文读不出来」更具体，优先于索引的「读不到索引」。
+                    if db_state != DbMemberLiveness::Uncertain && unknown.is_none() {
+                        unknown = Some((uid.to_string(), UnknownCause::Index(state)));
+                    }
+                }
             }
         }
         match unknown {
-            Some((uid, state)) => GroupLiveness::Unknown { uid, state },
+            Some((uid, cause)) => GroupLiveness::Unknown { uid, cause },
             None => GroupLiveness::Gone,
         }
+    }
+
+    /// 该账号的代表成员在新版会话库里是否**确认存活**。
+    fn member_db_liveness(&self, group: &LinkGroup, uid: &str) -> DbMemberLiveness {
+        session_link::representative_member(group, uid)
+            .map(|member| (self.db_member)(&member.session_id))
+            .unwrap_or(DbMemberLiveness::Absent)
     }
 }
 
@@ -195,9 +248,9 @@ pub(super) fn scan_groups<'a>(
                         match judge.group(group) {
                             GroupLiveness::Alive => {}
                             GroupLiveness::Gone => scan.dead.push(group),
-                            GroupLiveness::Unknown { uid, state } => {
+                            GroupLiveness::Unknown { uid, cause } => {
                                 scan.blocked.get_or_insert_with(|| {
-                                    unknown_member_reason(client, &uid, &state)
+                                    unknown_member_reason(client, &uid, &cause)
                                 });
                             }
                         }

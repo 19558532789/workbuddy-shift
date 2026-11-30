@@ -23,7 +23,7 @@ import { SessionSyncSection } from "@/components/session-sync-section";
 import * as api from "@/lib/api";
 import { displayName } from "@/lib/account-display";
 import { toggleGroupSelection, toggleSessionSelection, toggleSetKey } from "@/lib/session-selection";
-import { switchAccountSummary } from "@/lib/switch-account-summary";
+import { switchAccountSummary, sessionActionLabels } from "@/lib/switch-account-summary";
 import type {
   AccountMeta,
   SessionLinkPreviewGroup,
@@ -179,7 +179,11 @@ export function ClientSwitchAccountDialog({
             .map((id) => {
               const session = sessionById.get(id);
               return session
-                ? { workspaceHash: session.workspaceHash, conversationId: session.id }
+                ? {
+                    workspaceHash: session.workspaceHash,
+                    conversationId: session.id,
+                    ...(session.store ? { store: session.store } : {}),
+                  }
                 : null;
             })
             .filter((ref): ref is VscodeSessionRef => ref !== null)
@@ -219,17 +223,22 @@ export function ClientSwitchAccountDialog({
   /** 关联会话 tab 是否可用：区块不可用（能力判定不通过）时回落到仅复制会话。 */
   const linksAvailable = linksMeta?.available ?? true;
   const running = status?.running === true;
+  // CodeBuddy IDE 的会话动作是**迁移**（新库改的是 `conversations.user_id`，源账号立刻看不到
+  // 这些会话），VS Code 插件侧是真复制。三处文案（摘要动词 / tab 标题 / 开关标题）全部来自
+  // `sessionActionLabels` 这一份可测映射，弹窗里不再各自写三元（审计 F1）。
+  const { copyVerb, copyTitle, copyPanelTitle } = sessionActionLabels(client);
   // CodeBuddy IDE 国际版不再有独立确认框，不勾选时由底部摘要承担「将重启 IDE」的说明；
   // 国内版与 VS Code 文案保持通用句。
   const { main: summaryMain, sub: summarySub } = switchAccountSummary({
     copyCount,
     syncCount,
     overwriteCount,
+    copyVerb,
     idleHint:
       client === "codebuddy-ide" && intl
         ? running
-          ? "未选择复制或同步会话，确认后将关闭并重启 IDE"
-          : "未选择复制或同步会话，确认后将打开 IDE"
+          ? `未选择${copyVerb}或同步会话，确认后将关闭并重启 IDE`
+          : `未选择${copyVerb}或同步会话，确认后将打开 IDE`
         : undefined,
   });
   /** 客户端未登录（`loggedIn === false`）：按新会话 / 新登录写入，仅影响提示文案。 */
@@ -246,10 +255,11 @@ export function ClientSwitchAccountDialog({
     if (!linksAvailable && tab === "links") setTab("copy");
   }, [linksAvailable, tab]);
 
-  // 「复制会话」tab 内容：勾选即意图，提交结果由底部摘要兜底确认。
+  // 「复制会话 / 迁移会话」tab 内容：勾选即意图，提交结果由底部摘要兜底确认。
   const copyTabContent = (
     <SessionCopyTab
       loading={loadingSessions}
+      title={copyPanelTitle}
       hint={emptyHint}
       hasCopyable={hasCopyable}
       enabled={copyEnabled}
@@ -329,8 +339,8 @@ export function ClientSwitchAccountDialog({
           </div>
           <DialogDescription>
             {isVscode
-              ? "将把所选账号写入 VS Code CodeBuddy 插件；可选把当前账号的会话复制过去，并把关联会话的新内容同步过去。"
-              : "将把所选账号写入 CodeBuddy IDE；可选把当前账号的会话复制过去，并把关联会话的新内容同步过去。"}
+              ? "将把所选账号写入 VS Code CodeBuddy 插件；可选把当前账号的会话复制过去（源账号保留），并把关联会话的新内容同步过去。"
+              : "将把所选账号写入 CodeBuddy IDE；升级后的会话会被迁移到目标账号——源账号将不再显示这些会话，旧格式会话则以副本形式复制（源账号保留）；关联会话的新内容也可同步过去。"}
           </DialogDescription>
         </DialogHeader>
 
@@ -355,7 +365,7 @@ export function ClientSwitchAccountDialog({
                   {tabCount(linksMeta?.groupCount ?? 0)}
                 </TabsTrigger>
                 <TabsTrigger value="copy" className={TAB_TRIGGER_CLASS}>
-                  复制会话
+                  {copyTitle}
                   {tabCount(copyCount)}
                 </TabsTrigger>
               </TabsList>

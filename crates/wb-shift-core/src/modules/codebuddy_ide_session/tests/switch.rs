@@ -105,6 +105,7 @@
                 workspace_hash: workspace_hash.to_string(),
                 conversation_id: CONV_OLD.to_string(),
                 project_key: None,
+                store: None,
             }],
         )
         .expect("copy ok")
@@ -353,5 +354,39 @@
         assert_eq!(
             std::fs::read(dst_conv.join(format!("messages/{MSG_1}.json"))).unwrap(),
             std::fs::read(src_conv.join(format!("messages/{MSG_1}.json"))).unwrap()
+        );
+    }
+
+    /// 回执里「已成功复制」与「已成功迁移」的分母：`copied[]` 里混两种条目时必须拆对。
+    ///
+    /// 反例：`count_migrated` 恒返回 0（回执退回「已成功复制 N 个」）时，此前 1739 条
+    /// 单测全绿——F1 的落地没有任何红灯兜底。这条用例把那个减法钉住。
+    #[test]
+    fn migrated_items_are_counted_apart_from_copies() {
+        use crate::modules::codebuddy_ide_session::switch::{count_items, count_migrated};
+
+        let report = json!({
+            "copied": [
+                // 两条新库「迁移」条目（store = db，源账号不再显示）
+                { "workspaceHash": "", "oldId": "a", "newId": "a", "messages": 0, "store": "db" },
+                { "workspaceHash": "", "oldId": "b", "newId": "b", "messages": 0, "store": "db" },
+                // 一条旧目录树「真复制」条目（没有 store 字段，副本留下）
+                { "workspaceHash": "w", "oldId": "c", "newId": "c2", "messages": 1 },
+            ]
+        });
+
+        assert_eq!(count_migrated(&report), 2, "两条 store=db 必须计入迁移");
+        assert_eq!(count_items(&report, "copied"), 3);
+        // 回执里的 `copied_only` 就是这个减法（`switch_ide_with_copy` 同口径）。
+        assert_eq!(count_items(&report, "copied") - count_migrated(&report), 1);
+
+        // 形状缺失 / 空表 / 非数组：算 0，不 panic（旧报告没有 store 字段时也走这里）。
+        assert_eq!(count_migrated(&json!({})), 0);
+        assert_eq!(count_migrated(&json!({ "copied": [] })), 0);
+        assert_eq!(count_migrated(&json!({ "copied": "not-an-array" })), 0);
+        // 全是旧格式条目 → 迁移数为 0（回执只说「已成功复制」）。
+        assert_eq!(
+            count_migrated(&json!({ "copied": [{ "oldId": "x", "newId": "y" }] })),
+            0
         );
     }

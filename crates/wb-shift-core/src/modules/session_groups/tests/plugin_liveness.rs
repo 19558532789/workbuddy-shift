@@ -1,3 +1,5 @@
+    use crate::modules::codebuddy_ide_session::DbMemberLiveness;
+
     // -----------------------------------------------------------------------
     // 插件 / IDE 的存活判定：会话目录证据 + 管理页按客户端过滤
     // -----------------------------------------------------------------------
@@ -144,6 +146,112 @@
         assert!(error.contains("只有部分工作区可读"), "{error}");
         assert_eq!(store.links_digest_at(&paths), before);
         assert!(store.backup_files().is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // 新版会话库：三态存活判定（审计 F5）
+    // -----------------------------------------------------------------------
+    //
+    // 升级后新建的会话**只在**新版会话库（`~/.codebuddy`）里，旧 `history/` 索引里必然没有。
+    // 旧实现只把「新库正文读得出来」当证据，于是：
+    //
+    // - 正文此刻读不出来（CLI 正在追加写该 JSONL）→ 交回索引 → 索引里必然缺席 → `Gone`
+    //   → 管理页隐藏整组、批量清理连成员与基线一起删掉；
+    // - 只有「库里查不到这一行」才该交回索引（旧格式会话就是这种）。
+    //
+    // 用例注入新库判定结果（`with_db_member`），不读真实 `~/.codebuddy`（AGENTS.md 第 8 节）。
+
+    /// 新库里有行但正文此刻读不出来 → `Unknown`（阻塞、展示、不清理），**不得**判 `Gone`。
+    #[test]
+    fn group_with_a_half_written_db_body_is_unknown_not_gone() {
+        let store = TempStore::new("liveness-db-uncertain");
+        let paths = store.ide_paths();
+        // 旧索引里**没有**这条会话（纯新库会话的常态）：可读但空。
+        store.write_workspace_index(CODEBUDDY_IDE_STORE, "uid-db", WS_A, &[]);
+        store.seed_at(
+            &paths,
+            vec![group(
+                "g-db",
+                WbVariant::Cn,
+                vec![stored_member("m-db", "uid-db", MemberState::Active)],
+                Vec::new(),
+            )],
+        );
+
+        let mut liveness = super::liveness::index_liveness(
+            SessionClient::CodebuddyIde,
+            Some(&store.index_root()),
+        )
+        .expect("数据根与索引规格都在")
+        .with_db_member(|_id| DbMemberLiveness::Uncertain);
+        let verdict = liveness.group(&store.store_at(&paths).groups[0]);
+
+        assert!(
+            matches!(
+                verdict,
+                super::liveness::GroupLiveness::Unknown {
+                    cause: super::liveness::UnknownCause::DbContentUnconfirmed,
+                    ..
+                }
+            ),
+            "正文正在被写入时必须落 Unknown：{verdict:?}"
+        );
+    }
+
+    /// 新库确认有行 → `Alive`：不再看旧索引（旧索引里本来就没有它）。
+    #[test]
+    fn group_with_a_live_db_row_is_alive_even_without_index_entries() {
+        let store = TempStore::new("liveness-db-alive");
+        let paths = store.ide_paths();
+        store.write_workspace_index(CODEBUDDY_IDE_STORE, "uid-db", WS_A, &[]);
+        store.seed_at(
+            &paths,
+            vec![group(
+                "g-db",
+                WbVariant::Cn,
+                vec![stored_member("m-db", "uid-db", MemberState::Active)],
+                Vec::new(),
+            )],
+        );
+
+        let mut liveness = super::liveness::index_liveness(
+            SessionClient::CodebuddyIde,
+            Some(&store.index_root()),
+        )
+        .expect("数据根与索引规格都在")
+        .with_db_member(|_id| DbMemberLiveness::Alive);
+        assert_eq!(
+            liveness.group(&store.store_at(&paths).groups[0]),
+            super::liveness::GroupLiveness::Alive
+        );
+    }
+
+    /// 新库没有这一行（旧格式会话）→ 仍按旧索引判定：索引也说没有 → `Gone`，可以清理。
+    #[test]
+    fn group_absent_from_the_db_falls_back_to_the_index() {
+        let store = TempStore::new("liveness-db-absent");
+        let paths = store.ide_paths();
+        store.write_workspace_index(CODEBUDDY_IDE_STORE, "uid-old", WS_A, &[]);
+        store.seed_at(
+            &paths,
+            vec![group(
+                "g-old",
+                WbVariant::Cn,
+                vec![stored_member("m-old", "uid-old", MemberState::Active)],
+                Vec::new(),
+            )],
+        );
+
+        let mut liveness = super::liveness::index_liveness(
+            SessionClient::CodebuddyIde,
+            Some(&store.index_root()),
+        )
+        .expect("数据根与索引规格都在")
+        .with_db_member(|_id| DbMemberLiveness::Absent);
+        assert_eq!(
+            liveness.group(&store.store_at(&paths).groups[0]),
+            super::liveness::GroupLiveness::Gone
+        );
     }
 
     // -----------------------------------------------------------------------

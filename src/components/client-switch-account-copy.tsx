@@ -91,13 +91,17 @@ export function emptyStateHint(
       ? "未检测到 VS Code CodeBuddy 插件当前登录账号，请先在 VS Code 中登录"
       : "未检测到 CodeBuddy IDE 当前登录账号，请先在 IDE 中登录";
   }
-  if (!hasCopyable) return "当前账号暂无可复制的会话（无含正文的历史）";
+  if (!hasCopyable) {
+    return vscode
+      ? "当前账号暂无可复制的会话（无含正文的历史）"
+      : "当前账号暂无可迁移的会话（无含正文的历史）";
+  }
   return vscode
     ? "将当前账号勾选的会话以新 id 复制给目标账号（加法，不影响源账号）"
-    : "将当前账号勾选的会话复制给目标账号（沿用会话 id，目标已有同 id 时自动改用新 id）";
+    : "升级后的会话会迁移到目标账号（源账号不再显示这些会话）；旧格式会话复制为副本，源账号保留";
 }
 
-/** 忙碌遮罩的主文案与补充说明：按客户端与本次动作（重开 / 复制 / 同步 / 纯切换）分支。 */
+/** 忙碌遮罩的主文案与补充说明：按客户端与本次动作（重开 / 复制或迁移 / 同步 / 纯切换）分支。 */
 export function busyCopy(
   client: ClientSwitchClient,
   options: { autoClose: boolean; copyCount: number; syncCount: number },
@@ -120,7 +124,7 @@ export function busyCopy(
   return {
     title:
       copyCount > 0
-        ? "正在关闭 CodeBuddy IDE 并复制会话…"
+        ? "正在关闭 CodeBuddy IDE 并迁移会话…"
         : syncCount > 0
           ? "正在关闭 CodeBuddy IDE 并同步会话…"
           : "正在关闭 CodeBuddy IDE 并写入凭证…",

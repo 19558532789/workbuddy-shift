@@ -71,9 +71,11 @@ describe("emptyStateHint", () => {
     expect(emptyStateHint("codebuddy-ide", { installed: true }, false, "u1", null, true)).toContain(
       "未找到 CodeBuddy IDE 数据目录",
     );
-    expect(emptyStateHint("codebuddy-ide", { installed: true }, false, "u1", "/data", true)).toContain(
-      "沿用会话 id",
-    );
+    // 升级后的会话是**迁移**（改归属，源账号立刻看不到）：文案必须说清，不能写「复制」。
+    const ideReady = emptyStateHint("codebuddy-ide", { installed: true }, false, "u1", "/data", true);
+    expect(ideReady).toContain("迁移到目标账号");
+    expect(ideReady).toContain("源账号不再显示这些会话");
+    expect(ideReady).not.toContain("复制给目标账号");
   });
 });
 
@@ -94,8 +96,9 @@ describe("busyCopy", () => {
   });
 
   it("CodeBuddy IDE：固定关闭并重开，按动作给出主文案", () => {
+    // IDE 侧会话是迁移（改归属），不是复制：文案必须说清源账号不再显示。
     expect(busyCopy("codebuddy-ide", { autoClose: false, copyCount: 2, syncCount: 0 }).title).toBe(
-      "正在关闭 CodeBuddy IDE 并复制会话…",
+      "正在关闭 CodeBuddy IDE 并迁移会话…",
     );
     expect(busyCopy("codebuddy-ide", { autoClose: false, copyCount: 0, syncCount: 3 }).title).toBe(
       "正在关闭 CodeBuddy IDE 并同步会话…",

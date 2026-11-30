@@ -280,27 +280,63 @@ export interface VscodeSession {
   type: string;
   /** 是否包含正文消息。 */
   hasHistory: boolean;
+  /**
+   * 会话所在存储：缺省 = 旧目录树（`history/<工作区>/index.json`）；
+   * `"db"` = 新版 IDE 写进 CLI 会话库（`~/.codebuddy/codebuddy.db`）的会话。
+   *
+   * 新版会话的正文是与终端 CLI 共用的 JSONL，复制时只改会话库里的账号归属，不搬文件。
+   */
+  store?: "legacy" | "db";
 }
 
 /** 复制某项会话的引用（工作区 hash + 会话 id）。 */
 export interface VscodeSessionRef {
   workspaceHash: string;
   conversationId: string;
+  /** 与 [`VscodeSession.store`] 同义；缺省按旧目录树处理（旧后端不认识该字段也不受影响）。 */
+  store?: "legacy" | "db";
 }
 
 /** VS Code 扩展会话复制结果。 */
 export interface VscodeSessionCopyResult {
   sourceUid: string | null;
   targetUid: string;
-  copied: { workspaceHash: string; oldId: string; newId: string; messages: number }[];
-  errors?: { workspaceHash: string; conversationId: string; error: string }[];
+  /**
+   * 已处理的会话。`store: "db"` 表示**迁移**（新版 CodeBuddy 会话库改归属，源账号不再显示
+   * 这些会话）；缺省表示旧目录树的**真复制**（新副本，源会话保留）。前端据此把「已复制」与
+   * 「已迁移」分开说明，不能一律显示成「已复制」（审计 F1）。
+   */
+  copied: {
+    workspaceHash: string;
+    oldId: string;
+    newId: string;
+    messages: number;
+    store?: "legacy" | "db";
+  }[];
+  /**
+   * 失败条目。新版会话库通道用 `id`（一条会话就是一行），旧目录树通道用
+   * `workspaceHash` + `conversationId`；两种都没有时按整批失败处理（只有 `error`）。
+   * `store: "db"` 表示这一条发生在新库通道（迁移 / 新库真复制），回执据此按条目取词。
+   */
+  errors?: {
+    workspaceHash?: string;
+    conversationId?: string;
+    id?: string;
+    error: string;
+    store?: "legacy" | "db";
+  }[];
   /** 索引备份根目录（便于用户找回）。 */
   backup?: string;
   /**
    * 已复制但未能建立关联的条目（复制成功、登记失败；登记失败不回滚复制）。
    * 前端据此提示「已复制但未建立关联」，不得静默当成成功。
    */
-  linkErrors?: { workspaceHash?: string; conversationId?: string; error: string }[];
+  linkErrors?: {
+    workspaceHash?: string;
+    conversationId?: string;
+    error: string;
+    store?: "legacy" | "db";
+  }[];
 }
 
 /** VS Code 插件侧「关联会话」的同步结果项（与 core 报告同形）。 */
