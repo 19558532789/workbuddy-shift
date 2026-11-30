@@ -55,7 +55,7 @@ fn overwrite_backs_up_the_target_body_before_writing() {
     let backup_root = root.join("backups");
 
     // 覆盖 = 把来源正文写成目标 id 的版本（与 `db_sync` 的 Overwrite 同口径；
-    // 那边由 `rewrite::rewrite_ids_in_text` 逐行精确改写 id）。
+    // 那边由共享的 `modules::rewrite::rewrite_ids_in_text` 逐行精确改写 id）。
     let incoming = body_text(SRC_ID).replace("你好", "覆盖进来的内容");
     let written = replace_body_in(&projects, &backup_root, SRC_ID, &incoming).expect("覆盖应当成功");
     assert!(written > 0);

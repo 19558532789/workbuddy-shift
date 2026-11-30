@@ -5,7 +5,7 @@
 use crate::modules::codebuddy_ide_session::content::{
     append_body_in, copy_conversation_in, id_shape_of, read_content_in, IdShape,
 };
-use crate::modules::codebuddy_ide_session::{rewrite_ids_in_line, rewrite_ids_in_text};
+use crate::modules::rewrite::{rewrite_ids_in_line, rewrite_ids_in_text};
 use crate::modules::session_link::ContentState;
 
 const CONTENT_SRC_UID: &str = "a6efe09f-9093-4606-90c2-c69a4dc696e9";
@@ -223,8 +223,9 @@ fn id_shape_follows_source_format() {
 // 正文 id 改写：逐行精确等值替换（不是整串 `.replace()`）
 //
 // 真复制（`copied_body_text`）、覆盖同步（`db_sync` 的 Overwrite）、快进同步
-// （`db_sync::tail_after_prefix`）现在共用 `rewrite_ids_in_text` / `rewrite_ids_in_line`
-// 这一份实现。下面四组用例守住它的四条边界。
+// （`db_sync::tail_after_prefix`）现在共用 `crate::modules::rewrite` 的
+// `rewrite_ids_in_text` / `rewrite_ids_in_line`（WorkBuddy 会话通道的复制 / 同步也用它）。
+// 下面四组用例守住它的四条边界。
 // ---------------------------------------------------------------------------
 
 const OTHER_ID: &str = "77777777-8888-9999-aaaa-bbbbbbbbbbbb";
