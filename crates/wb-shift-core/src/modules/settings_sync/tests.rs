@@ -844,6 +844,22 @@ fn list_backups_orders_by_created_at_not_directory_name() {
 }
 
 #[test]
+fn list_backups_puts_dated_backups_before_legacy_ones() {
+    let fixture = Fixture::new("order-mixed");
+    fixture.write_prefs("uid-b", json!({ "theme": "now" }));
+    // 新旧两代混在一个账号里：有 createdAt 的排前面，缺清单的旧备份排最后。
+    // 排序键必须整体比较（时间 → 目录名），不能「两边都有时间才比时间」。
+    fixture.seed_backup("uid-b", "20250101-000000", "legacy", None);
+    fixture.seed_backup("uid-b", "20260101-120000", "newer", Some(2_000));
+    fixture.seed_backup("uid-b", "20260101-120000-1", "newest", Some(3_000));
+    let listed = list_backups(&fixture.ctx, "uid-b").expect("列举备份");
+    assert_eq!(
+        stamps_of(&listed),
+        vec!["20260101-120000-1", "20260101-120000", "20250101-000000"]
+    );
+}
+
+#[test]
 fn list_backups_falls_back_to_numeric_sequence() {
     let fixture = Fixture::new("order-fallback");
     fixture.write_prefs("uid-b", json!({ "theme": "now" }));

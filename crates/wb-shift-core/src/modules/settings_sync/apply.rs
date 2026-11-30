@@ -523,20 +523,22 @@ pub fn list_backups(ctx: &SettingsSyncContext, uid: &str) -> Result<Value, Strin
     }
     // 主排序键是清单里的毫秒 `createdAt`：同秒多份的目录名只差一个序号，序号大不代表
     // 时间晚（`-10` 与 `-2` 一比就露馅），也只有毫秒能分出先后。清单缺失或没写
-    // `createdAt` 的历史备份才回退到目录名，且序号按数值比、不按字符串比。
-    entries.sort_by(|left, right| {
-        if let (Some(left_at), Some(right_at)) = (created_at(left), created_at(right)) {
-            if left_at != right_at {
-                return right_at.cmp(&left_at);
-            }
-        }
-        stamp_key(right).cmp(&stamp_key(left))
-    });
+    // `createdAt` 的历史备份键为 `None`，倒序时排在后面（它们确实更旧），同一档内
+    // 再按目录名比，且序号按数值比、不按字符串比。
+    entries.sort_by(|left, right| entry_key(right).cmp(&entry_key(left)));
     Ok(json!({
         "uid": uid,
         "backupRoot": backup_root(&ctx.store_root).to_string_lossy(),
         "entries": entries,
     }))
+}
+
+/// 排序键：（清单里的毫秒 `createdAt`，目录名解析出的（秒级前缀，序号））。
+///
+/// 必须整体排序、不能「两边都有 `createdAt` 才比它、否则退回比目录名」：那样得到的
+/// 比较关系不是全序（A 与 B 比时间、B 与 C 比名字），混着新旧备份时顺序不可预测。
+fn entry_key(entry: &Value) -> (Option<i64>, (&str, u32)) {
+    (created_at(entry), stamp_key(entry))
 }
 
 /// 清单里的毫秒时间戳；没有清单或字段不是整数时为 `None`。
