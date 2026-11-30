@@ -6,9 +6,8 @@
 //
 // 全部走 `*_in` 注入版本：临时库 + 临时正文根 + 临时备份根，不读写真实 `~/.codebuddy`。
 
-use crate::modules::codebuddy_ide_session::backup::{
-    backup_database_in, new_backup_dir, BODY_BACKUP_KIND, DB_BACKUP_KIND,
-};
+use crate::modules::backup::new_backup_dir;
+use crate::modules::codebuddy_ide_session::backup::{backup_database_in, BODY_BACKUP_KIND, DB_BACKUP_KIND};
 use crate::modules::codebuddy_ide_session::content::replace_body_in;
 use crate::modules::codebuddy_ide_session::copy::copy_db_sessions_in;
 use crate::modules::vscode_session::CopyItem;

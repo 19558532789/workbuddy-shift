@@ -1,21 +1,19 @@
-//! 会话库备份：**唯一命名**的备份目录 + 「先备份再动任何东西」的两个落盘动作。
+//! 会话库备份：`VACUUM INTO` 库快照与「覆盖前正文」副本两个落盘动作。
 //!
-//! 备份是数据安全的最后一道防线，因此这里只有两条硬规则：
-//!
-//! 1. **目录名必须唯一**（`utc_iso()` 只有秒粒度，同一秒内的第二次操作会撞名）；
-//! 2. **撞名换名重试，绝不删除已存在的备份**——旧实现撞名时 `remove_file` 掉同名备份，
-//!    于是「同一秒内连点两次」会静默把第一份备份（用户唯一能回滚的那份）抹掉。
+//! **目录命名不在这里**：唯一命名的实现归 [`crate::modules::backup::new_backup_dir`]
+//! （旧目录树通道与新版会话库共用同一份），本模块只负责「备份什么、备份到哪个 kind 根」。
+//! 两条硬规则由共用实现保证，这里不再重复：目录名必须唯一（`utc_iso()` 只有秒粒度）、
+//! 撞名换名重试且**绝不删除已存在的备份**。
 //!
 //! 调用点只有三处，共用同一份实现：[`super::copy`] 的批量真复制、[`super::conversations`]
 //! 的归属迁移、[`super::content`] 覆盖同步前的目标正文备份。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 
-use crate::modules::config::{backup_dir, utc_iso};
+use crate::modules::backup::new_backup_dir;
+use crate::modules::config::backup_dir;
 
 use super::conversations;
 
@@ -25,46 +23,10 @@ pub(super) const DB_BACKUP_KIND: &str = "codebuddy-ide-db";
 pub(super) const BODY_BACKUP_KIND: &str = "codebuddy-ide-body";
 /// 会话库文件名（备份文件沿用同一个名字，用户一眼能认出来）。
 const DB_FILE_NAME: &str = "codebuddy.db";
-/// 撞名重试上限：同一秒内最多重试这么多次，超过就报错而不是硬写。
-const MAX_ATTEMPTS: u32 = 8;
 
 /// 会话库备份的 kind 根（`<工具存储根>/backups/codebuddy-ide-db`，实际目录在它下面按时间分）。
 pub(super) fn db_backup_root() -> PathBuf {
     backup_dir().join(DB_BACKUP_KIND)
-}
-
-/// 在 `kind_root` 下**新建**一个唯一目录并返回它。
-///
-/// 时间戳用 [`utc_iso`]（保持既有目录名格式，便于人工按时间找备份），唯一后缀由
-/// 「纳秒 + 进程内单调序号」拼成：同秒、同线程、并发都能拿到不同的名字。
-/// 撞名时**换一个新名字再试**，不删除任何已存在的目录。
-pub(super) fn new_backup_dir(kind_root: &Path) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(kind_root)
-        .map_err(|error| format!("创建备份目录失败（{}）：{error}", kind_root.display()))?;
-    for _ in 0..MAX_ATTEMPTS {
-        let dir = kind_root.join(unique_stamp());
-        match std::fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
-            // 撞名：已存在的备份目录/文件属于上一次操作，换名字重试即可。
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(format!("创建备份目录失败（{}）：{error}", dir.display())),
-        }
-    }
-    Err(format!(
-        "创建备份目录失败：{} 下连续 {MAX_ATTEMPTS} 次撞名，已停止操作",
-        kind_root.display()
-    ))
-}
-
-/// 备份目录名：`<秒级 UTC ISO>-<纳秒>-<进程内序号>`（不含冒号，Windows / macOS 通用）。
-fn unique_stamp() -> String {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.subsec_nanos())
-        .unwrap_or(0);
-    format!("{}-{nanos:09}-{seq}", utc_iso())
 }
 
 /// 备份会话库本体（`VACUUM INTO`：连 WAL 里的未落盘内容一起，得到一份一致快照）。
