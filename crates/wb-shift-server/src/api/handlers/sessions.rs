@@ -60,7 +60,8 @@ pub(crate) async fn api_copy_sessions(
     let mut report = match session::copy_sessions_for_switch_opts(
         &target,
         &request.session_ids,
-        session::CopyOptions::new(request.ignore_aux_data, request.copy_memory),
+        session::CopyOptions::new(request.ignore_aux_data, request.copy_memory)
+            .with_drop_damaged_lines(request.drop_damaged_lines),
     ) {
         Ok(report) => report,
         Err(error) => {
@@ -94,7 +95,8 @@ pub(crate) async fn api_copy_sessions_cross(
         &source,
         &target,
         &request.session_ids,
-        session::CopyOptions::new(request.ignore_aux_data, request.copy_memory),
+        session::CopyOptions::new(request.ignore_aux_data, request.copy_memory)
+            .with_drop_damaged_lines(request.drop_damaged_lines),
     ) {
         Ok(report) => report,
         Err(error) => {

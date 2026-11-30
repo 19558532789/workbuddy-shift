@@ -41,6 +41,7 @@ pub async fn copy_sessions(
     session_ids: Vec<String>,
     ignore_aux_data: Option<bool>,
     copy_memory: Option<bool>,
+    drop_damaged_lines: Option<bool>,
 ) -> Result<Value, String> {
     if target_account_id.trim().is_empty() {
         return Err("缺少 targetAccountId".to_string());
@@ -58,7 +59,9 @@ pub async fn copy_sessions(
             session::CopyOptions::new(
                 ignore_aux_data.unwrap_or(false),
                 copy_memory.unwrap_or(false),
-            ),
+            )
+            // 缺省 false：中间坏行照旧 fail-closed，只有「跳过并继续」的确认路径传 true。
+            .with_drop_damaged_lines(drop_damaged_lines.unwrap_or(false)),
         )
     })
     .await
@@ -76,6 +79,7 @@ pub async fn copy_sessions_cross(
     session_ids: Vec<String>,
     ignore_aux_data: Option<bool>,
     copy_memory: Option<bool>,
+    drop_damaged_lines: Option<bool>,
 ) -> Result<Value, String> {
     if source_account_id.trim().is_empty() {
         return Err("缺少 sourceAccountId".to_string());
@@ -96,7 +100,9 @@ pub async fn copy_sessions_cross(
             session::CopyOptions::new(
                 ignore_aux_data.unwrap_or(false),
                 copy_memory.unwrap_or(false),
-            ),
+            )
+            // 与同档命令同口径：默认拒绝，只有确认后才丢坏行。
+            .with_drop_damaged_lines(drop_damaged_lines.unwrap_or(false)),
         )
     })
     .await
