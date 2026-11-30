@@ -134,9 +134,34 @@ pub(super) fn terminate_codebuddy_cli_pids(pids: &[u32]) {
     }
     #[cfg(target_os = "windows")]
     {
+        // **必须在任何破坏性动作之前**：本工具若从 CodeBuddy 的终端启动，目标就在我们的
+        // 祖先链上；它退出会关掉控制台/ConPTY 会话，把本工具一起收走（用不用 `/T` 都一样）。
+        // 关闭不阻断切换，所以这里记录原因并跳过关闭，而不是把整次切换判失败。
+        let guard = process::inspect_self(pids);
+        match &guard.risk {
+            process::SelfTreeRisk::InTargetTree { target_pid } => {
+                let message = process::in_target_tree_message("CodeBuddy CLI", *target_pid);
+                crate::modules::error_log::record("backend", "跳过关闭 CodeBuddy CLI", &message);
+                eprintln!("[codebuddy-cli] close skipped: {message}");
+                return;
+            }
+            process::SelfTreeRisk::Unknown { reason } => {
+                let message = process::unknown_ancestors_message("CodeBuddy CLI", reason);
+                crate::modules::error_log::record("backend", "跳过关闭 CodeBuddy CLI", &message);
+                eprintln!("[codebuddy-cli] close skipped: {message}");
+                return;
+            }
+            process::SelfTreeRisk::Clear => {}
+        }
+        let tree_kill = guard.allow_tree_kill();
         for pid in pids {
             let pid_s = pid.to_string();
-            let _ = process::run_cmd_timeout("taskkill", &["/PID", &pid_s, "/T"], 10);
+            let args: &[&str] = if tree_kill {
+                &["/PID", &pid_s, "/T"]
+            } else {
+                &["/PID", &pid_s]
+            };
+            let _ = process::run_cmd_timeout("taskkill", args, 10);
         }
         let remaining = process::wait_windows_pids_gone(pids, Duration::from_secs(3));
         // CLI 是终端进程，没有可以投 `SC_CLOSE` 的窗口：`window_pids` 传空集 = 残留全部可
@@ -144,7 +169,12 @@ pub(super) fn terminate_codebuddy_cli_pids(pids: &[u32]) {
         // 路径共用同一份「只强杀无窗口进程」的约束，不在这里另写一份。
         for pid in process::force_kill_targets(&remaining, &[]) {
             let pid_s = pid.to_string();
-            let _ = process::run_cmd_timeout("taskkill", &["/PID", &pid_s, "/T", "/F"], 10);
+            let args: &[&str] = if tree_kill {
+                &["/PID", &pid_s, "/T", "/F"]
+            } else {
+                &["/PID", &pid_s, "/F"]
+            };
+            let _ = process::run_cmd_timeout("taskkill", args, 10);
         }
         let leftover = process::wait_windows_pids_gone(&remaining, Duration::from_secs(2));
         if !leftover.is_empty() {

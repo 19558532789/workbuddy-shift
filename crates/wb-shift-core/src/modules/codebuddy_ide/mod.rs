@@ -19,6 +19,8 @@ use crate::modules::variant::{codebuddy_domain_for, WbVariant};
 // 复用 process 模块带并发管道读取的正确实现；本地轮询版会在子进程输出
 // 超过 64KB（如 `ps -axo pid=,args=`）时因管道写满而死锁到超时。
 use crate::modules::process;
+// 关闭路径统一走别名：Windows 侧的自我保护现在由 `process::inspect_self`（fail-closed）负责，
+// 命中后直接返回错误、不执行 `taskkill`。
 use crate::modules::process::run_cmd_timeout as run_cmd;
 use crate::modules::vscode_cn_inject::{
     codebuddy_ide_data_dir, has_secret_row_for, inject_codebuddy_ide_secret,

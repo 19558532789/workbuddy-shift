@@ -72,15 +72,37 @@ pub(super) fn close_codebuddy_cn_windows(timeout_secs: i64) -> Result<(), String
     }
     let pids: Vec<u32> = rows.iter().map(|r| r.pid).collect();
 
+    // **必须在任何破坏性动作之前**：真正致命的不是「我们怎么杀」，而是「目标自己怎么退」——
+    // 目标正常退出会关掉它持有的 Job / 控制台会话，从它那里启动的本工具会被系统一起收掉，
+    // 用不用 `/T` 都一样（复盘见 `process::windows::self_guard`）。
+    let guard = process::inspect_self(&pids);
+    match &guard.risk {
+        process::SelfTreeRisk::InTargetTree { target_pid } => {
+            return Err(process::in_target_tree_message("CodeBuddy CN", *target_pid));
+        }
+        process::SelfTreeRisk::Unknown { reason } => {
+            return Err(process::unknown_ancestors_message("CodeBuddy CN", reason));
+        }
+        process::SelfTreeRisk::Clear => {}
+    }
+    // 已证明安全：在 Job 内时降级为「只结束目标进程本身」，不收子树。
+    let tree_kill = guard.allow_tree_kill();
+
     let window_pids = process::visible_window_pids(&pids);
     for pid in &window_pids {
         // 返回值只表示「有没有命中窗口」：集合已经算过，这里忽略即可。
         let _ = process::post_close_to_visible_windows(*pid);
     }
-    // 无窗口的 PID 走旧行为（不带 `/F` 的 `/T`），集合与「允许强杀」同源。
+    // 无窗口的 PID 走旧行为（不带 `/F` 的 `/T`），集合与「允许强杀」同源；
+    // `tree_kill` 为 false 时（在 Job 内）去掉 `/T`。
     for pid in process::force_kill_targets(&pids, &window_pids) {
         let pid_s = pid.to_string();
-        let _ = run_cmd("taskkill", &["/PID", &pid_s, "/T"], 10);
+        let args: &[&str] = if tree_kill {
+            &["/PID", &pid_s, "/T"]
+        } else {
+            &["/PID", &pid_s]
+        };
+        let _ = run_cmd("taskkill", args, 10);
     }
 
     let started = Instant::now();
@@ -96,7 +118,12 @@ pub(super) fn close_codebuddy_cn_windows(timeout_secs: i64) -> Result<(), String
     let still_windowed = process::visible_window_pids(&remaining);
     for pid in process::force_kill_targets(&remaining, &still_windowed) {
         let pid_s = pid.to_string();
-        let _ = run_cmd("taskkill", &["/PID", &pid_s, "/T", "/F"], 10);
+        let args: &[&str] = if tree_kill {
+            &["/PID", &pid_s, "/T", "/F"]
+        } else {
+            &["/PID", &pid_s, "/F"]
+        };
+        let _ = run_cmd("taskkill", args, 10);
     }
     let rest = timeout
         .saturating_sub(started.elapsed())
