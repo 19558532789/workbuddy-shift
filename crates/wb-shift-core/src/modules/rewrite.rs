@@ -1,17 +1,21 @@
 //! 正文（JSONL）里的会话 id 改写：**逐行精确等值替换**，不是整串文本替换。
 //!
-//! 三条写入路径共用这一份实现，不得各写一遍：
+//! 两条通道、五条写入路径共用这一份实现，不得各写一遍：
 //!
-//! - 真复制：[`super::content::copy_conversation_in`]（生成新 id）；
-//! - 覆盖同步：`codebuddy_ide_session_sync` 的 `Overwrite` / `UnifyOverwrite`（目标保留自己的 id）；
-//! - 快进同步：`codebuddy_ide_session_sync` 的追加路径（逐行改写后追加）。
+//! - CodeBuddy IDE 通道（`codebuddy_ide_session` / `codebuddy_ide_session_sync`）：
+//!   - 真复制：`codebuddy_ide_session::content::copy_conversation_in`（生成新 id）；
+//!   - 覆盖同步：`codebuddy_ide_session_sync` 的 `Overwrite` / `UnifyOverwrite`（目标保留自己的 id）；
+//!   - 快进同步：`codebuddy_ide_session_sync` 的追加路径（逐行改写后追加）。
+//! - WorkBuddy 会话通道（`session`）：
+//!   - 复制：`session::copy::body::copy_body`；
+//!   - 同步：`session::sync::plan::plan_sync_selection` 的正文模式。
 //!
 //! 为什么不能整串 `.replace(old_id, new_id)`：正文里会混进用户自己贴的日志 / JSON
 //! （「见会话 `<id>`-backup」「`<id>`x」这类**包含但不等于**的串），整串替换会把这些
 //! **用户内容**静默改写成新 id。而 `session_link` 的摘要把会话 id 归一成占位符，
 //! 所以写后自检抓不到这类破坏——只能在写入层拒绝做整串替换。
 //!
-//! 判据与旧目录树通道（[`crate::modules::vscode_session::replace_exact_ids`]）同一套：
+//! 判据与旧目录树通道（`crate::modules::vscode_session::replace_exact_ids`）同一套：
 //! 先判定确有引用再改写，未命中的行**字节不变**。
 
 use serde_json::Value;

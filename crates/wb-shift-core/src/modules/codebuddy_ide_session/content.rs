@@ -16,13 +16,13 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::modules::config::now_ms;
+use crate::modules::rewrite::rewrite_ids_in_text;
 use crate::modules::session_backup;
 use crate::modules::session_link::{self, ContentSnapshot, ContentState};
 use crate::modules::vscode_session::is_safe_uid;
 
 use super::backup;
 use super::conversations::{self, is_safe_conversation_id};
-use super::rewrite::rewrite_ids_in_text;
 
 /// 来源会话是否仍在库中（且未被删除 / 归档）。
 ///

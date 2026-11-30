@@ -31,6 +31,8 @@ pub mod process;
 pub mod rate_limit_events;
 pub mod rate_limit_hook;
 pub mod refresh;
+/// 正文 id 改写（逐行精确等值替换）：两条通道（IDE / WorkBuddy 会话）共用的唯一实现。
+pub(crate) mod rewrite;
 pub mod rotate;
 pub mod session;
 pub mod session_backup;

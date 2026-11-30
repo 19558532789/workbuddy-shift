@@ -3,6 +3,7 @@
 use super::db_common::*;
 use crate::modules::codebuddy_ide_session;
 use crate::modules::config::now_ms;
+use crate::modules::rewrite::{rewrite_ids_in_line, rewrite_ids_in_text};
 use crate::modules::session::{SessionPaths, SyncSelection, REASON_PREVIEW_STALE};
 use crate::modules::session_link::{
     self, ContentState, LinkMember, StoreState, SyncMode, SyncVerdict,
@@ -184,14 +185,14 @@ fn plan_one(
 
 /// 覆盖同步要写入的正文：把来源正文里的会话 id 精确改写成目标 id。
 ///
-/// 与真复制、快进追加同一条改写路径（[`codebuddy_ide_session::rewrite_ids_in_text`]）：
+/// 与真复制、快进追加同一条改写路径（[`rewrite_ids_in_text`]）：
 /// **逐行精确等值替换**，不是整串 `.replace()`——否则用户消息里「包含该 id」的文本会被
 /// 静默改写。
 ///
 /// 抽成独立函数只为一件事：`plan_one` 要读真实的 `~/.codebuddy` 根（没有注入面），单测碰不到；
 /// 而这段「来源正文 → 目标正文」的算法本身是纯的，抽出来就能直接喂输入。
 pub(super) fn overwrite_body_text(source_text: &str, source_id: &str, target_id: &str) -> String {
-    codebuddy_ide_session::rewrite_ids_in_text(source_text, source_id, target_id)
+    rewrite_ids_in_text(source_text, source_id, target_id)
 }
 
 /// 快进要追加的记录：来源里「目标已有序前缀」之后的行，`sessionId` 换成目标 id。
@@ -199,7 +200,7 @@ pub(super) fn overwrite_body_text(source_text: &str, source_id: &str, target_id:
 /// 用逐行摘要而不是字节前缀比较：两侧 `sessionId` 不同，字节必然不同，而摘要已把会话 id
 /// 归一成占位符（`normalize_jsonl` 的口径），因此同一条记录在两份正文里摘要相同。
 ///
-/// 改写走 [`codebuddy_ide_session::rewrite_ids_in_line`]：只换「值恰好等于来源 id」的字段，
+/// 改写走 [`rewrite_ids_in_line`]：只换「值恰好等于来源 id」的字段，
 /// 用户消息里包含该 id 的文本原样保留（与真复制 / 覆盖同步同一条路径）。
 pub(super) fn tail_after_prefix(
     source: &session_link::ContentSnapshot,
@@ -219,13 +220,7 @@ pub(super) fn tail_after_prefix(
     let appended = source_lines
         .into_iter()
         .skip(target_count)
-        .map(|line| {
-            codebuddy_ide_session::rewrite_ids_in_line(
-                line,
-                &source_member.session_id,
-                &target_member.session_id,
-            )
-        })
+        .map(|line| rewrite_ids_in_line(line, &source_member.session_id, &target_member.session_id))
         .collect::<Vec<_>>();
     Some(appended)
 }
