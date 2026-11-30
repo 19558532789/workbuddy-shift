@@ -63,5 +63,6 @@ mod tests {
     include!("tests/fixtures.rs");
     include!("tests/parse.rs");
     include!("tests/attribution.rs");
+    include!("tests/session_owner.rs");
     include!("tests/lifecycle.rs");
 }

@@ -76,24 +76,31 @@
     /// 19:31:28.481 App 消费那条被新进程重放的陈旧事件。
     const STALE_CONSUME_AT: i64 = 1_789_990_288_481;
 
-    /// `state.json` 的最后写入时刻（毫秒）：构造「快照早于 / 等于 state 写入」用。
-    fn state_mtime_ms(fixture: &Fixture) -> i64 {
-        std::fs::metadata(fixture.cli_state())
-            .and_then(|metadata| metadata.modified())
-            .expect("状态文件 mtime")
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("mtime 晚于 UNIX_EPOCH")
-            .as_millis() as i64
-    }
-
-    /// 把 state.json 的 mtime 钉到指定毫秒，避免用例依赖墙钟。
-    fn set_state_mtime(fixture: &Fixture, ms: i64) {
+    /// 只把文件 mtime 钉到指定毫秒（**不动 JSON**）。
+    ///
+    /// 用于构造「mtime 与 `updatedAt` 分叉」的输入（拷备份 / 还原 / 第三方改写会造出这种文件）。
+    fn set_file_mtime(fixture: &Fixture, ms: i64) {
         let file = std::fs::File::options()
             .write(true)
             .open(fixture.cli_state())
             .expect("打开状态文件以设置 mtime");
         file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms as u64))
             .expect("设置状态文件 mtime");
+    }
+
+    /// 把 state.json 的写入时刻钉到指定毫秒：**文件 mtime 与 JSON `updatedAt` 一起改**。
+    ///
+    /// 生产上两者由同一次写产生（`switch.rs` 先取 `now_ms()` 写进 `updatedAt`，落盘时文件系统
+    /// 盖上几乎同一时刻的 mtime），所以要构造「切换发生在 T」就只能一起钉；只改 mtime 会造出
+    /// 本工具永远写不出的文件（mtime 与 `updatedAt` 分叉），而归因侧对分叉文件是丢弃的。
+    fn set_state_mtime(fixture: &Fixture, ms: i64) {
+        let mut state: Value = std::fs::read_to_string(fixture.cli_state())
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .expect("状态文件必须先由 write_cli_state 写出");
+        state["updatedAt"] = json!(ms);
+        std::fs::write(fixture.cli_state(), state.to_string()).expect("状态文件");
+        set_file_mtime(fixture, ms);
     }
 
     /// 同一会话先后被两个进程持有：取「事件前最后一个持有者」的启动时刻。
@@ -210,19 +217,22 @@
     }
 
     /// 快照时刻恰等于 state 写入时刻 ⇒ 进程在最后一次切换之后启动，归当前账号。
+    ///
+    /// 写入时刻显式钉住（`mtime` 与 `updatedAt` 都取同一个值）：墙钟下两者可能差 1ms，
+    /// 而这条用例要验的正是「相等」这个边界。
     #[test]
     fn new_process_event_after_the_last_switch_uses_the_state_account() {
         let fixture = Fixture::new();
-        fixture.write_cli_state("acc-wkbdtest");
-        let mtime = state_mtime_ms(&fixture);
-        fixture.write_session_registry(60705, CLI_SESSION, mtime);
+        fixture.write_cli_state_at("acc-wkbdtest", T0 + 1_000);
+        set_file_mtime(&fixture, T0 + 1_000);
+        fixture.write_session_registry(60705, CLI_SESSION, T0 + 1_000);
         let ctx = fixture.context(vec![json!({ "id": "acc-wkbdtest" })], &absent_lookup);
         assert_eq!(
             attribute(
-                &cli_quota_event(&fixture, CLI_SESSION, mtime + 500),
+                &cli_quota_event(&fixture, CLI_SESSION, T0 + 1_500),
                 HookSource::Cli,
                 &ctx,
-                mtime + 1_000
+                T0 + 2_000
             )
             .as_deref(),
             Some("acc-wkbdtest")
@@ -234,16 +244,16 @@
     #[test]
     fn snapshot_one_millisecond_before_the_state_write_is_dropped() {
         let fixture = Fixture::new();
-        fixture.write_cli_state("acc-wkbdtest");
-        let mtime = state_mtime_ms(&fixture);
-        fixture.write_session_registry(9312, CLI_SESSION, mtime - 1);
+        fixture.write_cli_state_at("acc-wkbdtest", T0 + 1_000);
+        set_file_mtime(&fixture, T0 + 1_000);
+        fixture.write_session_registry(9312, CLI_SESSION, T0 + 999);
         let ctx = fixture.context(vec![json!({ "id": "acc-wkbdtest" })], &absent_lookup);
         assert_eq!(
             attribute(
-                &cli_quota_event(&fixture, CLI_SESSION, mtime + 500),
+                &cli_quota_event(&fixture, CLI_SESSION, T0 + 1_500),
                 HookSource::Cli,
                 &ctx,
-                mtime + 1_000
+                T0 + 2_000
             ),
             None,
             "无法区分旧进程/新进程接管时不得猜账号"

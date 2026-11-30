@@ -139,12 +139,12 @@ pub(crate) struct Hit {
 
 /// 去重后的一次限额事件。
 pub(crate) struct Event {
-    pub(super) session_id: Option<String>,
-    pub(super) model: Option<String>,
-    pub(super) reset_at: i64,
-    pub(super) first_seen_at: i64,
-    pub(super) hit_count: u32,
-    pub(super) uid: Option<String>,
+    pub(crate) session_id: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) reset_at: i64,
+    pub(crate) first_seen_at: i64,
+    pub(crate) hit_count: u32,
+    pub(crate) uid: Option<String>,
 }
 
 impl Event {

@@ -21,10 +21,19 @@
 //! | 来源 | 日志根 | 格式 | 枚举 | 归因 |
 //! |---|---|---|---|---|
 //! | WorkBuddy 国内版 / 国际版 | `~/.workbuddy*/logs` | `WorkBuddy` | 日期目录 | `sessions` 表 |
-//! | CodeBuddy CLI | `~/.codebuddy/logs` | `WorkBuddy` | 日期目录 | 日志内鉴权 uid → 轮换状态文件 |
-//! | CodeBuddy IDE | `<data_dir>/logs` | `Ide` | 会话目录 + mtime | 日志内鉴权 uid → IDE 状态文件 |
+//! | CodeBuddy CLI | `~/.codebuddy/logs` | `WorkBuddy` | 日期目录 | 日志内鉴权 uid → 轮换状态文件 → 会话库归属（**仅当状态文件不存在**） |
+//! | CodeBuddy IDE | `<data_dir>/logs` | `Ide` | 会话目录 + mtime | 日志内鉴权 uid → IDE 状态文件 → 同上 |
 //! | CodeBuddy CN IDE | `<data_dir>/logs` | `Ide` | 会话目录 + mtime | 同上 |
-//! | VS Code 插件宿主 | VS Code 用户日志树 / 扩展日志目录 | `Agent` | `exthost/**` + mtime | 日志内鉴权 uid → `vscode_ext.json` |
+//! | VS Code 插件宿主 | VS Code 用户日志树 / 扩展日志目录 | `Agent` | `exthost/**` + mtime | 日志内鉴权 uid → `vscode_ext.json` → 同上 |
+//!
+//! 「会话库归属」这一档（`conversations.user_id` 反查账号库）只为补一个真实缺口：从没用本工具
+//! 切过该来源账号的机器上，前两档同时为空，429 会整条被丢掉。它**只在状态文件不存在时**启用
+//! （判定与查询唯一入口：[`session_owner`]）——会话归属读的是当前值，而归属迁移会改这一列，
+//! 状态文件存在却证明不了「当时生效的是谁」时必须丢弃事件，**宁可少标一次限额，也不要把 429
+//! 记到别的账号上**。hook 实时通路（`rate_limit_events`）与本模块共用同一份判定，也共用同一个
+//! `updatedAt` 解析函数（[`state_updated_at`]）：两侧都把「缺 `updatedAt`」
+//! 当作「证明不了」；hook 侧另有一道「文件 mtime 与进程启动时刻」的不变式核对，细节见
+//! [`session_owner`] 的模块说明。
 //!
 //! 插件宿主的日志根探测不到（没装 VS Code / 没装插件）时该来源贡献 0 条，其余来源不受影响，
 //! 整轮扫描也不因此判失败。
@@ -38,6 +47,7 @@ mod ledger;
 mod parse;
 mod payload;
 mod scan;
+pub(crate) mod session_owner;
 #[cfg(test)]
 mod tests;
 mod vscode_ext;
@@ -46,6 +56,7 @@ pub use self::ledger::*;
 pub(crate) use self::parse::*;
 pub(crate) use self::payload::*;
 pub(crate) use self::scan::*;
+pub(crate) use self::session_owner::*;
 pub use self::vscode_ext::{
     log_roots as vscode_ext_log_roots, probe as vscode_ext_probe, UPSTREAM_ISSUE_NUMBER,
 };
