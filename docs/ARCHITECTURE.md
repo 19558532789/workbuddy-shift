@@ -310,6 +310,11 @@ WorkBuddy 的会话复制需要「正文 + `workbuddy.db` sessions 表」同时�
 - **写入范围**：复制 / 同步只写目标正文与 `workbuddy.db` 的 sessions 行；
   `edge-sync-mapping-*.db` 的云端映射行由客户端 edge-sync 扩展在下次启动时自行写入，
   本工具不预写（预写会让客户端判定「已迁移」从而跳过上传）。
+- **正文 id 改写**（复制 / 覆盖 / 快进三条路径共用 `codebuddy_ide_session/rewrite.rs`）：
+  只重写「字符串值**恰好等于**来源会话 id」的 JSON 字段；未命中的行**不重新序列化**
+  （键序、空格、转义、数字写法保持原字节），解析不出来的行原样保留。**禁止**改回整串文本
+  替换：用户消息里贴过的会话 id 字面量（「见会话 `<id>`-backup」这类包含但不等于的串）
+  会被静默改写，而 `session_link` 的摘要把 id 归一成占位符，写后自检抓不到这类破坏。
 - **VS Code / CodeBuddy IDE 会话**：复制 / 同步前把索引与正文备份到
   `backups/{vscode-sessions,codebuddy-ide-sessions}/<utc>/`。
 - **hook 配置**：安装限额 hook 前把三处客户端 `settings.json` 备份到 `hook-backups/`，
