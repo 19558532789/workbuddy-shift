@@ -5,6 +5,7 @@
 use crate::modules::codebuddy_ide_session::content::{
     append_body_in, copy_conversation_in, id_shape_of, read_content_in, IdShape,
 };
+use crate::modules::codebuddy_ide_session::{rewrite_ids_in_line, rewrite_ids_in_text};
 use crate::modules::session_link::ContentState;
 
 const CONTENT_SRC_UID: &str = "a6efe09f-9093-4606-90c2-c69a4dc696e9";
@@ -216,4 +217,160 @@ fn id_shape_follows_source_format() {
     assert_eq!(id_shape_of("weird"), IdShape::Other);
     assert_eq!(IdShape::Hex32.new_id().len(), 32);
     assert_eq!(IdShape::Uuid.new_id().len(), 36);
+}
+
+// ---------------------------------------------------------------------------
+// 正文 id 改写：逐行精确等值替换（不是整串 `.replace()`）
+//
+// 真复制（`copied_body_text`）、覆盖同步（`db_sync` 的 Overwrite）、快进同步
+// （`db_sync::tail_after_prefix`）现在共用 `rewrite_ids_in_text` / `rewrite_ids_in_line`
+// 这一份实现。下面四组用例守住它的四条边界。
+// ---------------------------------------------------------------------------
+
+const OTHER_ID: &str = "77777777-8888-9999-aaaa-bbbbbbbbbbbb";
+
+/// 只是**包含**该 id 的用户内容必须逐字保留：用户贴过的日志 / JSON 里出现会话 id 字面量，
+/// 复制后不能被静默改写成新 id（摘要把 id 归一成占位符，写后自检抓不到这类破坏）。
+#[test]
+fn substring_mentions_of_the_id_are_left_intact() {
+    let user_text = format!("见会话 {SRC_ID}-backup 与 {SRC_ID}x");
+    let line = format!(
+        r#"{{"type":"message","role":"user","content":[{{"type":"text","text":"{user_text}"}}],"sessionId":"{SRC_ID}","timestamp":1000}}"#
+    );
+
+    let rewritten = rewrite_ids_in_line(&line, SRC_ID, NEW_ID);
+
+    assert!(
+        rewritten.contains(&user_text),
+        "用户内容里的子串必须逐字保留：{rewritten}"
+    );
+    // 只有 `sessionId` 那一个字段被改写。
+    assert_eq!(rewritten.matches(NEW_ID).count(), 1, "{rewritten}");
+    assert_eq!(rewritten.matches(SRC_ID).count(), 2, "{rewritten}");
+
+    // 整篇里「只有子串、没有字段值」的行同样一个字节都不动。
+    let only_mention = format!(
+        r#"{{"type":"log","payload":"见会话 {SRC_ID}-backup"}}"#
+    );
+    assert_eq!(rewrite_ids_in_line(&only_mention, SRC_ID, NEW_ID), only_mention);
+}
+
+/// 值**恰好等于**来源 id 的字段（含嵌套、含自引用的 `parentSessionId`）必须改写；
+/// 别的不相干 id 原样保留（与 `normalize_jsonl` 的「只替换本副本自己的 id」同口径）。
+#[test]
+fn exact_id_values_are_rewritten_but_other_ids_are_kept() {
+    let line = format!(
+        r#"{{"sessionId":"{SRC_ID}","meta":{{"parentSessionId":"{SRC_ID}","list":["{SRC_ID}","{OTHER_ID}"]}},"sibling":"{OTHER_ID}"}}"#
+    );
+
+    let rewritten = rewrite_ids_in_line(&line, SRC_ID, NEW_ID);
+
+    assert_eq!(
+        rewritten,
+        format!(
+            r#"{{"sessionId":"{NEW_ID}","meta":{{"parentSessionId":"{NEW_ID}","list":["{NEW_ID}","{OTHER_ID}"]}},"sibling":"{OTHER_ID}"}}"#
+        ),
+        "命中处必须改写、其它 id 必须原样保留"
+    );
+}
+
+/// 没命中就不重新序列化：键序、空格、数字写法、转义全部保持原字节。
+///
+/// 这条是「不要整篇重新序列化」的硬约束——重新序列化会把 `1.0` 写成 `1.0`、把键序改成
+/// BTreeMap 序、把 `\u00e9` 解码成 `é`，diff 里全是与本次改写无关的变化。
+#[test]
+fn lines_without_the_id_are_returned_byte_identical() {
+    // 刻意写成「非字母序键 + 多余空格 + 1.0 + \u 转义」的形态。
+    let line = r#"{ "zeta" : "v\u00e9", "alpha":1.0,"nested":{"b":[1,2,{"c":null}]} }"#;
+
+    assert_eq!(rewrite_ids_in_line(line, SRC_ID, NEW_ID), line);
+
+    let text = format!("{line}\n{line}\n");
+    assert_eq!(
+        rewrite_ids_in_text(&text, SRC_ID, NEW_ID),
+        text,
+        "整篇没命中时连行都不该被重新拼装"
+    );
+}
+
+/// 坏行（半截 / 非 JSON）原样保留，其余行照常改写：改写绝不能把一行坏数据扩散成整篇损坏。
+#[test]
+fn broken_lines_survive_the_rewrite_untouched() {
+    let good = format!(r#"{{"sessionId":"{SRC_ID}","text":"ok"}}"#);
+    // 半截 JSON：含 id，但解析不出来。
+    let broken = format!(r#"{{"sessionId":"{SRC_ID}","text":"半截"#);
+    let text = format!("{good}\n{broken}\n{good}\n");
+
+    let out = rewrite_ids_in_text(&text, SRC_ID, NEW_ID);
+    let lines: Vec<&str> = out.split('\n').collect();
+
+    assert_eq!(lines.len(), 4, "行数必须不变：{out}");
+    assert_eq!(
+        lines[0],
+        format!(r#"{{"sessionId":"{NEW_ID}","text":"ok"}}"#)
+    );
+    assert_eq!(lines[1], broken, "半截行必须一个字节都不动");
+    assert_eq!(
+        lines[2],
+        format!(r#"{{"sessionId":"{NEW_ID}","text":"ok"}}"#)
+    );
+    assert_eq!(lines[3], "", "末尾换行必须保留");
+}
+
+/// 行结构本身是内容身份的一部分：`\r\n`、单个 `\n` 与「末行没有换行」都原样带回去。
+#[test]
+fn line_endings_and_trailing_newline_are_preserved() {
+    let good = format!(r#"{{"sessionId":"{SRC_ID}"}}"#);
+    let body = format!("{good}\r\n{good}\n{good}");
+
+    let out = rewrite_ids_in_text(&body, SRC_ID, NEW_ID);
+
+    assert_eq!(out.matches("\r\n").count(), 1, "CRLF 不得被吃掉");
+    assert_eq!(out.matches('\n').count(), 2);
+    assert!(
+        out.ends_with(&format!(r#"{{"sessionId":"{NEW_ID}"}}"#),
+        ),
+        "末行原本没有换行，改写后也不该多出来：{out}"
+    );
+}
+
+/// 端到端（真复制的生产路径）：用户消息里贴了本会话 id 的子串 → 复制后逐字保留，
+/// 而 `sessionId` 字段被换成新 id。
+#[test]
+fn copy_keeps_user_content_that_merely_mentions_the_id() {
+    let root = content_temp_root("rewrite-e2e");
+    let db = root.join("codebuddy.db");
+    let projects = root.join("projects");
+    seed(&db, &projects);
+
+    let user_text = format!("见会话 {SRC_ID}-backup 与 {SRC_ID}x");
+    let body = format!(
+        "{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"{user_text}\"}}],\"sessionId\":\"{SRC_ID}\",\"timestamp\":1000}}\n\
+         {{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"收到\"}}],\"sessionId\":\"{SRC_ID}\",\"timestamp\":2000,\"status\":\"completed\"}}\n"
+    );
+    let source_body = projects.join("f-proj").join(format!("{SRC_ID}.jsonl"));
+    std::fs::write(&source_body, &body).unwrap();
+
+    copy_conversation_in(&db, &projects, SRC_ID, CONTENT_DST_UID, NEW_ID, "copy")
+        .expect("复制应当成功");
+
+    let copied = std::fs::read_to_string(
+        projects
+            .join("f-proj")
+            .join(format!("{NEW_ID}.jsonl")),
+    )
+    .expect("副本正文必须存在");
+
+    assert!(
+        copied.contains(&user_text),
+        "用户贴的会话 id 字面量必须逐字保留：{copied}"
+    );
+    for line in copied.lines() {
+        let parsed: serde_json::Value = serde_json::from_str(line).expect("每行仍是合法 JSON");
+        assert_eq!(parsed["sessionId"], serde_json::json!(NEW_ID));
+    }
+    // 源正文一个字节都没动（真复制的核心语义）。
+    assert_eq!(std::fs::read_to_string(&source_body).unwrap(), body);
+
+    let _ = std::fs::remove_dir_all(&root);
 }
