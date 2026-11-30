@@ -1,5 +1,6 @@
 //! 设置同步的合并与写入口径测试：全部在临时目录造数。
 
+use super::apply::{parse_stamp, sync_one, unique_dir, MAX_ATTEMPTS};
 use super::*;
 use serde_json::json;
 
@@ -83,15 +84,18 @@ impl Fixture {
             .expect("history 必须是数组")
     }
 
-    /// 某账号的备份目录名（升序）。
-    fn backup_dirs(&self, uid: &str) -> Vec<String> {
-        let dir = self
-            .ctx
+    /// 某账号的备份根目录（`backups/settings/<uid>`）。
+    fn backup_dir(&self, uid: &str) -> PathBuf {
+        self.ctx
             .store_root
             .join("backups")
             .join("settings")
-            .join(uid);
-        let Ok(entries) = std::fs::read_dir(dir) else {
+            .join(uid)
+    }
+
+    /// 某账号的备份目录名（升序）。
+    fn backup_dirs(&self, uid: &str) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(self.backup_dir(uid)) else {
             return Vec::new();
         };
         let mut names: Vec<String> = entries
@@ -101,6 +105,51 @@ impl Fixture {
             .collect();
         names.sort();
         names
+    }
+
+    /// 手工造一份备份（不经过 `apply`）：用来复现「旧版目录」「清单里没有 `createdAt`」
+    /// 这类历史数据，验证读取 / 还原口径对它们没变。
+    fn seed_backup(&self, uid: &str, stamp: &str, theme: &str, created_at: Option<i64>) {
+        let dir = self.backup_dir(uid).join(stamp).join("global");
+        std::fs::create_dir_all(&dir).expect("建备份目录");
+        std::fs::write(
+            dir.join("preferences.json"),
+            serde_json::to_string_pretty(&json!({ "theme": theme })).expect("序列化备份文件"),
+        )
+        .expect("写备份文件");
+        let mut manifest = json!({
+            "uid": uid,
+            "target": self.account_dir(uid).to_string_lossy(),
+            "files": [{ "file": "global/preferences.json", "bytes": 1, "existed": true }],
+        });
+        if let Some(created_at) = created_at {
+            manifest["createdAt"] = json!(created_at);
+        }
+        std::fs::write(
+            self.backup_dir(uid).join(stamp).join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).expect("序列化备份清单"),
+        )
+        .expect("写备份清单");
+    }
+
+    /// 读取某份备份里保存的偏好。
+    fn read_backup_prefs(&self, uid: &str, stamp: &str) -> Map<String, Value> {
+        read_prefs(
+            &self
+                .backup_dir(uid)
+                .join(stamp)
+                .join("global")
+                .join("preferences.json"),
+        )
+        .expect("读备份文件")
+    }
+
+    /// 读取某份备份的清单（`manifest.json`）。
+    fn read_manifest(&self, uid: &str, stamp: &str) -> Value {
+        let path = self.backup_dir(uid).join(stamp).join("manifest.json");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("读 {} 失败：{error}", path.display()));
+        serde_json::from_str::<Value>(&text).expect("解析备份清单")
     }
 }
 
@@ -112,6 +161,16 @@ impl Drop for Fixture {
 
 fn map(value: Value) -> Map<String, Value> {
     value.as_object().cloned().expect("对象")
+}
+
+/// 列举结果里的目录名顺序（保持接口返回的顺序，用来断言排序口径）。
+fn stamps_of(listed: &Value) -> Vec<String> {
+    listed["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| entry["stamp"].as_str().unwrap_or_default().to_string())
+        .collect()
 }
 
 #[test]
@@ -525,6 +584,12 @@ fn restore_rejects_bad_uid_and_stamp() {
         "20250101-1200",
         "../20250101-120000",
         "20251301-120000",
+        // 序号后缀的边界：空序号、非数字、超 3 位、多段，都必须被拒。
+        "20260101-120000-",
+        "20260101-120000-abc",
+        "20260101-120000-1234",
+        "20260101-120000-1-1",
+        "../x",
     ] {
         let error = restore_backup(&fixture.ctx, "uid-b", bad).expect_err("stamp 必须被拒绝");
         assert!(error.contains("时间戳"), "{bad} → {error}");
@@ -559,4 +624,194 @@ fn restore_removes_files_that_sync_created() {
         .expect("备份目录");
     restore_backup(&fixture.ctx, "uid-b", &stamp).expect("还原");
     assert!(!target_file.is_file(), "同步新建的文件应在还原时删掉");
+}
+
+// ---------------------------------------------------------------------------
+// R8 T2：备份标识契约（同秒撞名、带序号的目录、createdAt 排序）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parse_stamp_accepts_only_plain_and_numbered_names() {
+    assert_eq!(parse_stamp("20260101-120000"), Some(("20260101-120000", 0)));
+    assert_eq!(
+        parse_stamp("20260101-120000-1"),
+        Some(("20260101-120000", 1))
+    );
+    assert_eq!(
+        parse_stamp("20260101-120000-10"),
+        Some(("20260101-120000", 10))
+    );
+    assert_eq!(
+        parse_stamp("20260101-120000-999"),
+        Some(("20260101-120000", 999))
+    );
+    // 白名单是安全边界：这些名字会拼进 backups/settings/<uid>/ 的路径里。
+    for bad in [
+        "",
+        "2025",
+        "20260101-120000-",
+        "20260101-120000-abc",
+        "20260101-120000-1234",
+        "20260101-120000-1-1",
+        "20260101-120000-1/../..",
+        "../20260101-120000",
+        "20251301-120000",
+        "20250101-240000",
+        "pre-restore-20260101-120000",
+        "20260101-120000 ",
+        "2026010１-120000",
+    ] {
+        assert_eq!(parse_stamp(bad), None, "{bad} 必须被拒");
+    }
+}
+
+#[test]
+fn unique_dir_appends_sequence_and_stops_after_max_attempts() {
+    let base = std::env::temp_dir().join(format!("wb-settings-sync-unique-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let stamp = "20260101-120000";
+
+    let first = unique_dir(&base, stamp).expect("首份备份目录");
+    assert_eq!(
+        first.file_name().and_then(|name| name.to_str()),
+        Some(stamp)
+    );
+    assert!(first.is_dir(), "必须真的建出目录（原子占位，防并发同名）");
+
+    for index in 1..MAX_ATTEMPTS {
+        let dir = unique_dir(&base, stamp).expect("撞名另起一个");
+        let expected = format!("{stamp}-{index}");
+        assert_eq!(
+            dir.file_name().and_then(|name| name.to_str()),
+            Some(expected.as_str())
+        );
+    }
+    // 序号上限之后仍撞名：报错，而不是把上一份备份写坏。
+    let error = unique_dir(&base, stamp).expect_err("超过上限必须报错");
+    assert!(error.contains("撞名"), "{error}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn same_second_sync_keeps_two_independent_backups() {
+    let fixture = Fixture::new("same-second");
+    fixture.write_prefs("uid-a", json!({ "theme": "dark" }));
+    fixture.write_prefs("uid-b", json!({ "theme": "light" }));
+
+    let source_dir = fixture.account_dir("uid-a");
+    let source_global =
+        read_prefs(&source_dir.join("global").join("preferences.json")).expect("源偏好");
+    let target_dir = fixture.account_dir("uid-b");
+    // 固定 stamp：两次执行落在同一秒，验证的是「撞名另起目录」，不去赌墙钟。
+    let stamp = "20260101-120000";
+    let now = 1_767_254_400_000;
+
+    sync_one(
+        &fixture.ctx,
+        &source_dir,
+        &source_global,
+        &target_dir,
+        "uid-b",
+        stamp,
+        now,
+    )
+    .expect("首次同步");
+    assert_eq!(
+        fixture.read_prefs("uid-b").get("theme"),
+        Some(&json!("dark"))
+    );
+
+    // 用户手工改了目标设置：第二次同步的「操作前状态」与第一次不同。
+    fixture.write_prefs("uid-b", json!({ "theme": "sepia" }));
+    sync_one(
+        &fixture.ctx,
+        &source_dir,
+        &source_global,
+        &target_dir,
+        "uid-b",
+        stamp,
+        now,
+    )
+    .expect("二次同步");
+
+    let dirs = fixture.backup_dirs("uid-b");
+    assert_eq!(
+        dirs,
+        vec![
+            "20260101-120000".to_string(),
+            "20260101-120000-1".to_string()
+        ],
+        "同一秒两次执行必须各占一个目录"
+    );
+    // 两份清单各自独立：记的都是「自己那一次执行前」的内容。
+    assert_eq!(
+        fixture.read_backup_prefs("uid-b", &dirs[0]).get("theme"),
+        Some(&json!("light"))
+    );
+    assert_eq!(
+        fixture.read_backup_prefs("uid-b", &dirs[1]).get("theme"),
+        Some(&json!("sepia"))
+    );
+    // 两份 manifest 也必须各在自己的目录里：第二份不能只是覆盖第一份的文件副本。
+    for dir in &dirs {
+        let manifest = fixture.read_manifest("uid-b", dir);
+        assert!(
+            manifest.get("createdAt").and_then(Value::as_i64).is_some(),
+            "{dir} 的清单必须有毫秒 createdAt"
+        );
+        assert_eq!(
+            manifest["files"]
+                .as_array()
+                .expect("files")
+                .first()
+                .and_then(|file| file.get("existed"))
+                .and_then(Value::as_bool),
+            Some(true),
+            "{dir} 的清单应记下「同步前该文件已存在」"
+        );
+    }
+
+    // 带序号的目录必须能被列举出来，且较晚的那份排前面。
+    let listed = list_backups(&fixture.ctx, "uid-b").expect("列举备份");
+    assert_eq!(stamps_of(&listed), vec![dirs[1].clone(), dirs[0].clone()]);
+    for entry in listed["entries"].as_array().expect("entries") {
+        assert_eq!(
+            entry["hasManifest"],
+            json!(true),
+            "两份备份都应带清单：{}",
+            entry["stamp"]
+        );
+    }
+
+    // 各还原各的：A 不能还原成 B 的内容。
+    restore_backup(&fixture.ctx, "uid-b", &dirs[1]).expect("还原第二份");
+    assert_eq!(
+        fixture.read_prefs("uid-b").get("theme"),
+        Some(&json!("sepia")),
+        "第二份必须还原到第二次执行前的状态"
+    );
+    restore_backup(&fixture.ctx, "uid-b", &dirs[0]).expect("还原第一份");
+    assert_eq!(
+        fixture.read_prefs("uid-b").get("theme"),
+        Some(&json!("light")),
+        "第一份必须还原到第一次执行前的状态"
+    );
+}
+
+#[test]
+fn legacy_plain_stamp_backup_still_lists_and_restores() {
+    let fixture = Fixture::new("legacy-stamp");
+    fixture.write_prefs("uid-b", json!({ "theme": "now" }));
+    // 0.7.1 及更早生成的备份：没有序号后缀，清单里也没有 createdAt。
+    fixture.seed_backup("uid-b", "20250101-000000", "legacy", None);
+
+    let listed = list_backups(&fixture.ctx, "uid-b").expect("列举备份");
+    assert_eq!(stamps_of(&listed), vec!["20250101-000000"]);
+    assert_eq!(listed["entries"][0]["hasManifest"], json!(true));
+
+    restore_backup(&fixture.ctx, "uid-b", "20250101-000000").expect("还原旧备份");
+    assert_eq!(
+        fixture.read_prefs("uid-b").get("theme"),
+        Some(&json!("legacy"))
+    );
 }
