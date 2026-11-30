@@ -20,7 +20,7 @@ use crate::modules::account::{self, get_str};
 use crate::modules::codebuddy_cn_ide;
 use crate::modules::codebuddy_ide;
 use crate::modules::codebuddy_ide_session_sync;
-use crate::modules::config::{backup_dir, utc_iso};
+use crate::modules::config::backup_dir;
 use crate::modules::session::{SessionPaths, SyncSelection};
 use crate::modules::vscode_session::{self, CopyItem, CODEBUDDY_IDE_STORE, IDE_COPY};
 
