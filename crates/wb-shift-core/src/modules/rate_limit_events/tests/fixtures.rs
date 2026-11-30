@@ -218,13 +218,37 @@
             .expect("会话注册表");
         }
 
-        /// 写 `state.json`（当前账号 + 其后由 `set_state_mtime` 钉住的写入时刻）。
+        /// 写 `state.json`（当前账号 + `updatedAt`；写入时刻由 `set_state_mtime` 钉住）。
+        ///
+        /// 必须带 `updatedAt`：`codebuddy_cli::switch` 是本工具**唯一**的写入口，且总是把这个
+        /// 字段一起写进去（`switch.rs` 的 `state["updatedAt"] = json!(switched_at)`）。用例若造出
+        /// 「有 `activeAccountId` 却没有 `updatedAt`」的文件，那是本工具永远写不出来的形态，
+        /// 会被归因侧按「被第三方改写」丢弃——需要那种输入时请显式构造（见
+        /// `session_owner.rs` 里缺 `updatedAt` 的用例）。
         fn write_cli_state(&self, active_account_id: &str) {
+            let updated_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as i64)
+                .unwrap_or(0);
+            self.write_cli_state_at(active_account_id, updated_at);
+        }
+
+        /// 写 `state.json` 并显式指定 `updatedAt`（毫秒）。
+        fn write_cli_state_at(&self, active_account_id: &str, updated_at: i64) {
             std::fs::write(
                 self.cli_state(),
-                json!({ "activeAccountId": active_account_id }).to_string(),
+                json!({ "activeAccountId": active_account_id, "updatedAt": updated_at })
+                    .to_string(),
             )
             .expect("状态文件");
+        }
+
+        /// 原样写 `state.json`（逐字节采用给定 JSON）。
+        ///
+        /// 只用于构造**本工具写不出来**的形态（例如缺 `updatedAt` 的被改写文件），生产代码
+        /// 永远经 `write_cli_state` / `write_cli_state_at` 生成与真实写入一致的输入。
+        fn write_raw_cli_state(&self, state: &Value) {
+            std::fs::write(self.cli_state(), state.to_string()).expect("状态文件");
         }
     }
 

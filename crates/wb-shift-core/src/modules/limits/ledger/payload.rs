@@ -88,6 +88,18 @@ pub(crate) fn resolve(variant: WbVariant, events: &[Event], source: &str) -> Vec
         .collect()
 }
 
+/// 状态文件里 `updatedAt`（本工具写入状态的时刻，毫秒）的**唯一**解析点。
+///
+/// 三个状态文件（CLI 轮换 / IDE / 插件宿主）都由本工具自己写、格式一致。日志扫描侧
+/// （[`ActiveAccount::load`]）与 hook 实时侧（`rate_limit_events::parse`）必须用这同一份，
+/// 否则同一份 `state.json` 会被两侧判成不同结论（2026-11 实证：hook 侧当时只看文件 mtime，
+/// 缺 `updatedAt` 的文件它照样归因，扫描侧却丢弃）。
+///
+/// 缺字段 / 类型不是整数 → `None`：调用方一律按「无从证实该事件时刻生效的是谁」处理。
+pub(crate) fn state_updated_at(state: &Value) -> Option<i64> {
+    state.get("updatedAt").and_then(Value::as_i64)
+}
+
 /// 来源状态文件里的「当前生效账号」。
 ///
 /// `activeAccountId` 是**账号库的 `id`，不是 uid**（三个状态文件均如此）。
@@ -116,7 +128,7 @@ impl ActiveAccount {
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
                 .map(str::to_string),
-            updated_at: state.get("updatedAt").and_then(Value::as_i64),
+            updated_at: state_updated_at(&state),
             state_file: Some(path.to_path_buf()),
         }
     }

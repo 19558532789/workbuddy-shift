@@ -243,5 +243,6 @@ pub(crate) use cache::{
 // 测试通过 `use super::*` 复用这些重导出；lib 目标下它们看起来未被使用。
 #[allow(unused_imports)]
 pub(crate) use payload::{
-    account_id_by_uid, resolve, resolve_by_uid, resolve_by_uid_with, ActiveAccount,
+    account_id_by_uid, resolve, resolve_by_uid, resolve_by_uid_with, state_updated_at,
+    ActiveAccount,
 };

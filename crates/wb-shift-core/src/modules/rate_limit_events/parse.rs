@@ -226,10 +226,8 @@ pub(super) fn account_exists(accounts: &[Value], account_id: &str) -> bool {
         .any(|acc| account::get_str(acc, "id").as_deref() == Some(account_id))
 }
 
-/// CLI 轮换状态文件里的当前生效账号（账号库 id）。
-pub(super) fn cli_active_account_id(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let root: Value = serde_json::from_str(&text).ok()?;
+/// JSON 根里的当前生效账号（**账号库的 `id`，不是 uid**）。
+fn active_account_id_of(root: &Value) -> Option<String> {
     root.get("activeAccountId")
         .and_then(Value::as_str)
         .map(str::trim)
@@ -297,18 +295,34 @@ pub(super) fn session_created_at(transcript_path: &str) -> Option<i64> {
     root.get("timestamp").and_then(Value::as_i64)
 }
 
-/// CLI 状态文件快照：当前生效账号 id + 文件 mtime（毫秒）。
-///
-/// mtime 不依赖文件内 `updatedAt` 字段（缺该字段的旧文件也要能用）。
-/// 文件缺失 / 非 JSON / 无 `activeAccountId` → None（该事件丢弃）。
-pub(super) fn cli_state_snapshot(path: &Path) -> Option<(String, Option<i64>)> {
-    let current_id = cli_active_account_id(path)?;
-    let mtime = std::fs::metadata(path)
+/// 状态文件的文件系统修改时刻（毫秒）；不报 `modified()` / 早于 UNIX_EPOCH → None。
+/// 只用于不变式 INV（`snap_at ≥ mtime`），**不能替代** `updatedAt`（mtime 随拷贝 / 还原 /
+/// 第三方改写变化，说明不了「这份状态何时生效」）。
+fn state_mtime_ms(path: &Path) -> Option<i64> {
+    std::fs::metadata(path)
         .and_then(|metadata| metadata.modified())
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_millis() as i64);
-    Some((current_id, mtime))
+        .map(|duration| duration.as_millis() as i64)
+}
+
+/// CLI 状态文件快照：当前生效账号 id + 状态写入时刻（`updatedAt`，毫秒）。
+///
+/// `updatedAt` 与日志扫描侧**共用同一个解析函数**（[`crate::modules::limits::state_updated_at`]），
+/// 不写第二套；是否可用由调用方判定：
+///
+/// - 文件缺失 / 不可读 / 非 JSON / 无 `activeAccountId` → 外层 `None`（调用方据此兜底还是丢弃）；
+/// - 有 `activeAccountId` 但**缺 `updatedAt` / 解析失败** → `Some((id, None))`：它是唯一能说明
+///   「这份状态何时生效」的证据（`codebuddy_cli::switch` 是唯一写入口且**总是**写它），缺它的
+///   文件只可能是被第三方改写 / 手工编辑，调用方必须按「丢弃」处理。
+///
+/// 早期实现只读文件 mtime、不检查 `updatedAt`，于是同一份缺 `updatedAt` 的 `state.json` 在 hook
+/// 侧被判成可用、在扫描侧被判成不可用（2026-11 实测分歧）。
+pub(super) fn cli_state_snapshot(path: &Path) -> Option<(String, Option<i64>)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let root: Value = serde_json::from_str(&text).ok()?;
+    let current_id = active_account_id_of(&root)?;
+    Some((current_id, crate::modules::limits::state_updated_at(&root)))
 }
 
 /// CLI 归因：按「该 429 请求自身的时刻」取会话进程快照，判断这把 key 属于谁。
@@ -321,23 +335,23 @@ pub(super) fn cli_state_snapshot(path: &Path) -> Option<(String, Option<i64>)> {
 ///
 /// 不变式（INV）：活着的 CLI 进程持有的 key == `state.json` 的 `activeAccountId`。
 /// 由两条写路径共同维持——手动切换先关进程再写 state；自动轮换只在无存活会话时切。
-/// 于是归因只需要一个陈旧守卫（`snap_at` = 请求时刻该会话的进程启动时刻）：
+/// 于是归因需要三样证据，缺一样就丢弃：
 ///
-/// - `snap_at ≥ state.mtime`：进程在最后一次切换之后启动 ⇒ 当前账号就是它的 key；
-/// - `snap_at < state.mtime`：进程在切换之前启动且（按 INV）本该已经被关掉 ⇒
-///   INV 被破坏（第三方改写 state / 关闭失败 / 时钟异常）⇒ **丢弃 + 告警**，
-///   绝不猜"也许是切换前那个账号"；
-/// - `request_at` 取不到 / 晚于当前时刻 / `snap_at` 或 `mtime` 取不到 ⇒ 丢弃
-///   （宁可少显示，不可显示错账号）。
+/// - `updatedAt`（状态文件 JSON，**必需**）：这份状态何时生效；与日志扫描侧共用同一个解析
+///   函数（[`crate::modules::limits::state_updated_at`]），缺字段即不可用；
+/// - `mtime`（文件系统时间戳，**必需**）：与 `snap_at` 一起核对 INV（`snap_at ≥ mtime` ⇒ 进程在
+///   最后一次切换之后启动 ⇒ 当前账号就是它的 key）。它会随拷贝 / 还原 / 第三方改写变化，
+///   只是 INV 的旁证，**不能替代** `updatedAt`；
+/// - `snap_at` = 请求时刻该会话的进程启动时刻，`snap_at ≥ updatedAt` 同样必须成立。
+///
+/// 任一不成立就 **丢弃 + 告警**（`snap_at < mtime` / `snap_at < updatedAt` / `request_at` 取不到
+/// 或晚于当前时刻 / `snap_at` 或 `mtime` 取不到），绝不猜「也许是切换前那个账号」。
 ///
 /// **会话归属兜底只在「`state.json` 不存在」时启用**（唯一口径：
-/// [`crate::modules::limits::session_owner::fallback_enabled`]）：
-///
-/// - 文件不存在 = 这台机器从没用本工具切过 CLI 账号，没有更权威的来源 → 兜底；
-/// - 文件存在却没能覆盖该事件时刻（缺 `updatedAt`、`snap_at < mtime`、或 `snap_at` 取不到）
-///   → **丢弃**，不猜。会话归属读的是 `conversations.user_id` 的**当前值**，归属迁移会改
-///   这一列，极端时序下会把 429 记到别的账号头上。**宁可少标一次限额，也不要把 429 记到
-///   别的账号上。**
+/// [`crate::modules::limits::session_owner::fallback_enabled`]）：文件不存在 = 从没用本工具切过
+/// CLI 账号，没有更权威的来源 → 兜底；文件存在却没能覆盖该事件时刻 → **丢弃**不猜——会话归属
+/// 读的是 `conversations.user_id` 的**当前值**，归属迁移会改这一列。**宁可少标一次限额，也不要
+/// 把 429 记到别的账号上。**
 pub(super) fn attribute_cli(event: &QuotaEvent, ctx: &IngestContext, now: i64) -> Option<String> {
     // 证据不足即丢弃：不回退到「按消费时刻归因」——那正是陈旧文案错归的来源。
     let Some(request_at) = event.request_at else {
@@ -360,7 +374,7 @@ pub(super) fn attribute_cli(event: &QuotaEvent, ctx: &IngestContext, now: i64) -
         request_at,
     )
     .or_else(|| session_created_at(&event.transcript_path));
-    let Some((current_id, mtime)) = cli_state_snapshot(&ctx.cli_state_path) else {
+    let Some((current_id, updated_at)) = cli_state_snapshot(&ctx.cli_state_path) else {
         // 从没用本工具切过 CLI 账号时该文件不存在（2026-11-28 本机实证）：此时没有更权威的
         // 来源，走会话库兜底，而不是把 429 整条丢掉。
         if limits::fallback_enabled(&ctx.cli_state_path) {
@@ -375,11 +389,22 @@ pub(super) fn attribute_cli(event: &QuotaEvent, ctx: &IngestContext, now: i64) -
         );
         return None;
     };
-    let Some(mtime) = mtime else {
-        // 文件存在但缺 `updatedAt`（老版本 / 被第三方改写）：无从证实「当时生效的是谁」，
-        // 不兜底、不猜。
+    let Some(updated_at) = updated_at else {
+        // 文件存在但缺 `updatedAt`（被第三方改写 / 手工编辑 / 非本工具写入）：`codebuddy_cli::switch`
+        // 是唯一写入口且**总是**写该字段，所以缺它就意味着「这份状态何时生效」无从证实。
+        // 不用 mtime 顶替——mtime 会被拷贝 / 还原 / 第三方改写改变，与「事件那一刻生效的是谁」
+        // 不是同一件事。不兜底、不猜。
         eprintln!(
-            "[cli-attribution] 丢弃限额事件：state.json 存在但缺 updatedAt，无法证明该事件时刻生效的是谁"
+            "[cli-attribution] 丢弃限额事件：state.json 存在但缺 updatedAt（非本工具写入或已被改写），\
+             无从证实该事件时刻生效的是谁"
+        );
+        return None;
+    };
+    let Some(mtime) = state_mtime_ms(&ctx.cli_state_path) else {
+        // 文件系统连修改时刻都给不出（极罕见）：不变式「进程启动于最后一次写状态之后」没有旁证，
+        // 同样不猜。这一条与「缺 updatedAt」是两件事，别混着看。
+        eprintln!(
+            "[cli-attribution] 丢弃限额事件：读不到 state.json 的文件修改时刻，无法核对 stale 守卫"
         );
         return None;
     };
@@ -395,14 +420,21 @@ pub(super) fn attribute_cli(event: &QuotaEvent, ctx: &IngestContext, now: i64) -
         // 时钟异常（transcript 首行时间在未来）时不猜。
         return None;
     }
-    if snap_at >= mtime {
-        return account_exists(&ctx.accounts, &current_id).then_some(current_id);
+    if snap_at < mtime {
+        eprintln!(
+            "[cli-attribution] 丢弃限额事件：会话进程启动于 {snap_at}，早于 state.json 的文件写入时刻 \
+             {mtime}；该 429 请求（{request_at}）发出时活进程持有的 key 与当前账号不一致（不变式被破坏）"
+        );
+        return None;
     }
-    eprintln!(
-        "[cli-attribution] 丢弃限额事件：会话进程启动于 {snap_at}，早于 state.json 的写入时刻 {mtime}；\
-         该 429 请求（{request_at}）发出时活进程持有的 key 与当前账号不一致（不变式被破坏）"
-    );
-    None
+    if snap_at < updated_at {
+        eprintln!(
+            "[cli-attribution] 丢弃限额事件：会话进程启动于 {snap_at}，早于 state.json 的 updatedAt \
+             {updated_at}；状态文件在进程启动之后被改写过，这份快照不能证明该请求生效的是谁"
+        );
+        return None;
+    }
+    account_exists(&ctx.accounts, &current_id).then_some(current_id)
 }
 
 /// 最终兜底：用客户端自己记的会话归属（`~/.codebuddy/codebuddy.db` 的
