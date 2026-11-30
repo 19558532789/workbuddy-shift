@@ -7,6 +7,21 @@ fn at_local_date(days_ago: i64, hour: u32) -> i64 {
         .timestamp_millis()
 }
 
+/// 固定日期的本地时间戳：**日期相关的预期不能用「今天」**。
+///
+/// 「只有今天快照 → 本月未覆盖」这条预期依赖「今天晚于本月 1 日」：本地日期正好是
+/// 某月 1 日时，本月起点就是今天，`coverage_windows` 会正确地判成「覆盖本月」，
+/// 断言随之必红（2026-12-01 实测：全量测试因此单挂一条，与并发无关）。
+/// 凡是断言依赖「今天在本月的相对位置」的用例，都用固定日期把前提钉死；
+/// 兄弟用例 `coverage_windows_boundary` 同样是固定日期写法。
+fn at_fixed_local_date(year: i32, month: u32, day: u32, hour: u32) -> i64 {
+    Local
+        .with_ymd_and_hms(year, month, day, hour, 0, 0)
+        .single()
+        .expect("valid local test date")
+        .timestamp_millis()
+}
+
 fn snap(ts: i64, remaining: f64) -> Value {
     snapshot_value(
         ts,
@@ -290,7 +305,8 @@ fn same_value_is_suppressed_only_inside_the_short_window() {
 /// 只有今天快照时：本地窗口必须自报「未覆盖」，页面据此显示「—」，不得用今日值冒充。
 #[test]
 fn single_day_snapshot_reports_uncovered_windows() {
-    let now = at_local_date(0, 12);
+    // 固定到月中：用「今天」会在每月 1 日把「本月未覆盖」翻转成「已覆盖」。
+    let now = at_fixed_local_date(2026, 3, 20, 12);
     let stats = build_statistics(&[snap(now, 90.0)], &[], &[], now);
 
     let coverage = &stats["coverage"];
