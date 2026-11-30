@@ -1,6 +1,6 @@
 {
   "name": "workbuddy-shift-linux-x64",
-  "version": "0.6.3",
+  "version": "0.7.0",
   "description": "workbuddy-shift platform binary (linux-x64)",
   "os": [
     "linux"
