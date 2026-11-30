@@ -118,6 +118,7 @@ mod copy;
 mod list;
 mod liveness;
 mod paths;
+mod rewrite;
 mod switch;
 
 pub(crate) use content::{
@@ -131,6 +132,7 @@ pub use list::{
 };
 pub(crate) use liveness::{member_liveness, DbMemberLiveness};
 pub use paths::ide_data_root;
+pub(crate) use rewrite::{rewrite_ids_in_line, rewrite_ids_in_text};
 pub use switch::{switch_codebuddy_cn_ide_with_copy, switch_codebuddy_intl_ide_with_copy};
 
 #[cfg(test)]

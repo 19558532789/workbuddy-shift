@@ -22,6 +22,7 @@ use crate::modules::vscode_session::is_safe_uid;
 
 use super::backup;
 use super::conversations::{self, is_safe_conversation_id};
+use super::rewrite::rewrite_ids_in_text;
 
 /// 来源会话是否仍在库中（且未被删除 / 归档）。
 ///
@@ -80,9 +81,10 @@ pub(crate) struct CopiedConversation {
 /// 顺序固定为「算文本 → 落盘 → 写后自检 → 插行」：插行失败即删掉刚写的正文，避免留下
 /// 无人引用的孤儿文件；自检不通过也不插行，绝不让库里出现「有行没正文」的条目。
 ///
-/// 新 id 沿用来源 id 的形态（32 位 hex ↔ 32 位 hex、UUID ↔ UUID）：`sessionId` 在正文里以
-/// 整串出现，替换无歧义，而两种形态在库里并存（13 条 32 位 + 31 条 UUID，实测），
-/// 统一成一种反而会让「同形」这个前提在部分会话上不成立。
+/// 新 id 沿用来源 id 的形态（32 位 hex ↔ 32 位 hex、UUID ↔ UUID）：库里两种形态并存
+/// （13 条 32 位 + 31 条 UUID，实测），客户端对两种都认，但「同一条会话的副本突然换了形态」
+/// 是没必要的差异面。改写本身**不依赖**形态：只重写「值恰好等于来源 id」的字段
+/// （[`rewrite_ids_in_line`]），不是整串文本替换。
 ///
 /// 只有一个入口（[`super::copy::copy_db_sessions_in`]）：会话库与正文根都由它解析后传入，
 /// 用例因此可以完全走临时目录，不必读写真实 `~/.codebuddy`。
@@ -161,7 +163,8 @@ pub(crate) fn copy_conversation_in(
     })
 }
 
-/// 副本正文：来源正文整串换新 id，再把「已经结束却停在 incomplete」的末条归一。
+/// 副本正文：来源正文里的会话 id **逐行精确改写**成新 id，再把「已经结束却停在
+/// incomplete」的末条归一。
 ///
 /// 归一必须发生在**写盘之前**（写完再改会让行摘要与 `total_digest` 变化，写后自检必然失败）；
 /// 归一后的文本同时作为摘要基准，后续同步才不会误判漂移。
@@ -171,7 +174,7 @@ fn copied_body_text(
     new_id: &str,
     normalize_reason: &str,
 ) -> String {
-    let text = snapshot.text.replace(source_id, new_id);
+    let text = rewrite_ids_in_text(&snapshot.text, source_id, new_id);
     match session_link::normalize_last_incomplete(
         text.as_str(),
         &normalize_stamp(),

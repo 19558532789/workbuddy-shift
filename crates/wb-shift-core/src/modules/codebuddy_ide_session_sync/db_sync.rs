@@ -157,9 +157,13 @@ fn plan_one(
             (String::new(), appended)
         }
         SyncMode::Overwrite | SyncMode::UnifyOverwrite => {
-            let text = source_snapshot
-                .text
-                .replace(&source_member.session_id, &target_member.session_id);
+            // 与真复制同一条改写路径（`rewrite_ids_in_text`）：逐行精确等值替换，
+            // 不是整串 `.replace()`——否则用户消息里「包含该 id」的文本会被静默改写。
+            let text = codebuddy_ide_session::rewrite_ids_in_text(
+                &source_snapshot.text,
+                &source_member.session_id,
+                &target_member.session_id,
+            );
             (text, Vec::new())
         }
         // 新版会话库没有归档列：与插件侧同一句拒绝。
@@ -184,6 +188,9 @@ fn plan_one(
 ///
 /// 用逐行摘要而不是字节前缀比较：两侧 `sessionId` 不同，字节必然不同，而摘要已把会话 id
 /// 归一成占位符（`normalize_jsonl` 的口径），因此同一条记录在两份正文里摘要相同。
+///
+/// 改写走 [`codebuddy_ide_session::rewrite_ids_in_line`]：只换「值恰好等于来源 id」的字段，
+/// 用户消息里包含该 id 的文本原样保留（与真复制 / 覆盖同步同一条路径）。
 fn tail_after_prefix(
     source: &session_link::ContentSnapshot,
     target: &session_link::ContentSnapshot,
@@ -202,7 +209,13 @@ fn tail_after_prefix(
     let appended = source_lines
         .into_iter()
         .skip(target_count)
-        .map(|line| line.replace(&source_member.session_id, &target_member.session_id))
+        .map(|line| {
+            codebuddy_ide_session::rewrite_ids_in_line(
+                line,
+                &source_member.session_id,
+                &target_member.session_id,
+            )
+        })
         .collect::<Vec<_>>();
     Some(appended)
 }
