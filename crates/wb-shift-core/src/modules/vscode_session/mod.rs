@@ -62,7 +62,8 @@
 //!   由 [`switch_vscode_ext_with_copy`] 编排时，`restart = true` 会先自动关闭编辑器再复制。
 //! - 单条原子性：先写 `<ws>\.tmp-<newId>\` 再 `rename` 成 `<ws>\<newId>\`；
 //!   索引合并用「读-改-写 + `atomic_write`」，写前把将被改的索引备份到
-//!   `backup_dir()/vscode-sessions/<utc_iso>/`。
+//!   `backup_dir()/vscode-sessions/<本次操作唯一的目录>/`（见
+//!   [`crate::modules::backup::new_backup_dir`]：秒级时间戳 + 唯一后缀）。
 //! - 失败逐条隔离：删临时/成品目录 + 回退该工作区索引，记入 `errors[]`，继续其余条目。
 //!
 //! macOS / Linux 的数据根**未实测**：按同一相对布局 best-effort 推导
@@ -74,7 +75,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::modules::account::{self, get_str};
-use crate::modules::config::{atomic_write, backup_dir, utc_iso};
+use crate::modules::config::{atomic_write, backup_dir};
 use crate::modules::session::{SessionPaths, SyncSelection};
 use crate::modules::vscode_ext;
 use crate::modules::vscode_session_sync;
@@ -104,7 +105,7 @@ pub struct SessionStoreSpec {
     pub app_dir: &'static str,
     /// 客户端段目录名（`VSCode` / `CodeBuddyIDE` / `JetBrains`）。
     pub client_dir: &'static str,
-    /// 会话索引备份根目录名：`<工具存储根>/backups/<backup_kind>/<utc_iso>/`。
+    /// 会话索引备份根目录名：`<工具存储根>/backups/<backup_kind>/<本次操作唯一的目录>/`。
     pub backup_kind: &'static str,
     /// `history/` 的父目录语义（见 [`ScopeSegment`]）。
     pub scope: ScopeSegment,

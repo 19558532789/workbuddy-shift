@@ -283,8 +283,8 @@ pub(super) fn overwrite(paths: &SessionPaths, plan: &SyncItemPlan) -> Result<Val
         return Err("来源内容与索引不一致，已停止同步".to_string());
     }
 
-    // 1) 整目录备份（先备份再动任何东西）。
-    let backup_dir = backup_root(paths, plan.backup_kind)
+    // 1) 整目录备份（先备份再动任何东西）。备份根每次操作唯一，见 `backup_root`。
+    let backup_dir = backup_root(paths, plan.backup_kind)?
         .join(&plan.workspace_hash)
         .join(format!("{}{OVERWRITE_SUFFIX}", plan.target_conversation_id));
     vscode_session::remove_dir_all_if_exists(&backup_dir);

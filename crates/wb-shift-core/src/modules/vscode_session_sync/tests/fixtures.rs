@@ -170,6 +170,28 @@
         report["copied"][0]["newId"].as_str().unwrap().to_string()
     }
 
+    /// 预览 + 执行一次快进同步，返回同步报告（不可快进 / 失败即断言失败）。
+    ///
+    /// 每次都重新预览：同步会推进配对基线，token 也随之失效，复用同一个 token 是不合法的。
+    fn sync_fast_forward(fixture: &Fixture) -> Value {
+        let preview =
+            links_preview_at(&fixture.root, &fixture.paths(), SRC_UID, &target_acc()).unwrap();
+        let item = &preview["groups"][0];
+        assert_eq!(item["verdict"], "fastForward", "{preview}");
+        sync_selected_at(
+            &fixture.root,
+            &fixture.paths(),
+            SRC_UID,
+            &target_acc(),
+            &[selection(
+                item["groupId"].as_str().unwrap(),
+                item["previewToken"].as_str().unwrap(),
+                SyncMode::FastForward,
+            )],
+        )
+        .unwrap()
+    }
+
     fn records(conv_dir: &Path) -> Vec<String> {
         let index = vscode_session::read_json(&conv_dir.join("index.json")).unwrap();
         vscode_session_link::message_ids_of(&index)

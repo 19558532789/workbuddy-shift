@@ -466,3 +466,69 @@
             Some(CONV_OLD)
         );
     }
+
+    /// 回归（同秒覆盖，与 F3 同类）：同一秒内连做两次复制，必须留下**两份**索引备份，
+    /// 且各自是**各自操作前**的原件。
+    ///
+    /// 旧实现末级备份目录是秒级 `utc_iso()`：第二次复制复用同一目录，
+    /// `WorkspaceState::load` 的 `fs::write(index.json)` 会把第一份「两次操作之前的原始索引」
+    /// 覆盖成「第一次复制之后」的索引。用户真要回滚时，拿到的是已被前一次操作污染的快照。
+    ///
+    /// 覆盖的是「每次操作都从 kind 根拿到一个唯一目录」这条契约：生产调用点
+    /// （`copy_vscode_sessions`）就是把这个 helper 的返回值直接传进内核，一行委托，没有
+    /// 第二份命名逻辑——所以这里不用碰真实 `~/.workbuddy-shift`（也不该碰）。
+    #[test]
+    fn two_copies_in_the_same_second_keep_both_index_backups() {
+        let fixture = Fixture::new("same-second-copy");
+        seed_source(&fixture);
+        seed_target_index(&fixture);
+        // 生产侧的 kind 根（`<工具存储根>/backups/<backup_kind>`）：两次操作都在它下面建目录。
+        let kind_root = fixture
+            .root
+            .parent()
+            .expect("fixture base")
+            .join(".workbuddy-shift")
+            .join("backups")
+            .join(VSCODE_STORE.backup_kind);
+        let items = vec![CopyItem {
+            workspace_hash: WS.to_string(),
+            conversation_id: CONV_OLD.to_string(),
+            project_key: None,
+            store: None,
+        }];
+
+        // 第一次复制：备份根与生产代码同一路径构造（`new_backup_dir` 每次唯一）。
+        let first_backup = crate::modules::backup::new_backup_dir(&kind_root).expect("第一次备份根");
+        copy_sessions_in(&fixture.root, &first_backup, SRC_UID, DST_UID, &items)
+            .expect("第一次复制应当成功");
+        // 第二次复制紧接在同一秒内（不 sleep 跨秒，靠唯一命名规避撞名）。
+        let second_backup =
+            crate::modules::backup::new_backup_dir(&kind_root).expect("第二次备份根");
+        copy_sessions_in(&fixture.root, &second_backup, SRC_UID, DST_UID, &items)
+            .expect("第二次复制应当成功");
+
+        assert_ne!(
+            first_backup, second_backup,
+            "同一秒内两次复制不得复用同一个备份目录"
+        );
+        let first_index = read_json(&first_backup.join(WS).join("index.json")).expect("第一份备份");
+        let second_index =
+            read_json(&second_backup.join(WS).join("index.json")).expect("第二份备份");
+
+        // 第一份 = 两次复制之前的目标索引：只有目标原本那一条会话。
+        assert_eq!(
+            first_index["conversations"].as_array().map(Vec::len),
+            Some(1),
+            "第一份备份必须是操作前的原件：{first_index}"
+        );
+        assert_eq!(
+            first_index.get("current").and_then(Value::as_str),
+            Some(CONV_EXISTING)
+        );
+        // 第二份 = 第一次复制之后的目标索引：原件 + 第一份副本（证明第一次真的写过）。
+        assert_eq!(
+            second_index["conversations"].as_array().map(Vec::len),
+            Some(2),
+            "第二份备份必须是第一次复制之后的现场：{second_index}"
+        );
+    }
