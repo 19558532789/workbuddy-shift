@@ -407,6 +407,8 @@ include!("sync.rs");
 
 include!("sync_plan_reasons.rs");
 
+include!("id_rewrite.rs");
+
 include!("exec.rs");
 
 include!("recovery.rs");

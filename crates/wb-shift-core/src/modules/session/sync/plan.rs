@@ -1,5 +1,6 @@
 //! 同步写入计划：逐项重新校验凭据与内容版本，输出可执行计划或跳过 / 拒绝原因。
 use super::*;
+use crate::modules::rewrite::rewrite_ids_in_text;
 // 侧别与原因的措辞只有一份实现（`session_link::sync_decision`），VS Code 入口共用。
 use crate::modules::session_link::unverifiable_sides;
 
@@ -219,9 +220,15 @@ pub(in crate::modules::session) fn plan_sync_selection(
             target_snapshot.normalized.clone(),
         )
     } else {
-        let mut incoming_text = source_snapshot
-            .text
-            .replace(&source_member.session_id, &target_member.session_id);
+        // 逐行精确等值替换，不是整串 `.replace()`：用户消息里「包含但不等于」来源 id 的
+        // 文字（「见会话 `<id>`-backup」这类贴过的日志）属于用户内容，整串替换会把它静默
+        // 改写成目标 id；而 `session_link` 的摘要把 id 归一成占位符，写后自检抓不到这类
+        // 破坏。与 IDE 通道、本通道的复制路径共用 `modules::rewrite` 同一份实现。
+        let mut incoming_text = rewrite_ids_in_text(
+            &source_snapshot.text,
+            &source_member.session_id,
+            &target_member.session_id,
+        );
         // 来源会话已经结束，却把最后一条 assistant 消息留在 `incomplete`——这正是
         // 「副本永久思考中」的那个残缺，同步（覆盖与追加都走这条路）不能原样搬过去。
         // 来源仍在运行时按原字节搬运（见 [`source_settled_for_normalize`]）。

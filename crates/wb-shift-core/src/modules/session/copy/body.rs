@@ -1,5 +1,6 @@
 //! 复制正文：正文路径解析、读取、末条 incomplete 归一与原子写入。
 use super::*;
+use crate::modules::rewrite::rewrite_ids_in_text;
 
 /// 目标正文路径：目标档 `projects` 下沿用源文件所在的工作区子目录。
 ///
@@ -31,8 +32,14 @@ pub(in crate::modules::session) struct CopyBody {
 
 /// 算出副本要写的正文与它的期望摘要。
 ///
-/// 先把源正文里的会话 id 换成目标 id，再归一最后一条 assistant 消息的 `incomplete`（见
-/// [`normalize_copy_tail`]），最后按**同一份待写入文本**计算归一化摘要。
+/// 先把源正文里的会话 id 换成目标 id（[`crate::modules::rewrite::rewrite_ids_in_text`]：
+/// **逐行精确等值替换**，不是整串 `.replace()`），再归一最后一条 assistant 消息的
+/// `incomplete`（见 [`normalize_body_tail`]），最后按**同一份待写入文本**计算归一化摘要。
+///
+/// 为什么必须是精确等值替换而不是整串替换：用户消息里贴过的会话 id 字面量（「见会话
+/// `<id>`-backup」这类**包含但不等于**的串）属于用户内容，整串替换会把它静默改写；
+/// 而 `session_link` 的摘要把会话 id 归一成占位符，写后自检抓不到这类破坏——只能在
+/// 写入层拒绝整串替换。语义与 IDE 通道逐字相同（同一份函数）。
 ///
 /// 为什么必须在这里算、而不是写完再改正文：`session_link::normalize_jsonl` 对每一行
 /// 原始 JSON 文本做哈希（只把本副本的 session id 换成固定标记），`status` 字段一变，
@@ -45,7 +52,10 @@ pub(in crate::modules::session) fn copy_body(
     cid: &str,
     new_cid: &str,
 ) -> Result<CopyBody, String> {
-    let text = normalize_body_tail(&snapshot.text.replace(cid, new_cid), NORMALIZE_REASON_COPY);
+    let text = normalize_body_tail(
+        &rewrite_ids_in_text(&snapshot.text, cid, new_cid),
+        NORMALIZE_REASON_COPY,
+    );
     let normalized = session_link::normalize_jsonl(&text, new_cid)
         .map_err(|reason| format!("复制后的内容无法校验（{reason}），未复制"))?;
     Ok(CopyBody { text, normalized })
