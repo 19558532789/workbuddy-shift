@@ -2,7 +2,6 @@ import { CircleAlert, Loader2 } from "lucide-react";
 import { creditResourceName } from "@/lib/credit-package-names";
 import { type CreditBarTones, useCreditBarTones } from "@/lib/credit-bar-palette";
 import { formatAmount, formatDateTime, formatFullDateTime, pad2 } from "@/lib/format";
-import { statsRangeLabel, type StatsRangeKey } from "@/lib/stats-range";
 import { cn } from "@/lib/utils";
 import type {
   CreditExpiry,
@@ -10,53 +9,85 @@ import type {
 } from "@/lib/types";
 
 import { expiryClass } from "@/components/account-card/formatters";
-import { UNKNOWN_START_AT_NOTICE, filterResourcesByRange, isKnownStartAt, sortResourcesByExpiry } from "./detail-filters";
+import { sortResourcesByExpiry } from "./detail-filters";
 
-/** `MM/DD`（完整时刻放 `title`）：紧凑表格里年份没有信息量，月份日期足够排序判断。 */
-function shortMonthDay(value: number | null | undefined): string | null {
+/** `MM/DD HH:mm:ss`：获取与到期都要到秒，便于对齐「同一秒发放的包」和精确判断临期。 */
+function shortMoment(value: number | null | undefined): string | null {
   if (!value) return null;
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return null;
-  return `${pad2(date.getMonth() + 1)}/${pad2(date.getDate())}`;
+  return `${pad2(date.getMonth() + 1)}/${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
 }
 
-/** 到期日的 `MM/DD`；没有或无法解析的到期时间即长期。 */
-function shortExpiry(expireAt: number | null): string {
-  return shortMonthDay(expireAt) ?? "长期";
+/** 到期时刻；没有或无法解析的到期时间即长期。 */
+function expiryMoment(expireAt: number | null): string {
+  return shortMoment(expireAt) ?? "长期";
 }
 
-/** 未使用（剩余 === 总量）时的中性色：灰 = 还没动过，不是「已用完」。 */
-const UNUSED_BAR = "bg-muted-foreground/35";
+/** 24 小时内到期：即将失效，用危险红顶格提醒（已过期的包不展示，所以红色专门留给这一档）。 */
+const URGENT_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/** 距到期是否已进入最后 24 小时（含已到期）。到期时间缺失 = 长期包，永远不算紧急。 */
+export function isUrgentExpiry(resource: CreditResource, now: number): boolean {
+  const expireAt = resource.expireAt;
+  if (typeof expireAt !== "number" || !Number.isFinite(expireAt)) return false;
+  return expireAt - now <= URGENT_WINDOW_MS;
+}
 
 /**
- * 迷你条的配色：过期红 / 临期橙（已登记的例外）> 未使用灰 > 正常可用色。
- * 正常可用色跟随「设置 → 外观 → 积分条状态色」（默认主题蓝，可选绿橙红里的绿）。
+ * 迷你条的配色，三档，优先级从高到低：
+ *
+ * 1. **24 小时内到期 → 红**。已过期的包在列表里已经不展示（`remaining > 0` 过滤 +
+ *    到期即视作不可用），所以红色这一档专门表示「再不用就没了」。
+ * 2. **7 天内到期（临近但还有一天以上）→ 橙**，即后端的 `expiringSoon`。
+ * 3. **其余一律正常色**（跟随设置里的主题蓝 / 绿橙红）。**未使用的包也用正常色**，
+ *    不再有灰色档：灰色会被读成「已用完/不可用」，而这批包恰恰是完整可用的。
  */
-function barTone(resource: CreditResource, tones: CreditBarTones): string {
-  if (resource.expired) return tones.expired;
+function barTone(resource: CreditResource, tones: CreditBarTones, now: number): string {
+  if (isUrgentExpiry(resource, now)) return tones.expired;
   if (resource.expiringSoon) return tones.expiringSoon;
-  if (resource.used <= 0) return UNUSED_BAR;
   return tones.normal;
 }
 
 /**
- * 列宽固定：名称自适应，其余五列定宽（资源包 / 获取 / 到期 / 已用 / 剩余 / 占比）。
+ * 列宽交给 `<table>` 的 `colgroup` 统一计算，不再用 grid。
  *
- * `grid` 与 `grid-cols-*` 必须写在同一个常量里：Tailwind 的 `grid-cols-*` 只输出
- * `grid-template-columns`，不负责 `display:grid`。少了 `grid`，六个 `span` 会按行内流
- * 排布，进度条被拉成整行宽（0.5.0 的用户可见错乱）。
+ * 曾经用「每行一个独立 grid」的写法，`auto` 列在每一行里**各算各的宽度**：表头那行
+ * 的「账号」只有两个字、数据行里账号名有五六个字，两行算出来的列位置不一样，
+ * 整张表左右歪掉（2026-11-30 实证截图）。真表格由同一个表格上下文算列宽，
+ * 表头与数据行天然对齐，行高也不会被 `MM/DD HH:mm:ss` 换行撑破。
  */
-const GRID_COLUMNS = "grid grid-cols-[minmax(0,1fr)_52px_52px_64px_104px_64px]";
+
+/**
+ * `<table>` 的最小宽度：放不进卡片时横向滚动，而不是让 `colgroup` 的定宽列被压缩或裁掉。
+ *
+ * `colgroup` 给账号/获取/到期/已用/剩余/占比 定了 px（110+112+112+56+104+64 = 558），
+ * 名称列吃剩余宽度，但它自己的左右 padding 与表头「资源包」仍是硬下限：单账号合计
+ * 约 480px、跨账号约 590px。外层 `Card` 是 `overflow-hidden`（`account-details.tsx`），
+ * `<table>` 一旦比卡片宽，右侧「剩余 / 总量」「占比」会被直接裁掉（375px 宽下实证）。
+ *
+ * 取 620 / 720 是留余量（金额可能到千万级）：宁可早一点出现滚动条，也不要把半列内容
+ * 裁掉——时分秒精度是本次改动的目的（同一天多个包要能按时分秒区分），不能为了塞进
+ * 375px 退回到只显示 `MM/DD`。
+ */
+const MIN_TABLE_WIDTH = "min-w-[620px]";
+const MIN_TABLE_WIDTH_WITH_ACCOUNT = "min-w-[720px]";
+
+/** 一行待展示的资源包：`accountName` 只在跨账号混排时出现。 */
+interface ResourceRow {
+  resource: CreditResource;
+  accountName?: string;
+}
 
 export function ResourceBreakdown({
   credit,
   loading,
-  range,
+  accountName,
 }: {
   credit?: CreditExpiry;
   loading?: boolean;
-  /** 页面统一的统计范围：按资源包的获取时间 `startAt` 过滤。 */
-  range: StatsRangeKey;
+  /** 跨账号混排时该包所属账号名；单一账号下传空，表格不出现「账号」列。 */
+  accountName?: string;
 }) {
   // hook 必须在任何提前 return 之前取：设置页改动后本表所有条形同步换色。
   const tones = useCreditBarTones();
@@ -80,126 +111,199 @@ export function ResourceBreakdown({
     );
   }
   const allResources = credit.resources ?? [];
-  // 已用完的资源包即使还没到期也不再占用明细列表
-  const activeResources = allResources.filter((resource) => resource.remaining > 0);
   if (allResources.length === 0) {
     return <div className="px-4 py-8 text-center text-sm text-muted-foreground sm:px-5">当前没有可展示的资源包。</div>;
   }
+  // 已用完的资源包即使还没到期也不再占用明细列表（沿用既有口径）。
+  const activeResources = allResources.filter((resource) => resource.remaining > 0);
   if (activeResources.length === 0) {
     return <div className="px-4 py-8 text-center text-sm text-muted-foreground sm:px-5">当前没有可用积分，已用完的资源包不展示。</div>;
   }
-  // 日期范围按获取时间二次过滤；获取时间未知的资源包始终保留并在行内标注，
-  // 所以表头的个数与总剩余始终等于下方可见列表。
-  // 排序按到期时间升序：后端顺序没有时间语义，临期包需要优先露出。
-  const resources = sortResourcesByExpiry(filterResourcesByRange(activeResources, range));
-  const rangeFiltered = range !== "all";
-  if (resources.length === 0) {
-    return (
-      <div className="px-4 py-8 text-center text-sm text-muted-foreground sm:px-5">
-        {`「${statsRangeLabel(range)}」内没有获取的资源包，可切换为「全部」查看。`}
-      </div>
-    );
+  // **不按页面顶部的统计范围筛选**（2026-11-30 用户实证）。
+  //
+  // 那个「统计范围」是给**请求用量**用的（按请求时间切片），套到资源包上会得到与
+  // 「我想看剩余积分明细」相反的结果：近 7 天发的每日奖励积分早已用完，一筛就只剩
+  // 昨天刚发、还没动过的那几个（100/100、已用 —），既看不到消耗也看不到其他积分包。
+  // 资源包没有「时间段」语义——它的生命周期由获取日与到期日界定。
+  //
+  // 排序仍按到期时间升序：后端顺序没有时间语义，临期包需要优先露出。
+  const rows: ResourceRow[] = sortResourcesByExpiry(activeResources).map((resource) => ({
+    resource,
+    accountName,
+  }));
+  return (
+    <ResourceTable
+      rows={rows}
+      tones={tones}
+      updatedAt={credit.updatedAt}
+      showAccount={Boolean(accountName)}
+    />
+  );
+}
+
+/**
+ * 资源包表格：单一账号与跨账号混排**共用同一套渲染**。
+ *
+ * 跨账号时多一列「账号」（`showAccount`），其余列与单账号完全一致——混排的价值就是
+ * 让所有包按到期时间排成一条时间线，所以不能按账号分段（那样每段各自排序，
+ * 「最快到期的包」就被埋在某一段里了）。
+ */
+export function ResourceTable({
+  rows,
+  tones,
+  updatedAt,
+  showAccount,
+}: {
+  rows: ResourceRow[];
+  tones: CreditBarTones;
+  /** 最新采集时间；跨账号混排时取各账号的最大值，由调用方算好传入。 */
+  updatedAt?: number;
+  showAccount: boolean;
+}) {
+  if (rows.length === 0) {
+    return <div className="px-4 py-8 text-center text-sm text-muted-foreground sm:px-5">当前没有可展示的资源包。</div>;
   }
-  const totalRemaining = resources.reduce((sum, resource) => sum + resource.remaining, 0);
-  const unknownStartAtCount = resources.filter((resource) => !isKnownStartAt(resource.startAt)).length;
+  const totalRemaining = rows.reduce((sum, row) => sum + row.resource.remaining, 0);
+  // 「24 小时内到期」是相对当下判定的；渲染时取一次，避免每行各取一次时钟。
+  const now = Date.now();
 
   return (
     <div className="min-w-0">
-      {rangeFiltered && unknownStartAtCount > 0 && (
-        <div className="flex items-start gap-2 border-b bg-warning-soft px-4 py-2 text-[11px] text-warning-foreground sm:px-5">
-          <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
-          <span>
-            {UNKNOWN_START_AT_NOTICE}
-            {`（${unknownStartAtCount} 个）`}
-          </span>
-        </div>
-      )}
-      {/* 表头即结论：按什么筛选、共几个包、还剩多少、什么时候采的 */}
+      {/* 表头即结论：共几个包、还剩多少、什么时候采的 */}
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-border/60 px-4 py-2 text-[11px] leading-5 text-muted-foreground sm:px-5">
         <span className="min-w-0">
-          {rangeFiltered && `按获取时间「${statsRangeLabel(range)}」筛选 · `}
-          共 {resources.length} 个资源包 · 合计剩余{" "}
+          共 {rows.length} 个资源包 · 合计剩余{" "}
           <span className="font-medium tabular-nums text-foreground">{formatAmount(totalRemaining)}</span>
         </span>
         <span className="min-w-0 tabular-nums">
-          {credit.updatedAt ? `最近采集 ${formatDateTime(credit.updatedAt)}` : "最近采集 —"}
+          {updatedAt ? `最近采集 ${formatDateTime(updatedAt)}` : "最近采集 —"}
         </span>
       </div>
-      {/* 行高 34px 换一屏能看 18 行以上 */}
-      <div
-        className={cn(
-          GRID_COLUMNS,
-          "items-center gap-3 border-b border-border/40 px-4 py-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground sm:px-5",
-        )}
-      >
-        <span>资源包</span>
-        <span className={cn("text-right", rangeFiltered && "text-foreground")}>获取</span>
-        <span className="text-right">到期</span>
-        <span className="text-right">已用</span>
-        <span className="text-right">剩余 / 总量</span>
-        <span className="text-right">占比</span>
-      </div>
-      <div className="divide-y divide-border/60">
-        {resources.map((resource, index) => {
-          const ratio =
-            resource.total > 0
-              ? Math.min(100, Math.max(0, (resource.remaining / resource.total) * 100))
-              : 0;
-          const unused = resource.used <= 0;
-          const name = creditResourceName(resource, "未命名资源包");
-          const knownStartAt = isKnownStartAt(resource.startAt);
-          return (
-            <div
-              key={`${resource.packageCode || resource.packageName || "resource"}-${index}`}
-              className={cn(GRID_COLUMNS, "h-[34px] min-w-0 items-center gap-3 px-4 text-xs sm:px-5")}
-            >
-              <span className="min-w-0 truncate font-medium" title={name}>
-                {name}
-              </span>
-              <span
-                className={cn("text-right tabular-nums", !knownStartAt && "text-warning-foreground")}
-                title={knownStartAt ? formatFullDateTime(resource.startAt) : "获取时间未知，不参与日期范围筛选"}
-              >
-                {knownStartAt ? shortMonthDay(resource.startAt) : "未知"}
-              </span>
-              <span
-                className={cn(
-                  "text-right tabular-nums",
-                  expiryClass(resource.expired, resource.expiringSoon),
-                )}
-                title={resource.expired ? "已到期" : formatFullDateTime(resource.expireAt)}
-              >
-                {shortExpiry(resource.expireAt)}
-              </span>
-              <span className="text-right tabular-nums text-muted-foreground">
-                {unused ? "—" : formatAmount(resource.used)}
-              </span>
-              <span className="min-w-0 text-right tabular-nums">
-                <span
-                  className={cn(
-                    "text-[15px] font-semibold leading-none",
-                    unused ? "text-muted-foreground" : "text-foreground",
-                  )}
+      {/* 真表格：列宽由同一个表格统一计算，表头与数据行天然对齐。
+          不能用「每行一个独立 grid」——`auto` 列在每行里各算各的，表头与数据行的
+          列位置会错开（2026-11-30 实证截图：账号/获取/到期整列歪掉）。 */}
+      {/* 窄屏：定宽列 + `whitespace-nowrap` 的时间列放不进卡片时横向滚动，
+          不让 `overflow-hidden` 的卡片把右侧列裁掉（对齐 official-usage.tsx 的请求明细表）。
+          上面那行「共 N 个资源包 · 合计剩余」在滚动区外，横滚时保持不动。 */}
+      <div className="min-w-0 overflow-x-auto">
+        <table
+          className={cn(
+            "w-full table-auto border-collapse text-xs",
+            showAccount ? MIN_TABLE_WIDTH_WITH_ACCOUNT : MIN_TABLE_WIDTH,
+          )}
+        >
+          <colgroup>
+            {/* 名称列吃掉剩余宽度；其余列由内容宽度决定。 */}
+            <col />
+            {showAccount && <col className="w-[110px]" />}
+            <col className="w-[112px]" />
+            <col className="w-[112px]" />
+            <col className="w-[56px]" />
+            <col className="w-[104px]" />
+            <col className="w-[64px]" />
+          </colgroup>
+          <thead>
+            <tr className="border-b border-border/40 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+              <th scope="col" className="px-4 py-1 text-left font-medium sm:px-5">
+                资源包
+              </th>
+              {showAccount && (
+                <th scope="col" className="px-0 py-1 text-left font-medium">
+                  账号
+                </th>
+              )}
+              <th scope="col" className="px-0 py-1 text-right font-medium">
+                获取
+              </th>
+              <th scope="col" className="px-0 py-1 text-right font-medium">
+                到期
+              </th>
+              <th scope="col" className="px-0 py-1 text-right font-medium">
+                已用
+              </th>
+              <th scope="col" className="px-0 py-1 text-right font-medium">
+                剩余 / 总量
+              </th>
+              <th scope="col" className="px-0 py-1 text-right font-medium sm:pr-5">
+                占比
+              </th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-border/60">
+            {rows.map(({ resource, accountName: rowAccount }, index) => {
+              const ratio =
+                resource.total > 0
+                  ? Math.min(100, Math.max(0, (resource.remaining / resource.total) * 100))
+                  : 0;
+              const unused = resource.used <= 0;
+              const urgent = isUrgentExpiry(resource, now);
+              const name = creditResourceName(resource, "未命名资源包");
+              return (
+                <tr
+                  key={`${rowAccount ?? ""}-${resource.packageCode || resource.packageName || "resource"}-${index}`}
+                  className="h-[34px]"
                 >
-                  {formatAmount(resource.remaining)}
-                </span>
-                <span className="ml-1 text-[11px] font-normal text-muted-foreground">
-                  / {formatAmount(resource.total)}
-                </span>
-              </span>
-              <span
-                className="ml-auto h-1.5 w-16 overflow-hidden rounded-full bg-muted"
-                aria-hidden="true"
-                title={`${ratio.toFixed(0)}%`}
-              >
-                <span
-                  className={cn("block h-full rounded-full", barTone(resource, tones))}
-                  style={{ width: `${ratio}%` }}
-                />
-              </span>
-            </div>
-          );
-        })}
+                  <td className="max-w-0 truncate px-4 font-medium sm:px-5" title={name}>
+                    {name}
+                  </td>
+                  {showAccount && (
+                    <td className="max-w-0 truncate px-0 text-muted-foreground" title={rowAccount || "未命名账号"}>
+                      {rowAccount || "—"}
+                    </td>
+                  )}
+                  <td
+                    className="whitespace-nowrap px-0 text-right tabular-nums"
+                    title={formatFullDateTime(resource.startAt)}
+                  >
+                    {shortMoment(resource.startAt) ?? "未知"}
+                  </td>
+                  <td
+                    className={cn(
+                      "whitespace-nowrap px-0 text-right tabular-nums",
+                      // 文字颜色与条形同一套三档：24h 内红、临期橙、其余维持次要色。
+                      urgent ? "text-danger" : expiryClass(resource.expired, resource.expiringSoon),
+                    )}
+                    title={
+                      urgent
+                        ? `24 小时内到期：${formatFullDateTime(resource.expireAt)}`
+                        : formatFullDateTime(resource.expireAt)
+                    }
+                  >
+                    {expiryMoment(resource.expireAt)}
+                  </td>
+                  <td className="px-0 text-right tabular-nums text-muted-foreground">
+                    {unused ? "—" : formatAmount(resource.used)}
+                  </td>
+                  <td className="px-0 text-right tabular-nums">
+                    <span
+                      className={cn(
+                        "text-[15px] font-semibold leading-none",
+                        unused ? "text-muted-foreground" : "text-foreground",
+                      )}
+                    >
+                      {formatAmount(resource.remaining)}
+                    </span>
+                    <span className="ml-1 text-[11px] font-normal text-muted-foreground">
+                      / {formatAmount(resource.total)}
+                    </span>
+                  </td>
+                  <td className="px-0 text-right sm:pr-5">
+                    <span
+                      className="ml-auto inline-block h-1.5 w-16 overflow-hidden rounded-full bg-muted align-middle"
+                      aria-hidden="true"
+                      title={`${ratio.toFixed(0)}%`}
+                    >
+                      <span
+                        className={cn("block h-full rounded-full", barTone(resource, tones, now))}
+                        style={{ width: `${ratio}%` }}
+                      />
+                    </span>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
       </div>
     </div>
   );
