@@ -174,6 +174,7 @@
             },
             latest_at: None,
             list_facts: None,
+            repairs: Default::default(),
         };
         SyncItemPlan {
             group_id: "group-under-test".to_string(),

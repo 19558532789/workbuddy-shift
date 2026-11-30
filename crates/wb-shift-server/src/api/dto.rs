@@ -184,6 +184,10 @@ pub(crate) struct CopySessionsRequest {
     pub(crate) ignore_aux_data: bool,
     /// 同时把源账号的工作记忆（`MEMORY.md`）追加到目标账号（issue #209），缺省 false。
     pub(crate) copy_memory: bool,
+    /// 显式允许跳过拦路的中间坏行（issue #45）：只由二次确认框的「跳过并继续」传 true。
+    ///
+    /// 缺省 false = fail-closed：坏行照旧拒绝，客户端不会在用户不知情时丢记录。
+    pub(crate) drop_damaged_lines: bool,
 }
 
 /// `POST /api/sessions/copy-cross`。
@@ -197,6 +201,8 @@ pub(crate) struct CopySessionsCrossRequest {
     pub(crate) ignore_aux_data: bool,
     /// 同时把源账号的工作记忆（`MEMORY.md`）追加到目标账号（issue #209），缺省 false。
     pub(crate) copy_memory: bool,
+    /// 显式允许跳过拦路的中间坏行（issue #45）：只由二次确认框的「跳过并继续」传 true。
+    pub(crate) drop_damaged_lines: bool,
 }
 
 /// `POST /api/session-links/preview`。

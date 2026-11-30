@@ -83,6 +83,8 @@ pub fn read_session_content(conv_dir: &Path, conversation_id: &str) -> ContentSt
         // `updated_at`，保持与改造前一致的展示时间。
         latest_at: None,
         list_facts: None,
+        // 插件侧正文是「一条消息一格文件」的索引，不存在 JSONL 跨行合并或跳过坏行的形态。
+        repairs: session_link::RepairSummary::default(),
     })
 }
 

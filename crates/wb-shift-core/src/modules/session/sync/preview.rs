@@ -2,7 +2,8 @@
 use super::liveness::{group_rows_alive, representative_member};
 use super::*;
 use crate::modules::session_link::{
-    fingerprint_cache, stamp_content, BoundedCache, ContentStamp, FingerprintedContent,
+    fingerprint_cache, stamp_content, BoundedCache, ContentDiagnostic, ContentStamp,
+    FingerprintedContent, ReadPolicy,
 };
 use std::sync::OnceLock;
 
@@ -233,8 +234,7 @@ fn fingerprint_binding(
 /// 远低于「打开 106 个组后 RSS 增长 < 30 MB」的验收口径。
 pub(in crate::modules::session) const PREVIEW_DECISION_CAPACITY: usize = 2048;
 
-/// 预览判定的缓存键：**两侧内容身份 + 共同基线**，绝不能只按 session_id。
-///
+/// 预览判定的缓存键：**两侧内容身份 + 共同基线**，绝不能只按 session_id。///
 /// 两侧身份取 [`ContentStamp`]（规范化绝对路径 + session_id + len + mtime_ns）：
 /// `len` 与 `mtime_ns` 任一变化就换了一个键，因此内容真正变了必然 miss，
 /// 不会返回陈旧判定；`session_id` 必须在键里——归一化摘要按本副本 session_id 归一，
@@ -283,6 +283,11 @@ pub(in crate::modules::session) struct PreviewDecisionEntry {
     pub(in crate::modules::session) decision: SyncDecision,
     pub(in crate::modules::session) source: FingerprintedContent,
     pub(in crate::modules::session) target: FingerprintedContent,
+    /// 判定不可验证时的可操作诊断（来源侧优先，其次是目标侧）。
+    ///
+    /// 跟着判定一起缓存，而不是每次预览现读：否则同一组「第一次预览给路径、第二次预览
+    /// 因为命中缓存就只剩一句无法确认」，用户会以为工具在随机丢信息。
+    pub(in crate::modules::session) diagnostic: Option<ContentDiagnostic>,
 }
 
 impl PreviewDecisionEntry {
@@ -291,11 +296,13 @@ impl PreviewDecisionEntry {
         decision: SyncDecision,
         source: FingerprintedContent,
         target: FingerprintedContent,
+        diagnostic: Option<ContentDiagnostic>,
     ) -> Self {
         Self {
             decision,
             source,
             target,
+            diagnostic,
         }
     }
 }
@@ -321,6 +328,8 @@ struct ContentProbe {
     stamp: ContentStamp,
     fingerprint: FingerprintedContent,
     state: Option<ContentState>,
+    /// 本次实读时得到的可操作诊断（命中指纹缓存的一侧为 `None`：缓存只存可读内容）。
+    diagnostic: Option<ContentDiagnostic>,
 }
 
 impl ContentProbe {
@@ -328,22 +337,34 @@ impl ContentProbe {
     fn take_state(&mut self) -> ContentState {
         match self.state.take() {
             Some(state) => state,
-            None => state_of_stamp(&self.stamp),
+            None => {
+                // 补读时顺手把诊断留下：预览项要告诉用户「哪一行坏了」，
+                // 而补读是本次唯一一次读文件的机会。
+                let (state, diagnostic) = state_and_diagnostic_of_stamp(&self.stamp);
+                self.diagnostic = diagnostic;
+                state
+            }
         }
     }
 }
 
-/// 按身份探测结果真实读取一次正文（`Missing` 不必读，其余一律实读）。
-fn state_of_stamp(stamp: &ContentStamp) -> ContentState {
+/// 按身份探测结果真实读取一次正文（`Missing` 不必读，其余一律实读），并给出诊断。
+///
+/// 只有真的读不出内容时才会有 `Some(diagnostic)`。判定口径仍是 `Strict`（预览是**判定**
+/// 视图：放宽它会让预览说「可同步」、执行时却拒绝），诊断只多告诉用户「坏在哪一行」，
+/// 不改变任何判定结论。
+fn state_and_diagnostic_of_stamp(
+    stamp: &ContentStamp,
+) -> (ContentState, Option<ContentDiagnostic>) {
     match stamp {
         ContentStamp::Stamped {
             path, session_id, ..
-        } => session_link::read_content_snapshot(path, session_id),
+        } => session_link::read_content_snapshot_diag(path, session_id, ReadPolicy::Strict),
         // 没有正文文件：与 `member_content_state` 同口径按 Missing 处理（不当作空正文）。
-        ContentStamp::Missing => ContentState::Missing,
+        ContentStamp::Missing => (ContentState::Missing, None),
         // 元数据不可信时没有失效依据：调用方在 `probe_member` 里已经实读过，
         // 正常不会走到这里；真的走到就按不可验证处理，绝不猜测内容未变。
-        ContentStamp::Unavailable(reason) => ContentState::Unavailable(reason.clone()),
+        ContentStamp::Unavailable(reason) => (ContentState::Unavailable(reason.clone()), None),
     }
 }
 
@@ -357,6 +378,7 @@ fn probe_member(paths: &SessionPaths, session_id: &str) -> ContentProbe {
             stamp: ContentStamp::Missing,
             fingerprint: FingerprintedContent::Missing,
             state: Some(ContentState::Missing),
+            diagnostic: None,
         };
     };
     let stamp = stamp_content(&path, session_id);
@@ -366,9 +388,12 @@ fn probe_member(paths: &SessionPaths, session_id: &str) -> ContentProbe {
             stamp,
             fingerprint: FingerprintedContent::Ready(fingerprint),
             state: None,
+            // 缓存只存「可读」内容：命中即代表读得出来，没有诊断可给。
+            diagnostic: None,
         };
     }
-    let state = session_link::read_content_snapshot(&path, session_id);
+    let (state, diagnostic) =
+        session_link::read_content_snapshot_diag(&path, session_id, ReadPolicy::Strict);
     let fingerprint = FingerprintedContent::from_state(&state, session_id, &stamp);
     if let FingerprintedContent::Ready(ready) = &fingerprint {
         fingerprint_cache().store(&stamp, ready.clone());
@@ -377,6 +402,7 @@ fn probe_member(paths: &SessionPaths, session_id: &str) -> ContentProbe {
         stamp,
         fingerprint,
         state: Some(state),
+        diagnostic,
     }
 }
 
@@ -426,6 +452,11 @@ fn cached_decision(
     let source_state = source.take_state();
     let target_state = target.take_state();
     let decision = session_link::decide_sync(&source_state, &target_state, baseline);
+    // 诊断只有「读不出来」的一侧才有；判定可验证时两侧都是 None，不会给正常会话多出字段。
+    let diagnostic = source
+        .diagnostic
+        .clone()
+        .or_else(|| target.diagnostic.clone());
     let entry = PreviewDecisionEntry::new(
         decision,
         FingerprintedContent::from_state(
@@ -438,6 +469,7 @@ fn cached_decision(
             &session_id_of(&target.stamp),
             &target.stamp,
         ),
+        diagnostic,
     );
     // 回填前再核一次身份：读取期间被改写的正文不得挂在旧键上。
     if let Some(key) = key {
@@ -723,6 +755,7 @@ pub(in crate::modules::session) fn preview_group_item(
         decision,
         source: source_content,
         target: target_content,
+        diagnostic,
     } = if rows_match {
         cached_decision(&mut source_probe, &mut target_probe, &baseline)
     } else {
@@ -732,6 +765,8 @@ pub(in crate::modules::session) fn preview_group_item(
             SyncDecision::unknown("会话记录缺失或归属异常，对应的会话已失效"),
             source_probe.fingerprint,
             target_probe.fingerprint,
+            // 行都不在了，正文路径无从谈起：不编造诊断。
+            None,
         )
     };
     let reason = decision.reason.clone();
@@ -802,6 +837,11 @@ pub(in crate::modules::session) fn preview_group_item(
             "plugin": expert.plugin,
             "name": expert.name,
         });
+    }
+    // 判定不可验证时把「哪个文件、哪一行」直接摊在这一项上：与列表卡、组详情共用同一份
+    // 诊断形态，三处才能说得一样。能验证的会话不会有这个字段，载荷零增长。
+    if let Some(diagnostic) = diagnostic.as_ref() {
+        item["contentDiagnostic"] = diagnostic.to_payload();
     }
     if let Some(action) = archive_action.as_deref() {
         item["archiveAction"] = json!(action);
@@ -1034,6 +1074,7 @@ mod tests {
             SyncDecision::unknown("capacity"),
             FingerprintedContent::Missing,
             FingerprintedContent::Missing,
+            None,
         );
         for index in 0..PREVIEW_DECISION_CAPACITY + 1 {
             cache.insert(eviction_key(index), entry.clone());

@@ -9,7 +9,9 @@
 //! 复制读源 → 严格校验失败 → 本模块给出「可解释、有损性明确」的修复结果 → 复制继续，
 //! 源文件与严格校验行为都不变。修复结果必须能重新通过严格校验，否则一律报错。
 
-use super::content::{describe_parse_failure, normalize_jsonl};
+use super::content::{
+    describe_parse_failure, line_excerpt, normalize_jsonl, DroppedLine, MergedSpan,
+};
 
 /// 一次复制前的 JSONL 修复结果。
 ///
@@ -34,6 +36,12 @@ pub struct JsonlRepair {
     /// 剥掉之后记录还在（中间行也能修）；粘连拆行则是两个值挤在同一行。混在一起会让
     /// 报告把「有填充」说成「有粘连」。
     pub nul_stripped: Vec<(usize, usize)>,
+    /// 被**显式跳过**的中间坏行（行号 / 字节数 / 脱敏摘要）。只有传入
+    /// `drop_bad_lines = true` 才可能非空：默认路径永远拒绝，不会静默丢行。
+    ///
+    /// 与 `dropped_tail_line` 分开记：末行截断是「客户端没写完」，跳过中间坏行是
+    /// 「用户确认放弃这一行」，两者在报告里的措辞与责任完全不同。
+    pub dropped_lines: Vec<DroppedLine>,
 }
 
 /// 复制路径上的 JSONL 修复：`Ok(None)` 表示严格校验本来就能通过，无需修复。
@@ -67,6 +75,23 @@ pub fn repair_jsonl_for_copy(
     text: &str,
     own_session_id: &str,
 ) -> Result<Option<JsonlRepair>, String> {
+    // 默认路径：不丢任何行（fail-closed）。只有用户显式确认后才走
+    // [`repair_jsonl_for_copy_with`] 的丢弃分支。
+    repair_jsonl_for_copy_with(text, own_session_id, false)
+}
+
+/// 带「是否允许跳过中间坏行」的修复入口。
+///
+/// `drop_bad_lines = false`（默认，所有存量调用点）与 [`repair_jsonl_for_copy`] 逐字等价：
+/// 修不出来就报错。`true` 只在用户**显式确认**「跳过这一行」之后由调用方传入，此时
+/// 修不出来的行被整行丢弃，并记账行号 / 字节数 / 脱敏摘要，供报告与操作日志回显。
+///
+/// 无论哪种取值，修复后的正文都必须重新通过严格校验才返回。
+pub fn repair_jsonl_for_copy_with(
+    text: &str,
+    own_session_id: &str,
+    drop_bad_lines: bool,
+) -> Result<Option<JsonlRepair>, String> {
     let original_reason = match normalize_jsonl(text, own_session_id) {
         Ok(_) => return Ok(None),
         Err(reason) => reason,
@@ -84,6 +109,7 @@ pub fn repair_jsonl_for_copy(
     let mut split_lines: Vec<(usize, usize)> = Vec::new();
     let mut kept_tail_line_records: Option<usize> = None;
     let mut nul_stripped: Vec<(usize, usize)> = Vec::new();
+    let mut dropped_lines: Vec<DroppedLine> = Vec::new();
     for (index, part) in parts.iter().enumerate() {
         let line_no = index + 1;
         if index >= effective {
@@ -159,13 +185,27 @@ pub fn repair_jsonl_for_copy(
                         // 上一行必定带换行，因此修复后的正文仍然以换行结束。
                         dropped_tail_line = Some(line_no);
                     }
+                    // 用户已显式确认「跳过这一行」：整行丢弃并记账（行号 / 字节数 /
+                    // 脱敏摘要）。记账必须落到返回值里，报告与操作日志都靠它说明
+                    // 「少了哪一行、少了多少字节」，否则跳过就成了静默丢数据。
+                    _ if drop_bad_lines => {
+                        dropped_lines.push(DroppedLine {
+                            line: line_no,
+                            bytes: part.line.len(),
+                            excerpt: line_excerpt(part.line),
+                        });
+                    }
                     _ => return Err(describe_parse_failure(part.line, line_no, is_last, &error)),
                 }
             }
         }
     }
 
-    if dropped_tail_line.is_none() && split_lines.is_empty() && nul_stripped.is_empty() {
+    if dropped_tail_line.is_none()
+        && split_lines.is_empty()
+        && nul_stripped.is_empty()
+        && dropped_lines.is_empty()
+    {
         // 防御性分支：没有应用任何修复说明两次判断不一致，保守返回原始诊断。
         return Err(original_reason);
     }
@@ -183,6 +223,7 @@ pub fn repair_jsonl_for_copy(
         split_lines,
         kept_tail_line_records,
         nul_stripped,
+        dropped_lines,
     }))
 }
 
@@ -360,4 +401,163 @@ fn split_parts(text: &str) -> Vec<LinePart<'_>> {
         });
     }
     parts
+}
+
+// ---------------------------------------------------------------------------
+// 跨行 JSON 的无损合并（Lossless 策略）
+// ---------------------------------------------------------------------------
+//
+// 真实形态：一条记录被 pretty-print 成多行写进 `.jsonl`（对象里换行、缩进两个空格）。
+// 严格校验按行解析，于是每个「半截」行都会失败——但它并没有丢字节，把这几行按原文
+// 拼回去仍然是一个完整对象。这类损坏可以**无损**还原：不是猜测，是把排版还原。
+//
+// 与既有三类修复的分工（都只作用于读取，绝不回写源文件）：
+//   - 粘连拆行 / 裸 NUL / 末行截断：`repair_jsonl_for_copy`（写路径，有损性明确）；
+//   - 跨行合并：本函数（只读展示，**不丢任何字节**）。
+
+/// 一段跨行记录最多累积的行数与字节数：防病态拼接把半篇正文吞成一条。
+///
+/// 真实的 pretty-print 一条消息也就几十行、几 KB；8 行 / 64 KB 已经足够宽松，
+/// 同时把「连续几十行都解析失败」的病态文件挡在合并之外（它应该走显式跳过）。
+const REJOIN_MAX_LINES: usize = 8;
+const REJOIN_MAX_BYTES: usize = 64 * 1024;
+
+/// 把被换行拆开的记录合并回一行：`(合并后的正文, 合并了哪些段)`。
+///
+/// 合并**只动换行**：段间原来的换行换成单个空格，记录内容一个字符都不删；因此还原后的
+/// 记录与原三行解析出同一个 JSON 值（无损）。
+///
+/// 判据（缺一不可，任一条不满足就原样保留该行，交给上层按「读不出来」处理）：
+/// 1. 当前行的解析错误必须是 **EOF 类**（`EOF while parsing ...`）。`expected value`
+///    不是「没写完」而是「残行 / 垃圾」，猜不出原样，只能走 T1d 的显式跳过；
+/// 2. 向下累积后**恰好**解析出 1 个 JSON 值（`from_str` 语义：值之后只允许空白）；
+/// 3. 累积不超过 [`REJOIN_MAX_LINES`] 行 / [`REJOIN_MAX_BYTES`] 字节；
+/// 4. 对象里若带 `sessionId` / `session_id`，必须与文件主导 id 一致——否则那是别的会话
+///    的记录，合并进来等于把两个会话缝成一条。
+///
+/// 返回的 `MergedSpan.line` 是**原始文件**的行号（1-based），不是合并后的行号：诊断要
+/// 让用户能在编辑器里直接跳到那一行。
+pub(crate) fn rejoin_wrapped_lines(text: &str, own_session_id: &str) -> (String, Vec<MergedSpan>) {
+    let parts = split_parts(text);
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut merged: Vec<MergedSpan> = Vec::new();
+    let mut index = 0usize;
+    while index < parts.len() {
+        let part = &parts[index];
+        // 合法行与空行都不是「被换行拆开」的起点：原样输出，一个字节都不动。
+        if part.line.trim().is_empty() || is_valid_line(part.line) || !is_eof_failure(part.line) {
+            out.push_str(part.segment);
+            index += 1;
+            continue;
+        }
+        match try_rejoin(&parts, index, own_session_id) {
+            Some((joined, used)) => {
+                // 合并成一行：段间原来的换行换成单个空格（**不能直接删掉**——`12` 与
+                // `,` 粘在一起会把两个 token 缝成一个，宁可交给解析器拒绝）。
+                out.push_str(&joined);
+                out.push_str(parts[index + used - 1].ending());
+                merged.push(MergedSpan {
+                    line: index + 1,
+                    lines: used,
+                });
+                index += used;
+            }
+            None => {
+                out.push_str(part.segment);
+                index += 1;
+            }
+        }
+    }
+    (out, merged)
+}
+
+/// 该行是否本来就能通过严格校验。
+fn is_valid_line(line: &str) -> bool {
+    serde_json::from_str::<serde::de::IgnoredAny>(line).is_ok()
+}
+
+/// 该行的解析失败是否属于「读到末尾」（EOF 类）。
+///
+/// 只认这一类是刻意的：`expected value`（本次 issue #45 的形态）通常意味着残行或垃圾，
+/// 自动合并会把两条不相干的记录缝成一条，宁可不合并。
+fn is_eof_failure(line: &str) -> bool {
+    match serde_json::from_str::<serde::de::IgnoredAny>(line) {
+        Ok(_) => false,
+        Err(error) => error.is_eof(),
+    }
+}
+
+/// 从 `start` 起向下累积，尝试合并成恰好 1 个 JSON 值；成功返回 `(合并后的一行, 用掉的行数)`。
+///
+/// 段间用**单个空格**连接：这既让解析器把多行看成一个值，又不会把两个 token 缝成第三个
+/// token（例如数字 `12` 与 `3` 直接相连会变成 `123`）。原来的内容一个字符都不删。
+fn try_rejoin(
+    parts: &[LinePart<'_>],
+    start: usize,
+    own_session_id: &str,
+) -> Option<(String, usize)> {
+    let mut joined = String::new();
+    for used in 1..=REJOIN_MAX_LINES {
+        let part = parts.get(start + used - 1)?;
+        if used > 1 {
+            joined.push(' ');
+        }
+        joined.push_str(part.line);
+        if joined.len() > REJOIN_MAX_BYTES {
+            return None;
+        }
+        // 单行就能解析说明这一行本来就合法：不是跨行记录，不合并。
+        if used == 1 {
+            continue;
+        }
+        if serde_json::from_str::<serde::de::IgnoredAny>(&joined).is_err() {
+            continue;
+        }
+        // 恰好 1 个值（`from_str` 只允许值后有空白）且 id 一致才算合并成功。
+        if !recorded_id_matches(&joined, own_session_id) {
+            return None;
+        }
+        return Some((joined, used));
+    }
+    None
+}
+
+/// 合并结果里的 `sessionId` / `session_id` 是否与文件主导 id 一致。
+///
+/// 不是对象、或没有这两个字段时视为一致（那条记录本来就不带归属信息，没有反证）；
+/// 带了却不一样一律不合并——跨会话缝合比读不出来更危险。
+fn recorded_id_matches(joined: &str, own_session_id: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(joined) else {
+        return false;
+    };
+    let Some(object) = value.as_object() else {
+        return true;
+    };
+    let recorded = object
+        .get("sessionId")
+        .or_else(|| object.get("session_id"))
+        .and_then(serde_json::Value::as_str);
+    match recorded {
+        Some(id) => id == own_session_id.trim(),
+        None => true,
+    }
+}
+
+/// 把「合并后正文」的行号映射回**原始文件**的行号。
+///
+/// 诊断必须报用户磁盘上的行号：合并会让行数变少，直接拿合并后的行号去提示，用户按图
+/// 索骥会跳到错误的行。映射是纯算术（合并段按原行号升序、互不重叠）。
+pub(crate) fn merged_line_to_original(merged: &[MergedSpan], merged_line: usize) -> usize {
+    let mut offset = 0usize;
+    for span in merged {
+        let start_in_merged = span.line.saturating_sub(offset);
+        if merged_line < start_in_merged {
+            return merged_line + offset;
+        }
+        if merged_line == start_in_merged {
+            return span.line;
+        }
+        offset += span.lines.saturating_sub(1);
+    }
+    merged_line + offset
 }

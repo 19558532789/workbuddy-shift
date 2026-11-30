@@ -75,6 +75,7 @@ fn operation(id: &str, phase: OpPhase, lifecycle: Option<u32>) -> Operation {
         cleanup_state: None,
         last_error: None,
         aux_skipped: false,
+        dropped_lines: Vec::new(),
         created_at: 1,
         updated_at: 1,
     }

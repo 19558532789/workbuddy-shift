@@ -17,6 +17,16 @@ pub(super) struct MemberView {
     /// 兜底输入出现在 [`activity_at_of`] 里，留着这个字段只会让后续改动误用。
     pub(super) activity_at: i64,
     pub(super) content: ContentState,
+    /// 内容不可验证时的可操作诊断（正文路径 + 坏行行号）。
+    ///
+    /// 与 `content` 并列而不是塞进 `ContentState`：状态变体是全仓 130+ 处匹配的公共契约，
+    /// 诊断只是「这次为什么读不出来」的旁路信息（见 `session_link::ContentDiagnostic`）。
+    pub(super) diagnostic: Option<session_link::ContentDiagnostic>,
+    /// 展示口径（`Lossless` 无损合并读出来的快照，`text` 已清空）。
+    ///
+    /// 只在严格口径读不出来时才存在：它让卡片能显示「N 条内容（M 处已合并）」，
+    /// 而 `content`（判定口径）仍然是 `Unavailable`——展示变好看不等于可以同步。
+    pub(super) display: Option<session_link::ContentSnapshot>,
     pub(super) reason: String,
     pub(super) version_status: &'static str,
 }
@@ -450,8 +460,10 @@ pub(super) fn group_payload(
                 title,
                 project_label,
                 // 列表与详情展示的「最近更新」一律是正文最后一条消息的时间（见该函数的说明）。
-                activity_at: activity_at_of(&content, updated_at),
-                content,
+                activity_at: activity_at_of(&content.state, updated_at),
+                content: content.state,
+                diagnostic: content.diagnostic,
+                display: content.display,
                 reason: String::new(),
                 version_status: "unknown",
             }
@@ -512,12 +524,15 @@ pub(super) fn group_payload(
     let latest_activity_at = views.iter().map(|view| view.activity_at).max().unwrap_or(0);
     // 卡片摘要：取「最新有内容的活跃副本」的一条消息（只 1 条，控制列表载荷体积）。
     // 非活跃成员（已被替代 / 已失效）的正文可能早就过时，不能拿来做卡片摘要。
-    let excerpt = views
+    //
+    // 同一个代表副本同时决定列表卡的「N 条内容」与「M 处已合并」：摘要、条数、修复标注
+    // 必须出自同一份正文，否则卡片会显示「摘要来自 A、条数来自 B」的拼接结果。
+    let representative = views
         .iter()
         .filter(|view| view.member.state == MemberState::Active)
-        .filter(|view| matches!(view.content, ContentState::Ready(_)))
-        .max_by_key(|view| view.activity_at)
-        .and_then(|view| excerpt_of(&view.content));
+        .filter(|view| is_displayable(view))
+        .max_by_key(|view| view.activity_at);
+    let excerpt = representative.and_then(display_excerpt);
     let account_names = views
         .iter()
         .map(|view| view.account_name.clone())
@@ -540,6 +555,9 @@ pub(super) fn group_payload(
         // 卡片摘要（最多两行）：最近一条用户消息，没有则助手消息；无可读消息时为 `null`，
         // 前端不占位。只放 1 条是为了控制列表载荷（上百个组 × 每条 120 字）。
         "excerpt": excerpt,
+        // 「N 条内容」取代表副本的条数；读不出来时为 `null`（前端显示「无法确认」，
+        // 与组详情、同步预览共用同一句文案，见 `describeContentCount`）。
+        "recordCount": representative.and_then(display_count),
         "memberCount": group.members.len(),
         "activeMemberCount": active.len(),
         // 「跨组安全批量同步」的候选计数：前端据此显示「同步 N 个待同步组」并汇总副本数，
@@ -554,6 +572,18 @@ pub(super) fn group_payload(
         "safeSourceMemberId": safe_source.map(|index| views[index].member.member_id.clone()),
         "hasSafeSource": safe_source.is_some(),
     });
+    // 组级（列表卡）的修复记账与诊断：只从**活跃成员**里选，列表卡那一行才能与组详情
+    // 指向同一份正文。诊断优先于修复计数：无法确认比「修过」更该被用户先看到。
+    if let Some(diagnostic) = views
+        .iter()
+        .filter(|view| view.member.state == MemberState::Active)
+        .find_map(|view| view.diagnostic.as_ref())
+    {
+        result["contentDiagnostic"] = diagnostic_payload(diagnostic);
+    }
+    if let Some(repairs) = representative.and_then(display_repairs) {
+        result["contentRepairs"] = repairs;
+    }
     if include_detail {
         if let Some(divergence) = divergence {
             result["divergence"] = json!({
@@ -561,31 +591,52 @@ pub(super) fn group_payload(
                 "branches": divergence.branches.iter().map(|branch| branch.iter().map(|&index| &views[index].member.member_id).collect::<Vec<_>>()).collect::<Vec<_>>(),
             });
         }
-        let member_payloads = views.iter().map(|view| json!({
-            "memberId": view.member.member_id,
-            "accountId": view.member.account_id,
-            "uid": view.member.uid,
-            "sessionId": view.member.session_id,
-            "accountName": view.account_name,
-            "variant": session_link::member_variant(group, &view.member).as_str(),
-            "linkState": view.member.state.as_str(),
-            "versionStatus": view.version_status,
-            "title": view.title,
-            "projectLabel": view.project_label,
-            // 成员详情也展示「正文最后一条消息的时间」，与列表的 `latestActivityAt` 同源，
-            // 避免列表说三天前、详情说刚刚。
-            "updatedAt": view.activity_at,
-            "recordCount": content_count(&view.content),
-            "contentPreview": content_preview(&view.content),
-            "contentState": content_state_name(&view.content),
-            "reason": view.reason,
-            "canBeSource": view.member.state == MemberState::Active && matches!(view.content, ContentState::Ready(_)),
-        })).collect::<Vec<_>>();
+        let member_payloads = views.iter().map(|view| {
+            let mut payload = json!({
+                "memberId": view.member.member_id,
+                "accountId": view.member.account_id,
+                "uid": view.member.uid,
+                "sessionId": view.member.session_id,
+                "accountName": view.account_name,
+                "variant": session_link::member_variant(group, &view.member).as_str(),
+                "linkState": view.member.state.as_str(),
+                "versionStatus": view.version_status,
+                "title": view.title,
+                "projectLabel": view.project_label,
+                // 成员详情也展示「正文最后一条消息的时间」，与列表的 `latestActivityAt` 同源，
+                // 避免列表说三天前、详情说刚刚。
+                "updatedAt": view.activity_at,
+                "recordCount": display_count(view),
+                "contentPreview": content_preview(&view.content),
+                "contentState": display_state_name(view),
+                "reason": view.reason,
+                "canBeSource": view.member.state == MemberState::Active && matches!(view.content, ContentState::Ready(_)),
+            });
+            // 下面两个字段按需追加：缺字段 = 「没有修复 / 没有诊断」，与老后端天然兼容，
+            // 也不会让「正常会话」的载荷多出两个 `null`。
+            if let Some(repairs) = display_repairs(view) {
+                payload["contentRepairs"] = repairs;
+            }
+            if let Some(diagnostic) = view.diagnostic.as_ref() {
+                payload["contentDiagnostic"] = diagnostic_payload(diagnostic);
+            }
+            payload
+        }).collect::<Vec<_>>();
         let target_options = compatible_accounts(client, scope, group, accounts);
         result["members"] = json!(member_payloads);
         result["addTargets"] = json!(target_options);
     }
     result
+}
+
+/// 一个成员的正文读取结果：判定口径 + 诊断 + 展示口径。
+///
+/// 三者必须一起传：只传 `state`，UI 就只剩「无法确认」；只传 `display`，判定就会被
+/// 展示口径污染。见 `graph::ListSnapshot` 的说明。
+pub(super) struct MemberContent {
+    pub(super) state: ContentState,
+    pub(super) diagnostic: Option<session_link::ContentDiagnostic>,
+    pub(super) display: Option<session_link::ContentSnapshot>,
 }
 
 pub(super) fn member_snapshot(
@@ -596,7 +647,7 @@ pub(super) fn member_snapshot(
     member: &LinkMember,
     cache: &mut HashMap<(String, String), Arc<Vec<Value>>>,
     member_paths: MemberPaths<'_>,
-) -> (String, String, i64, ContentState) {
+) -> (String, String, i64, MemberContent) {
     match client {
         SessionClient::Workbuddy => {
             let variant = session_link::member_variant(group, member);
@@ -631,15 +682,18 @@ pub(super) fn member_snapshot(
                 .and_then(|row| row.get("updatedAt"))
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
-            let content = if row.is_none() {
-                ContentState::Missing
+            let (content, diagnostic, display) = if row.is_none() {
+                (ContentState::Missing, None, None)
             } else {
                 // 与 `list_sessions_for_user_at` 用同一份解析结果：行与正文必须同源。
                 // 列表/详情只消费摘要、预览与逐行指纹，走轻量缓存；写路径
                 // （复制 / 同步）不经过这里，仍读全文（见 graph::read_list_snapshot）。
                 match session::find_project_jsonl(&paths, &member.session_id) {
-                    Some(path) => super::graph::read_list_snapshot(&path, &member.session_id),
-                    None => ContentState::Missing,
+                    Some(path) => {
+                        let snapshot = super::graph::read_list_snapshot(&path, &member.session_id);
+                        (snapshot.state, snapshot.diagnostic, snapshot.display)
+                    }
+                    None => (ContentState::Missing, None, None),
                 }
             };
             (
@@ -650,7 +704,11 @@ pub(super) fn member_snapshot(
                     format!("项目 {project}")
                 },
                 updated_at,
-                content,
+                MemberContent {
+                    state: content,
+                    diagnostic,
+                    display,
+                },
             )
         }
         SessionClient::CodebuddyIde | SessionClient::VscodeExt | SessionClient::Jetbrains => {
@@ -658,7 +716,18 @@ pub(super) fn member_snapshot(
                 // 新版 IDE 的会话在 `~/.codebuddy` 会话库里，不在插件索引树中：
                 // 先按新库读取，读到就不再走插件路径（否则会显示「标题暂不可用 / 正文缺失」）。
                 if let Some(snapshot) = codebuddy_ide_session::member_snapshot(member) {
-                    return snapshot;
+                    // 新库（`~/.codebuddy`）的正文读取在共享模块里，尚未返回诊断与展示口径；
+                    // 这里补成同一个形状，保证两个分支的后继处理只有一份。
+                    return (
+                        snapshot.0,
+                        snapshot.1,
+                        snapshot.2,
+                        MemberContent {
+                            state: snapshot.3,
+                            diagnostic: None,
+                            display: None,
+                        },
+                    );
                 }
             }
             let variant = session_link::member_variant(group, member);
@@ -700,7 +769,18 @@ pub(super) fn member_snapshot(
                 .unwrap_or(ContentState::Missing),
                 _ => ContentState::Unavailable("未找到客户端会话数据目录".to_string()),
             };
-            (title, project, updated_at, content)
+            (
+                title,
+                project,
+                updated_at,
+                MemberContent {
+                    state: content,
+                    // 插件 / IDE 侧的正文读取走各自的模块（VS Code 是单文件 JSON、JetBrains
+                    // 在索引里），没有行列级诊断，也没有跨行合并的必要。
+                    diagnostic: None,
+                    display: None,
+                },
+            )
         }
     }
 }
@@ -821,12 +901,81 @@ pub(super) fn record_text(record: &Value) -> Option<String> {
     }
 }
 
+/// 展示用的内容状态词。
+///
+/// 有无损展示兜底（`display`）时一律 `damaged`：内容是**读得出来的**，只是这次读取把
+/// 跨行记录合并回去了。这与 `unavailable`（读不出来）是两档语义，不能混。
+fn display_state_name(view: &MemberView) -> &'static str {
+    if view.display.is_some() {
+        "damaged"
+    } else {
+        content_state_name(&view.content)
+    }
+}
+
+/// 展示用的条数：优先无损展示口径，其次判定口径。
+fn display_count(view: &MemberView) -> Option<usize> {
+    match &view.display {
+        Some(snapshot) => Some(snapshot.normalized.record_count),
+        None => content_count(&view.content),
+    }
+}
+
+/// 展示用的修复计数：只有「严格读不出来、无损读得出来」时才有。
+fn display_repairs(view: &MemberView) -> Option<Value> {
+    match &view.display {
+        Some(snapshot) => snapshot.repairs.to_payload(),
+        None => repairs_payload(&view.content),
+    }
+}
+
+/// 展示用的摘要：无损展示口径里已算好的 facts 优先（判定口径读不出来时正文摘要为空）。
+fn display_excerpt(view: &MemberView) -> Option<String> {
+    match &view.display {
+        Some(snapshot) => snapshot
+            .list_facts
+            .as_ref()
+            .and_then(|facts| facts.excerpt.clone()),
+        None => excerpt_of(&view.content),
+    }
+}
+
+/// 组级「代表副本」的筛选：能参与展示即可（判定口径可读，或有展示兜底）。
+///
+/// 与 [`display_count`] / [`display_repairs`] 必须用同一批候选，否则会出现
+/// 「摘要来自 A、条数来自 B」的拼接卡片。
+fn is_displayable(view: &MemberView) -> bool {
+    matches!(view.content, ContentState::Ready(_)) || view.display.is_some()
+}
+
+/// 内容状态词（前端 `SessionGroupMemberDetail.contentState` 的取值域）。
+///
+/// `damaged` = **读得出，但这次读取修过**（跨行记录被无损合并，或坏行被显式跳过）：
+/// 条数仍可确认，只是内容不是原封不动的。它与 `unavailable`（无法确认）必须分成两档，
+/// 否则「出现了修复」会被展示成「彻底读不出来」，比实际更糟，用户会误以为会话废了。
 pub(super) fn content_state_name(content: &ContentState) -> &'static str {
     match content {
+        ContentState::Ready(snapshot) if !snapshot.repairs.is_empty() => "damaged",
         ContentState::Ready(_) => "ready",
         ContentState::Missing => "missing",
         ContentState::Unavailable(_) => "unavailable",
     }
+}
+
+/// 修复计数的载荷形态：`{"merged": n, "dropped": m}`；**没有修复时返回 `None`**（不下发）。
+///
+/// 实现放在 `session_link` 里：列表/详情与同步预览必须下发同一个形态，否则前端要按视图
+/// 各写一份解析逻辑，「同一份数据两处说法不同」就会从这里长出来。
+pub(super) fn repairs_payload(content: &ContentState) -> Option<Value> {
+    let ContentState::Ready(snapshot) = content else {
+        return None;
+    };
+    snapshot.repairs.to_payload()
+}
+
+/// 诊断的载荷形态（camelCase，与前端 `SessionContentDiagnostic` 一一对应）。
+pub(super) fn diagnostic_payload(diagnostic: &session_link::ContentDiagnostic) -> Value {
+    diagnostic.to_payload()
 }
 
 pub(super) fn summary_text(status: &str) -> &'static str {

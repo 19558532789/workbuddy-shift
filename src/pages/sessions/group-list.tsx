@@ -2,10 +2,12 @@ import { useState } from "react";
 import { ChevronDown, Ellipsis, Folder, MessageCircle, Trash2 } from "lucide-react";
 import { CodeBuddyCnIdeMark, JetbrainsMark, VscodeExtMark, WorkBuddyAiMark, WorkBuddyMark } from "@/components/product-marks";
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
+import { CONTENT_STATE_LABEL, describeContentCount } from "@/components/session-link-shared";
 import { formatDateTime } from "@/lib/format";
 import type {
   SessionGroupClient,
@@ -53,6 +55,16 @@ export function SessionGroupCard({ group, selected, onSelect, onRequestDelete }:
       {/* 摘要：一眼看出「这条会话聊了什么」。没有可读消息时不占位（不渲染空行）。 */}
       {group.excerpt && <p className="mb-3 line-clamp-2 break-words text-xs leading-5 text-muted-foreground" title={group.excerpt}>{group.excerpt}</p>}
       <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-muted-foreground"><span className="flex items-center gap-2" title={group.accountNames.join("、")}><MessageCircle className="size-4" />{group.memberCount} 个账号</span><span className="flex min-w-0 items-center gap-2 text-xs"><span className={`size-2 shrink-0 rounded-full ${group.summaryStatus === "latest" ? "bg-success" : group.summaryStatus === "behind" ? "bg-warning" : group.summaryStatus === "diverge" ? "bg-danger" : "bg-muted-foreground"}`} /><span className="truncate" title={group.summaryText}>{{ latest: "内容一致", behind: "待同步", diverge: "有分歧", missing: "内容缺失", unknown: "无法确认" }[group.summaryStatus]}</span></span></div>
+      {/* 「N 条内容（M 处已合并）」：与组详情、同步预览共用 `describeContentCount`。
+          列表 / 详情 / 预览三处同一份数据必须落到同一句话，否则用户不知道该信哪一句。 */}
+      <p className="mt-1 flex flex-wrap items-center gap-1.5 text-xs tabular-nums text-muted-foreground">
+        <span data-content-count>{describeContentCount(group.recordCount ?? null, group.contentRepairs, group.contentDiagnostic)}</span>
+        {group.contentRepairs && (group.contentRepairs.merged > 0 || group.contentRepairs.dropped > 0) && <Badge variant="warning" className="text-[10px]">{CONTENT_STATE_LABEL.damaged}</Badge>}
+      </p>
+      {/* 正文不可验证时在卡片上直接给出「哪一行 + 哪个文件」：与组详情、同步预览共用同一份
+          诊断。这里只放纯文本——整张卡是 `<button>`，不能再嵌可点的「在文件夹中显示」，
+          那两个按钮在打开详情后由 `SessionContentDiagnosticBlock` 提供。 */}
+      {group.contentDiagnostic && <p className="mt-2 break-all text-[11px] leading-4 text-warning" data-content-diagnostic-hint>{`正文第 ${group.contentDiagnostic.line} 行无法解析：${group.contentDiagnostic.path}`}</p>}
     </button>
     <DropdownMenu>
       <DropdownMenuTrigger asChild>

@@ -91,6 +91,7 @@ fn operation(id: &str, phase: OpPhase, target_uid: &str, target_session: &str) -
         cleanup_state: None,
         last_error: None,
         aux_skipped: false,
+        dropped_lines: Vec::new(),
         created_at: 1,
         updated_at: 1,
     }
@@ -108,6 +109,12 @@ fn sample_body(cid: &str) -> String {
 
 include!("content.rs");
 
+include!("content_diag.rs");
+
+include!("content_drop.rs");
+
+include!("content_lossless.rs");
+
 include!("content_repair.rs");
 
 include!("content_repair_qa.rs");
@@ -119,6 +126,8 @@ include!("content_repair_qa3.rs");
 include!("link_store.rs");
 
 include!("operation_log.rs");
+
+include!("operation_log_drop.rs");
 
 include!("sync_decision.rs");
 

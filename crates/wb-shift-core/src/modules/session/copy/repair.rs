@@ -24,6 +24,7 @@ pub(in crate::modules::session) fn repair_source_snapshot(
     path: &Path,
     cid: &str,
     reason: &str,
+    drop_bad_lines: bool,
 ) -> Result<(ContentSnapshot, Option<String>), String> {
     let unrepaired = format!("会话内容无法验证（{reason}），未复制");
     // 兜底读取必须自带「读取期间是否变化」的判定（与 `read_content_snapshot` 同口径的
@@ -50,8 +51,15 @@ pub(in crate::modules::session) fn repair_source_snapshot(
         Ok(text) => text,
         Err(_) => return Err(unrepaired),
     };
-    let repair = session_link::repair_jsonl_for_copy(&raw, cid)
-        .map_err(|error| repair_failure(&unrepaired, reason, &error))?;
+    // 策略只从「用户是否已确认」这一处映射（默认 `Strict` = 修不出来就拒绝）。
+    // 默认路径仍走改造前那个入口，确保 `drop_bad_lines = false` 时行为逐字不变。
+    let policy = session_link::ReadPolicy::for_drop(drop_bad_lines);
+    let repaired = if policy.allows_drop() {
+        session_link::repair_jsonl_for_copy_with(&raw, cid, true)
+    } else {
+        session_link::repair_jsonl_for_copy(&raw, cid)
+    };
+    let repair = repaired.map_err(|error| repair_failure(&unrepaired, reason, &error))?;
     let Some(repair) = repair else {
         // 严格校验刚判为不可验证、这里却给出「无需修复」：两次判断不一致，保守放弃。
         return Err(unrepaired);
@@ -62,6 +70,7 @@ pub(in crate::modules::session) fn repair_source_snapshot(
         split_lines,
         kept_tail_line_records,
         nul_stripped,
+        dropped_lines,
     } = repair;
     // 归一化与「正文最新时间戳」一次得到（`latest_at` 只用于展示口径的最近活跃时间，
     // 不参与摘要与校验）：修复路径同样不该为此再扫一遍正文。
@@ -72,6 +81,7 @@ pub(in crate::modules::session) fn repair_source_snapshot(
         kept_tail_line_records,
         &split_lines,
         &nul_stripped,
+        &dropped_lines,
     );
     Ok((
         ContentSnapshot {
@@ -80,6 +90,12 @@ pub(in crate::modules::session) fn repair_source_snapshot(
             normalized,
             latest_at,
             list_facts: None,
+            // 有损跳过的记账必须跟着快照走：报告与操作日志据此写明「已跳过第 N 行
+            // （M 字节）」，否则「少了哪一行」就无从追溯。
+            repairs: session_link::RepairSummary {
+                merged: Vec::new(),
+                dropped: dropped_lines,
+            },
         },
         note,
     ))
@@ -127,6 +143,7 @@ fn describe_repair(
     kept_tail_line_records: Option<usize>,
     split_lines: &[(usize, usize)],
     nul_stripped: &[(usize, usize)],
+    dropped_lines: &[session_link::DroppedLine],
 ) -> Option<String> {
     let mut notes: Vec<String> = Vec::new();
     if let Some(line) = dropped_tail_line {
@@ -147,6 +164,14 @@ fn describe_repair(
     for (line, bytes) in nul_stripped {
         notes.push(format!(
             "源会话第 {line} 行有 {bytes} 字节空填充（NUL），已剥离（记录内容未丢失）"
+        ));
+    }
+    // 显式跳过的坏行：措辞必须与「末行截断」区分开——这是用户自己确认放弃的一整行，
+    // 报告里要写清行号与字节数，事后才能核对「到底少了多少」。
+    for dropped in dropped_lines {
+        notes.push(format!(
+            "已跳过第 {} 行（{} 字节）：该行无法解析，内容可能少 1–2 条记录",
+            dropped.line, dropped.bytes
         ));
     }
     (!notes.is_empty()).then(|| notes.join("；"))

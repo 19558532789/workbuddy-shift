@@ -53,6 +53,7 @@ export function copySessionsCross(
   sessionIds: string[],
   ignoreAuxData?: boolean,
   copyMemory?: boolean,
+  dropDamagedLines?: boolean,
 ): Promise<SessionCopyReport & { variant?: WbVariant }> {
   return call("copy_sessions_cross", {
     sourceAccountId,
@@ -62,6 +63,8 @@ export function copySessionsCross(
     ...(ignoreAuxData ? { ignoreAuxData: true } : {}),
     // 只由用户勾选「同时复制工作记忆」时传 true：不勾就不产生任何读文件动作。
     ...(copyMemory ? { copyMemory: true } : {}),
+    // 只由二次确认框的「跳过并继续」传 true：缺省 false 时坏行照旧拒绝（fail-closed）。
+    ...(dropDamagedLines ? { dropDamagedLines: true } : {}),
   });
 }
 

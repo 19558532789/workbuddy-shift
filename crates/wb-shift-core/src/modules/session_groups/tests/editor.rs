@@ -231,6 +231,10 @@
             // `view::activity_at_of` 从正文最新消息时间推导）。
             activity_at: 0,
             content,
+            // 用例构造的内容没有可操作诊断（诊断只来自真实读取失败）。
+            diagnostic: None,
+            // 用例不走「严格读不出来、无损读得出来」的展示兜底。
+            display: None,
             reason: String::new(),
             version_status: "unknown",
         }
@@ -243,6 +247,7 @@
             normalized: normalize_jsonl(&text, &format!("session-{member_id}")).unwrap(),
             latest_at: session_link::latest_record_timestamp(&text),
             list_facts: None,
+            repairs: Default::default(),
             text,
         })
     }
@@ -258,6 +263,7 @@
             normalized: normalize_jsonl(&text, "unrelated-session-id").unwrap(),
             latest_at: session_link::latest_record_timestamp(&text),
             list_facts: None,
+            repairs: Default::default(),
             text,
         })
     }

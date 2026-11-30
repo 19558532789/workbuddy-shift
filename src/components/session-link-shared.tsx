@@ -7,10 +7,14 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { SessionContentDiagnosticBlock } from "@/components/session-content-diagnostic";
 import { cn } from "@/lib/utils";
 import type {
+  SessionContentDiagnostic,
+  SessionGroupMemberDetail,
   SessionLinkPreviewGroup,
   SessionLinksPreview,
+  SessionRepairSummary,
   SessionSyncMode,
   SessionSyncSelection,
   SessionSyncVerdict,
@@ -52,6 +56,47 @@ export const VERDICT_BADGE: Record<SessionSyncVerdict, "success" | "warning" | "
   identical: "secondary",
   unknown: "outline",
 };
+
+/**
+ * 内容状态词表（多一档 `damaged`）。
+ *
+ * `damaged` 是「读得出、但这次读取修过」：能确认条数，只是其中有跨行记录被合并或有坏行
+ * 被显式跳过。它不等于 `unavailable`（无法确认），文案必须分开，否则出现了修复反而
+ * 比彻底读不出来更让人恐慌。
+ */
+export const CONTENT_STATE_LABEL: Record<SessionGroupMemberDetail["contentState"], string> = {
+  ready: "内容完整",
+  damaged: "部分损坏",
+  missing: "内容缺失",
+  unavailable: "无法确认",
+};
+
+/**
+ * 三处视图（列表卡 / 组详情 / 同步预览）共用的「内容条数」文案。
+ *
+ * 为什么必须共用：issue #45 的原始体验是列表说「无法确认」、详情说「第 223428 行无法
+ * 识别」，用户不知道该信哪一句。条数、修复处数与诊断都从这里出，同一份数据在任何一
+ * 处都得到同一句话。
+ *
+ * @param count 已确认的记录条数；`null` = 无法确认。
+ * @param repairs 本次读取的修复计数（缺省视为没有修复）。
+ * @param diagnostic 无法确认时的诊断；有它时把行号一并说清，用户才知道去改哪一行。
+ */
+export function describeContentCount(
+  count: number | null,
+  repairs?: SessionRepairSummary,
+  diagnostic?: SessionContentDiagnostic | null,
+): string {
+  if (count == null) {
+    return diagnostic ? `无法确认（第 ${diagnostic.line} 行）` : "无法确认";
+  }
+  const merged = repairs?.merged ?? 0;
+  const dropped = repairs?.dropped ?? 0;
+  const notes: string[] = [];
+  if (merged > 0) notes.push(`${merged} 处已合并`);
+  if (dropped > 0) notes.push(`${dropped} 处已跳过`);
+  return notes.length > 0 ? `${count} 条内容（${notes.join("，")}）` : `${count} 条内容`;
+}
 
 /**
  * 列表区最小高度：加载骨架、空态与「少量会话」的结果态共用同一下沿。
@@ -260,7 +305,7 @@ export function SessionLinkCard({
         <Tooltip>
           <TooltipTrigger asChild>
             <span className="block w-fit cursor-help" tabIndex={0}>
-              {`内容条数：当前账号 ${group.recordCount.source} 条 · 目标账号 ${group.recordCount.target} 条`}
+              {`内容条数：当前账号 ${describeContentCount(group.recordCount.source, group.contentRepairs, group.contentDiagnostic)} · 目标账号 ${describeContentCount(group.recordCount.target, group.contentRepairs, null)}`}
               {group.recordCount.baseline !== null && ` · 上次一致 ${group.recordCount.baseline} 条`}
               {group.extraB > 0 && ` · 目标账号独有 ${group.extraB} 条`}
             </span>
@@ -270,6 +315,8 @@ export function SessionLinkCard({
           </TooltipContent>
         </Tooltip>
         <span className="block">{group.reason}</span>
+        {/* 与列表卡、组详情共用同一个诊断块：同一份路径与行号，三处说法必须一致。 */}
+        {group.contentDiagnostic && <SessionContentDiagnosticBlock diagnostic={group.contentDiagnostic} />}
       </CollapsibleContent>
     </Collapsible>
   );

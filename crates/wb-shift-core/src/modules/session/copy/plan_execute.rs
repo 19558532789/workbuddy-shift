@@ -35,7 +35,10 @@ pub(in crate::modules::session) fn copy_one_session(
     let (snapshot, source_repaired) = match session_link::read_content_snapshot(&source_path, cid) {
         ContentState::Ready(snapshot) => (snapshot, None),
         ContentState::Missing => return Err("会话内容不存在，未复制".to_string()),
-        ContentState::Unavailable(reason) => repair_source_snapshot(&source_path, cid, &reason)?,
+        ContentState::Unavailable(reason) => {
+            // 第三个参数是「用户是否已显式确认跳过坏行」：默认 false，与改造前等价。
+            repair_source_snapshot(&source_path, cid, &reason, context.drop_damaged_lines)?
+        }
     };
     // 专家绑定只做**展示判定**（R5-13）：不改写任何列、不复制专家包、不参与跳过决策。
     let (expert_id, expert_identity) = read_expert_ref(context.source_paths, cid);
@@ -135,6 +138,9 @@ pub(in crate::modules::session) fn copy_one_session(
         last_error: None,
         // 显式忽略要落盘：恢复重放读同一个标记，不会每次恢复都在同一处再失败一次。
         aux_skipped: context.ignore_aux,
+        // 只有用户确认「跳过并继续」并真的跳过了行，这里才非空：这是事后核对
+        // 「副本到底少了哪一行、少了多少字节」的唯一持久依据。
+        dropped_lines: snapshot.repairs.dropped.clone(),
         created_at: now_ms(),
         updated_at: now_ms(),
     };
