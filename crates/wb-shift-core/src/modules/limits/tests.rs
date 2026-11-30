@@ -3,6 +3,7 @@ use super::ledger::cli_logs_root;
 use super::ledger::cli_state_path;
 use super::ledger::invalidate_scan_cache;
 use super::ledger::resolve_by_uid;
+use super::ledger::resolve_by_uid_with;
 use super::ledger::save_rate_limit_config_at;
 use super::ledger::scan_agent_logs;
 use super::ledger::scan_scope;
@@ -1597,10 +1598,95 @@ fn unknown_uid_is_dropped_without_a_fallback() {
         &ActiveAccount {
             account_id: None,
             updated_at: None,
+            state_file: None,
         },
         "codebuddy-cli",
     );
     assert!(resolved.is_empty());
+}
+
+// -----------------------------------------------------------------------
+// 会话归属兜底：只在「该来源状态文件不存在」时启用（口径统一在 limits::session_owner）
+// -----------------------------------------------------------------------
+
+/// 一条可用于兜底的事件：没有日志内 uid，只有会话 id。
+fn event_with_session(session_id: &str, first_seen_at: i64) -> Event {
+    Event {
+        session_id: Some(session_id.to_string()),
+        model: None,
+        reset_at: CN_RESET_AT,
+        first_seen_at,
+        hit_count: 1,
+        uid: None,
+    }
+}
+
+/// `state.json` **不存在** → 兜底生效：事件归到会话所属账号；而且多事件只查**一次**库。
+#[test]
+fn session_owner_fallback_applies_only_when_the_state_file_is_missing() {
+    let dir = temp_dir("owner-fallback");
+    std::fs::create_dir_all(&dir).expect("临时目录");
+    let state_file = dir.join(CLI_STATE_FILE); // 故意不创建
+    let uid_to_account = HashMap::from([(UID_A.to_string(), "acc-a".to_string())]);
+    let events = [
+        event_with_session("s-1", 1_500),
+        event_with_session("s-2", 1_600),
+        event_with_session("s-3", 1_700),
+    ];
+    let calls = std::cell::Cell::new(0);
+
+    let resolved = resolve_by_uid_with(
+        &events,
+        &uid_to_account,
+        &ActiveAccount::load(&state_file),
+        "codebuddy-cli",
+        |asked| {
+            calls.set(calls.get() + 1);
+            assert_eq!(asked.len(), 3, "三个未归因事件必须合并成一次批量查询");
+            std::collections::HashMap::from([("s-1".to_string(), UID_A.to_string())])
+        },
+    );
+
+    assert_eq!(calls.get(), 1, "批量查询只发一次");
+    assert_eq!(resolved.len(), 1, "只有能查到归属的那条入账");
+    assert_eq!(resolved[0].account_id, "acc-a");
+    assert_eq!(resolved[0].first_seen_at, 1_500);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `state.json` **存在但没有覆盖该事件时刻的条目** → 不兜底、事件被丢弃（不是错归）。
+///
+/// 这是本次收窄的核心：兜底读的是 `conversations.user_id` 的**当前值**，而归属迁移会改这一列；
+/// 有更权威来源却证明不了「当时生效的是谁」时，宁可少标一次限额也不要标错账号。
+#[test]
+fn existing_state_file_without_covering_entry_drops_the_event() {
+    let dir = temp_dir("owner-fallback-gated");
+    std::fs::create_dir_all(&dir).expect("临时目录");
+    let state_file = dir.join(CLI_STATE_FILE);
+    // `updatedAt` 晚于事件时刻 → 状态文件存在但证明不了那一刻的账号。
+    std::fs::write(
+        &state_file,
+        json!({ "activeAccountId": "acc-z", "updatedAt": 9_999 }).to_string(),
+    )
+    .expect("状态文件");
+    let calls = std::cell::Cell::new(0);
+
+    let resolved = resolve_by_uid_with(
+        &[event_with_session("s-1", 1_500)],
+        &HashMap::new(),
+        &ActiveAccount::load(&state_file),
+        "codebuddy-cli",
+        |_asked| {
+            calls.set(calls.get() + 1);
+            std::collections::HashMap::from([("s-1".to_string(), UID_A.to_string())])
+        },
+    );
+
+    assert!(resolved.is_empty(), "有更权威来源时不得兜底：{resolved:?}");
+    assert_eq!(calls.get(), 0, "状态文件存在时一次库都不该打开");
+
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// 扫描范围是位图：缓存命中要求「缓存范围 ⊇ 请求范围」，且受 5 分钟节流约束。
@@ -2009,6 +2095,8 @@ fn no_fallback() -> ActiveAccount {
     ActiveAccount {
         account_id: None,
         updated_at: None,
+        // 单测显式声明「没有状态文件信息」：兜底随之禁用，绝不读真实 `~/.codebuddy`。
+        state_file: None,
     }
 }
 

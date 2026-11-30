@@ -160,6 +160,11 @@ pub(super) struct IngestContext<'a> {
     pub(super) auth_file_paths: Vec<(WbVariant, PathBuf)>,
     /// 兜底：会话 id → 账号 id（默认实现查 `sessions` 表）。
     pub(super) session_lookup: &'a dyn Fn(WbVariant, &str) -> Option<String>,
+    /// CLI 会话归属兜底：会话 id → `uid`（默认查 `~/.codebuddy/codebuddy.db` 的 `conversations`）。
+    ///
+    /// 与日志扫描侧（`limits::ledger::payload::resolve_by_uid`）共用同一份实现与同一套启用
+    /// 判定（`limits::session_owner`）；注入只为单测不触碰真实客户端数据。
+    pub(super) cli_session_uids: &'a dyn Fn(&[String]) -> std::collections::HashMap<String, String>,
 }
 
 impl IngestContext<'_> {
@@ -185,8 +190,17 @@ impl IngestContext<'_> {
                 .map(|variant| (variant, variant.auth_file_path()))
                 .collect(),
             session_lookup: &session_account_lookup,
+            cli_session_uids: &cli_conversation_uids,
         }
     }
+}
+
+/// 默认的 CLI 会话归属查询：读客户端自己写的会话库归属（`conversations.user_id`）。
+///
+/// 与日志扫描侧共用 `codebuddy_ide_session::conversation_account_uids`（一次批量查询），
+/// 不另写一份 SQL。
+fn cli_conversation_uids(session_ids: &[String]) -> std::collections::HashMap<String, String> {
+    crate::modules::codebuddy_ide_session::conversation_account_uids(session_ids)
 }
 
 /// 默认的会话兜底查询：与日志扫描共用 `limits::account_by_session`。
@@ -315,6 +329,15 @@ pub(super) fn cli_state_snapshot(path: &Path) -> Option<(String, Option<i64>)> {
 ///   绝不猜"也许是切换前那个账号"；
 /// - `request_at` 取不到 / 晚于当前时刻 / `snap_at` 或 `mtime` 取不到 ⇒ 丢弃
 ///   （宁可少显示，不可显示错账号）。
+///
+/// **会话归属兜底只在「`state.json` 不存在」时启用**（唯一口径：
+/// [`crate::modules::limits::session_owner::fallback_enabled`]）：
+///
+/// - 文件不存在 = 这台机器从没用本工具切过 CLI 账号，没有更权威的来源 → 兜底；
+/// - 文件存在却没能覆盖该事件时刻（缺 `updatedAt`、`snap_at < mtime`、或 `snap_at` 取不到）
+///   → **丢弃**，不猜。会话归属读的是 `conversations.user_id` 的**当前值**，归属迁移会改
+///   这一列，极端时序下会把 429 记到别的账号头上。**宁可少标一次限额，也不要把 429 记到
+///   别的账号上。**
 pub(super) fn attribute_cli(event: &QuotaEvent, ctx: &IngestContext, now: i64) -> Option<String> {
     // 证据不足即丢弃：不回退到「按消费时刻归因」——那正是陈旧文案错归的来源。
     let Some(request_at) = event.request_at else {
@@ -330,36 +353,48 @@ pub(super) fn attribute_cli(event: &QuotaEvent, ctx: &IngestContext, now: i64) -
     // 快照查询上界 = 请求时刻：只认「该请求发出时已在运行的进程」，不会被后来接管会话的
     // 新进程顶替。配合下面的 `snap_at ≥ mtime` 判据，自动蕴含「请求发出于最后一次切换之后」。
     //
-    // 快照取不到时不再直接丢弃：新版 CLI 的 `~/.codebuddy/sessions/*.json` 只在交互式会话
-    // 存活期间写，长时间运行的会话结束后文件可能已被清理，而会话库里的归属才是持久事实。
+    // 快照取不到时先记下来：能不能改用会话库兜底，取决于**有没有更权威的来源**（见下）。
     let snap_at = session_snapshot_time(
         &ctx.cli_sessions_dir,
         event.session_id.as_deref(),
         request_at,
     )
     .or_else(|| session_created_at(&event.transcript_path));
+    let Some((current_id, mtime)) = cli_state_snapshot(&ctx.cli_state_path) else {
+        // 从没用本工具切过 CLI 账号时该文件不存在（2026-11-28 本机实证）：此时没有更权威的
+        // 来源，走会话库兜底，而不是把 429 整条丢掉。
+        if limits::fallback_enabled(&ctx.cli_state_path) {
+            eprintln!(
+                "[cli-attribution] 无 CLI 轮换状态文件（从没用本工具切过 CLI 账号），改用会话库归属兜底"
+            );
+            return cli_session_owner(event, ctx);
+        }
+        // 文件在却读不出 `activeAccountId`：有更权威的来源但证据损坏，不猜。
+        eprintln!(
+            "[cli-attribution] 丢弃限额事件：state.json 存在但读不出 activeAccountId，无法判断归因"
+        );
+        return None;
+    };
+    let Some(mtime) = mtime else {
+        // 文件存在但缺 `updatedAt`（老版本 / 被第三方改写）：无从证实「当时生效的是谁」，
+        // 不兜底、不猜。
+        eprintln!(
+            "[cli-attribution] 丢弃限额事件：state.json 存在但缺 updatedAt，无法证明该事件时刻生效的是谁"
+        );
+        return None;
+    };
     let Some(snap_at) = snap_at else {
-        eprintln!("[cli-attribution] 进程快照与 transcript 首行都取不到，改用会话库归属兜底");
-        return cli_session_owner(event, ctx);
+        // 有 state.json（有更权威来源）却建立不起陈旧守卫：此时用会话归属兜底等于拿
+        // 「现在的归属」冒充「当时的归属」，宁可丢掉这条事件。
+        eprintln!(
+            "[cli-attribution] 丢弃限额事件：进程快照与 transcript 首行都取不到，无法核对 stale 守卫"
+        );
+        return None;
     };
     if snap_at > now {
         // 时钟异常（transcript 首行时间在未来）时不猜。
         return None;
     }
-    let Some((current_id, mtime)) = cli_state_snapshot(&ctx.cli_state_path) else {
-        // 从没用本工具切过 CLI 账号时该文件不存在（2026-11-28 本机实证）：此时两条旧判据
-        // 全部失效，走会话库兜底，而不是把 429 整条丢掉。
-        eprintln!(
-            "[cli-attribution] 读不到 CLI 轮换状态文件，改用会话库归属兜底（事件不会被丢弃）"
-        );
-        return cli_session_owner(event, ctx);
-    };
-    let Some(mtime) = mtime else {
-        eprintln!(
-            "[cli-attribution] 丢弃限额事件：无法读取 state.json 的写入时刻，无法判断归因是否成立"
-        );
-        return cli_session_owner(event, ctx);
-    };
     if snap_at >= mtime {
         return account_exists(&ctx.accounts, &current_id).then_some(current_id);
     }
@@ -377,17 +412,27 @@ pub(super) fn attribute_cli(event: &QuotaEvent, ctx: &IngestContext, now: i64) -
 /// 哪个账号，它发出的 429 就记在哪个账号头上。前两条链（日志内鉴权 uid、轮换状态文件）
 /// 都依赖本工具介入过才存在的数据，这条不依赖。
 ///
-/// 仍然守「宁可少显示，不可错归」：会话 id 缺失、库里查不到、或 uid 不在账号库里 → `None`。
+/// 仍然守「宁可少显示，不可错归」：会话 id 缺失、库里查不到、uid 不在账号库里 → `None`；
+/// 而且**状态文件存在时这里直接返回 `None`**（判定在
+/// [`crate::modules::limits::session_owner::fallback_session_uids`] 里，调用方绕不过去）。
+///
+/// 查询形态保留「逐事件」：`ingest_lines` 本来就是逐行消费（hook 一次通常只追加 1 行），
+/// 而兜底还要先过 `request_at` / `snap_at` / `state.json` 三道门，批量化只能省掉「同一批里
+/// 恰好有多个 CLI 事件」的重复开库，收益接近零，却要把 `attribute` 拆成「判定 → 查询 →
+/// 归因」三段并跨行缓冲。判定与查询实现本身与日志扫描侧共用同一份，不会出现两份口径。
 fn cli_session_owner(event: &QuotaEvent, ctx: &IngestContext) -> Option<String> {
     let session_id = event
         .session_id
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())?;
-    let owner_uid =
-        crate::modules::codebuddy_ide_session::conversation_account_uids(&[session_id.to_string()])
-            .remove(session_id)?;
-    let account_id = account_id_by_uid(&ctx.accounts, &owner_uid)?;
+    let owners = crate::modules::limits::session_owner::fallback_session_uids(
+        &ctx.cli_state_path,
+        &[session_id.to_string()],
+        |ids| (ctx.cli_session_uids)(ids),
+    );
+    let owner_uid = owners.get(session_id)?;
+    let account_id = account_id_by_uid(&ctx.accounts, owner_uid)?;
     eprintln!(
         "[cli-attribution] 会话 {session_id} 归属 uid {owner_uid} → 账号 {account_id}（会话库兜底）"
     );

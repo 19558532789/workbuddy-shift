@@ -13,6 +13,13 @@
     /// 本机实测的陈旧 429 文案的恢复时刻原文（2026-09-21 19:30，见 research 文档）。
     const STALE_RESET_TEXT: &str = "2026-09-22 15:06:49 UTC+8";
 
+    /// 「CLI 会话归属」查询桩的默认实现：查不到任何会话。
+    ///
+    /// 单测用它保证**永远不读真实 `~/.codebuddy/codebuddy.db`**（`AGENTS.md` 第 8 节）。
+    fn empty_cli_uids(_session_ids: &[String]) -> std::collections::HashMap<String, String> {
+        std::collections::HashMap::new()
+    }
+
     /// 按毫秒生成 32 位十六进制的 UUIDv7 `requestId`：前 12 位十六进制 = 毫秒时刻，
     /// version nibble `7`、variant `0b10`（与真实文案同形，见 research 文档）。
     fn request_id_at(ms: i64) -> String {
@@ -149,6 +156,19 @@
             accounts: Vec<Value>,
             lookup: &'a dyn Fn(WbVariant, &str) -> Option<String>,
         ) -> IngestContext<'a> {
+            self.context_with_cli_uids(accounts, lookup, &empty_cli_uids)
+        }
+
+        /// [`Self::context`] + 可注入的「CLI 会话归属」查询桩。
+        ///
+        /// 默认桩返回空表（= 会话库里查不到），单测因此**永远不读真实
+        /// `~/.codebuddy/codebuddy.db`**；需要验证兜底行为的用例显式传自己的桩。
+        fn context_with_cli_uids<'a>(
+            &self,
+            accounts: Vec<Value>,
+            lookup: &'a dyn Fn(WbVariant, &str) -> Option<String>,
+            cli_uids: &'a dyn Fn(&[String]) -> std::collections::HashMap<String, String>,
+        ) -> IngestContext<'a> {
             let mut source_roots = vec![(self.root.join(".codebuddy"), HookSource::Cli)];
             source_roots.push((
                 self.root.join(".workbuddy"),
@@ -170,6 +190,7 @@
                     (WbVariant::Ai, self.root.join("workbuddy-desktop-ai.info")),
                 ],
                 session_lookup: lookup,
+                cli_session_uids: cli_uids,
             }
         }
 
