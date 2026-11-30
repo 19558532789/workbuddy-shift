@@ -15,6 +15,9 @@
   `cargo +1.95 check --workspace --all-targets` 实测）；CI 另有 msrv job 防止无意中使用更新语法。
   仓库**不新增** `rust-toolchain.toml`：贡献者与 CI 各自选择 stable/1.95，`rust-version`
   只声明下限，避免 `rust-toolchain.toml` 强制下载特定工具链盖掉 CI 的矩阵设置。
+- **`perl`**（只有跑 `scripts/bump-version.sh` 才需要；它用 perl 做原地改写，`sed` 无法
+  可靠地把替换限定在某个表格/对象的那一行）。Windows 的 Git Bash 默认 PATH 里常常找不到
+  它，补法见下面[「发布新版本」的 Windows 依赖说明](#发布新版本)。
 - 首次：仓库根执行 `pnpm install`，一次装完根工程与 `companion-ui`（workspace 成员）
 
 ### 包管理器：pnpm workspace（2026-11-16 决策）
@@ -127,6 +130,27 @@ cargo +1.95 check -p wb-shift-core -p wb-shift-server -p companion-core -p compa
    `tauri.conf.json`、`npm/package.json`、平台包与 optionalDependencies、
    `companion-ui/package.json`，并精确更新 `Cargo.lock`；脚本末尾会用
    `node scripts/check-versions.mjs` 复核。
+
+> **Windows 依赖：`bump-version.sh` 需要 `perl`（以及末尾复核用的 `node`）。** 脚本用 perl
+> 做「只改命中位置那一处」的原地改写——`sed` 无法可靠地把替换限定在 `[workspace.package]`
+> 或某个 JSON 对象的 `version` 行上，所以没有替代实现。Git Bash 的默认 PATH 里常常没有它，
+> 补上即可：
+>
+> ```bash
+> ls "/c/Program Files/Git/usr/bin/perl.exe"         # 先确认 Git 自带的 perl 在
+> export PATH="/c/Program Files/Git/usr/bin:$PATH"   # 写进 ~/.bashrc 可持久生效
+> perl -v                                            # 能打印版本号才算修好
+> ```
+>
+> 便携版 / 裁剪版 Git（实测 WorkBuddy 内置的 PortableGit）那个目录里只有 `perl5.42.2.exe`，
+> 既没有 `perl.exe`，也缺它依赖的 `msys-perl5_42.dll`：加 PATH 之后的报错是
+> `error while loading shared libraries: msys-perl5_42.dll`，不是 `command not found`。
+> 这种情况装一个独立 perl 即可（`winget install StrawberryPerl.StrawberryPerl`）。
+>
+> 脚本已在**改动任何文件之前**做这一步前置检查：缺依赖时打印「缺哪个命令 / 为什么需要 /
+> 怎么补 / 怎么验证」并以非 0 退出，**工作树保持原样**。原地改写不是事务，靠 `set -e`
+> 中断只会留下半新半旧的版本号，所以缺依赖一律在第 0 步失败，不会改到一半才退出。
+
 2. tag 版本（`v<ver>`）必须与上述版本一致；`.github/workflows/build.yml` 在
    `select-matrix` 里先做这项校验，不一致直接失败。
 3. 安装包名由 `productName` 决定：macOS 是 `WorkBuddy Shift.app`（DMG 仍由
