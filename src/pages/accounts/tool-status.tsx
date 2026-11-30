@@ -11,6 +11,7 @@ import {
 } from "@/components/product-marks";
 import { useSupportedTools, workbuddyEntryEnabled } from "@/lib/supported-tools";
 import type { AppStatus, OpenClientKind, WbVariant } from "@/lib/types";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { variantAppName, variantCodebuddyIdeName, variantUsesIntlCodebuddyIde } from "@/lib/variant";
 import type { ClientStatusSnapshot } from "@/stores/accounts";
 
@@ -45,28 +46,32 @@ interface StatusButtonProps {
  */
 function StatusButton({ active, opening, disabled, label, onActivate, children }: StatusButtonProps) {
   return (
-    <button
-      type="button"
-      aria-label={label}
-      disabled={disabled}
-      onClick={onActivate}
-      className="group relative inline-flex cursor-pointer rounded-[22%] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed"
-    >
-      <span
-        className={[
-          "inline-flex rounded-[22%] p-[2px]",
-          active ? "bg-primary/70 shadow-sm shadow-primary/15" : "bg-muted-foreground/30",
-          opening ? "opacity-60" : "",
-        ]
-          .filter(Boolean)
-          .join(" ")}
-      >
-        {children}
-      </span>
-      <span className="pointer-events-none absolute right-0 top-full z-50 mt-2 hidden whitespace-nowrap rounded-md bg-popover px-2.5 py-1.5 text-xs text-popover-foreground shadow-lg ring-1 ring-black/5 group-hover:block">
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          aria-label={label}
+          disabled={disabled}
+          onClick={onActivate}
+          className="inline-flex cursor-pointer rounded-[22%] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed"
+        >
+          <span
+            className={[
+              "inline-flex rounded-[22%] p-[2px]",
+              active ? "bg-primary/70 shadow-sm shadow-primary/15" : "bg-muted-foreground/30",
+              opening ? "opacity-60" : "",
+            ]
+              .filter(Boolean)
+              .join(" ")}
+          >
+            {children}
+          </span>
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="bottom" className="max-w-[22rem]">
         {label}
-      </span>
-    </button>
+      </TooltipContent>
+    </Tooltip>
   );
 }
 
@@ -153,8 +158,9 @@ export function ToolStatusMarks({
     activateClient(kind, installed, { onOpenClient, onRefreshClient });
 
   return (
-    <div className="flex shrink-0 items-center gap-4 pt-1">
-      <div className="flex items-center gap-2.5">
+    <TooltipProvider delayDuration={400}>
+      <div className="flex shrink-0 items-center gap-4 pt-1">
+        <div className="flex items-center gap-2.5">
         {workbuddyEntryEnabled(enabledTools, variant) && (
           <StatusButton
             active={workbuddyRunning}
@@ -182,36 +188,44 @@ export function ToolStatusMarks({
           </StatusButton>
         )}
         {enabledTools.vscodeExt && (
-          <span className="group relative inline-flex cursor-default">
-            <span
-              className={
-                vscodeExt?.installed && vscodeExt?.extensionInstalled
-                  ? "inline-flex rounded-[22%] bg-primary/70 p-[2px] shadow-sm shadow-primary/15"
-                  : "inline-flex rounded-[22%] bg-muted-foreground/30 p-[2px]"
-              }
-            >
-              <VscodeExtMark size={28} />
-            </span>
-            <span className="pointer-events-none absolute right-0 top-full z-50 mt-2 hidden whitespace-nowrap rounded-md bg-popover px-2.5 py-1.5 text-xs text-popover-foreground shadow-lg ring-1 ring-black/5 group-hover:block">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span
+                tabIndex={0}
+                aria-label={`VS Code CodeBuddy 插件：${!vscodeExt?.installed ? "未检测到 VS Code" : !vscodeExt.extensionInstalled ? "未安装插件" : vscodeExt.running ? "运行中" : "已接入"} · 当前账号：${vscodeExtCurrentName}`}
+                className={
+                  vscodeExt?.installed && vscodeExt?.extensionInstalled
+                    ? "inline-flex cursor-default rounded-[22%] bg-primary/70 p-[2px] shadow-sm shadow-primary/15"
+                    : "inline-flex cursor-default rounded-[22%] bg-muted-foreground/30 p-[2px]"
+                }
+              >
+                <VscodeExtMark size={28} />
+              </span>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" className="max-w-[22rem]">
               VS Code CodeBuddy 插件：{!vscodeExt?.installed ? "未检测到 VS Code" : !vscodeExt.extensionInstalled ? "未安装插件" : vscodeExt.running ? "运行中" : "已接入"} · 当前账号：{vscodeExtCurrentName}
-            </span>
-          </span>
+            </TooltipContent>
+          </Tooltip>
         )}
         {enabledTools.jetbrains && (
-          <span className="group relative inline-flex cursor-default">
-            <span
-              className={
-                jetbrains?.installed && jetbrains?.pluginInstalled
-                  ? "inline-flex rounded-[22%] bg-primary/70 p-[2px] shadow-sm shadow-primary/15"
-                  : "inline-flex rounded-[22%] bg-muted-foreground/30 p-[2px]"
-              }
-            >
-              <JetbrainsMark size={28} />
-            </span>
-            <span className="pointer-events-none absolute right-0 top-full z-50 mt-2 hidden whitespace-nowrap rounded-md bg-popover px-2.5 py-1.5 text-xs text-popover-foreground shadow-lg ring-1 ring-black/5 group-hover:block">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span
+                tabIndex={0}
+                aria-label={`JetBrains IDE 插件：${!jetbrains?.installed ? "未检测到 JetBrains IDE" : !jetbrains.pluginInstalled ? "未安装插件" : jetbrains.running ? "运行中" : "已接入"} · 当前账号：${jetbrainsCurrentName}`}
+                className={
+                  jetbrains?.installed && jetbrains?.pluginInstalled
+                    ? "inline-flex cursor-default rounded-[22%] bg-primary/70 p-[2px] shadow-sm shadow-primary/15"
+                    : "inline-flex cursor-default rounded-[22%] bg-muted-foreground/30 p-[2px]"
+                }
+              >
+                <JetbrainsMark size={28} />
+              </span>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" className="max-w-[22rem]">
               JetBrains IDE 插件：{!jetbrains?.installed ? "未检测到 JetBrains IDE" : !jetbrains.pluginInstalled ? "未安装插件" : jetbrains.running ? "运行中" : "已接入"} · 当前账号：{jetbrainsCurrentName}
-            </span>
-          </span>
+            </TooltipContent>
+          </Tooltip>
         )}
         {enabledTools.codebuddyCli && (
           <StatusButton
@@ -224,7 +238,8 @@ export function ToolStatusMarks({
             <CodeBuddyMark size={28} />
           </StatusButton>
         )}
+        </div>
       </div>
-    </div>
+    </TooltipProvider>
   );
 }

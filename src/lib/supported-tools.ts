@@ -6,7 +6,6 @@ import {
   writePreference,
   type PersistedPreferenceOptions,
 } from "@/lib/persisted-preference";
-import type { WbVariant } from "@/lib/types";
 
 /**
  * 「支持工具」开关：控制各客户端在界面上的一切呈现。
@@ -184,21 +183,22 @@ export function toolEntryEnabled(
   return enabledTools?.[id] !== false;
 }
 
+export function isToolEnabled(id: ToolId): boolean {
+  return resolveToolState(id).enabled;
+}
+
 /**
  * WorkBuddy 入口开关：国内版与国际版是两个独立开关（`workbuddy` / `workbuddyAi`）。
  *
  * 账号卡片、页顶状态徽标必须按**账号档位**取对应的那个，否则关掉国际版会把国内版入口
- * 一起关掉（或反过来）。档位缺省按国内版处理（与 `accountVariant` 同口径）。
+ * 一起关掉（或反过来）。关联会话页是例外：它按客户端分组、不按档位，那里任一开关打开
+ * 就显示 WorkBuddy 标签（见 `pages/sessions/constants.ts`）。
  */
 export function workbuddyEntryEnabled(
   enabledTools: Partial<Record<ToolId, boolean>> | undefined,
-  variant: WbVariant | undefined,
+  variant: "cn" | "ai" | undefined,
 ): boolean {
   return toolEntryEnabled(enabledTools, variant === "ai" ? "workbuddyAi" : "workbuddy");
-}
-
-export function isToolEnabled(id: ToolId): boolean {
-  return resolveToolState(id).enabled;
 }
 
 export function setToolEnabled(id: ToolId, enabled: boolean): void {

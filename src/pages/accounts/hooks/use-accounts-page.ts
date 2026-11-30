@@ -4,8 +4,8 @@ import { toast } from "sonner";
 import * as api from "@/lib/api";
 import { displayName } from "@/lib/account-display";
 import { type PersistedPreferenceOptions, usePersistedPreferenceState } from "@/lib/persisted-preference";
-import { useSupportedTools } from "@/lib/supported-tools";
-import type { AccountMeta } from "@/lib/types";
+import { toolEntryEnabled, useSupportedTools } from "@/lib/supported-tools";
+import type { AccountMeta, WbVariant } from "@/lib/types";
 import {
   accountVariant,
   variantLabel,
@@ -88,13 +88,33 @@ export function useAccountsPage() {
   /** 删除账号确认目标（null=关闭） */
   const [deleteTarget, setDeleteTarget] = useState<AccountMeta | null>(null);
 
-  const visibleAccounts = useMemo(
-    () => accounts.filter((account) => accountVariant(account) === variant),
-    [accounts, variant],
-  );
-  const checkinAvailable = variantSupportsCheckin(variant);
-  const travelAvailable = variantSupportsTravel(variant);
   const enabledTools = useSupportedTools();
+  /**
+   * 可切换的档位：只看「设置 → 支持工具」里的两个 WorkBuddy 开关。
+   *
+   * 页头据此决定要不要渲染档位切换条：只启用一个档位时切换条没有意义（切过去是空列表），
+   * 两个都没启用时整页显示空态并给出设置入口，而不是硬塞一个档位。
+   */
+  const availableVariants = useMemo(
+    () =>
+      (["cn", "ai"] as WbVariant[]).filter((item) =>
+        toolEntryEnabled(enabledTools, item === "ai" ? "workbuddyAi" : "workbuddy"),
+      ),
+    [enabledTools],
+  );
+  /**
+   * 实际生效的档位：当前档位被关掉时回落到第一个启用的档位。
+   *
+   * 用它（而不是存储里的 `variant`）派生账号列表与能力判定，否则关掉开关后页面会停在一个
+   * 空列表上，用户以为账号丢了。`variant` 本身不改写：重新打开开关仍回到原来那一档。
+   */
+  const effectiveVariant = availableVariants.includes(variant) ? variant : availableVariants[0];
+  const visibleAccounts = useMemo(
+    () => accounts.filter((account) => accountVariant(account) === effectiveVariant),
+    [accounts, effectiveVariant],
+  );
+  const checkinAvailable = effectiveVariant ? variantSupportsCheckin(effectiveVariant) : false;
+  const travelAvailable = effectiveVariant ? variantSupportsTravel(effectiveVariant) : false;
   const [compact, toggleCompact] = useCompactMode();
   /** 排序偏好（localStorage `accounts.sort`）：九项单选 + 同一项再点反转。 */
   const [sort, setSort] = usePersistedPreferenceState(SORT_PREFERENCE);
@@ -123,7 +143,7 @@ export function useAccountsPage() {
     refreshVscodeExtStatus,
     refreshJetbrainsStatus,
   } = useClientStatusSignals({
-    variant,
+    variant: effectiveVariant ?? "cn",
     accountsLength: accounts.length,
     enabledTools,
   });
@@ -265,7 +285,7 @@ export function useAccountsPage() {
     try {
       if (checkinAvailable) {
         try {
-          const res = await api.checkinAll(variant, true);
+          const res = await api.checkinAll(effectiveVariant ?? "cn", true);
           const entries = res.accounts ?? [];
           const success = entries.filter((e) => e.result === "success").length;
           const already = entries.filter((e) => e.result === "already").length;
@@ -398,6 +418,10 @@ export function useAccountsPage() {
     accounts,
     visibleAccounts,
     variant,
+    /** 当前实际生效的档位（`variant` 被开关关掉时为第一个启用的档位）。 */
+    effectiveVariant,
+    /** 可切换的档位列表：只有一项时页头不渲染切换条。 */
+    availableVariants,
     setVariant,
     status,
     loading,

@@ -27,7 +27,7 @@ import type { AccountsPageController } from "../hooks/use-accounts-page";
 export function AccountDialogs({ page }: { page: AccountsPageController }) {
   return (
     <>
-      <OAuthLoginDialog open={page.oauthOpen} onOpenChange={page.setOauthOpen} variant={page.variant} />
+      <OAuthLoginDialog open={page.oauthOpen} onOpenChange={page.setOauthOpen} variant={page.effectiveVariant ?? "cn"} />
       <ExportAccountsDialog
         open={page.exportOpen}
         onOpenChange={page.setExportOpen}

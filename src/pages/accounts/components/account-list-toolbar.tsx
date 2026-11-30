@@ -36,6 +36,13 @@ interface Props {
   rateLimitEnabled: boolean | null;
   /** 「每日活跃」正在跑：按钮禁用并显示进度态（结果面板在工具栏下方）。 */
   dailyActivityBusy: boolean;
+  /**
+   * 「每日活跃」按钮是否出现。
+   *
+   * `false` = 账号库里没有任何**能跑**的账号（无国际版、或国际版凭据都不可用）：
+   * 这个按钮点了也只会得到一份「不支持」的结果，直接从工具栏去掉；确认框与结果面板同理。
+   */
+  dailyActivityAvailable: boolean;
   /** 账号库为空时禁用「每日活跃」（没有账号可跑）。 */
   dailyActivityDisabled: boolean;
   /** 打开「每日活跃」二次确认框（确认后才真正发请求）。 */
@@ -94,6 +101,7 @@ export function AccountListToolbar({
   onSortChange,
   rateLimitEnabled,
   dailyActivityBusy,
+  dailyActivityAvailable,
   dailyActivityDisabled,
   onRunDailyActivity,
 }: Props) {
@@ -202,38 +210,43 @@ export function AccountListToolbar({
             国际版每日活跃（issue #214）：紧邻「刷新并签到」，但**完全独立**——它不做签到，
             而是给每个国际版账号跑一轮网页会话。点击只开二次确认框，确认后才发请求；
             进行中禁用并显示进度态（结果面板在工具栏下方，失败不清空已有结果行）。
+
+            没有可跑账号（无国际版 / 国际版凭据都不可用）时整颗按钮不渲染：留着它只会
+            让用户点出一份「全部不支持」的结果。
           */}
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span>
-                <DemoAction>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="h-9 gap-1.5 rounded-lg px-2"
-                    disabled={dailyActivityDisabled || dailyActivityBusy}
-                    onClick={onRunDailyActivity}
-                    aria-label={
-                      dailyActivityBusy ? "每日活跃：正在运行" : "每日活跃（国际版，手动触发）"
-                    }
-                    aria-busy={dailyActivityBusy || undefined}
-                  >
-                    <Sparkles className={dailyActivityBusy ? "animate-pulse" : undefined} />
-                    <span className="hidden sm:inline">
-                      {dailyActivityBusy ? "运行中…" : "每日活跃"}
-                    </span>
-                  </Button>
-                </DemoAction>
-              </span>
-            </TooltipTrigger>
-            <TooltipContent side="top">
-              {demoMode
-                ? "演示模式下不可操作"
-                : dailyActivityBusy
-                  ? "正在为账号逐个跑会话，完成前不能重复触发"
-                  : "为国际版账号跑一轮每日活跃会话（国内版账号会标注「不支持」）"}
-            </TooltipContent>
-          </Tooltip>
+          {dailyActivityAvailable && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span>
+                  <DemoAction>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-9 gap-1.5 rounded-lg px-2"
+                      disabled={dailyActivityDisabled || dailyActivityBusy}
+                      onClick={onRunDailyActivity}
+                      aria-label={
+                        dailyActivityBusy ? "每日活跃：正在运行" : "每日活跃（国际版，手动触发）"
+                      }
+                      aria-busy={dailyActivityBusy || undefined}
+                    >
+                      <Sparkles className={dailyActivityBusy ? "animate-pulse" : undefined} />
+                      <span className="hidden sm:inline">
+                        {dailyActivityBusy ? "运行中…" : "每日活跃"}
+                      </span>
+                    </Button>
+                  </DemoAction>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent side="top">
+                {demoMode
+                  ? "演示模式下不可操作"
+                  : dailyActivityBusy
+                    ? "正在为账号逐个跑会话，完成前不能重复触发"
+                    : "为国际版账号跑一轮每日活跃会话（国内版账号会标注「不支持」）"}
+              </TooltipContent>
+            </Tooltip>
+          )}
           <Tooltip>
             <TooltipTrigger asChild>
               <span>

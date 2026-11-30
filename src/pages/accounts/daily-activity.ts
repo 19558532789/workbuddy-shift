@@ -8,7 +8,13 @@
 
 import { asError } from "@/lib/api";
 import { displayName } from "@/lib/account-display";
-import type { AccountMeta, DailyActivityAccountResult, DailyActivityRunResult } from "@/lib/types";
+import { accountVariant } from "@/lib/variant";
+import type {
+  AccountMeta,
+  DailyActivityAccountResult,
+  DailyActivityRunResult,
+  WbVariant,
+} from "@/lib/types";
 
 /** 结果面板展示的四类状态。 */
 export type DailyActivityOutcome = "success" | "skipped" | "unsupported" | "failed";
@@ -127,6 +133,52 @@ export function dailyActivityAccountLabel(accounts: AccountMeta[], accountId: st
   );
   if (hit) return displayName(hit);
   return key || "未知账号";
+}
+
+/**
+ * 该账号是否**真的能**跑每日活跃会话。
+ *
+ * 与 core 侧 [`run_one`] 的前置检查同源（那边三道都不发请求就返回 `unsupported`）：
+ * 1. 档位必须是国际版——国内版走签到，永远不会跑每日活跃；
+ * 2. 凭据必须可用——信封（加密）凭据、需要重新登录、Token 已过期都不行。
+ *
+ * 这里只做**展示层**的裁剪（决定按钮要不要出现），真正的门禁仍在 core：两边判据不同步
+ * 最多让按钮多显示一次，不会让不该跑的账号真跑起来。
+ */
+export function accountSupportsDailyActivity(account: AccountMeta): boolean {
+  if (accountVariant(account) !== "ai") return false;
+  if (account.credentialKind === "envelope") return false;
+  if (account.needsRelogin) return false;
+  return !(typeof account.expiresAt === "number" && account.expiresAt < Date.now());
+}
+
+/** 账号库里可跑每日活跃的账号（空 = 按钮不该出现）。 */
+export function dailyActivityCandidates(accounts: AccountMeta[]): AccountMeta[] {
+  return accounts.filter(accountSupportsDailyActivity);
+}
+
+/**
+ * 账号页是否该显示「每日活跃」这一整块（按钮 / 确认框 / 结果面板）。
+ *
+ * 两件事同时成立才算可用：
+ * 1. 国际版档位是启用的（设置 → 支持工具里的 `workbuddyAi`）——关掉后这一整块 WorkBuddy
+ *    功能都不该出现；
+ * 2. 该档位下至少有一个凭据可用的账号。
+ *
+ * 为什么不能只看 `accounts`：账号库是全量的，关掉国际版开关后国际版账号仍在库里、只是
+ * 不显示。只看库会让按钮留在屏幕上（2026-11-28 实测，截图里国内版 5 个账号仍有按钮）。
+ *
+ * @param accounts 全量账号库（`page.accounts`）
+ * @param availableVariants 当前启用的档位（`page.availableVariants`）
+ */
+export function dailyActivityVisible(
+  accounts: AccountMeta[],
+  availableVariants: readonly WbVariant[],
+): boolean {
+  if (!availableVariants.includes("ai")) return false;
+  return accounts.some(
+    (account) => accountVariant(account) === "ai" && accountSupportsDailyActivity(account),
+  );
 }
 
 /** 一轮结果的计数摘要（面板标题右侧的一行字）。 */

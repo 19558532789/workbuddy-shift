@@ -3,8 +3,11 @@ import { describe, expect, it, vi } from "vitest";
 import type { AccountMeta, DailyActivityAccountResult, DailyActivityRunResult } from "@/lib/types";
 
 import {
+  accountSupportsDailyActivity,
   classifyDailyActivity,
   dailyActivityAccountLabel,
+  dailyActivityCandidates,
+  dailyActivityVisible,
   describeDailyActivityRow,
   EMPTY_DAILY_ACTIVITY_STATE,
   runDailyActivityAttempt,
@@ -180,5 +183,65 @@ describe("每日活跃：确认框未确认不发请求", () => {
       result: previous,
       error: "无法连接 workbuddy-shift 服务",
     });
+  });
+});
+
+describe("每日活跃可跑账号判定", () => {
+  // 与 core 的前置检查同源：国内版走签到、信封凭据读不到明文、需重登 / Token 过期都不发请求。
+  it("只有凭据可用的国际版账号算可跑", () => {
+    expect(accountSupportsDailyActivity(account("a", { variant: "ai" }))).toBe(true);
+    expect(accountSupportsDailyActivity(account("b", { variant: "cn" }))).toBe(false);
+  });
+
+  it("国际版但凭据不可用时不算可跑", () => {
+    const expired = Date.now() - 1000;
+    expect(
+      accountSupportsDailyActivity(account("e", { variant: "ai", credentialKind: "envelope" })),
+    ).toBe(false);
+    expect(
+      accountSupportsDailyActivity(account("r", { variant: "ai", needsRelogin: true })),
+    ).toBe(false);
+    expect(
+      accountSupportsDailyActivity(account("t", { variant: "ai", expiresAt: expired })),
+    ).toBe(false);
+  });
+
+  it("一个可跑账号都没有时返回空数组（按钮据此不渲染）", () => {
+    expect(dailyActivityCandidates([account("cn", { variant: "cn" })])).toEqual([]);
+    expect(dailyActivityCandidates([])).toEqual([]);
+    const mixed = [
+      account("cn", { variant: "cn" }),
+      account("ai", { variant: "ai" }),
+      account("env", { variant: "ai", credentialKind: "envelope" }),
+    ];
+    expect(dailyActivityCandidates(mixed).map((item) => item.id)).toEqual(["ai"]);
+  });
+});
+
+describe("每日活跃整块是否展示", () => {
+  const intl = account("ai", { variant: "ai" });
+  const cn = account("cn", { variant: "cn" });
+
+  it("国际版档位启用且有可跑账号时展示", () => {
+    expect(dailyActivityVisible([cn, intl], ["cn", "ai"])).toBe(true);
+  });
+
+  it("关掉国际版开关后不展示（账号仍在库里也不算）", () => {
+    // 关键回归：账号库是全量的，只看 accounts 会让按钮关掉开关后仍留在屏幕上。
+    expect(dailyActivityVisible([cn, intl], ["cn"])).toBe(false);
+  });
+
+  it("两个档位都关掉时不展示", () => {
+    expect(dailyActivityVisible([cn, intl], [])).toBe(false);
+  });
+
+  it("国际版启用但没有可跑账号时不展示", () => {
+    expect(dailyActivityVisible([cn], ["cn", "ai"])).toBe(false);
+    expect(
+      dailyActivityVisible(
+        [cn, account("env", { variant: "ai", credentialKind: "envelope" })],
+        ["cn", "ai"],
+      ),
+    ).toBe(false);
   });
 });
