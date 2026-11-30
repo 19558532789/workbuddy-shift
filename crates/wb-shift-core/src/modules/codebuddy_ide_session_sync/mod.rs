@@ -70,9 +70,14 @@ pub(crate) use db_sync::sync_selected_db;
 #[cfg(test)]
 mod tests {
     use super::*;
+    // 新版会话库同步的两处纯函数（覆盖改写 / 快进追加）必须能在单测里直接喂输入：
+    // 它们的入参（`ContentSnapshot` / `LinkMember`）都可构造，因此不必绕真实的
+    // `~/.codebuddy` 根。见 `tests/db_sync.rs`。
+    use super::db_sync::{overwrite_body_text, tail_after_prefix};
     use crate::modules::session_link::{self, MemberState, StoreState, SyncMode};
     use crate::modules::vscode_session::{history_root_in, read_json, CopyItem};
     use std::path::{Path, PathBuf};
 
     include!("tests/sync.rs");
+    include!("tests/db_sync.rs");
 }
