@@ -231,6 +231,8 @@
             // `view::activity_at_of` 从正文最新消息时间推导）。
             activity_at: 0,
             content,
+            // 用例构造的内容没有可操作诊断（诊断只来自真实读取失败）。
+            diagnostic: None,
             reason: String::new(),
             version_status: "unknown",
         }

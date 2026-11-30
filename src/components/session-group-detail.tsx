@@ -4,6 +4,7 @@ import { DemoAction } from "@/components/demo-action";
 import { MessagePreview } from "@/components/message-preview";
 import { CodeBuddyAiIdeMark, CodeBuddyCnIdeMark, VscodeExtAiMark, VscodeExtMark, WorkBuddyAiMark, WorkBuddyMark } from "@/components/product-marks";
 import { SessionContentDiagnosticBlock } from "@/components/session-content-diagnostic";
+import { CONTENT_STATE_LABEL, describeContentCount } from "@/components/session-link-shared";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
@@ -251,7 +252,7 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
           {conflict ? <TriangleAlert aria-hidden="true" /> : equal ? <Check aria-hidden="true" /> : <Info aria-hidden="true" />}
           <AlertTitle className="text-xs leading-4">{summary}</AlertTitle>
           {conflict && <AlertDescription className="text-[11px] leading-4 text-danger-foreground">{divergence ? "这些更新都包含共同旧版，但彼此内容不同，无法自动合并。请选择要保留的一份。" : "选择要保留的一份；确认后将它的内容统一到其他可验证的账号。"}</AlertDescription>}
-          {equal && active[0]?.recordCount != null && <AlertDescription className="text-[11px] leading-4">{active[0].recordCount} 条内容 · 无需同步</AlertDescription>}
+          {equal && active[0]?.recordCount != null && <AlertDescription className="text-[11px] leading-4">{describeContentCount(active[0].recordCount, active[0].contentRepairs)} · 无需同步</AlertDescription>}
           <Button variant="ghost" size="icon" className={`absolute right-2 top-1 size-7 ${conflict ? "hover:bg-danger-soft" : canBatch ? "hover:bg-warning-soft" : "hover:bg-brand/10"}`} aria-label="重新检查会话状态" title="重新检查" disabled={props.loading || props.busy} onClick={props.onRetry}><RefreshCw className={`size-3.5 ${props.loading ? "animate-spin" : ""}`} /></Button>
         </Alert>
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -298,7 +299,7 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
                         </DropdownMenu>
                       </div>
                     </div>
-                    <div className="mt-1 flex flex-wrap items-center justify-between gap-1.5"><span className="text-xs tabular-nums text-muted-foreground">{member.recordCount == null ? "内容条数无法确认" : `${member.recordCount} 条内容`}</span>{divergence && commonMemberIds.has(member.memberId) ? <Badge variant="warning" className="text-[10px]">共同旧版</Badge> : branchIndex != null ? <Badge variant="outline" data-branch-badge className="text-[10px]">分支 {branchIndex + 1}</Badge> : (!conflict || !member.canBeSource) && <MemberStatus status={status} equal={equal} />}</div>
+                    <div className="mt-1 flex flex-wrap items-center justify-between gap-1.5"><span className="flex items-center gap-1.5 text-xs tabular-nums text-muted-foreground"><span data-content-count>{describeContentCount(member.recordCount, member.contentRepairs, member.contentDiagnostic)}</span>{member.contentState === "damaged" && <Badge variant="warning" className="text-[10px]">{CONTENT_STATE_LABEL.damaged}</Badge>}</span>{divergence && commonMemberIds.has(member.memberId) ? <Badge variant="warning" className="text-[10px]">共同旧版</Badge> : branchIndex != null ? <Badge variant="outline" data-branch-badge className="text-[10px]">分支 {branchIndex + 1}</Badge> : (!conflict || !member.canBeSource) && <MemberStatus status={status} equal={equal} />}</div>
                     {/* 正文不可验证时把「文件在哪、坏在哪一行」直接摊在卡片上（issue #45）：
                         用户不必先展开详情，也不必回来问作者要路径。 */}
                     {member.contentDiagnostic && <SessionContentDiagnosticBlock diagnostic={member.contentDiagnostic} className="mt-1.5" />}

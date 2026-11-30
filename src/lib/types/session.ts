@@ -197,6 +197,15 @@ export interface SessionLinkPreviewGroup {
   archiveAction?: "statusOnly";
   /** 记录数（不是消息数）：不可验证时 source/target 为 0、baseline 为 null。 */
   recordCount: { source: number; target: number; baseline: number | null };
+  /**
+   * 本次预览对正文做过的修复计数（缺省 = 后端未传，按「没有修复」处理）。
+   *
+   * 与 `recordCount` 配套：条数一样但「其中 1 处是合并来的」必须让用户看得见，否则
+   * 合并前后的条数变化会被误读成内容被改。
+   */
+  contentRepairs?: SessionRepairSummary;
+  /** 来源侧内容不可验证时的诊断（路径 + 行号）；缺省表示没有诊断或内容可读。 */
+  contentDiagnostic?: SessionContentDiagnostic | null;
   source: SessionLinkMember | null;
   target: SessionLinkMember | null;
   /** 勾选时必须原样回传的预览凭据；缺失即不可勾选。 */
@@ -302,6 +311,21 @@ export interface SessionGroupSummary {
   summaryText: string;
   safeSourceMemberId: string | null;
   hasSafeSource: boolean;
+  /**
+   * 代表副本的内容条数（列表卡「N 条内容」）；`null` / 缺省 = 无法确认。
+   *
+   * 与 `summaryStatus` 互补：状态说「一致 / 待同步」，条数说「一共多少条」，
+   * 修复计数再说「其中几处是合并来的」——三者都来自同一份正文。
+   */
+  recordCount?: number | null;
+  /**
+   * 组内代表副本的修复计数（列表卡摘要用）；缺省 = 没有修复或后端未传。
+   *
+   * 列表卡与组详情必须给出同一句「N 条内容（M 处已合并）」，所以计数随摘要一起下发。
+   */
+  contentRepairs?: SessionRepairSummary;
+  /** 组内内容不可验证时的诊断（列表卡直接给出路径与行号）；缺省表示没有。 */
+  contentDiagnostic?: SessionContentDiagnostic | null;
 }
 
 /**

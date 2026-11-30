@@ -33,18 +33,29 @@ fn list_snapshot_cache() -> &'static session_link::BoundedCache<
 pub(super) fn read_list_snapshot(
     path: &std::path::Path,
     own_session_id: &str,
-) -> session_link::ContentState {
-    use crate::modules::session_link::{ContentSnapshot, ContentState, ListFacts};
+) -> (
+    session_link::ContentState,
+    Option<session_link::ContentDiagnostic>,
+) {
+    use crate::modules::session_link::{
+        ContentDiagnostic, ContentSnapshot, ContentState, ListFacts,
+    };
     use std::sync::Arc;
 
     let stamp = session_link::stamp_content(path, own_session_id);
     if let Some(hit) = list_snapshot_cache().get(&stamp) {
-        return hit;
+        // 缓存只存「可读」快照，因此命中时必然没有诊断。
+        return (hit, None);
     }
-    let state = session_link::read_content_snapshot(path, own_session_id);
+    let (state, diagnostic): (ContentState, Option<ContentDiagnostic>) =
+        session_link::read_content_snapshot_diag(
+            path,
+            own_session_id,
+            session_link::ReadPolicy::Strict,
+        );
     let ContentState::Ready(snapshot) = &state else {
         // Missing / Unavailable 不缓存（文件可能马上出现或修复）。
-        return state;
+        return (state, diagnostic);
     };
     let facts = ListFacts {
         excerpt: excerpt_of(&state),
@@ -57,12 +68,12 @@ pub(super) fn read_list_snapshot(
         normalized: snapshot.normalized.clone(),
         latest_at: snapshot.latest_at,
         list_facts: Some(Arc::new(facts)),
-        // 缓存条目本身就是「可读」的快照；合并/跳过只影响展示文案，列表路径不传
-        // Lossless/AllowDrop，因此这里恒为空。
-        repairs: session_link::RepairSummary::default(),
+        // 修复记账必须随缓存一起留下：否则「首次读到合并过」与「缓存命中」两趟会给出
+        // 不同的展示文案（M 处已合并 → 消失），用户看到条数没变、标注却在闪。
+        repairs: snapshot.repairs.clone(),
     });
     list_snapshot_cache().insert(stamp, cached.clone());
-    cached
+    (cached, diagnostic)
 }
 
 /// 记录数（与 view.rs 的 `content_count` 同口径，避免跨模块循环引用）。

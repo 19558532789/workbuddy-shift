@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildSelections,
+  CONTENT_STATE_LABEL,
+  describeContentCount,
   isActionable,
   isDirectlySyncable,
   primaryMode,
@@ -223,3 +225,44 @@ describe("shouldDefaultSelect (#165 方案 3)", () => {
   });
 });
 
+
+/**
+ * 三处视图共用的「内容条数」文案（T1b）。
+ *
+ * 重点不是排版，而是**不许自相矛盾**：能确认条数时不能说「无法确认」，修过就必须说清
+ * 是「已合并」还是「已跳过」，无法确认时必须带上行号。
+ */
+describe("describeContentCount", () => {
+  it("没有修复时只说条数", () => {
+    expect(describeContentCount(12)).toBe("12 条内容");
+    expect(describeContentCount(12, { merged: 0, dropped: 0 })).toBe("12 条内容");
+  });
+
+  it("无损合并与有损跳过分别标注，且都带上条数", () => {
+    expect(describeContentCount(12, { merged: 1, dropped: 0 })).toBe("12 条内容（1 处已合并）");
+    expect(describeContentCount(11, { merged: 0, dropped: 1 })).toBe("11 条内容（1 处已跳过）");
+    expect(describeContentCount(11, { merged: 2, dropped: 1 })).toBe(
+      "11 条内容（2 处已合并，1 处已跳过）",
+    );
+  });
+
+  it("无法确认时说明是哪一行，而不是只丢一句「无法确认」", () => {
+    expect(describeContentCount(null)).toBe("无法确认");
+    expect(
+      describeContentCount(null, undefined, {
+        reason: "第 223428 行的格式无法识别（第 1 列，expected value；该行 2105 字节；不是末行），内容可能不完整",
+        path: "/data/projects/s1.jsonl",
+        line: 223428,
+        column: 1,
+        bytes: 2105,
+        excerpt: "{\"type\":\"mess",
+        isLast: false,
+      }),
+    ).toBe("无法确认（第 223428 行）");
+  });
+
+  it("状态词表里 damaged 与 unavailable 不是同一档", () => {
+    expect(CONTENT_STATE_LABEL.damaged).toBe("部分损坏");
+    expect(CONTENT_STATE_LABEL.unavailable).toBe("无法确认");
+  });
+});
