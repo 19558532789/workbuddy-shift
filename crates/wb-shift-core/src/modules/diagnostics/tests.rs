@@ -6,7 +6,7 @@
 
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::mpsc;
 
 use super::facts::{self, AccessState, AccountFact, ReloginState, TokenKind};
 use super::report::{
@@ -395,31 +395,62 @@ fn hook_state_projection_counts_targets() {
     assert_eq!(hook.targets[0].label, "A");
 }
 
-/// 并行探测：快 / 慢（超时）/ panic 三个假 probe，断言超时项、耗时、顺序稳定、panic 不传播。
+/// 并行探测的第一条：三个**快**探针（正常 / panic / 正常），只断言「顺序稳定」与
+/// `Ok` / `Error` 的归类，**不断言任何时间上界**。
+///
+/// 与下面的 `probe_clients_times_out_on_stuck_probe` 拆成两个用例是有原因的，别再合并：
+/// 原来这里用 `timeout_ms = 80` 同时测「快探针能跑完」和「慢探针会超时」，但
+/// `cargo test` 并发跑上千用例时 80ms 并不足以保证 fast 线程被调度并 send 回来，
+/// 偶发把 `Ok` 判成 `Timeout`（R8-T5 的 flake）。顺序与状态是确定结论，耗时不是，
+/// 所以阈值放到 5000ms（只防死锁，不当断言），时间相关断言全部搬到超时用例里。
 #[test]
-fn probe_clients_parallel_timeout_and_panic() {
+fn probe_clients_keeps_order_and_status() {
     let specs = vec![
         ProbeSpec::new("fast", || json!({"installed": true, "version": "1.0.0"})),
-        ProbeSpec::new("slow", || {
-            std::thread::sleep(Duration::from_millis(300));
-            json!({"installed": true})
-        }),
         ProbeSpec::new("boom", || panic!("probe exploded")),
+        ProbeSpec::new("second", || json!({"installed": false})),
     ];
-    let probes = probe_clients(specs, 80);
+    let probes = probe_clients(specs, 5000);
     assert_eq!(probes.len(), 3);
-    // 顺序稳定。
+    // 顺序与传入顺序一致（先全部 spawn、再按序 recv，因此稳定可断言）。
     assert_eq!(probes[0].name, "fast");
-    assert_eq!(probes[1].name, "slow");
-    assert_eq!(probes[2].name, "boom");
-    // 快的正常、慢的超时、panic 记为 error。
+    assert_eq!(probes[1].name, "boom");
+    assert_eq!(probes[2].name, "second");
+    // 正常探针：Ok + 载荷被投影成 installed / version。
     assert_eq!(probes[0].probe_status, ProbeStatus::Ok);
     assert!(probes[0].installed);
-    assert_eq!(probes[1].probe_status, ProbeStatus::Timeout);
-    assert_eq!(probes[2].probe_status, ProbeStatus::Error);
-    // 耗时字段存在；超时项耗时等于阈值。
-    assert!(probes[0].elapsed_ms.is_some());
-    assert_eq!(probes[1].elapsed_ms, Some(80));
+    assert_eq!(probes[0].version.as_deref(), Some("1.0.0"));
+    // panic 不传播：只记 Error，且不影响其它探针。
+    assert_eq!(probes[1].probe_status, ProbeStatus::Error);
+    assert!(!probes[1].installed);
+    assert_eq!(probes[2].probe_status, ProbeStatus::Ok);
+    assert!(!probes[2].installed);
+    assert_eq!(probes[2].version, None);
+}
+
+/// 并行探测的第二条：**确定会卡住**的探针必须被判成 `Timeout`，且耗时等于阈值。
+///
+/// 用 `mpsc::Receiver::recv` 把探针永久阻塞（只有测试末尾 drop 掉 `Sender` 才会返回），
+/// 这样「卡住」是结构保证而不是靠 sleep 猜时间：`elapsed_ms` 由
+/// [`probe_clients`](super::report::probe_clients) 在超时分支直接写成 `timeout_ms`，
+/// 与调度快慢无关，因此这个用例不会 flake。
+#[test]
+fn probe_clients_times_out_on_stuck_probe() {
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let specs = vec![ProbeSpec::new("stuck", move || {
+        // 只有测试末尾 drop 掉 sender 之后这里才会返回。
+        let _ = release_rx.recv();
+        json!({"installed": true})
+    })];
+    let probes = probe_clients(specs, 50);
+    assert_eq!(probes.len(), 1);
+    assert_eq!(probes[0].name, "stuck");
+    assert_eq!(probes[0].probe_status, ProbeStatus::Timeout);
+    assert!(!probes[0].installed);
+    // 超时分支的耗时固定写成阈值本身，与线程调度快慢无关。
+    assert_eq!(probes[0].elapsed_ms, Some(50));
+    // 放掉被阻塞的探测线程，避免它跟着进程一起被回收。
+    drop(release_tx);
 }
 
 /// 账号数量分桶（保留旧入口）。
