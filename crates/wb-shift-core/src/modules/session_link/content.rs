@@ -173,6 +173,25 @@ pub enum ReadPolicy {
     AllowDrop,
 }
 
+impl ReadPolicy {
+    /// 把「用户是否已确认跳过坏行」映射成读取策略。
+    ///
+    /// 只留这一个映射入口：各处自己写 `if confirmed { AllowDrop } else { Strict }` 时，
+    /// 一旦有人把默认值写反，就会变成「不确认也丢行」——那是这条链上最贵的错误。
+    pub(crate) fn for_drop(drop_bad_lines: bool) -> Self {
+        if drop_bad_lines {
+            Self::AllowDrop
+        } else {
+            Self::Strict
+        }
+    }
+
+    /// 该策略是否允许跳过坏行（修复层按它决定「报错 / 丢弃」）。
+    pub(crate) fn allows_drop(self) -> bool {
+        matches!(self, Self::AllowDrop)
+    }
+}
+
 /// 一次失败读取的可操作诊断：路径 + 位置 + 该行摘要。
 ///
 /// 与 [`ContentState::Unavailable`] 里的字符串**同时存在**，不是替代关系：字符串保持
@@ -224,9 +243,8 @@ pub(crate) fn line_excerpt(line: &str) -> String {
     /// 足够看清「这一行像什么」（协议字段、语言、开头几个字符），又不会把整段对话带出来。
     const LIMIT: usize = 80;
     let mut out = String::with_capacity(LIMIT + 8);
-    let mut taken = 0usize;
     let mut truncated = false;
-    for ch in line.chars() {
+    for (taken, ch) in line.chars().enumerate() {
         if taken >= LIMIT {
             truncated = true;
             break;
@@ -240,7 +258,6 @@ pub(crate) fn line_excerpt(line: &str) -> String {
             }
             other => out.push(other),
         }
-        taken += 1;
     }
     if truncated {
         out.push('…');
@@ -616,15 +633,59 @@ fn snapshot_with_policy(
         ReadPolicy::Strict => snapshot_strict(text, own_session_id),
         // 无损合并：只用于列表 / 详情展示（见 `content_repair::rejoin_wrapped_lines`）。
         ReadPolicy::Lossless => snapshot_lossless(text, own_session_id),
-        // 有损跳过的策略接入见 T1d；接入前与 Strict 完全等价——它不是「宽松默认」，
-        // 而是必须显式传参的旁路。
-        ReadPolicy::AllowDrop => snapshot_strict(text, own_session_id),
+        // 有损跳过：只有用户在二次确认里**显式同意**后才传它（见 `snapshot_allow_drop`）。
+        ReadPolicy::AllowDrop => snapshot_allow_drop(text, own_session_id),
     }
 }
 
+/// `AllowDrop` 口径：先无损合并，再把**用户确认要跳过**的坏行整行丢弃并逐行记账。
+///
+/// 顺序不能反：跨行记录本身是「能还原的排版」，先丢掉它等于白丢一条记录。因此
+/// 合并优先，只有合并之后仍读不出来的行才进入丢弃分支。
+///
+/// 产出的快照用**修复后文本**计算 `full_digest` / `normalized`：否则下次同步会把这次
+/// 的有损修复误判成「内容变更」，出现假「有分歧」。丢弃明细进 `repairs.dropped`，
+/// 报告与操作日志据此写明「已跳过第 N 行（M 字节）」。
+fn snapshot_allow_drop(
+    text: &str,
+    own_session_id: &str,
+) -> Result<ContentSnapshot, SnapshotFailure> {
+    let (rejoined, merged) = super::content_repair::rejoin_wrapped_lines(text, own_session_id);
+    // 合并就够了的正文不必丢任何行。
+    if let Ok(mut snapshot) = snapshot_strict(&rejoined, own_session_id) {
+        snapshot.repairs.merged = merged;
+        return Ok(snapshot);
+    }
+    let repair = super::content_repair::repair_jsonl_for_copy_with(&rejoined, own_session_id, true)
+        .map_err(|reason| SnapshotFailure {
+            reason,
+            text: rejoined.clone(),
+            merged: merged.clone(),
+        })?;
+    let Some(repair) = repair else {
+        // 合并后仍不可验证、修复层又给出「无需修复」：两次判断不一致，保守拒绝。
+        return Err(SnapshotFailure {
+            reason: "内容无法验证，且没有可解释的修复动作".to_string(),
+            text: rejoined,
+            merged,
+        });
+    };
+    match snapshot_strict(&repair.text, own_session_id) {
+        Ok(mut snapshot) => {
+            snapshot.repairs.merged = merged;
+            snapshot.repairs.dropped = repair.dropped_lines;
+            Ok(snapshot)
+        }
+        Err(failure) => Err(SnapshotFailure {
+            reason: failure.reason,
+            text: repair.text,
+            merged,
+        }),
+    }
+}
 /// `Lossless` 口径：先做跨行合并预扫描，再按严格口径校验合并后的文本。
 ///
-/// 合并是**无损**的：被折叠的几行按原文逐字拼回，字节一个不丢、记录一条不少；因此
+/// 合并是**无损**的：被折叠的几行只把行间换行换成空格，记录内容一个字节不丢；因此
 /// 合并成功后产出的快照只多一点「哪里合并过」的记账，内容身份与严格口径完全一致。
 fn snapshot_lossless(text: &str, own_session_id: &str) -> Result<ContentSnapshot, SnapshotFailure> {
     let (rejoined, merged) = super::content_repair::rejoin_wrapped_lines(text, own_session_id);

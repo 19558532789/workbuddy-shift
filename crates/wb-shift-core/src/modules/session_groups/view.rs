@@ -532,7 +532,7 @@ pub(super) fn group_payload(
         .filter(|view| view.member.state == MemberState::Active)
         .filter(|view| is_displayable(view))
         .max_by_key(|view| view.activity_at);
-    let excerpt = representative.and_then(|view| display_excerpt(view));
+    let excerpt = representative.and_then(display_excerpt);
     let account_names = views
         .iter()
         .map(|view| view.account_name.clone())
@@ -557,7 +557,7 @@ pub(super) fn group_payload(
         "excerpt": excerpt,
         // 「N 条内容」取代表副本的条数；读不出来时为 `null`（前端显示「无法确认」，
         // 与组详情、同步预览共用同一句文案，见 `describeContentCount`）。
-        "recordCount": representative.and_then(|view| display_count(view)),
+        "recordCount": representative.and_then(display_count),
         "memberCount": group.members.len(),
         "activeMemberCount": active.len(),
         // 「跨组安全批量同步」的候选计数：前端据此显示「同步 N 个待同步组」并汇总副本数，
@@ -581,7 +581,7 @@ pub(super) fn group_payload(
     {
         result["contentDiagnostic"] = diagnostic_payload(diagnostic);
     }
-    if let Some(repairs) = representative.and_then(|view| display_repairs(view)) {
+    if let Some(repairs) = representative.and_then(display_repairs) {
         result["contentRepairs"] = repairs;
     }
     if include_detail {

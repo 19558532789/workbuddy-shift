@@ -110,6 +110,8 @@ include!("content.rs");
 
 include!("content_diag.rs");
 
+include!("content_drop.rs");
+
 include!("content_lossless.rs");
 
 include!("content_repair.rs");

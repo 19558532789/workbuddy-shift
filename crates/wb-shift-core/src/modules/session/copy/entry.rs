@@ -32,6 +32,12 @@ pub struct CopyOptions {
     pub copy_interruptions: bool,
     /// 同时把源账号的工作记忆（`MEMORY.md`）追加到目标账号（issue #209）。
     pub copy_memory: bool,
+    /// 是否允许**显式跳过**拦路的坏行（中间行无法解析）。
+    ///
+    /// **默认 `false` = fail-closed**：修不出来就拒绝，绝不静默丢行。只有用户在二次确认
+    /// 框里点「跳过并继续」（默认按钮是「取消」）之后，调用方才传 `true`；此时被跳过的行
+    /// 会带行号与字节数记账，进复制报告与操作日志。
+    pub drop_damaged_lines: bool,
 }
 
 impl Default for CopyOptions {
@@ -51,6 +57,8 @@ impl CopyOptions {
             copy_usage: false,
             copy_interruptions: !ignore_aux,
             copy_memory,
+            // 默认拒绝：跳过坏行必须由用户逐次确认，不能作为默认行为。
+            drop_damaged_lines: false,
         }
     }
 
@@ -60,6 +68,15 @@ impl CopyOptions {
     /// 「开关打开时行为与 R6-08 之前逐字一致」，以及将来若做二次确认的高级选项。
     pub fn with_copy_usage(mut self, copy_usage: bool) -> Self {
         self.copy_usage = copy_usage;
+        self
+    }
+
+    /// 显式允许跳过拦路的坏行（只有「跳过并继续」按钮的确认路径才调它）。
+    ///
+    /// 有损且不可逆：被跳过的行不会进副本，因此必须与二次确认绑定，
+    /// 由调用方在拿到用户确认后单独设置，不提供默认开启的入口。
+    pub fn with_drop_damaged_lines(mut self, drop_damaged_lines: bool) -> Self {
+        self.drop_damaged_lines = drop_damaged_lines;
         self
     }
 

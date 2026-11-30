@@ -84,6 +84,8 @@ pub(in crate::modules::session) fn run_copy(
         // R6-08：账本搬运开关原样下传（默认 false → 副本不带来源历史消耗）。
         copy_usage: options.copy_usage,
         copy_interruptions: options.copy_interruptions,
+        // 默认 false：只有「跳过并继续」的确认路径才会打开它。
+        drop_damaged_lines: options.drop_damaged_lines,
         // 整批评审用同一份会话行索引（见 `copy/same_content.rs`）。
         rows: SessionRowIndex::default(),
     };
@@ -273,6 +275,8 @@ pub(in crate::modules::session) struct CopyContext<'a> {
     pub(in crate::modules::session) copy_usage: bool,
     /// R6-08：是否搬中断记录（默认 `true`，随 `ignore_aux` 反向取值）。
     pub(in crate::modules::session) copy_interruptions: bool,
+    /// 是否允许显式跳过拦路的坏行（默认 `false` = fail-closed，见 `CopyOptions`）。
+    pub(in crate::modules::session) drop_damaged_lines: bool,
     /// 会话行索引（懒加载）：复制前的内容级去重需要按账号查会话列表，
     /// 整批复制复用同一份结果，避免逐会话重复打开数据库与扫描 `projects/`。
     pub(in crate::modules::session) rows: SessionRowIndex,

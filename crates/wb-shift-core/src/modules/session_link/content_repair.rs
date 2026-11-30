@@ -9,7 +9,9 @@
 //! 复制读源 → 严格校验失败 → 本模块给出「可解释、有损性明确」的修复结果 → 复制继续，
 //! 源文件与严格校验行为都不变。修复结果必须能重新通过严格校验，否则一律报错。
 
-use super::content::{describe_parse_failure, normalize_jsonl, MergedSpan};
+use super::content::{
+    describe_parse_failure, line_excerpt, normalize_jsonl, DroppedLine, MergedSpan,
+};
 
 /// 一次复制前的 JSONL 修复结果。
 ///
@@ -34,6 +36,12 @@ pub struct JsonlRepair {
     /// 剥掉之后记录还在（中间行也能修）；粘连拆行则是两个值挤在同一行。混在一起会让
     /// 报告把「有填充」说成「有粘连」。
     pub nul_stripped: Vec<(usize, usize)>,
+    /// 被**显式跳过**的中间坏行（行号 / 字节数 / 脱敏摘要）。只有传入
+    /// `drop_bad_lines = true` 才可能非空：默认路径永远拒绝，不会静默丢行。
+    ///
+    /// 与 `dropped_tail_line` 分开记：末行截断是「客户端没写完」，跳过中间坏行是
+    /// 「用户确认放弃这一行」，两者在报告里的措辞与责任完全不同。
+    pub dropped_lines: Vec<DroppedLine>,
 }
 
 /// 复制路径上的 JSONL 修复：`Ok(None)` 表示严格校验本来就能通过，无需修复。
@@ -67,6 +75,23 @@ pub fn repair_jsonl_for_copy(
     text: &str,
     own_session_id: &str,
 ) -> Result<Option<JsonlRepair>, String> {
+    // 默认路径：不丢任何行（fail-closed）。只有用户显式确认后才走
+    // [`repair_jsonl_for_copy_with`] 的丢弃分支。
+    repair_jsonl_for_copy_with(text, own_session_id, false)
+}
+
+/// 带「是否允许跳过中间坏行」的修复入口。
+///
+/// `drop_bad_lines = false`（默认，所有存量调用点）与 [`repair_jsonl_for_copy`] 逐字等价：
+/// 修不出来就报错。`true` 只在用户**显式确认**「跳过这一行」之后由调用方传入，此时
+/// 修不出来的行被整行丢弃，并记账行号 / 字节数 / 脱敏摘要，供报告与操作日志回显。
+///
+/// 无论哪种取值，修复后的正文都必须重新通过严格校验才返回。
+pub fn repair_jsonl_for_copy_with(
+    text: &str,
+    own_session_id: &str,
+    drop_bad_lines: bool,
+) -> Result<Option<JsonlRepair>, String> {
     let original_reason = match normalize_jsonl(text, own_session_id) {
         Ok(_) => return Ok(None),
         Err(reason) => reason,
@@ -84,6 +109,7 @@ pub fn repair_jsonl_for_copy(
     let mut split_lines: Vec<(usize, usize)> = Vec::new();
     let mut kept_tail_line_records: Option<usize> = None;
     let mut nul_stripped: Vec<(usize, usize)> = Vec::new();
+    let mut dropped_lines: Vec<DroppedLine> = Vec::new();
     for (index, part) in parts.iter().enumerate() {
         let line_no = index + 1;
         if index >= effective {
@@ -159,13 +185,27 @@ pub fn repair_jsonl_for_copy(
                         // 上一行必定带换行，因此修复后的正文仍然以换行结束。
                         dropped_tail_line = Some(line_no);
                     }
+                    // 用户已显式确认「跳过这一行」：整行丢弃并记账（行号 / 字节数 /
+                    // 脱敏摘要）。记账必须落到返回值里，报告与操作日志都靠它说明
+                    // 「少了哪一行、少了多少字节」，否则跳过就成了静默丢数据。
+                    _ if drop_bad_lines => {
+                        dropped_lines.push(DroppedLine {
+                            line: line_no,
+                            bytes: part.line.len(),
+                            excerpt: line_excerpt(part.line),
+                        });
+                    }
                     _ => return Err(describe_parse_failure(part.line, line_no, is_last, &error)),
                 }
             }
         }
     }
 
-    if dropped_tail_line.is_none() && split_lines.is_empty() && nul_stripped.is_empty() {
+    if dropped_tail_line.is_none()
+        && split_lines.is_empty()
+        && nul_stripped.is_empty()
+        && dropped_lines.is_empty()
+    {
         // 防御性分支：没有应用任何修复说明两次判断不一致，保守返回原始诊断。
         return Err(original_reason);
     }
@@ -183,6 +223,7 @@ pub fn repair_jsonl_for_copy(
         split_lines,
         kept_tail_line_records,
         nul_stripped,
+        dropped_lines,
     }))
 }
 
