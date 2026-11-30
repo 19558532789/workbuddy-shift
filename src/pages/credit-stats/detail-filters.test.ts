@@ -3,11 +3,8 @@ import type { CreditOfficialUsageRequest, CreditResource } from "@/lib/types";
 import type { StatsRangeKey } from "@/lib/stats-range";
 
 import {
-  UNKNOWN_START_AT_NOTICE,
   extractRequestDateKey,
   filterRequestsByAccountAndRange,
-  filterResourcesByRange,
-  isKnownStartAt,
   isRequestInRange,
   sortResourcesByExpiry,
 } from "./detail-filters";
@@ -193,87 +190,6 @@ describe("请求时间解析", () => {
   it("非法日期、时间和格式返回 null", () => {
     const invalid = ["", "not-a-date", "2026/11/26", "2026-02-30", "2026-11-26 24:00:00", "1764134400000.5"];
     expect(invalid.map(extractRequestDateKey)).toEqual(invalid.map(() => null));
-  });
-});
-
-describe("资源包 startAt 过滤", () => {
-  const rows = [
-    resource("today", at(11, 26)),
-    resource("seven-days", at(11, 20)),
-    resource("outside-seven", at(11, 19)),
-    resource("month-start", at(11, 1)),
-    resource("thirty-days", at(10, 28)),
-    resource("outside-thirty", at(10, 27)),
-    resource("ninety-days", at(8, 29)),
-    resource("outside-ninety", at(8, 28)),
-    resource("future", at(11, 27)),
-    resource("unknown-null", null),
-    resource("unknown-undefined", undefined),
-    resource("unknown-invalid", Number.NaN),
-  ];
-  const codes = (range: StatsRangeKey) => filterResourcesByRange(rows, range, NOW).map((row) => row.packageCode);
-  const unknown = ["unknown-null", "unknown-undefined", "unknown-invalid"];
-
-  it("all 保留全部资源且保持顺序", () => {
-    expect(codes("all")).toEqual(rows.map((row) => row.packageCode));
-  });
-
-  it("已知时间按 today / 7d / 30d / 90d / month 过滤", () => {
-    expect(codes("today")).toEqual(["today", ...unknown]);
-    expect(codes("7d")).toEqual(["today", "seven-days", ...unknown]);
-    expect(codes("30d")).toEqual(["today", "seven-days", "outside-seven", "month-start", "thirty-days", ...unknown]);
-    expect(codes("90d")).toEqual([
-      "today",
-      "seven-days",
-      "outside-seven",
-      "month-start",
-      "thirty-days",
-      "outside-thirty",
-      "ninety-days",
-      ...unknown,
-    ]);
-    // 「本月」沿用 statsDateInRange 的口径：只按自然月匹配，不设上界。
-    expect(codes("month")).toEqual(["today", "seven-days", "outside-seven", "month-start", "future", ...unknown]);
-  });
-
-  it("跨月与跨年按自然日回溯", () => {
-    const crossYear = new Date(2027, 0, 3, 8, 0);
-    vi.setSystemTime(crossYear);
-    const cross = [
-      resource("last-year", at(12, 28, 2026)),
-      resource("too-early", at(12, 27, 2026)),
-      resource("this-month", at(1, 1, 2027)),
-    ];
-    expect(filterResourcesByRange(cross, "7d", crossYear).map((row) => row.packageCode)).toEqual([
-      "last-year",
-      "this-month",
-    ]);
-    expect(filterResourcesByRange(cross, "month", crossYear).map((row) => row.packageCode)).toEqual([
-      "this-month",
-    ]);
-  });
-
-  it("未知 startAt 在具体范围保留并有明确 UI 提示", () => {
-    for (const range of ["today", "7d", "30d", "90d", "month"] as const) {
-      expect(codes(range)).toEqual(expect.arrayContaining(unknown));
-    }
-    expect(UNKNOWN_START_AT_NOTICE).toContain("保留展示");
-    expect(UNKNOWN_START_AT_NOTICE).toContain("不参与日期范围筛选");
-  });
-
-  it("isKnownStartAt 只接受可用的正数时间戳", () => {
-    for (const value of [null, undefined, Number.NaN, Number.POSITIVE_INFINITY, 0, -1, "1700000000000"]) {
-      expect(isKnownStartAt(value as unknown as number)).toBe(false);
-    }
-    expect(isKnownStartAt(at(11, 26))).toBe(true);
-  });
-
-  it("不修改输入数组，返回新数组", () => {
-    const original = rows.map((row) => ({ ...row }));
-    const result = filterResourcesByRange(rows, "30d", NOW);
-    expect(rows).toEqual(original);
-    expect(result).not.toBe(rows);
-    expect(result[0]).toBe(rows[0]);
   });
 });
 

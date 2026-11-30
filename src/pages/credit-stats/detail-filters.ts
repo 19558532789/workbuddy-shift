@@ -5,15 +5,16 @@
  * 模型统计同一来源，这里不另写一套。本文件只保留两类有独立价值的逻辑：
  *
  * - **请求时间解析**：官方 `requestTime` 形态不固定（无时区文本 / RFC3339 / 秒或毫秒
- *   时间戳），要先换算成本地日历日才能交给 `statsDateInRange`；
- * - **资源包 `startAt`**：获取时间未知时无法判定是否命中，因此保留展示并由 UI 标注，
- *   绝不静默丢弃。
+ *   时间戳），要先换算成本地日历日才能交给 `statsDateInRange`。
+ *
+ * **资源包在这里不做日期过滤**：资源包没有「时间段」语义（生命周期由获取日与到期日界定），
+ * 按页面的统计范围切片会得到与「看剩余积分明细」相反的结果（近 7 天发的每日奖励早已用完，
+ * 一筛只剩刚发未用的几个）。原先的 `filterResourcesByRange` / `isKnownStartAt` 已随调用点
+ * 一起删除（AGENTS §7），资源包只按到期时间排序，见 `sortResourcesByExpiry`。
  */
 import { dateKey } from "@/lib/format";
 import { statsDateInRange, type StatsRangeKey } from "@/lib/stats-range";
 import type { CreditOfficialUsageRequest, CreditResource } from "@/lib/types";
-
-export const UNKNOWN_START_AT_NOTICE = "获取时间未知的资源包仍保留展示，不参与日期范围筛选。";
 
 const DATE_KEY = /^(\d{4})-(\d{2})-(\d{2})$/;
 const LOCAL_DATETIME = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(?::(\d{2})(?:\.\d+)?)?$/;
@@ -102,27 +103,6 @@ export function filterRequestsByAccountAndRange(
     (request) =>
       (accountId === null || request.accountId === accountId) && isRequestInRange(request, range, now),
   );
-}
-
-/** 与展示层一致：非正数、非有限数与无效 Date 都视为未知获取时间。 */
-export function isKnownStartAt(value: number | null | undefined): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 && !Number.isNaN(new Date(value).getTime());
-}
-
-/**
- * 已知 `startAt` 的资源按日期范围过滤，保持原顺序。
- * 未知时间无法判定是否命中，因此在所有范围内都保留，由 UI 明确标注，绝不静默丢弃。
- */
-export function filterResourcesByRange(
-  resources: readonly CreditResource[],
-  range: StatsRangeKey,
-  now: Date = new Date(),
-): CreditResource[] {
-  return resources.filter((resource) => {
-    if (range === "all" || !isKnownStartAt(resource.startAt)) return true;
-    const startDate = localDateKeyOf(new Date(resource.startAt));
-    return startDate !== null && statsDateInRange(startDate, range, dateKey(now));
-  });
 }
 
 /** 到期时间的可比较值：缺失 / 无效（长期包）返回 `null`。 */

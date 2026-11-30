@@ -47,7 +47,7 @@ export function AppearanceCard() {
         </SettingsFieldRow>
         <SettingsFieldRow
           label="积分条状态色"
-          description="正常可用状态的进度条配色；临期橙、已过期红不变。默认沿用主题蓝。"
+          description="「正常可用」的进度条配色（含还没用过的包）；24 小时内到期固定红色、7 天内到期固定橙色，两套配色都相同。"
           htmlFor="appearance-credit-palette"
         >
           <Select value={creditPalette} onValueChange={onCreditPaletteChange}>
