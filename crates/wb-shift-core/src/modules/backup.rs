@@ -14,8 +14,13 @@
 //!   的复制、[`crate::modules::vscode_session_sync`] 的增量同步与覆盖、
 //!   [`crate::modules::session_groups`] 的「加成员 / 复制并建组」；
 //! - 新版会话库：`codebuddy_ide_session` 的 `VACUUM INTO` 库备份与覆盖前正文备份；
-//! - 其它零散落盘：`session::copy::{memory,pinned}` 的工作记忆 / 置顶备份、
+//! - 其它零散落盘：`session::copy::memory` 的工作记忆备份（目录层唯一）、
 //!   `auth_file` 的切换前登录态备份（那里只需要唯一**文件名**，用 [`unique_stamp`]）。
+//!
+//! **例外（本次未改）**：`session::copy::pinned` 的置顶备份仍在共用秒级目录
+//! （`backup_dir()/<kind>/<utc_iso()>/`）。它的安全性由**文件名层**保证——备份文件名是
+//! `<uid>-conversations-<now_ms>-<seq:04>.json`，同毫秒内靠进程内序号错开，所以目录复用不会
+//! 覆盖。目录层唯一化只覆盖真正会撞名的通道，不是「全通道统一」。
 //!
 //! 与 [`crate::modules::session_backup`] 的分工：后者管「操作专属临时目录 + 生命周期 +
 //! 回收」，本模块只管「给一份新备份起一个不撞名的目录名」，不参与清理决策。

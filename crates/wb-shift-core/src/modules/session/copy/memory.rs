@@ -124,13 +124,16 @@ pub(in crate::modules::session) fn sync_memory(
     target_paths: &SessionPaths,
     target_uid: &str,
 ) -> MemoryOutcome {
-    // 备份目录建不出来就按「跳过」上报：没有回滚副本时绝不改客户端的记忆文件。
-    let backup_root = match crate::modules::backup::new_backup_dir(
-        &crate::modules::config::backup_dir().join(BACKUP_KIND),
-    ) {
-        Ok(dir) => dir,
-        Err(error) => return MemoryOutcome::skipped(error),
-    };
+    // 备份根从**目标**的存储根推导（`<store_root>/backups/memory`），与
+    // `config::backup_dir()` 在生产上同一个位置（`SessionPaths::store_root` 就是
+    // `config::store_dir()`），但这样单测能注入临时存储根、真正跑一遍这条接线——
+    // 否则「调用点被改回秒级目录」永远无人感知。
+    let backup_root =
+        match crate::modules::backup::new_backup_dir(&target_paths.backup_root().join(BACKUP_KIND))
+        {
+            Ok(dir) => dir,
+            Err(error) => return MemoryOutcome::skipped(error),
+        };
     sync_memory_with_backup_root(
         source_paths,
         source_uid,
