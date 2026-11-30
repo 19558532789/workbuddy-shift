@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// 本次复制 / 同步专属的备份根：`<工具存储根>/backups/<backup_kind>/<唯一目录>/`。
+///
+/// **每次操作一个唯一目录**（同 [`crate::modules::backup::new_backup_dir`]）：组内连续给多个
+/// 目标成员复制、或同一秒内连点两次「新增关联会话」时，秒级时间戳会撞名；共用目录会让后一次
+/// 把前一次的「操作前索引备份」覆盖成中间态，回滚点直接消失。
+fn copy_backup_root(paths: &SessionPaths, backup_kind: &str) -> Result<PathBuf, String> {
+    crate::modules::backup::new_backup_dir(&paths.backup_root().join(backup_kind))
+}
+
 /// 复制报告里**只含旧目录树条目**的副本（保留账号与另外两类清单）。
 ///
 /// 旧登记按工作区目录定位正文，新库条目的 `workspaceHash` 为空，混着传会得到一堆
@@ -93,10 +102,7 @@ pub(super) fn plugin_copy_and_register(
     target_uid: &str,
     items: &[CopyItem],
 ) -> Result<(Value, Vec<Value>), String> {
-    let backup_root = paths
-        .backup_root()
-        .join(spec.backup_kind)
-        .join(config::utc_iso());
+    let backup_root = copy_backup_root(paths, spec.backup_kind)?;
     let report = vscode_session::copy_sessions_in_with(
         spec,
         vscode_session::VSCODE_COPY,
@@ -239,10 +245,7 @@ pub fn add_member(
             let result = (|| -> Result<Value, String> {
                 let (report, link_errors) = match client {
                     SessionClient::CodebuddyIde => {
-                        let backup_root = paths
-                            .backup_root()
-                            .join(spec.backup_kind)
-                            .join(config::utc_iso());
+                        let backup_root = copy_backup_root(&paths, spec.backup_kind)?;
                         // 先记下存储类型：`item` 随后被移进复制调用。
                         let is_db = item.store.as_deref() == Some("db");
                         let report = codebuddy_ide_session::copy_codebuddy_ide_sessions_in(
@@ -395,10 +398,7 @@ pub fn copy_linked_sessions(
         let (report, link_errors) = match client {
             SessionClient::CodebuddyIde => {
                 // 与 `add_member` 同一条链路：复制内核 + 关联命名空间固定 `for_codebuddy_ide`。
-                let backup_root = paths
-                    .backup_root()
-                    .join(spec.backup_kind)
-                    .join(config::utc_iso());
+                let backup_root = copy_backup_root(&paths, spec.backup_kind)?;
                 let report = codebuddy_ide_session::copy_codebuddy_ide_sessions_in(
                     &root,
                     &backup_root,
