@@ -10,7 +10,7 @@ import type {
 } from "@/lib/types";
 
 import { expiryClass } from "@/components/account-card/formatters";
-import { UNKNOWN_START_AT_NOTICE, filterResourcesByRange, isKnownStartAt } from "./detail-filters";
+import { UNKNOWN_START_AT_NOTICE, filterResourcesByRange, isKnownStartAt, sortResourcesByExpiry } from "./detail-filters";
 
 /** `MM/DD`（完整时刻放 `title`）：紧凑表格里年份没有信息量，月份日期足够排序判断。 */
 function shortMonthDay(value: number | null | undefined): string | null {
@@ -90,7 +90,8 @@ export function ResourceBreakdown({
   }
   // 日期范围按获取时间二次过滤；获取时间未知的资源包始终保留并在行内标注，
   // 所以表头的个数与总剩余始终等于下方可见列表。
-  const resources = filterResourcesByRange(activeResources, range);
+  // 排序按到期时间升序：后端顺序没有时间语义，临期包需要优先露出。
+  const resources = sortResourcesByExpiry(filterResourcesByRange(activeResources, range));
   const rangeFiltered = range !== "all";
   if (resources.length === 0) {
     return (

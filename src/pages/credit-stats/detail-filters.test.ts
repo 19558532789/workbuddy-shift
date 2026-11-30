@@ -9,6 +9,7 @@ import {
   filterResourcesByRange,
   isKnownStartAt,
   isRequestInRange,
+  sortResourcesByExpiry,
 } from "./detail-filters";
 
 const NOW = new Date(2026, 10, 26, 15, 30);
@@ -47,6 +48,11 @@ function resource(packageCode: string, startAt: number | null | undefined): Cred
 
 /** 本地时间 `2026-{month}-{day} 10:00` 的毫秒时间戳。 */
 const at = (month: number, day: number, year = 2026) => new Date(year, month - 1, day, 10).getTime();
+
+/** 带上到期时间的资源包，其余字段与 `resource()` 一致。 */
+function expiring(packageCode: string, expireAt: number | null): CreditResource {
+  return { ...resource(packageCode, at(11, 1)), expireAt };
+}
 
 /**
  * `statsDateInRange` 的「近 N 天」下界按系统时钟计算，`now` 只是参考日；
@@ -268,5 +274,46 @@ describe("资源包 startAt 过滤", () => {
     expect(rows).toEqual(original);
     expect(result).not.toBe(rows);
     expect(result[0]).toBe(rows[0]);
+  });
+});
+
+describe("资源包到期排序", () => {
+  const codesOf = (input: readonly CreditResource[]) => sortResourcesByExpiry(input).map((row) => row.packageCode);
+
+  it("按最早到期在前排序，不受后端原始顺序影响", () => {
+    const input = [
+      expiring("12-31", at(12, 31)),
+      expiring("11-30", at(11, 30)),
+      expiring("11-15", at(11, 15)),
+    ];
+    expect(codesOf(input)).toEqual(["11-15", "11-30", "12-31"]);
+  });
+
+  it("缺失 / 无效到期时间（长期包）统一落到末尾", () => {
+    const missing: CreditResource = { ...resource("never-undefined", at(11, 1)), expireAt: undefined as unknown as null };
+    const input = [
+      expiring("never-null", null),
+      expiring("11-30", at(11, 30)),
+      missing,
+      expiring("never-invalid", Number.NaN),
+      expiring("11-15", at(11, 15)),
+    ];
+    const result = codesOf(input);
+    expect(result.slice(0, 2)).toEqual(["11-15", "11-30"]);
+    expect(result.slice(2).sort()).toEqual(["never-invalid", "never-null", "never-undefined"]);
+  });
+
+  it("到期时间相同时保持后端原顺序", () => {
+    const input = [expiring("b", at(11, 30)), expiring("a", at(11, 30)), expiring("c", at(11, 15))];
+    expect(codesOf(input)).toEqual(["c", "b", "a"]);
+  });
+
+  it("不修改输入数组，返回新的元素顺序", () => {
+    const input = [expiring("late", at(12, 1)), expiring("early", at(11, 1))];
+    const snapshot = input.map((row) => row.packageCode);
+    const result = sortResourcesByExpiry(input);
+    expect(input.map((row) => row.packageCode)).toEqual(snapshot);
+    expect(result).not.toBe(input);
+    expect(codesOf(input)).toEqual(["early", "late"]);
   });
 });
