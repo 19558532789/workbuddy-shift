@@ -114,12 +114,17 @@ function resultSummary(result: SettingsSyncLastResult): string {
   }
 }
 
-/** 备份时间戳 `YYYYMMDD-HHMMSS` → 本地时间；解析失败原样返回。 */
+/**
+ * 备份标识 `YYYYMMDD-HHMMSS[-序号]` → 本地时间；解析失败原样返回。
+ *
+ * 序号只在同一秒内多次同步撞名时出现，不参与展示（用户看到的是时间）。有清单里的
+ * `createdAt` 时一律以它为准——同秒多份只差毫秒，目录名分不出先后。
+ */
 function formatStamp(stamp: string, createdAt?: number | null): string {
   if (typeof createdAt === "number" && createdAt > 0) {
     return new Date(createdAt).toLocaleString("zh-CN", { hour12: false });
   }
-  const match = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})$/.exec(stamp);
+  const match = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})(?:-(\d{1,3}))?$/.exec(stamp);
   if (!match) return stamp;
   const [, year, month, day, hour, minute, second] = match;
   return `${year}-${month}-${day} ${hour}:${minute}:${second}`;

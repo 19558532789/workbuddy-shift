@@ -106,7 +106,10 @@ export interface SettingsSyncLastResult {
 
 /** 某账号的一份设置备份。 */
 export interface SettingsSyncBackupEntry {
-  /** `YYYYMMDD-HHMMSS`。 */
+  /**
+   * 备份标识，同时就是备份目录名：`YYYYMMDD-HHMMSS`，同一秒内撞名时追加 `-序号`
+   * （`-1` 起、不定宽）。列举与还原都按它挑备份。
+   */
   stamp: string;
   createdAt: number | null;
   target: string | null;

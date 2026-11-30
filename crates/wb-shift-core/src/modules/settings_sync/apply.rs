@@ -133,7 +133,10 @@ fn overall_status(counts: &Value) -> &'static str {
 }
 
 /// 同步单个目标账号：先算全部待写文件，统一备份后再原子写。
-fn sync_one(
+///
+/// `pub(super)` 只为测试：`tests.rs` 用固定 `stamp` 直接驱动「同一秒两次执行」，
+/// 不必等墙钟真的撞在同一秒。
+pub(super) fn sync_one(
     ctx: &SettingsSyncContext,
     source_dir: &Path,
     source_global: &Map<String, Value>,
@@ -187,7 +190,9 @@ fn sync_one(
         }));
     }
 
-    let backup_dir = backup_root(&ctx.store_root).join(target_uid).join(stamp);
+    // 目录名就是用户可见的备份标识（列举 / 还原都按它挑），同一秒内的第二份必须另起
+    // 一个目录，否则这一次的「操作前状态」会被上一份覆盖，回滚点静默消失。
+    let backup_dir = unique_dir(&backup_root(&ctx.store_root).join(target_uid), stamp)?;
     backup_targets(target_dir, &writes, &backup_dir, target_uid)?;
 
     let mut written = Vec::new();
@@ -479,7 +484,7 @@ fn record_auto(
     report
 }
 
-/// 列举某账号的备份（按时间戳倒序）。`uid` 走字符白名单校验，挡路径穿越。
+/// 列举某账号的备份（按 `manifest.createdAt` 倒序）。`uid` 走字符白名单校验，挡路径穿越。
 pub fn list_backups(ctx: &SettingsSyncContext, uid: &str) -> Result<Value, String> {
     let uid = validate_uid(uid)?;
     let root = backup_root(&ctx.store_root).join(&uid);
@@ -490,8 +495,9 @@ pub fn list_backups(ctx: &SettingsSyncContext, uid: &str) -> Result<Value, Strin
             .flatten();
         for item in items {
             let stamp = item.file_name().to_string_lossy().to_string();
-            // 只认 `YYYYMMDD-HHMMSS`；`pre-restore-*` 之类的内部目录不列出来。
-            if !is_valid_stamp(&stamp) || !item.path().is_dir() {
+            // 只认 `YYYYMMDD-HHMMSS` 与 `YYYYMMDD-HHMMSS-<序号>`；
+            // `pre-restore-*` 之类的内部目录不列出来。
+            if parse_stamp(&stamp).is_none() || !item.path().is_dir() {
                 continue;
             }
             let dir = item.path();
@@ -515,10 +521,11 @@ pub fn list_backups(ctx: &SettingsSyncContext, uid: &str) -> Result<Value, Strin
             }));
         }
     }
-    entries.sort_by(|left, right| {
-        let key = |value: &Value| value["stamp"].as_str().unwrap_or_default().to_string();
-        key(right).cmp(&key(left))
-    });
+    // 主排序键是清单里的毫秒 `createdAt`：同秒多份的目录名只差一个序号，序号大不代表
+    // 时间晚（`-10` 与 `-2` 一比就露馅），也只有毫秒能分出先后。清单缺失或没写
+    // `createdAt` 的历史备份键为 `None`，倒序时排在后面（它们确实更旧），同一档内
+    // 再按目录名比，且序号按数值比、不按字符串比。
+    entries.sort_by(|left, right| entry_key(right).cmp(&entry_key(left)));
     Ok(json!({
         "uid": uid,
         "backupRoot": backup_root(&ctx.store_root).to_string_lossy(),
@@ -526,13 +533,37 @@ pub fn list_backups(ctx: &SettingsSyncContext, uid: &str) -> Result<Value, Strin
     }))
 }
 
+/// 排序键：（清单里的毫秒 `createdAt`，目录名解析出的（秒级前缀，序号））。
+///
+/// 必须整体排序、不能「两边都有 `createdAt` 才比它、否则退回比目录名」：那样得到的
+/// 比较关系不是全序（A 与 B 比时间、B 与 C 比名字），混着新旧备份时顺序不可预测。
+fn entry_key(entry: &Value) -> (Option<i64>, (&str, u32)) {
+    (created_at(entry), stamp_key(entry))
+}
+
+/// 清单里的毫秒时间戳；没有清单或字段不是整数时为 `None`。
+fn created_at(entry: &Value) -> Option<i64> {
+    entry.get("createdAt").and_then(Value::as_i64)
+}
+
+/// 目录名排序键：（秒级前缀，序号）。序号缺省按 0 处理，与 `-0` 等价。
+fn stamp_key(entry: &Value) -> (&str, u32) {
+    let stamp = entry
+        .get("stamp")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    parse_stamp(stamp).unwrap_or(("", 0))
+}
+
 /// 还原某账号的某次备份：先校验 → 再把当前文件备份一份 → 最后逐文件回拷。
 ///
 /// 备份清单里 `existed: false` 的文件是同步时新建的，还原时删掉，回到同步前状态。
 pub fn restore_backup(ctx: &SettingsSyncContext, uid: &str, stamp: &str) -> Result<Value, String> {
     let uid = validate_uid(uid)?;
-    if !is_valid_stamp(stamp) {
-        return Err(format!("备份时间戳不合法（需 YYYYMMDD-HHMMSS）：{stamp}"));
+    if parse_stamp(stamp).is_none() {
+        return Err(format!(
+            "备份时间戳不合法（需 YYYYMMDD-HHMMSS 或 YYYYMMDD-HHMMSS-序号）：{stamp}"
+        ));
     }
     let backup_dir = backup_root(&ctx.store_root).join(&uid).join(stamp);
     if !backup_dir.is_dir() {
@@ -582,7 +613,7 @@ pub fn restore_backup(ctx: &SettingsSyncContext, uid: &str, stamp: &str) -> Resu
     let pre_dir = unique_dir(
         &backup_root(&ctx.store_root).join(&uid),
         &format!("pre-restore-{}", timestamp_id(now_ms())),
-    );
+    )?;
     let current: Vec<(PathBuf, Map<String, Value>)> = plans
         .iter()
         .map(|plan| (plan.dest.clone(), Map::new()))
@@ -644,9 +675,36 @@ fn validate_uid(uid: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-/// 备份时间戳白名单：只接受 `YYYYMMDD-HHMMSS`。
-fn is_valid_stamp(stamp: &str) -> bool {
-    let bytes = stamp.as_bytes();
+/// 解析备份目录名：`YYYYMMDD-HHMMSS` 或 `YYYYMMDD-HHMMSS-<序号>`，返回（秒级前缀，序号）。
+///
+/// 这个函数同时是**防路径穿越的边界**：目录名会拼进 `backups/settings/<uid>/` 的路径里，
+/// 所以字符集只允许数字和分隔用的连字符，绝不能用「以某个前缀开头」这种宽松判断
+/// （`startsWith` 会放过 `20260101-120000/../..` 之类）。
+/// 序号从 `-1` 起、不定宽（1~3 位），只在同秒撞名时才出现，缺失即 `None`。
+///
+/// `pub(super)` 只为测试：安全边界必须有直接用例，不能只靠上层接口间接覆盖。
+pub(super) fn parse_stamp(stamp: &str) -> Option<(&str, u32)> {
+    if !stamp.is_ascii() || stamp.len() < 15 {
+        return None;
+    }
+    let prefix = &stamp[..15];
+    if !valid_stamp_prefix(prefix) {
+        return None;
+    }
+    let rest = &stamp[15..];
+    if rest.is_empty() {
+        return Some((prefix, 0));
+    }
+    let digits = rest.strip_prefix('-')?;
+    if digits.is_empty() || digits.len() > 3 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some((prefix, digits.parse::<u32>().ok()?))
+}
+
+/// 秒级前缀 `YYYYMMDD-HHMMSS` 的字符集与年月日时分秒范围校验。
+fn valid_stamp_prefix(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
     if bytes.len() != 15 || bytes[8] != b'-' {
         return false;
     }
@@ -658,7 +716,7 @@ fn is_valid_stamp(stamp: &str) -> bool {
         return false;
     }
     let number =
-        |start: usize, end: usize| -> i32 { stamp[start..end].parse::<i32>().unwrap_or(-1) };
+        |start: usize, end: usize| -> i32 { prefix[start..end].parse::<i32>().unwrap_or(-1) };
     let month = number(4, 6);
     let day = number(6, 8);
     let hour = number(9, 11);
@@ -692,13 +750,40 @@ fn read_json_value(path: &Path) -> Option<Value> {
     serde_json::from_str::<Value>(&text).ok()
 }
 
-/// 取一个当前不存在的目录名：`base`、`base-1`、`base-2`……
-fn unique_dir(parent: &Path, base: &str) -> PathBuf {
-    let mut candidate = parent.join(base);
-    let mut index = 1;
-    while candidate.exists() {
-        candidate = parent.join(format!("{base}-{index}"));
-        index += 1;
+/// 撞名重试上限：与 `modules::backup::MAX_ATTEMPTS` 对齐。同一秒内的备份次数远超 8 次
+/// 说明有别的东西在疯狂重试，报错比继续堆目录更好排查。
+pub(super) const MAX_ATTEMPTS: u32 = 8;
+
+/// 在 `parent` 下**新建**一个唯一目录并返回它：`base`、`base-1`、`base-2`……
+///
+/// 必须真的 `create_dir` 而不是「先 `exists()` 再创建」：同一秒内并发两次 `apply` 时，
+/// 判断与创建之间的窗口会让两个执行挑到同一个名字，第二份备份把第一份覆盖掉。
+/// 备份是回滚的唯一依据，这种静默丢失只能靠内核的原子创建挡住。
+pub(super) fn unique_dir(parent: &Path, base: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("创建备份目录失败（{}）：{error}", parent.display()))?;
+    for attempt in 0..MAX_ATTEMPTS {
+        // 第一份沿用纯时间戳（旧备份长什么样，新备份就长什么样），撞名才追加序号。
+        let name = if attempt == 0 {
+            base.to_string()
+        } else {
+            format!("{base}-{attempt}")
+        };
+        let candidate = parent.join(name);
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            // 撞名：已存在的目录属于上一次备份，换下一个序号，绝不覆盖。
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "创建备份目录失败（{}）：{error}",
+                    candidate.display()
+                ));
+            }
+        }
     }
-    candidate
+    Err(format!(
+        "创建备份目录失败：{} 下连续 {MAX_ATTEMPTS} 次撞名，已停止操作（请先清理旧备份）",
+        parent.display()
+    ))
 }
