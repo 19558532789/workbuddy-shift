@@ -80,6 +80,7 @@ pub(in crate::modules::session) fn repair_source_snapshot(
             normalized,
             latest_at,
             list_facts: None,
+            repairs: Default::default(),
         },
         note,
     ))

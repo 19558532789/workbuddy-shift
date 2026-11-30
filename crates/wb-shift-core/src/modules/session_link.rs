@@ -41,9 +41,14 @@ pub(crate) use content::{
 pub(crate) use content::real_read_count;
 pub(crate) use content::{
     full_digest_of, line_digest_of, normalize_jsonl, normalize_jsonl_with_latest,
-    normalize_last_incomplete, read_content_snapshot, to_hex, total_digest_of, ContentSnapshot,
-    ContentState, ListFacts, NormalizedContent, NORMALIZATION_VERSION, SESSION_ID_MARKER,
+    normalize_last_incomplete, read_content_snapshot, read_content_snapshot_diag, to_hex,
+    total_digest_of, ContentDiagnostic, ContentSnapshot, ContentState, DroppedLine, ListFacts,
+    MergedSpan, NormalizedContent, ReadPolicy, RepairSummary, NORMALIZATION_VERSION,
+    SESSION_ID_MARKER,
 };
+// 行摘要的脱敏口径：复制路径「跳过坏行」的记账与诊断共用同一份实现（控制字符必须转义，
+// 否则用户正文会原样进日志与报告）。
+pub(crate) use content::line_excerpt;
 // 正文记录的毫秒时间戳：只服务 `sessions.last_activity_at`（复制/同步写库时取正文最新值），
 // 与内容判定口径无关。
 pub(crate) use content::latest_record_timestamp;

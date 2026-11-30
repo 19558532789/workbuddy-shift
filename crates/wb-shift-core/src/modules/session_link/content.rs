@@ -63,6 +63,61 @@ pub struct ContentSnapshot {
     /// 写路径（复制 / 同步）必须读全文并保留 `text`，此时为 `None`；列表装配路径会
     /// 填充它，使缓存命中后不必再保留 MB 级正文原文（实测全文缓存 531 份要 3.4GB）。
     pub list_facts: Option<Arc<ListFacts>>,
+    /// 这一次读取做过的修复（跨行合并 / 跳过坏行）。默认空 = 正文逐行合法。
+    ///
+    /// 放在快照里而不是 `ContentState` 的新变体里：状态语义（可验证 / 不可验证）不变，
+    /// 变的只是「这份可验证的内容是不是原封不动的」——UI 据此在条数后补一句
+    /// 「N 处已合并」/「N 处已跳过」，判定与写入口径完全不受影响。
+    pub repairs: RepairSummary,
+}
+
+/// 一次读取里做过的修复：无损合并与有损跳过分开记账。
+///
+/// 两者不能混成一个计数：合并是**没有丢记录**的排版还原，跳过是**丢了记录**的显式取舍，
+/// 用户看到的文案与可接受程度完全不同（前者不需要确认，后者必须逐次确认）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepairSummary {
+    /// 被合并的跨行记录：每段一条（≥2 行折叠成 1 条）。
+    pub merged: Vec<MergedSpan>,
+    /// 被跳过的坏行：每行一条，带行号、字节数与脱敏摘要。
+    pub dropped: Vec<DroppedLine>,
+}
+
+impl RepairSummary {
+    /// 什么都没有修（正常正文）：UI 只显示「N 条内容」。
+    pub fn is_empty(&self) -> bool {
+        self.merged.is_empty() && self.dropped.is_empty()
+    }
+
+    /// 合并处数（一段多行只算 1 处，与文案「M 处已合并」一致）。
+    pub fn merged_count(&self) -> usize {
+        self.merged.len()
+    }
+
+    /// 跳过行数。
+    pub fn dropped_count(&self) -> usize {
+        self.dropped.len()
+    }
+}
+
+/// 一段被无损合并的跨行记录（pretty-printed 对象被换行拆成多行写入）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergedSpan {
+    /// 起始行号（1-based，合并前的行号）。
+    pub line: usize,
+    /// 折叠了多少行（≥2）。
+    pub lines: usize,
+}
+
+/// 一行被显式跳过的坏行：行号 + 字节数 + 脱敏摘要，供报告与操作日志记账。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedLine {
+    /// 行号（1-based，与用户在编辑器里看到的一致）。
+    pub line: usize,
+    /// 该行字节数（不是字符数）。
+    pub bytes: usize,
+    /// 该行前若干字符，控制字符已转义（见 [`line_excerpt`]）。
+    pub excerpt: String,
 }
 
 /// 列表页从正文里真正需要的小结果：两条摘要用文本 + 预览 + 记录数。
@@ -83,6 +138,80 @@ pub enum ContentState {
     Missing,
     Ready(ContentSnapshot),
     Unavailable(String),
+}
+
+/// 正文读取策略：决定「严格校验失败」时是拒绝、无损合并还是显式跳过。
+///
+/// **不新增 [`ContentState`] 变体**是刻意的：`ContentState::` 在 core 里有 130+ 处匹配、
+/// 分布在 20 多个文件，多一个变体会让每个 `match` 都变成编译错误，改动半径从「读写正文
+/// 的几处」涨到「恢复 / 清理 / 导出」全都要过一遍，回归面积远大于收益。因此「部分损坏」
+/// 用旁路表达：策略决定 `Ready` 里带不带 `RepairSummary`，失败时另外给
+/// [`ContentDiagnostic`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadPolicy {
+    /// 逐行合法才接受。建立/更新关联、同步判定与所有写路径都用它（**默认**）。
+    #[default]
+    Strict,
+    /// 允许**跨行合并**（无损）：只用于列表 / 详情这类只读展示。
+    Lossless,
+    /// 用户显式确认后允许跳过中间坏行（有损）：只有携带确认的路径才传它。
+    AllowDrop,
+}
+
+/// 一次失败读取的可操作诊断：路径 + 位置 + 该行摘要。
+///
+/// 与 [`ContentState::Unavailable`] 里的字符串**同时存在**，不是替代关系：字符串保持
+/// 逐字不变（前端提示、排障脚本与既有单测都按那个骨架匹配），本结构只补上「用户能自助
+/// 修复」所需的事实——文件在哪、哪一行、那一行长什么样。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentDiagnostic {
+    /// 与 `Unavailable` 同一句原因（含列号、字节数、是否末行）。
+    pub reason: String,
+    /// 正文文件的绝对路径（用户据此「在文件夹中显示」）。
+    pub path: PathBuf,
+    /// 坏行行号（1-based，口径同 `normalize_jsonl`：末尾空行已剔除）。
+    pub line: usize,
+    /// 解析器给出的列号；非解析失败（空行等）时为 1。
+    pub column: usize,
+    /// 该行**字节数**（不是字符数）：真实坏行常被 NUL 撑大，字符数与字节数差一个量级。
+    pub bytes: usize,
+    /// 该行前若干字符，控制字符已转义（见 [`line_excerpt`]）。
+    pub excerpt: String,
+    /// 该行是否为最后一个非空行：末行截断与中间行损坏的处置方式完全不同。
+    pub is_last: bool,
+}
+
+/// 一行正文的可安全外发摘要：前 80 个字符，控制字符转义。
+///
+/// 为什么必须转义：诊断会进日志、剪贴板与用户截图。原样带出用户正文既可能泄露内容，
+/// 也会让裸 `0x00`、未闭合的转义序列把日志行截断或把 JSON 打印搞乱。控制字符统一写成
+/// `\t` / `\r` / `\n` / `\u{XX}`，肉眼可读且不含任何原始控制字节。
+pub(crate) fn line_excerpt(line: &str) -> String {
+    /// 足够看清「这一行像什么」（协议字段、语言、开头几个字符），又不会把整段对话带出来。
+    const LIMIT: usize = 80;
+    let mut out = String::with_capacity(LIMIT + 8);
+    let mut taken = 0usize;
+    let mut truncated = false;
+    for ch in line.chars() {
+        if taken >= LIMIT {
+            truncated = true;
+            break;
+        }
+        match ch {
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            control if control.is_control() => {
+                out.push_str(&format!("\\u{{{:x}}}", control as u32))
+            }
+            other => out.push(other),
+        }
+        taken += 1;
+    }
+    if truncated {
+        out.push('…');
+    }
+    out
 }
 
 /// 原始字节摘要（含空白与换行）。
@@ -349,17 +478,47 @@ fn serde_error_detail(error: &serde_json::Error) -> String {
 }
 
 /// 读取正文快照并做完整性校验；读取期间文件被改动时判定为不可验证。
+///
+/// 只是 [`read_content_snapshot_diag`] 在 `Strict` 策略下的薄包装：130+ 处调用点因此零改动，
+/// 行为（含错误文案）逐字不变。
 pub fn read_content_snapshot(path: &Path, own_session_id: &str) -> ContentState {
+    read_content_snapshot_diag(path, own_session_id, ReadPolicy::Strict).0
+}
+
+/// 按策略读取正文快照，并在失败时同时给出可操作诊断。
+///
+/// 诊断是**旁路**信息：`ContentState` 的取值与文案不因它改变（`Unavailable` 里仍是原来
+/// 那句「第 N 行的格式无法识别（…）」）。多出来的只是「文件在哪、哪一行、那一行长什么样」，
+/// 用户因此能自己去修文件，而不是拿到一句无从下手的提示。
+///
+/// 失败时再扫一遍正文取行内容是**冷路径**（只在坏行时发生一次），换来的是不需要在第一趟
+/// 逐行解析里携带诊断状态。正文体量（MB 级）在这里可以接受：真正跑这一趟的只有「已经
+/// 读不出内容」的那一份，正常会话一次都不会走到。
+pub fn read_content_snapshot_diag(
+    path: &Path,
+    own_session_id: &str,
+    policy: ReadPolicy,
+) -> (ContentState, Option<ContentDiagnostic>) {
     note_real_read();
     let before = match std::fs::metadata(path) {
         Ok(meta) => meta,
-        Err(error) if error.kind() == ErrorKind::NotFound => return ContentState::Missing,
-        Err(error) => return ContentState::Unavailable(format!("内容无法读取：{error}")),
+        Err(error) if error.kind() == ErrorKind::NotFound => return (ContentState::Missing, None),
+        Err(error) => {
+            return (
+                ContentState::Unavailable(format!("内容无法读取：{error}")),
+                None,
+            )
+        }
     };
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return ContentState::Missing,
-        Err(error) => return ContentState::Unavailable(format!("内容读取失败：{error}")),
+        Err(error) if error.kind() == ErrorKind::NotFound => return (ContentState::Missing, None),
+        Err(error) => {
+            return (
+                ContentState::Unavailable(format!("内容读取失败：{error}")),
+                None,
+            )
+        }
     };
     let after = std::fs::metadata(path);
     let changed = match after {
@@ -367,25 +526,105 @@ pub fn read_content_snapshot(path: &Path, own_session_id: &str) -> ContentState 
         Err(_) => true,
     };
     if changed {
-        return ContentState::Unavailable("内容在读取过程中发生变化，无法确认完整".to_string());
+        return (
+            ContentState::Unavailable("内容在读取过程中发生变化，无法确认完整".to_string()),
+            None,
+        );
     }
     let text = match String::from_utf8(bytes) {
         Ok(text) => text,
-        Err(_) => return ContentState::Unavailable("内容格式异常，无法读取".to_string()),
+        Err(_) => {
+            return (
+                ContentState::Unavailable("内容格式异常，无法读取".to_string()),
+                None,
+            )
+        }
     };
+    match snapshot_with_policy(&text, own_session_id, policy) {
+        Ok(snapshot) => (ContentState::Ready(snapshot), None),
+        Err(failure) => {
+            let diagnostic = locate_failure(path, &failure.reason, &failure.text);
+            (ContentState::Unavailable(failure.reason), diagnostic)
+        }
+    }
+}
+
+/// 一次读取失败的「原因 + 判定它时用的那一版正文」。
+///
+/// 为什么要带正文：`Lossless` / `AllowDrop` 是在**变换后**的文本上失败的，诊断必须回到
+/// 同一版文本上定位坏行，否则行号会对不上用户磁盘上的文件。
+struct SnapshotFailure {
+    reason: String,
+    text: String,
+}
+
+/// 按策略把正文转成快照（纯文本变换，不含 IO）。
+fn snapshot_with_policy(
+    text: &str,
+    own_session_id: &str,
+    policy: ReadPolicy,
+) -> Result<ContentSnapshot, SnapshotFailure> {
+    // 三档策略共用同一份「严格校验」判定：即使 Lossless / AllowDrop 生效，也只有严格校验
+    // 失败时才进入各自的补救路径，正常会话一次都不会多付代价。
+    match policy {
+        // Lossless（跨行合并）与 AllowDrop（显式跳过）分别由各自的阶段接入，接入前与
+        // Strict 完全等价——它们不是「宽松默认」，而是必须显式传参的旁路。
+        ReadPolicy::Strict | ReadPolicy::Lossless | ReadPolicy::AllowDrop => {
+            snapshot_strict(text, own_session_id)
+        }
+    }
+}
+
+/// 严格口径：逐行合法才产出快照（`Strict` 策略的唯一实现，也是所有写路径的口径）。
+fn snapshot_strict(text: &str, own_session_id: &str) -> Result<ContentSnapshot, SnapshotFailure> {
     let full_digest = full_digest_of(text.as_bytes());
     // 归一化与「正文最新时间戳」共用同一趟逐行解析：不为后者再扫一遍正文（见
     // `normalize_jsonl_with_latest` 的文件头说明）。
-    match normalize_jsonl_with_latest(&text, own_session_id) {
-        Ok((normalized, latest_at)) => ContentState::Ready(ContentSnapshot {
-            text,
+    match normalize_jsonl_with_latest(text, own_session_id) {
+        Ok((normalized, latest_at)) => Ok(ContentSnapshot {
+            text: text.to_string(),
             full_digest,
             normalized,
             latest_at,
             list_facts: None,
+            repairs: RepairSummary::default(),
         }),
-        Err(reason) => ContentState::Unavailable(reason),
+        Err(reason) => Err(SnapshotFailure {
+            reason,
+            text: text.to_string(),
+        }),
     }
+}
+
+/// 在失败文本里定位第一个坏行，拼出诊断；定位不到（不是行级问题）时返回 `None`。
+///
+/// 判定口径与 [`normalize_jsonl_with_latest`] 逐字对齐：末尾空行不算记录、`\r` 不属于
+/// 行内容、空行也算坏行。因此行号与用户用编辑器看到的行号一致。
+fn locate_failure(path: &Path, reason: &str, text: &str) -> Option<ContentDiagnostic> {
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    for (index, raw) in lines.iter().enumerate() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let is_last = index + 1 == lines.len();
+        let make = |column: usize| ContentDiagnostic {
+            reason: reason.to_string(),
+            path: path.to_path_buf(),
+            line: index + 1,
+            column,
+            bytes: line.len(),
+            excerpt: line_excerpt(line),
+            is_last,
+        };
+        if line.trim().is_empty() {
+            return Some(make(1));
+        }
+        if let Err(error) = serde_json::from_str::<serde::de::IgnoredAny>(line) {
+            return Some(make(error.column()));
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------

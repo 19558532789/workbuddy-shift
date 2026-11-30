@@ -304,6 +304,46 @@ export interface SessionGroupSummary {
   hasSafeSource: boolean;
 }
 
+/**
+ * 正文读取失败的可操作诊断（issue #45）。
+ *
+ * 与 `reason` 里的字符串是互补关系：字符串保持「第 N 行的格式无法识别（…）」的既有骨架，
+ * 本结构补上「文件在哪、哪一行、那一行长什么样」，用户因此能自己去修文件。
+ */
+export interface SessionContentDiagnostic {
+  /** 与不可验证状态同一句原因（含列号、字节数、是否末行）。 */
+  reason: string;
+  /** 正文文件绝对路径（「在文件夹中显示」的目标）。 */
+  path: string;
+  /** 坏行行号（1-based）。 */
+  line: number;
+  /** 解析器列号；非解析失败（空行等）时为 1。 */
+  column: number;
+  /** 该行字节数（不是字符数）。 */
+  bytes: number;
+  /** 该行前若干字符；控制字符已由后端转义。 */
+  excerpt: string;
+  /** 是否为最后一个非空行（末行截断与中间行损坏处置不同）。 */
+  isLast: boolean;
+}
+
+/**
+ * 一次读取做过的修复计数：`merged` 是跨行合并处数（无损），`dropped` 是跳过行数（有损）。
+ *
+ * 两者分开计数，是因为文案与可接受程度完全不同：合并只是排版还原，跳过失了记录。
+ */
+export interface SessionRepairSummary {
+  merged: number;
+  dropped: number;
+}
+
+/** 一条被显式跳过的坏行（复制报告与操作日志回显）。 */
+export interface SessionDroppedLine {
+  line: number;
+  bytes: number;
+  excerpt: string;
+}
+
 export interface SessionGroupMemberDetail {
   memberId: string;
   accountId: string | null;
@@ -318,9 +358,22 @@ export interface SessionGroupMemberDetail {
   updatedAt: number;
   recordCount: number | null;
   contentPreview?: { speaker: string; text: string }[];
-  contentState: "ready" | "missing" | "unavailable";
+  /**
+   * 内容状态。`damaged` 表示「读得出但部分损坏」：正文可读但有多处被合并或跳过，
+   * 条数仍可确认；`unavailable` 才是「无法确认」。
+   */
+  contentState: "ready" | "damaged" | "missing" | "unavailable";
   reason: string;
   canBeSource: boolean;
+  /**
+   * 本次读取的修复计数；缺省（老后端）按「没有修复」处理。
+   *
+   * 三处视图（列表 / 详情 / 同步预览）必须用同一份计数与同一套文案，否则会出现
+   * 「列表说有损坏、详情说无法确认」这类自相矛盾的提示。
+   */
+  contentRepairs?: SessionRepairSummary;
+  /** 内容不可验证时的诊断（路径 + 行号 + 脱敏摘要）；缺省表示后端没有给出。 */
+  contentDiagnostic?: SessionContentDiagnostic | null;
 }
 
 export interface SessionGroupList {

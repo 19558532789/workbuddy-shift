@@ -3,6 +3,7 @@ import { ArrowRight, Check, ChevronDown, ChevronLeft, Copy, Ellipsis, FileText, 
 import { DemoAction } from "@/components/demo-action";
 import { MessagePreview } from "@/components/message-preview";
 import { CodeBuddyAiIdeMark, CodeBuddyCnIdeMark, VscodeExtAiMark, VscodeExtMark, WorkBuddyAiMark, WorkBuddyMark } from "@/components/product-marks";
+import { SessionContentDiagnosticBlock } from "@/components/session-content-diagnostic";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
@@ -298,6 +299,9 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
                       </div>
                     </div>
                     <div className="mt-1 flex flex-wrap items-center justify-between gap-1.5"><span className="text-xs tabular-nums text-muted-foreground">{member.recordCount == null ? "内容条数无法确认" : `${member.recordCount} 条内容`}</span>{divergence && commonMemberIds.has(member.memberId) ? <Badge variant="warning" className="text-[10px]">共同旧版</Badge> : branchIndex != null ? <Badge variant="outline" data-branch-badge className="text-[10px]">分支 {branchIndex + 1}</Badge> : (!conflict || !member.canBeSource) && <MemberStatus status={status} equal={equal} />}</div>
+                    {/* 正文不可验证时把「文件在哪、坏在哪一行」直接摊在卡片上（issue #45）：
+                        用户不必先展开详情，也不必回来问作者要路径。 */}
+                    {member.contentDiagnostic && <SessionContentDiagnosticBlock diagnostic={member.contentDiagnostic} className="mt-1.5" />}
                     <Collapsible className="mt-0.5">
                       <div className="flex flex-wrap items-center justify-between gap-x-2"><p className="text-[11px] text-muted-foreground">{formatDateTime(member.updatedAt, "更新时间未知")}</p><CollapsibleTrigger asChild><Button variant="ghost" size="sm" className="h-5 gap-0.5 px-0 text-[11px] text-primary">{member.canBeSource ? "查看内容" : "副本详情"}<ChevronDown className="size-3" /></Button></CollapsibleTrigger></div>
                       <CollapsibleContent className="space-y-1.5 py-1.5 text-[11px] leading-4 text-muted-foreground">

@@ -108,6 +108,8 @@ fn sample_body(cid: &str) -> String {
 
 include!("content.rs");
 
+include!("content_diag.rs");
+
 include!("content_repair.rs");
 
 include!("content_repair_qa.rs");

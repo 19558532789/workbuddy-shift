@@ -150,6 +150,7 @@ fn ready_jsonl(lines: &[&str]) -> ContentState {
         normalized: normalize_jsonl(&text, "unrelated-session-id").unwrap(),
         latest_at: session_link::latest_record_timestamp(&text),
         list_facts: None,
+        repairs: Default::default(),
         text,
     })
 }

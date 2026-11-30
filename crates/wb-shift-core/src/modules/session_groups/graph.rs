@@ -57,6 +57,9 @@ pub(super) fn read_list_snapshot(
         normalized: snapshot.normalized.clone(),
         latest_at: snapshot.latest_at,
         list_facts: Some(Arc::new(facts)),
+        // 缓存条目本身就是「可读」的快照；合并/跳过只影响展示文案，列表路径不传
+        // Lossless/AllowDrop，因此这里恒为空。
+        repairs: session_link::RepairSummary::default(),
     });
     list_snapshot_cache().insert(stamp, cached.clone());
     cached
@@ -1355,6 +1358,7 @@ mod list_cache_tests {
             normalized,
             latest_at: Some(1234),
             list_facts: Some(Arc::new(facts)),
+            repairs: Default::default(),
         });
         assert_eq!(excerpt_of(&state), Some("缓存里的摘要".to_string()));
         assert_eq!(content_preview(&state)[0]["text"], "缓存里的预览");

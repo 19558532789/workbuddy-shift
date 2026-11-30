@@ -243,6 +243,7 @@
             normalized: normalize_jsonl(&text, &format!("session-{member_id}")).unwrap(),
             latest_at: session_link::latest_record_timestamp(&text),
             list_facts: None,
+            repairs: Default::default(),
             text,
         })
     }
@@ -258,6 +259,7 @@
             normalized: normalize_jsonl(&text, "unrelated-session-id").unwrap(),
             latest_at: session_link::latest_record_timestamp(&text),
             list_facts: None,
+            repairs: Default::default(),
             text,
         })
     }
