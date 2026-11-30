@@ -46,3 +46,10 @@ ureq = { version = "2", default-features = false, features = ["json"] }
 # DSH（DeepSeek Harness）会话日志是 zstd 压缩的 JSONL，且单个文件含多个帧。
 # 只有 companion-core 的 dsh 适配器读它，因此版本只在这里声明一次。
 zstd = "0.13"
+
+# 构建产物体积控制。默认的 debug=2（全量调试符号）会让 .a/.rlib/.exe 极度膨胀，
+# 本仓库曾因此把 target/ 累积到 146 GB（19 份 700 MB 的 libwb_shift_lib-*.a 等）。
+# debug=1 保留行号与函数信息，日常调试定位问题足够，产物体积可降一半以上；
+# 确需逐行查看变量值时，临时用 `cargo build --config 'profile.dev.debug=2'` 覆盖即可。
+[profile.dev]
+debug = 1
