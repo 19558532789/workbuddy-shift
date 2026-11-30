@@ -484,7 +484,7 @@ fn record_auto(
     report
 }
 
-/// 列举某账号的备份（按时间戳倒序）。`uid` 走字符白名单校验，挡路径穿越。
+/// 列举某账号的备份（按 `manifest.createdAt` 倒序）。`uid` 走字符白名单校验，挡路径穿越。
 pub fn list_backups(ctx: &SettingsSyncContext, uid: &str) -> Result<Value, String> {
     let uid = validate_uid(uid)?;
     let root = backup_root(&ctx.store_root).join(&uid);
@@ -521,15 +521,36 @@ pub fn list_backups(ctx: &SettingsSyncContext, uid: &str) -> Result<Value, Strin
             }));
         }
     }
+    // 主排序键是清单里的毫秒 `createdAt`：同秒多份的目录名只差一个序号，序号大不代表
+    // 时间晚（`-10` 与 `-2` 一比就露馅），也只有毫秒能分出先后。清单缺失或没写
+    // `createdAt` 的历史备份才回退到目录名，且序号按数值比、不按字符串比。
     entries.sort_by(|left, right| {
-        let key = |value: &Value| value["stamp"].as_str().unwrap_or_default().to_string();
-        key(right).cmp(&key(left))
+        if let (Some(left_at), Some(right_at)) = (created_at(left), created_at(right)) {
+            if left_at != right_at {
+                return right_at.cmp(&left_at);
+            }
+        }
+        stamp_key(right).cmp(&stamp_key(left))
     });
     Ok(json!({
         "uid": uid,
         "backupRoot": backup_root(&ctx.store_root).to_string_lossy(),
         "entries": entries,
     }))
+}
+
+/// 清单里的毫秒时间戳；没有清单或字段不是整数时为 `None`。
+fn created_at(entry: &Value) -> Option<i64> {
+    entry.get("createdAt").and_then(Value::as_i64)
+}
+
+/// 目录名排序键：（秒级前缀，序号）。序号缺省按 0 处理，与 `-0` 等价。
+fn stamp_key(entry: &Value) -> (&str, u32) {
+    let stamp = entry
+        .get("stamp")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    parse_stamp(stamp).unwrap_or(("", 0))
 }
 
 /// 还原某账号的某次备份：先校验 → 再把当前文件备份一份 → 最后逐文件回拷。

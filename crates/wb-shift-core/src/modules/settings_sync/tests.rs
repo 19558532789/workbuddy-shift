@@ -815,3 +815,46 @@ fn legacy_plain_stamp_backup_still_lists_and_restores() {
         Some(&json!("legacy"))
     );
 }
+
+#[test]
+fn list_backups_orders_by_created_at_not_directory_name() {
+    // 目录名字符序：「无后缀」在「-1」之前。createdAt 反过来时必须以 createdAt 为准。
+    let fixture = Fixture::new("order-created");
+    fixture.write_prefs("uid-b", json!({ "theme": "now" }));
+    fixture.seed_backup("uid-b", "20260101-120000", "older", Some(1_000));
+    fixture.seed_backup("uid-b", "20260101-120000-1", "newer", Some(2_000));
+    let listed = list_backups(&fixture.ctx, "uid-b").expect("列举备份");
+    assert_eq!(
+        stamps_of(&listed),
+        vec!["20260101-120000-1", "20260101-120000"],
+        "createdAt 更晚的排前面"
+    );
+
+    // 反向：带序号的那份 createdAt 更早，必须排到后面；只看目录名会排成另一个顺序。
+    let reversed = Fixture::new("order-created-rev");
+    reversed.write_prefs("uid-b", json!({ "theme": "now" }));
+    reversed.seed_backup("uid-b", "20260101-120000", "newer", Some(9_000));
+    reversed.seed_backup("uid-b", "20260101-120000-1", "older", Some(1_000));
+    let listed = list_backups(&reversed.ctx, "uid-b").expect("列举备份");
+    assert_eq!(
+        stamps_of(&listed),
+        vec!["20260101-120000", "20260101-120000-1"],
+        "排序键是 createdAt，不是目录名字符序"
+    );
+}
+
+#[test]
+fn list_backups_falls_back_to_numeric_sequence() {
+    let fixture = Fixture::new("order-fallback");
+    fixture.write_prefs("uid-b", json!({ "theme": "now" }));
+    // 清单缺失（旧数据或手工删过）：只能回退按目录名比，序号必须按数值比。
+    for stamp in ["20260101-120000-2", "20260101-120000-10"] {
+        std::fs::create_dir_all(fixture.backup_dir("uid-b").join(stamp)).expect("建空目录");
+    }
+    let listed = list_backups(&fixture.ctx, "uid-b").expect("列举备份");
+    assert_eq!(
+        stamps_of(&listed),
+        vec!["20260101-120000-10", "20260101-120000-2"],
+        "没有 createdAt 时按序号数值倒序，字符串序会给反的答案"
+    );
+}
