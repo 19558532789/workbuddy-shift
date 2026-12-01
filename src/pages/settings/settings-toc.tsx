@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { cn } from "@/lib/utils";
 import type { SettingsGrouped } from "./sections";
@@ -62,6 +62,62 @@ export function pickActiveSection(
 }
 
 /**
+ * 锚点 id → 目录里应该高亮的那一项的映射。
+ *
+ * 两个 id 空间要分开看：
+ * - **顶层节 id**（`settings-logs`）：目录项本身，映射到自己；
+ * - **段 id**（`settings-error-log`）：合并卡内部的锚点，目录里**没有**这一项，
+ *   映射到它所属的顶层节（`settings-logs`）。
+ *
+ * 为什么需要这层投影：PR #51 把 20 张卡合并成 13 张后，旧深链
+ * （`/settings#settings-error-log`）落点仍是段锚点，而目录只有 13 项。若直接拿段 id
+ * 去和 `section.id` 比，一项都匹配不上——定位是对的、目录却整列无高亮，看起来像
+ * 「跳到了某个未知位置」。投影之后，段 id 一律点亮它所在的那张卡。
+ */
+export function sectionOwnerIndex(groups: readonly SettingsGrouped[]): Map<string, string> {
+  const index = new Map<string, string>();
+  for (const entry of groups) {
+    for (const section of entry.sections) {
+      index.set(section.id, section.id);
+      for (const segment of section.segments ?? []) {
+        // 段 id 与顶层节 id 有唯一性约束（`sections.test.ts` 的锚点唯一性用例），
+        // 真撞上也以「顶层节映射自己」为准，不让一个段改掉别的节的落点。
+        if (!index.has(segment.id)) index.set(segment.id, section.id);
+      }
+    }
+  }
+  return index;
+}
+
+/** 把任意锚点 id（顶层节或段）投影成目录项 id；未登记的 id 返回 `""`（不高亮任何项）。 */
+export function highlightedSectionId(id: string, groups: readonly SettingsGrouped[]): string {
+  if (!id) return "";
+  return sectionOwnerIndex(groups).get(id) ?? "";
+}
+
+/** 深链 hash 里的锚点 id（`#settings-startup` → `settings-startup`）；HashRouter 的路由 hash 不算。 */
+function hashAnchor(): string {
+  if (typeof window === "undefined") return "";
+  const hash = window.location.hash.replace(/^#/, "");
+  return hash.startsWith("/") ? "" : hash;
+}
+
+/**
+ * 首帧的 activeId：深链命中**已知锚点**（顶层节或段）就直接采用，不等 effect。
+ *
+ * 放 `useState` 初始化里而不是只靠挂载后的 effect，是为避免「首帧整列无高亮、一帧后
+ * 才亮起来」的闪动。注意这里**原样保留**段 id：投影成顶层节是渲染期的事
+ * （`highlightedId`），所以「activeId 是段 id」是这条链上的正常状态，不是异常。
+ * effect 仍会读一次 hash（它还要负责 `scrollIntoView` 与钉住）。
+ */
+function initialActiveId(groups: readonly SettingsGrouped[]): string {
+  const fallback = groups[0]?.sections[0]?.id ?? "";
+  const anchor = hashAnchor();
+  if (!anchor) return fallback;
+  return sectionOwnerIndex(groups).has(anchor) ? anchor : fallback;
+}
+
+/**
  * 设置页目录（宽屏专用，`xl` 以上显示）。
  *
  * 三件事：
@@ -79,10 +135,34 @@ export function pickActiveSection(
  *    并把 active 钉在该节上，直到用户真的用手滚（wheel / touchmove / 滚动翻页键）——
  *    卡片里的数据加载完成后行高会变，标题可能从 96px 漂到 130px 之外，若立刻重算，
  *    高亮会掉到上一节。用户一动手就解除钉住，回到正常跟随。深链的内容是异步加载的，
- *    钉住本身就是正确策略，不做落点校正。
+ *    钉住本身就是正确策略，不做落点校正。hash 可能指向**段**锚点（合并卡内部，
+ *    目录里没有这一项）：经 `sectionOwnerIndex` 投影后点亮它所属的顶层节。
  */
 export function SettingsToc({ groups, className }: Props) {
-  const [activeId, setActiveId] = useState<string>(groups[0]?.sections[0]?.id ?? "");
+  /**
+   * 真正会进目录的分组：**空标题的节不进目录**。
+   *
+   * 目录项就是一行可点文字（`<button>{section.title}</button>`）；标题为空时它退化成
+   * 一个没有文字、没有可访问名称的空白按钮——读屏软件念不出它，视力正常的用户也只能
+   * 看到一片空白，点了却会滚动到某个位置。这种项既不可读也不可解释，所以直接不渲染。
+   *
+   * 为什么要在这里设防而不是靠数据：`sections.ts` 的合并卡刻意把 `segments[].title`
+   * 留空（段标题只靠卡内分隔线区分，见 `rows.tsx` 的 `SectionHeading`）。一旦有人把
+   * segments 铺进目录，或新增顶层节时漏填 `title`，这里就是唯一防线。整组都被过滤空时
+   * 连组标题一起不渲染——否则会留下一个只有组名、下面没有条目的空分区。
+   */
+  const listedGroups = useMemo(
+    () =>
+      groups
+        .map((entry) => ({
+          group: entry.group,
+          sections: entry.sections.filter((section) => section.title.trim() !== ""),
+        }))
+        .filter((entry) => entry.sections.length > 0),
+    [groups],
+  );
+
+  const [activeId, setActiveId] = useState<string>(() => initialActiveId(listedGroups));
   /** 跳转/深链钉住的节 id；非 null 时重算不回写 active（见上方注释 2、3）。 */
   const pinnedRef = useRef<string | null>(null);
   /** 待执行/进行中的落点校正的取消函数（见 `armLandingCorrection`）。 */
@@ -90,7 +170,20 @@ export function SettingsToc({ groups, className }: Props) {
 
   // 目录项的 id 串：用它当 effect 依赖。groups 每次渲染都是新数组，
   // 直接当依赖会让监听器每帧重建（滚动时反复 add/remove 事件）。
-  const idsKey = groups.flatMap((group) => group.sections.map((section) => section.id)).join(",");
+  // 只取**已进目录**的节：目录里没有的节不该参与高亮跟随（选中了也没有对应项可亮）。
+  const idsKey = listedGroups.flatMap((group) => group.sections.map((section) => section.id)).join(",");
+
+  /**
+   * 目录里**真正**要高亮的那一项。
+   *
+   * `activeId` 可能是段锚点（深链 `/settings#settings-error-log`），而目录项只有顶层节；
+   * 直接拿 `activeId === section.id` 比会一项都不匹配（整列无高亮的那个回归）。
+   * 这里统一投影一次，滚动监听、跳转、深链三条路径都复用同一份判定。
+   */
+  const highlightedId = useMemo(
+    () => highlightedSectionId(activeId, listedGroups),
+    [activeId, listedGroups],
+  );
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -220,14 +313,14 @@ export function SettingsToc({ groups, className }: Props) {
   return (
     <nav aria-label="设置目录" className={cn("sticky top-10 self-start", className)}>
       <div className="space-y-5">
-        {groups.map((group) => (
+        {listedGroups.map((group) => (
           <div key={group.group.id}>
             <div className="px-2 text-[11px] font-medium uppercase tracking-wide text-muted-foreground/70">
               {group.group.title}
             </div>
             <ul className="mt-1.5 space-y-0.5">
               {group.sections.map((section) => {
-                const active = section.id === activeId;
+                const active = section.id === highlightedId;
                 return (
                   <li key={section.id}>
                     <button

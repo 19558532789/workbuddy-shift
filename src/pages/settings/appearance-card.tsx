@@ -5,9 +5,9 @@ import { Switch } from "@/components/ui/switch";
 import { useCreditBarPaletteState } from "@/lib/credit-bar-palette";
 import { setSessionsNavEnabled, useSessionsNavEnabled } from "@/lib/nav-prefs";
 import { getThemePreference, setThemePreference, type ThemePreference } from "@/lib/theme";
-import { SettingsFieldRow, SettingsGroup } from "./rows";
+import { SettingsFieldRow } from "./rows";
 
-export function AppearanceCard() {
+export function AppearanceContent() {
   const [theme, setTheme] = useState<ThemePreference>(getThemePreference);
   const sessionsNavEnabled = useSessionsNavEnabled();
   const [creditPalette, setCreditPalette] = useCreditBarPaletteState();
@@ -24,11 +24,7 @@ export function AppearanceCard() {
   }
 
   return (
-    <SettingsGroup
-      id="settings-appearance"
-      title="外观"
-    >
-      <CardContent className="space-y-0 p-0">
+    <CardContent className="space-y-0 p-0">
         <SettingsFieldRow
           label="主题"
           description="选择浅色、深色，或跟随系统外观自动切换"
@@ -73,7 +69,6 @@ export function AppearanceCard() {
             aria-label="显示关联会话菜单"
           />
         </SettingsFieldRow>
-      </CardContent>
-    </SettingsGroup>
+    </CardContent>
   );
 }

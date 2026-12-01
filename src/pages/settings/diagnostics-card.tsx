@@ -17,7 +17,6 @@ import * as api from "@/lib/api";
 import { diagnosticsFileName, previewPhase } from "@/lib/diagnostics-format";
 import { downloadTextFile } from "@/lib/export-download";
 import type { DiagnosticsReport } from "@/lib/types";
-import { SettingsGroup } from "./rows";
 
 /** 导出文件名：本地时间戳（与报告头部一致），用户连导两次不会互相覆盖。 */
 function fileNameFor(report: DiagnosticsReport): string {
@@ -38,7 +37,7 @@ function sizeLabel(bytes: number): string {
  * - 「预览」**立即打开弹层**并显示「生成中」，完成后填充，不再「点了等半天才弹」；
  * - 「重新生成」传 `force=true` 跳过缓存。
  */
-export function DiagnosticsCard() {
+export function DiagnosticsContent() {
   const [report, setReport] = useState<DiagnosticsReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -145,8 +144,7 @@ export function DiagnosticsCard() {
   const phase = previewPhase(previewOpen, loading, Boolean(report?.text));
 
   return (
-    <SettingsGroup id="settings-diagnostics" title="诊断包">
-      <CardContent className="space-y-0 p-0">
+    <CardContent className="space-y-0 p-0">
         <div className="border-b border-border/50 px-4 py-3 text-xs leading-5 text-muted-foreground sm:px-5">
           反馈问题前先导出一份诊断包：含版本、宿主、客户端安装情况与最近错误日志，
           路径 / 令牌 / 邮箱等已自动脱敏，可直接粘贴到 issue。
@@ -176,7 +174,6 @@ export function DiagnosticsCard() {
             {error}
           </div>
         )}
-      </CardContent>
 
       <Dialog open={previewOpen} onOpenChange={setPreviewOpen}>
         <DialogContent className="max-w-3xl">
@@ -214,6 +211,6 @@ export function DiagnosticsCard() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </SettingsGroup>
+    </CardContent>
   );
 }

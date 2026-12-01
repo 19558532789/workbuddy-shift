@@ -13,19 +13,43 @@
 
 import * as api from "@/lib/api";
 
-/** 四个固定分组；顺序即渲染顺序与目录顺序。 */
-export type SettingsGroupId = "general" | "account" | "automation" | "desktop";
+/**
+ * 五个固定分组；顺序即渲染顺序与目录顺序。
+ *
+ * 2026-11-30 重排：原先 4 组里「桌面与维护」塞了 11 张卡片，是全页最长的一段，
+ * 与只有 2 张的「通用」并排时观感失衡。现在按「日常配置 → 低频维护 → 版本信息」三段式：
+ * - 「通用」吸收会话悬浮窗与启动设置（都是这个应用在本机怎么表现）；
+ * - 「数据与日志」装本机留了什么、出问题怎么查；
+ * - 「更新与关于」固定压轴——用户习惯在这两个位置找版本与检查更新。
+ */
+export type SettingsGroupId = "general" | "account" | "automation" | "data" | "system";
 
 export interface SettingsGroupSpec {
   id: SettingsGroupId;
   title: string;
 }
 
+/**
+ * 五个分组，按「日常配置 → 自动化 → 低频维护 → 版本信息」排序。
+ *
+ * 2026-12-01 再次收口（用户反馈「小标题和分类都很杂乱」）：
+ * - **取消所有段小标题**。此前一张卡里最多有三层标题（组 → 卡 → 段），而段标题往往
+ *   只是父标题的复述（「更新与设置包」下面是「自动更新」「设置包」）。合并卡内部改用
+ *   细分隔线分区，不再插 `<h3>`，层级从三层降为两层。
+ * - 「支持工具」从「通用」挪到「账号与同步」：它控制的是账号页的档位开关，
+ *   与账号的关系比与主题/悬浮窗更近。
+ * - 「权限检测」与「凭据」合并为「凭据与权限」：两者都在回答「能不能读到/解密账号数据」。
+ */
 export const SETTINGS_GROUPS: SettingsGroupSpec[] = [
+  // 通用：这个应用"长什么样"。不含账号相关内容。
   { id: "general", title: "通用" },
+  // 账号与同步：支持哪些客户端、切号、定时任务、凭据与权限。
   { id: "account", title: "账号与同步" },
   { id: "automation", title: "自动化" },
-  { id: "desktop", title: "桌面与维护" },
+  // 「数据与日志」是本机留了什么、出问题怎么查，属低频维护动作，排在日常配置之后。
+  { id: "data", title: "数据与日志" },
+  // 「更新」与「关于」固定压轴：用户习惯在这两个位置找版本信息与检查更新。
+  { id: "system", title: "更新与关于" },
 ];
 
 /**
@@ -40,6 +64,20 @@ export const SETTINGS_GROUPS: SettingsGroupSpec[] = [
  */
 export type SettingsAvailability = "always" | "not-demo" | "desktop-not-demo" | "desktop-or-demo";
 
+/**
+ * 合并卡里的一段。
+ *
+ * `id` 是**被合并前那一节的旧 id**：它既是这段的小标题锚点，也让旧深链
+ * （`/settings#settings-error-log`）继续能跳到这张卡里对应的那一段。
+ * 旧 id 因此不能删，只能在合并时挪到这里。
+ */
+export interface SettingsSegmentSpec {
+  id: string;
+  title: string;
+  /** 该段的行标题（搜索与旧 id 定位都用它）。 */
+  rows: string[];
+}
+
 export interface SettingsSectionSpec {
   /** 锚点 id（`SettingsGroup` 的 `id` 与 `#hash` 深链都用它）。 */
   id: string;
@@ -50,6 +88,11 @@ export interface SettingsSectionSpec {
   /** 同义词 / 字段名 / 英文词，补足用户可能输入但行标题里没有的词（如「令牌」）。 */
   keywords: string[];
   availability: SettingsAvailability;
+  /**
+   * 合并卡的分段。有它时正文由 `SettingsMergedCard` 渲染（一张卡多段、段标题在卡内），
+   * 没有时是普通单段卡片。段里的旧 id 同样参与深链跳转。
+   */
+  segments?: SettingsSegmentSpec[];
 }
 
 /**
@@ -59,36 +102,48 @@ export interface SettingsSectionSpec {
  */
 export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
   {
-    id: "settings-appearance",
-    title: "外观",
-    group: "general",
-    rows: ["主题", "积分条状态色", "显示关联会话菜单"],
-    keywords: ["外观", "主题", "深色", "浅色", "跟随系统", "导航", "theme", "积分", "进度条", "配色", "状态色", "颜色"],
-    availability: "always",
-  },
-  {
+    // 「支持工具」控制的是**账号页的档位开关**（启用哪些客户端维度），与账号的关系比
+    // 与主题/悬浮窗更近；从「通用」挪到这里，也让「通用」只剩真正的外观类设置。
     id: "settings-tools",
     title: "支持工具",
-    group: "general",
+    group: "account",
     rows: ["WorkBuddy", "CodeBuddy IDE", "CodeBuddy CLI", "VS Code 插件", "JetBrains 插件"],
     keywords: ["工具", "客户端", "入口", "隐藏", "灰度", "插件"],
     availability: "always",
   },
   {
-    id: "settings-archive-sync",
-    title: "切号时同步归档",
+    // 合并卡：原先「切号时同步归档」与「设置跨账号同步」是两张卡，都讲「切号时同步什么」，
+    // 拆开看反而要来回比对。合起来后两个旧 id 都保留为段锚点。
+    id: "settings-account-sync",
+    title: "切号与同步",
     group: "account",
-    rows: ["切换账号时默认勾选归档同步"],
-    keywords: ["切号", "同步", "归档", "会话", "默认勾选"],
-    availability: "always",
-  },
-  {
-    id: "settings-sync",
-    title: "设置跨账号同步",
-    group: "account",
-    rows: ["启用设置同步", "切号时自动同步", "同步预览", "备份与还原"],
-    keywords: ["设置", "跨账号", "同步", "主题", "工作区", "scoped", "备份", "还原"],
+    rows: [
+      "切换账号时默认勾选归档同步",
+      "启用设置同步",
+      "切号时自动同步",
+      "同步预览",
+      "备份与还原",
+    ],
+    keywords: [
+      // 前四个是全称（旧卡名）：合并后它们不再是 `title`，用户按记忆里的名字搜
+      // （「设置跨账号同步」「切号时同步归档」）必须仍能命中这张合并卡。
+      "切号时同步归档", "设置跨账号同步",
+      "切号", "同步", "归档", "会话", "默认勾选", "设置", "跨账号", "主题",
+      "工作区", "scoped", "备份", "还原",
+    ],
     availability: "not-demo",
+    segments: [
+      {
+        id: "settings-archive-sync",
+        title: "",
+        rows: ["切换账号时默认勾选归档同步"],
+      },
+      {
+        id: "settings-sync",
+        title: "",
+        rows: ["启用设置同步", "切号时自动同步", "同步预览", "备份与还原"],
+      },
+    ],
   },
   {
     id: "settings-automation-sync",
@@ -99,12 +154,40 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
     availability: "not-demo",
   },
   {
-    id: "settings-permission",
-    title: "权限检测",
+    // 合并卡：「只读/写解密开关」与「认证文件路径 + 权限检测」都在回答同一个问题
+    // ——**能不能读到（并解密）账号数据**。此前它们分散在「账号与同步」和「数据与日志」
+    // 两组里，排查「切号后读不到积分」时要跨组翻（2026-12-01 用户反馈分类杂乱）。
+    //
+    // 可见性取更严的 `always`（两者都是 always，合并后不变）。
+    id: "settings-credential-permission",
+    title: "凭据与权限",
     group: "account",
-    rows: ["检测权限", "打开完全磁盘访问", "认证文件路径"],
-    keywords: ["权限", "认证文件", "磁盘访问", "auth.json", "authFile", "排障"],
+    rows: ["只读解密", "写操作解密", "平台探测状态", "检测权限", "打开完全磁盘访问", "认证文件路径"],
+    keywords: [
+      // 旧卡名（合并前是独立节的 `title`）：按名字搜仍要命中这张合并卡。
+      "权限检测",
+      "凭据",
+      "解密",
+      "加密",
+      "信封",
+      "只读",
+      "签到",
+      "积分",
+      "credential",
+      "decrypt",
+      "权限",
+      "认证文件",
+      "磁盘访问",
+      "auth.json",
+      "authFile",
+      "排障",
+    ],
     availability: "always",
+    // 段标题留空：父标题已涵盖两者，再加小标题只是复述（层级精简的要求）。
+    segments: [
+      { id: "settings-credential", title: "", rows: ["只读解密", "写操作解密", "平台探测状态"] },
+      { id: "settings-permission", title: "", rows: ["检测权限", "打开完全磁盘访问", "认证文件路径"] },
+    ],
   },
   {
     id: "settings-auto-checkin",
@@ -153,36 +236,69 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
     availability: "always",
   },
   {
-    id: "settings-companion",
-    title: "会话悬浮窗",
-    group: "desktop",
-    rows: ["启用会话悬浮窗", "悬浮窗设置"],
-    keywords: ["悬浮窗", "悬浮栏", "companion", "桌面"],
-    availability: "desktop-not-demo",
-  },
-  {
-    id: "settings-startup",
-    title: "启动设置",
-    group: "desktop",
-    rows: ["开机时静默启动到托盘"],
-    keywords: ["开机", "启动", "自启", "登录项", "托盘", "静默"],
+    // 合并卡：主题、悬浮窗、开机启动都属于「这个应用在本机长什么样、怎么表现」。
+    //
+    // 原先「外观」与「外观与交互」是两张独立卡片，中间还夹着「支持工具」——同一个
+    // 「外观」概念被拆成两处，找设置时要来回跳（2026-12-01 用户反馈「第一个是外观，
+    // 后边又有外观与交互」）。现在合成一张，卡内三段各自带小标题。
+    id: "settings-desktop-behavior",
+    title: "外观与交互",
+    group: "general",
+    rows: [
+      "主题",
+      "积分条状态色",
+      "显示关联会话菜单",
+      "启用会话悬浮窗",
+      "悬浮窗设置",
+      "开机时静默启动到托盘",
+    ],
+    keywords: [
+      // 「启动设置」「会话悬浮窗」是合并前的旧卡名，按名字搜仍要落在这一张卡上。
+      "启动设置",
+      "外观",
+      "主题",
+      "浅色",
+      "深色",
+      "积分条",
+      "配色",
+      "关联会话",
+      "菜单",
+      "悬浮窗",
+      "悬浮栏",
+      "companion",
+      "桌面",
+      "开机",
+      "启动",
+      "自启",
+      "登录项",
+      "托盘",
+      "静默",
+    ],
+    // 取被合并项中**更严**的可见性：悬浮窗与开机启动是桌面专属，网页版不渲染，
+    // 所以整张卡按 `desktop-or-demo` 走，避免网页版出现两个点不动的开关。
     availability: "desktop-or-demo",
+    segments: [
+      { id: "settings-appearance", title: "", rows: ["主题", "积分条状态色", "显示关联会话菜单"] },
+      { id: "settings-companion", title: "", rows: ["启用会话悬浮窗", "悬浮窗设置"] },
+      { id: "settings-startup", title: "", rows: ["开机时静默启动到托盘"] },
+    ],
   },
   {
-    id: "settings-notifications",
-    title: "通知历史",
-    group: "desktop",
-    rows: ["应用内提示存档", "清空"],
-    keywords: ["通知", "提示", "历史", "存档", "清空"],
+    // 合并卡：通知历史与错误日志都是「事后核对的记录」。原先分散在桌面组的两头。
+    id: "settings-logs",
+    title: "日志与历史",
+    group: "data",
+    rows: ["应用内提示存档", "清空", "打开日志位置"],
+    keywords: [
+      // 「通知历史」「错误日志」是旧卡名（合并前各是一个节的 `title`）。
+      "通知历史", "错误日志",
+      "通知", "提示", "历史", "存档", "清空", "错误", "日志", "崩溃", "排障", "反馈",
+    ],
     availability: "always",
-  },
-  {
-    id: "settings-error-log",
-    title: "错误日志",
-    group: "desktop",
-    rows: ["打开日志位置"],
-    keywords: ["错误", "日志", "崩溃", "排障", "反馈"],
-    availability: "always",
+    segments: [
+      { id: "settings-notifications", title: "", rows: ["应用内提示存档", "清空"] },
+      { id: "settings-error-log", title: "", rows: ["打开日志位置"] },
+    ],
   },
   {
     // R9-01：已删除会话的统计（本机历史库的保留开关 + 清空）。放在「诊断包」之前：
@@ -190,7 +306,7 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
     // 这里的说明也是用户核对「为什么诊断包里没有会话标题」的地方。
     id: "settings-token-history",
     title: "已删除会话的统计",
-    group: "desktop",
+    group: "data",
     rows: ["已删除会话的统计", "清空已删除历史", "积分消耗"],
     keywords: [
       "已删除",
@@ -210,68 +326,51 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
     availability: "not-demo",
   },
   {
-    // 反馈前的「一次导出」入口：含版本、宿主、客户端安装情况与最近错误日志，
-    // 全部自动脱敏。桌面端落盘、网页版下载/复制，因此两种形态都要能看见（`always`）。
-    id: "settings-diagnostics",
-    title: "诊断包",
-    group: "desktop",
-    rows: ["预览诊断包", "导出诊断包"],
+    // 合并卡：诊断包与「未完成的写入」都是「出问题之后怎么办」的入口，原先相邻但各占一张卡。
+    id: "settings-repair",
+    title: "诊断与修复",
+    group: "data",
+    rows: ["预览诊断包", "导出诊断包", "查看与结束"],
     keywords: [
-      "诊断",
-      "诊断包",
-      "导出",
-      "复制",
-      "日志",
-      "反馈",
-      "报障",
-      "issue",
-      "排障",
-      "脱敏",
-      "support",
+      // 旧卡名（合并前是独立节的 `title`）：按名字搜仍要命中这张合并卡。
+      "未完成的写入",
+      "诊断", "诊断包", "导出", "复制", "日志", "反馈", "报障", "issue", "排障", "脱敏",
+      "support", "未完成", "写入", "同步失败", "恢复", "中断", "卡住", "pending", "recovery",
     ],
-    availability: "always",
-  },
-  {
-    // R6-06：只读 / 写解密的两个开关。只读关闭时写开关一并失效，所以放在「诊断包」
-    // 之前——它是「凭据还能不能用」的前置说明，而不是出问题后的排障入口。
-    id: "settings-credential",
-    title: "凭据",
-    group: "desktop",
-    rows: ["只读解密", "写操作解密", "平台探测状态"],
-    keywords: ["凭据", "解密", "加密", "信封", "只读", "签到", "积分", "credential", "decrypt"],
-    availability: "always",
-  },
-  {
-    // 中断的同步会挡住这条会话之后的同步；这里是唯一的「结束记录」入口。
-    // 与「诊断包」相邻：两者都属于「出问题之后怎么办」。
-    id: "settings-pending-writes",
-    title: "未完成的写入",
-    group: "desktop",
-    rows: ["查看与结束"],
-    keywords: ["未完成", "写入", "同步失败", "恢复", "中断", "卡住", "pending", "recovery"],
-    // 演示模式没有后端、也读不到真实操作记录：不渲染，免得只剩一条「读取失败」。
+    // 诊断包本身 `always`，但未完成写入在演示模式下不渲染（没有后端）：
+    // 合并后取更严的那一个，否则演示页会多出一条读不到数据的行。
     availability: "not-demo",
+    segments: [
+      { id: "settings-diagnostics", title: "", rows: ["预览诊断包", "导出诊断包"] },
+      { id: "settings-pending-writes", title: "", rows: ["查看与结束"] },
+    ],
   },
   {
-    id: "settings-updates",
-    title: "自动更新",
-    group: "desktop",
-    rows: ["当前版本", "启动时检查更新", "更新代理地址", "检查更新"],
-    keywords: ["更新", "升级", "版本", "github", "代理", "release"],
+    // 合并卡：自动更新与设置包都是「把这份配置搬来搬去」（一个是应用版本，一个是设置）。
+    id: "settings-update-bundle",
+    title: "更新与设置包",
+    group: "system",
+    rows: ["当前版本", "启动时检查更新", "更新代理地址", "检查更新", "导出设置包", "导入设置包"],
+    keywords: [
+      // 「自动更新」是旧卡名（合并前是独立节的 `title`）。
+      "自动更新",
+      "更新", "升级", "版本", "github", "代理", "release",
+      "导出", "导入", "备份", "恢复", "设置包", "迁移", "换机",
+    ],
     availability: "desktop-or-demo",
-  },
-  {
-    id: "settings-bundle",
-    title: "设置包",
-    group: "desktop",
-    rows: ["导出设置包", "导入设置包"],
-    keywords: ["导出", "导入", "备份", "恢复", "设置包", "迁移", "换机"],
-    availability: "always",
+    segments: [
+      {
+        id: "settings-updates",
+        title: "",
+        rows: ["当前版本", "启动时检查更新", "更新代理地址", "检查更新"],
+      },
+      { id: "settings-bundle", title: "", rows: ["导出设置包", "导入设置包"] },
+    ],
   },
   {
     id: "settings-about",
     title: "关于",
-    group: "desktop",
+    group: "system",
     rows: ["版本", "工具数据目录", "许可证", "问题反馈"],
     keywords: ["关于", "版本", "数据目录", "许可证", "license", "issue", "反馈", "开源"],
     availability: "always",
