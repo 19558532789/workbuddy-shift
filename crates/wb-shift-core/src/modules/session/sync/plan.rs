@@ -59,6 +59,19 @@ pub(in crate::modules::session) fn plan_sync_selection(
     store: Option<&LinkStore>,
     selection: &SyncSelection,
 ) -> SyncItemOutcome {
+    plan_sync_selection_with_hook(context, store, selection, || {})
+}
+
+/// 计划校验主体；`between_reads` 只在「仅来源变动、准备重算一次」时被调用一次。
+///
+/// 生产路径传入空闭包（[`plan_sync_selection`]）；单测借它**在两次读取之间**改动文件，
+/// 才能复现「重算后仍然失配」这种原本只能靠真实竞态撞上的时序（R10-01c）。
+pub(in crate::modules::session) fn plan_sync_selection_with_hook(
+    context: &SyncContext,
+    store: Option<&LinkStore>,
+    selection: &SyncSelection,
+    between_reads: impl FnOnce(),
+) -> SyncItemOutcome {
     let paths = context.paths;
     let source_paths = context.source_paths;
     let (source_uid, target_uid) = (context.source_uid, context.target_uid);
@@ -113,44 +126,58 @@ pub(in crate::modules::session) fn plan_sync_selection(
     // 重新加载正文、基线与判定，再与凭据逐项核对；任一变化都跳过（含显式覆盖）。
     // 比较口径必须与预览一致（同组 id 集合遮蔽，issue #46 / #49）：只用单侧口径时，
     // 副本 `_meta` 里的源 id 会让复核重新判成 diverge，于是「预览可同步 → 执行被跳过」。
-    let mask = session_link::GroupMask::of(group);
-    let source_content =
-        member_content_state_masking(source_paths, &source_member.session_id, mask.ids());
-    let target_content = member_content_state_masking(paths, &target_member.session_id, mask.ids());
-    let baseline = session_link::load_pair_baseline(
-        paths,
-        group,
-        &source_member.member_id,
-        &target_member.member_id,
-    );
-    let decision = session_link::decide_sync(&source_content, &target_content, &baseline);
-    let live = live_preview_binding(
-        group,
-        source_member,
-        target_member,
-        &source_content,
-        &target_content,
-        &baseline,
-        decision.verdict,
-        &preview_archive_state(
-            source_paths,
-            &source_member.session_id,
-            paths,
-            &target_member.session_id,
-        ),
-    );
-    let mismatches = session_link::verify_preview(&token, &live);
+    let mut state = observe_live(source_paths, paths, group, source_member, target_member);
+    let mismatches = session_link::verify_preview(&token, &state.live);
+    // 本次是否因为「只有来源变了」重算过一次；`Some(n)` 里的 n 是来源新增的记录数，
+    // 既用于跳过文案，也用于成功报告的标注。**只赋一次**：这里没有循环、没有递归。
+    let mut recomputed: Option<usize> = None;
     if !mismatches.is_empty() {
-        // 这里是 issue #3 的真实路径：预览时正文完好、之后正文损坏，凭据核对会先命中
-        // （它排在模式门禁之前），于是用户只看得到「内容已变化」，看不到「坏在第几行」。
-        // 至少一侧不可验证时把当前内容状态补在后面；两侧都 Ready 只是内容变多变少时不补，
-        // 那种情况没有「哪一侧坏了」可讲，多说反而误导。
-        let sides = unverifiable_sides(&source_content, &target_content);
-        let detail = sides
-            .map(|sides| format!("（当前内容状态：{sides}）"))
-            .unwrap_or_default();
-        return skip(format!("检查结果已失效：{}{detail}", mismatches.join("；")));
+        // issue #49 的第二条路径：来源就是用户正在聊的那个会话，预览到确认之间又追加了
+        // 内容，凭据因此失配。只要目标、基线、组结构与归档状态都没变，来源侧的长大就
+        // 不该让用户白点一次「以此为准」——但**只放宽来源这一侧**：目标侧变化是真冲突，
+        // 基线失效则无从验证，两者必须继续拦（见 `source_only_content_drift`）。
+        //
+        // `StatusOnly` 不参与重算：它正文零写入，来源追加与它无关，而按新判定重走归档
+        // 门禁会把原本「跳过 + 请重新检查」变成「拒绝」，反而是行为回退。
+        if selection.mode == SyncMode::StatusOnly
+            || !source_only_content_drift(&token.binding, &state)
+        {
+            return skip(stale_preview_message(&token.binding, &mismatches, &state));
+        }
+        // 唯一的一次重算：重读两侧与基线，用新快照重新判定。
+        between_reads();
+        let fresh = observe_live(source_paths, paths, group, source_member, target_member);
+        if !source_only_content_drift(&token.binding, &fresh) {
+            // 重算后仍失配（目标也变了 / 内容变得不可验证 / 基线或组变了）：回到原跳过路径，
+            // 不重试、不追赶活跃会话。
+            let fresh_mismatches = session_link::verify_preview(&token, &fresh.live);
+            return skip(stale_preview_message(
+                &token.binding,
+                &fresh_mismatches,
+                &fresh,
+            ));
+        }
+        let appended = fresh
+            .live
+            .source
+            .record_count
+            .saturating_sub(token.binding.source.record_count);
+        // 用户请求的 mode 是**按预览那一刻的判定**授权的：重算后仍必须允许，unknown 永远不行
+        // （`allows` 对 unknown 恒为 false，覆盖不能绕过未知）。
+        if !fresh.decision.verdict.allows(selection.mode) {
+            return skip(format!(
+                "{}，重算后该组判定为 {}，不再允许以 {} 模式同步，请重新检查",
+                source_change_phrase(appended),
+                fresh.decision.verdict.as_str(),
+                selection.mode.as_str()
+            ));
+        }
+        state = fresh;
+        recomputed = Some(appended);
     }
+    let source_content = &state.source_content;
+    let target_content = &state.target_content;
+    let decision = &state.decision;
     // 本次是否随写入把目标对齐为归档：凭据里授权过才允许，且必须在本次重新核验。
     let archive_authorized = binding.archive_action.as_deref() == Some(ARCHIVE_ACTION_STATUS_ONLY);
     // 判定已按当前内容重算：mode 必须仍然成立，unknown 不得被覆盖绕过。
@@ -187,10 +214,10 @@ pub(in crate::modules::session) fn plan_sync_selection(
     // 兜底文案同样要带上「哪一侧、为什么」：正文末行半截、成员行缺失、预览过期是不同的
     // 故障，用户与排障者必须能从这句话里分辨出来。
     let (ContentState::Ready(source_snapshot), ContentState::Ready(target_snapshot)) =
-        (&source_content, &target_content)
+        (source_content, target_content)
     else {
         // 两侧都不可验证时才走到这里；真出现「两侧都可验证」的误用，也不能编造原因。
-        return skip(match unverifiable_sides(&source_content, &target_content) {
+        return skip(match unverifiable_sides(source_content, target_content) {
             Some(sides) => format!("双方内容不可验证，检查结果已失效（{sides}）"),
             None => "双方内容不可验证，检查结果已失效".to_string(),
         });
@@ -254,6 +281,15 @@ pub(in crate::modules::session) fn plan_sync_selection(
             };
         (incoming_text, incoming)
     };
+    // 报告里的标注（纯增量）：重算过的项在既有 `reason` 前加一句前缀，前端读不到
+    // `message` 也不影响任何既有字段的语义与取值。
+    let reason = match recomputed {
+        Some(appended) => format!(
+            "已按最新内容重算（来源新增 {appended} 条）：{}",
+            state.decision.reason
+        ),
+        None => state.decision.reason.clone(),
+    };
     SyncItemOutcome::Validated {
         mode: selection.mode,
         verdict: decision.verdict,
@@ -267,12 +303,150 @@ pub(in crate::modules::session) fn plan_sync_selection(
             target_snapshot: target_snapshot.clone(),
             incoming_text,
             incoming,
-            old_baseline_ref: live.baseline_ref,
+            old_baseline_ref: state.live.baseline_ref.clone(),
             archive_target: archive_authorized,
             target_status_before,
-            reason: decision.reason,
+            reason,
         }),
     }
+}
+
+/// 一次「两侧与基线重新读取」的观测结果。
+///
+/// 判定、凭据绑定与写入计划都从**同一份快照**推出：三次读取（来源、目标、基线）之间
+/// 若来源又长了，重算就再取一份完整快照，绝不把两次读取的结果拼在一起用。
+struct LiveSyncState {
+    source_content: ContentState,
+    target_content: ContentState,
+    decision: SyncDecision,
+    live: PreviewBinding,
+}
+
+/// 重新读取两侧正文、基线与判定（跨档时两侧各读自己的档位）。
+///
+/// 比较口径必须与预览一致（组内 id 全遮蔽）：只用单侧口径时，副本 `_meta` 里的源 id
+/// 会让复核重新判成 diverge，于是「预览可同步 → 执行被跳过」（issue #46 / #49）。
+fn observe_live(
+    source_paths: &SessionPaths,
+    paths: &SessionPaths,
+    group: &LinkGroup,
+    source_member: &LinkMember,
+    target_member: &LinkMember,
+) -> LiveSyncState {
+    let mask = session_link::GroupMask::of(group);
+    let source_content =
+        member_content_state_masking(source_paths, &source_member.session_id, mask.ids());
+    let target_content = member_content_state_masking(paths, &target_member.session_id, mask.ids());
+    let baseline = session_link::load_pair_baseline(
+        paths,
+        group,
+        &source_member.member_id,
+        &target_member.member_id,
+    );
+    let decision = session_link::decide_sync(&source_content, &target_content, &baseline);
+    let live = live_preview_binding(
+        group,
+        source_member,
+        target_member,
+        &source_content,
+        &target_content,
+        &baseline,
+        decision.verdict,
+        &preview_archive_state(
+            source_paths,
+            &source_member.session_id,
+            paths,
+            &target_member.session_id,
+        ),
+    );
+    LiveSyncState {
+        source_content,
+        target_content,
+        decision,
+        live,
+    }
+}
+
+/// 凭据与实时绑定除「来源侧内容摘要」外是否逐项相同。
+///
+/// 特意**排除** `verdict`：来源追加内容后判定会被重算（fastForward 仍可能是 fastForward，
+/// 也可能变成别的），凭据里的旧判定值本身不作为放行依据——放行依据永远是重算后的判定
+/// 是否仍然允许用户请求的 mode。
+fn binding_matches_except_source_content(expected: &PreviewBinding, live: &PreviewBinding) -> bool {
+    expected.variant == live.variant
+        && expected.group_id == live.group_id
+        && expected.group_fingerprint == live.group_fingerprint
+        // 来源的身份字段（成员 id / 账号 / 会话 id）一个都不许变：变的是「换个副本」，
+        // 不是「同一个会话又长了」，不能靠重算放行。
+        && expected.source.member_id == live.source.member_id
+        && expected.source.uid == live.source.uid
+        && expected.source.account_id == live.source.account_id
+        && expected.source.session_id == live.source.session_id
+        // 目标侧整份绑定逐字段比对（含原始/归一化摘要与记录数）：目标变了就必须拦。
+        && expected.target == live.target
+        && expected.baseline_ref == live.baseline_ref
+        && expected.baseline_total_digest == live.baseline_total_digest
+        && expected.baseline_record_count == live.baseline_record_count
+        && expected.source_status == live.source_status
+        && expected.target_status == live.target_status
+        && expected.archive_action == live.archive_action
+}
+
+/// 来源侧内容摘要是否变了（三个量任一不同，与 `member_binding` 的装配口径一致）。
+fn source_content_drifted(expected: &PreviewMemberBinding, live: &PreviewMemberBinding) -> bool {
+    expected.raw_digest != live.raw_digest
+        || expected.normalized_digest != live.normalized_digest
+        || expected.record_count != live.record_count
+}
+
+/// 失配是否**只**来自「来源侧内容变化」（唯一允许重算一次的形态）。
+///
+/// 三条同时成立才算：①两侧正文都可验证（否则没有可执行的计划）；②除来源内容摘要外，
+/// 组结构、目标绑定、基线、冻结的归档状态全部与凭据一致；③来源内容确实变了。
+/// 目标侧变化、基线失效、成员替换都不在此列——那是真冲突与不可验证，必须继续拦。
+fn source_only_content_drift(expected: &PreviewBinding, state: &LiveSyncState) -> bool {
+    matches!(state.source_content, ContentState::Ready(_))
+        && matches!(state.target_content, ContentState::Ready(_))
+        && binding_matches_except_source_content(expected, &state.live)
+        && source_content_drifted(&expected.source, &state.live.source)
+}
+
+/// 来源侧变化该怎么向用户说：追加了 N 条时给条数，否则只说「有变化」。
+///
+/// 不写死「追加」：来源也可能被改写（条数不变、摘要变了），把改写说成「追加 0 条」
+/// 会让用户以为工具算错了。
+fn source_change_phrase(appended: usize) -> String {
+    if appended > 0 {
+        format!("来源刚追加了 {appended} 条")
+    } else {
+        "来源内容刚有变化".to_string()
+    }
+}
+
+/// 预览失配时的跳过文案（前缀逐字保留，只在后面补充信息）。
+///
+/// 这里是 issue #3 的真实路径：预览时正文完好、之后正文损坏，凭据核对会先命中（它排在
+/// 模式门禁之前），于是用户只看得到「内容已变化」，看不到「坏在第几行」。至少一侧不可
+/// 验证时把当前内容状态补在后面；两侧都 Ready 只是内容变多变少时不补「哪一侧坏了」，
+/// 那种情况没有「哪一侧坏了」可讲，改为补上「来源刚追加了 N 条」（issue #49）。
+fn stale_preview_message(
+    expected: &PreviewBinding,
+    mismatches: &[String],
+    state: &LiveSyncState,
+) -> String {
+    let head = format!("检查结果已失效：{}", mismatches.join("；"));
+    if let Some(sides) = unverifiable_sides(&state.source_content, &state.target_content) {
+        return format!("{head}（当前内容状态：{sides}）");
+    }
+    let appended = state
+        .live
+        .source
+        .record_count
+        .saturating_sub(expected.source.record_count);
+    if appended > 0 && source_content_drifted(&expected.source, &state.live.source) {
+        return format!("{head}（{}，请重新检查）", source_change_phrase(appended));
+    }
+    head
 }
 
 /// 同步上下文中不变的输入（避免逐项重复解析身份）。

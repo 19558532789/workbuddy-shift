@@ -824,9 +824,9 @@ fn cross_sync_overwrite_resolves_diverge() {
     );
 }
 
-/// 跨档同步：预览后源又变化 → 跳过（previewStale），目标零写入。
+/// 跨档同步：预览后**只有源**又变化 → 按最新内容重算一次后照常同步（R10-01c）。
 #[test]
-fn cross_sync_skips_stale_preview() {
+fn cross_sync_recomputes_when_only_source_changed_after_preview() {
     let (env, cn_paths, ai_paths, new_id) = cross_sync_env("sync-stale");
     let source_acc = json!({"id": "acc-uid-a", "uid": "uid-a", "variant": "cn"});
     let target_acc = json!({"id": "acc-uid-b", "uid": "uid-b", "variant": "ai"});
@@ -850,8 +850,7 @@ fn cross_sync_skips_stale_preview() {
         mode: SyncMode::FastForward,
     };
 
-    // 预览之后源再变化：凭据失效，执行必须跳过并保持目标不变。
-    let target_before = std::fs::read_to_string(env.body_path(WbVariant::Ai, &new_id)).unwrap();
+    // 预览之后源再变化：目标与基线都没变，重算一次即可继续。
     append_records(&env.body_path(WbVariant::Cn, "sess-1"), "sess-1", 3, 1);
     let report = sync_sessions_cross_at(
         &cross_side(&cn_paths, WbVariant::Cn, "uid-a"),
@@ -861,8 +860,65 @@ fn cross_sync_skips_stale_preview() {
         |variant| env.paths(variant),
     )
     .unwrap();
-    assert!(report["synced"].as_array().unwrap().is_empty());
+    assert!(report["errors"].as_array().unwrap().is_empty(), "{report}");
+    assert!(
+        report["skipped"].as_array().unwrap().is_empty(),
+        "仅源变动不得再被跳过：{report}"
+    );
+    assert!(
+        report["synced"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("已按最新内容重算"),
+        "{report}"
+    );
+    let source_text = std::fs::read_to_string(env.body_path(WbVariant::Cn, "sess-1")).unwrap();
+    let target_text = std::fs::read_to_string(env.body_path(WbVariant::Ai, &new_id)).unwrap();
+    assert_eq!(target_text, source_text.replace("sess-1", &new_id));
+}
+
+/// 跨档同步：预览后**两侧都**变化 → 仍跳过（previewStale），目标零写入。
+#[test]
+fn cross_sync_skips_stale_preview_when_target_also_changed() {
+    let (env, cn_paths, ai_paths, new_id) = cross_sync_env("sync-stale-both");
+    let source_acc = json!({"id": "acc-uid-a", "uid": "uid-a", "variant": "cn"});
+    let target_acc = json!({"id": "acc-uid-b", "uid": "uid-b", "variant": "ai"});
+
+    append_records(&env.body_path(WbVariant::Cn, "sess-1"), "sess-1", 2, 1);
+    let before = session_links_preview_cross_at(
+        &cn_paths,
+        WbVariant::Cn,
+        &source_acc,
+        &ai_paths,
+        WbVariant::Ai,
+        &target_acc,
+        |variant| env.paths(variant),
+    )
+    .unwrap();
+    let item = &before["groups"][0];
+    assert_eq!(item["verdict"], "fastForward");
+    let selection = SyncSelection {
+        group_id: item["groupId"].as_str().unwrap().to_string(),
+        preview_token: item["previewToken"].as_str().unwrap().to_string(),
+        mode: SyncMode::FastForward,
+    };
+
+    // 预览之后两侧都变了：目标侧变化是真冲突，凭据仍须失效，目标零写入。
+    let target_before = std::fs::read_to_string(env.body_path(WbVariant::Ai, &new_id)).unwrap();
+    append_records(&env.body_path(WbVariant::Cn, "sess-1"), "sess-1", 3, 1);
+    append_records(&env.body_path(WbVariant::Ai, &new_id), &new_id, 0, 1);
+    let target_mid = std::fs::read_to_string(env.body_path(WbVariant::Ai, &new_id)).unwrap();
+    assert_ne!(target_mid, target_before, "前提：目标确实变了");
+    let report = sync_sessions_cross_at(
+        &cross_side(&cn_paths, WbVariant::Cn, "uid-a"),
+        &cross_side(&ai_paths, WbVariant::Ai, "uid-b"),
+        &[selection],
+        |_| false,
+        |variant| env.paths(variant),
+    )
+    .unwrap();
+    assert!(report["synced"].as_array().unwrap().is_empty(), "{report}");
     assert_eq!(report["skipped"][0]["reasonCode"], "previewStale");
     let target_after = std::fs::read_to_string(env.body_path(WbVariant::Ai, &new_id)).unwrap();
-    assert_eq!(target_after, target_before);
+    assert_eq!(target_after, target_mid);
 }

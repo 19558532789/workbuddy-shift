@@ -597,12 +597,16 @@ fn preview_lists_groups_when_row_index_is_unavailable() {
     );
 }
 
-/// 预览后来源追加 → 执行时跳过该组（previewStale），不继承用户旧选择。
+/// 预览后**只有来源**追加 → 按最新内容重算一次后照常同步（R10-01c，issue #49 下半句）。
+///
+/// 改造前这里是 `skipped`：来源是用户正在聊的会话，预览到确认之间又长了几条，
+/// `verify_preview` 失配就把用户刚点的「以此为准」丢掉。目标与基线都没变时，这种
+/// 失配不构成冲突，重算一次即可继续。更细的场景（两侧都变、判定失效、重算仍失配）
+/// 见 `sync_recompute.rs`。
 #[test]
-fn sync_skips_when_source_changed_after_preview() {
+fn sync_recomputes_when_only_source_changed_after_preview() {
     let env = ready_env("sync-stale-source");
     let (group_id, token, target_id) = fast_forward_scene(&env);
-    let target_body_before = std::fs::read_to_string(env.body_path(&target_id)).unwrap();
 
     append_records(&env.body_path("sess-1"), "sess-1", 3, 1);
     let report = sync(
@@ -610,20 +614,23 @@ fn sync_skips_when_source_changed_after_preview() {
         "uid-b",
         &[selection(&group_id, &token, SyncMode::FastForward)],
     );
-    assert!(report["synced"].as_array().unwrap().is_empty());
     assert!(report["errors"].as_array().unwrap().is_empty(), "{report}");
-    let skipped = &report["skipped"][0];
-    assert_eq!(skipped["reasonCode"], REASON_PREVIEW_STALE);
     assert!(
-        skipped["message"]
+        report["skipped"].as_array().unwrap().is_empty(),
+        "仅来源变动不得再被跳过：{report}"
+    );
+    assert_eq!(report["synced"].as_array().unwrap().len(), 1, "{report}");
+    assert!(
+        report["synced"][0]["message"]
             .as_str()
             .unwrap()
-            .contains("来源账号的内容已变化"),
-        "{skipped}"
+            .contains("已按最新内容重算"),
+        "报告必须标注这次用了最新内容：{report}"
     );
+    // 目标收敛到最新来源（含预览后才追加的那 1 条）。
     assert_eq!(
         std::fs::read_to_string(env.body_path(&target_id)).unwrap(),
-        target_body_before
+        incoming_text(&env, "sess-1", &target_id)
     );
 }
 
