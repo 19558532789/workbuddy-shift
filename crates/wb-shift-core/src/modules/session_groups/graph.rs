@@ -10,17 +10,32 @@ use std::sync::OnceLock;
 /// 但每次重读 + 逐行 SHA256 又让列表耗时 34 秒。这里只缓存从正文派生的小结果
 /// （两条摘要、预览、逐行指纹、时间戳），单条通常几十 KB，500 条约几十 MB。
 /// 键含 path + len + mtime，客户端改写正文后自然失效。
-const LIST_SNAPSHOT_CACHE_CAPACITY: usize = 768;
+///
+/// 容量取 1536（= #49 的 1170 成员 + 余量）：条目会按「满则丢最老的一半」淘汰，容量小于
+/// 一个库的成员数时，整库遍历会**每一轮都淘汰一半**，缓存永远命中不了——「第二次打开」
+/// 与首次一样慢（实测 1170 成员：768 容量下第二次 46 s，1536 容量下回到毫秒级，见
+/// `evidence/R10-01b/perf.md`）。条目里没有正文原文，单条成本是两套逐行摘要，
+/// 1536 条仍在几十 MB 量级。
+const LIST_SNAPSHOT_CACHE_CAPACITY: usize = 1536;
 
-fn list_snapshot_cache() -> &'static session_link::BoundedCache<
-    session_link::ContentStamp,
-    crate::modules::session_link::ContentState,
-> {
+/// 组级遮蔽上下文（成员 id 集合 + 指纹）由 `session_link` 统一持有：
+/// 组矩阵、切换预览、执行前复核、IDE / 插件通道必须用同一份口径，否则同一个组在不同入口
+/// 会得出不同判定。
+pub(super) use crate::modules::session_link::GroupMask;
+
+/// 列表快照缓存的键：**正文身份 + 组遮蔽指纹**。
+///
+/// 只带 `ContentStamp`（path + session_id + len + mtime）不够：比较口径依赖「同组有哪些 id」，
+/// 换成员 / 成员状态变化后，磁盘上的字节一个都没变，但摘要必须重算。指纹由排序后的
+/// `(session_id, 成员状态)` 算出，因此「只把历史成员从 active 改成 superseded」也会换键
+/// （验收 6）。
+type ListSnapshotKey = (session_link::ContentStamp, u64);
+
+fn list_snapshot_cache(
+) -> &'static session_link::BoundedCache<ListSnapshotKey, crate::modules::session_link::ContentState>
+{
     static CACHE: OnceLock<
-        session_link::BoundedCache<
-            session_link::ContentStamp,
-            crate::modules::session_link::ContentState,
-        >,
+        session_link::BoundedCache<ListSnapshotKey, crate::modules::session_link::ContentState>,
     > = OnceLock::new();
     CACHE.get_or_init(|| session_link::BoundedCache::with_capacity(LIST_SNAPSHOT_CACHE_CAPACITY))
 }
@@ -48,11 +63,18 @@ pub(super) struct ListSnapshot {
 ///
 /// 写路径（复制 / 同步）**不调用本函数**，仍用 `read_content_snapshot` 读全文，
 /// 因此缓存里没有文本不会被写回；列表与详情只消费 facts，不受影响。
-pub(super) fn read_list_snapshot(path: &std::path::Path, own_session_id: &str) -> ListSnapshot {
+pub(super) fn read_list_snapshot(
+    path: &std::path::Path,
+    own_session_id: &str,
+    mask: &GroupMask,
+) -> ListSnapshot {
     use crate::modules::session_link::{ContentSnapshot, ContentState, ListFacts, ReadPolicy};
     use std::sync::Arc;
 
-    let stamp = session_link::stamp_content(path, own_session_id);
+    let stamp = (
+        session_link::stamp_content(path, own_session_id),
+        mask.fingerprint(),
+    );
     if let Some(hit) = list_snapshot_cache().get(&stamp) {
         // 缓存只存「可读」快照，因此命中时必然没有诊断，也不需要展示口径兜底。
         return ListSnapshot {
@@ -61,12 +83,18 @@ pub(super) fn read_list_snapshot(path: &std::path::Path, own_session_id: &str) -
             display: None,
         };
     }
-    let (state, diagnostic) =
-        session_link::read_content_snapshot_diag(path, own_session_id, ReadPolicy::Strict);
+    // 判定口径带上同组 id 集合（issue #46 / #49）：比较口径要遮蔽「副本 `_meta` 里的源 id」，
+    // 否则复制一次就永久判分歧。写路径不走这里，仍读全文且只遮蔽自己。
+    let (state, diagnostic) = session_link::read_content_snapshot_masking_diag(
+        path,
+        own_session_id,
+        mask.ids(),
+        ReadPolicy::Strict,
+    );
     // 展示口径：严格读不出来时才多读一次（坏会话是冷路径，正常会话一次都不多付）。
     let display = match state {
         ContentState::Ready(_) => None,
-        _ => lossless_display(path, own_session_id),
+        _ => lossless_display(path, own_session_id, mask.ids()),
     };
     let ContentState::Ready(snapshot) = &state else {
         // Missing / Unavailable 不缓存（文件可能马上出现或修复）。
@@ -106,12 +134,17 @@ pub(super) fn read_list_snapshot(path: &std::path::Path, own_session_id: &str) -
 fn lossless_display(
     path: &std::path::Path,
     own_session_id: &str,
+    sibling_ids: &[String],
 ) -> Option<session_link::ContentSnapshot> {
     use crate::modules::session_link::{ContentSnapshot, ContentState, ListFacts, ReadPolicy};
     use std::sync::Arc;
 
-    let (state, _) =
-        session_link::read_content_snapshot_diag(path, own_session_id, ReadPolicy::Lossless);
+    let (state, _) = session_link::read_content_snapshot_masking_diag(
+        path,
+        own_session_id,
+        sibling_ids,
+        ReadPolicy::Lossless,
+    );
     let state = match state {
         ContentState::Ready(snapshot) => ContentState::Ready(snapshot),
         _ => return None,

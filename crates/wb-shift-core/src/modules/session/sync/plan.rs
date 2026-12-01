@@ -111,8 +111,12 @@ pub(in crate::modules::session) fn plan_sync_selection(
         return skip("会话记录缺失或归属异常，检查结果已失效".to_string());
     }
     // 重新加载正文、基线与判定，再与凭据逐项核对；任一变化都跳过（含显式覆盖）。
-    let source_content = member_content_state(source_paths, &source_member.session_id);
-    let target_content = member_content_state(paths, &target_member.session_id);
+    // 比较口径必须与预览一致（同组 id 集合遮蔽，issue #46 / #49）：只用单侧口径时，
+    // 副本 `_meta` 里的源 id 会让复核重新判成 diverge，于是「预览可同步 → 执行被跳过」。
+    let mask = session_link::GroupMask::of(group);
+    let source_content =
+        member_content_state_masking(source_paths, &source_member.session_id, mask.ids());
+    let target_content = member_content_state_masking(paths, &target_member.session_id, mask.ids());
     let baseline = session_link::load_pair_baseline(
         paths,
         group,

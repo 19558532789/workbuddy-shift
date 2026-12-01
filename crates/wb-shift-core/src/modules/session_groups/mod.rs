@@ -161,7 +161,9 @@ pub(super) const CODEBUDDY_IDE_ADD_LINKED_RUNNING_HINT: &str =
 mod tests {
     use super::*;
     use crate::modules::session_link::{
-        full_digest_of, normalize_jsonl, ContentSnapshot, SyncMode,
+        decide_sync, full_digest_of, normalize_jsonl, normalize_jsonl_masking_with_latest,
+        read_content_snapshot_diag, BaselineState, ContentSnapshot, ReadPolicy, RepairSummary,
+        SyncMode,
     };
 
     include!("tests/editor.rs");
@@ -172,4 +174,5 @@ mod tests {
     include!("tests/members.rs");
     include!("tests/graph.rs");
     include!("tests/sync_all.rs");
+    include!("tests/perf_r10.rs");
 }

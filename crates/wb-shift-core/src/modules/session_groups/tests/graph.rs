@@ -504,3 +504,123 @@ fn strip_injected_blocks_drops_unclosed_system_reminder_as_pure_injection() {
         "正文"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 比较口径：列表快照缓存的键必须带组遮蔽指纹（issue #46 / #49，R10-01b）
+// ---------------------------------------------------------------------------
+
+/// 一份「0.7.1 风格脏副本」：正文用自己的 id，`_meta.baggage` 残留源 id。
+fn dirty_copy_body(own: &str, residue: &str, extra_mention: Option<&str>) -> String {
+    let mention = extra_mention
+        .map(|id| format!("，见 {id}"))
+        .unwrap_or_default();
+    let first = format!(
+        r#"{{"type":"message","role":"user","sessionId":"{own}","timestamp":1700000000000,"content":[{{"type":"text","text":"第一句{mention}"}}],"_meta":{{"baggage":"buddyId=,codebuddy.session_id={residue},codebuddy.conversation_request_id=0123456789abcdef0123456789abcdef"}}}}"#
+    );
+    let second = format!(
+        r#"{{"type":"message","role":"assistant","sessionId":"{own}","timestamp":1700000001000,"text":"好的"}}"#
+    );
+    format!("{first}\n{second}\n")
+}
+
+fn group_of(id: &str, members: Vec<(&str, &str, MemberState)>) -> LinkGroup {
+    LinkGroup {
+        id: id.to_string(),
+        variant: WbVariant::Cn,
+        created_at: 1,
+        members: members
+            .into_iter()
+            .map(|(uid, session_id, state)| LinkMember {
+                member_id: format!("m-{uid}"),
+                account_id: Some(format!("acc-{uid}")),
+                uid: uid.to_string(),
+                session_id: session_id.to_string(),
+                variant: Some(WbVariant::Cn),
+                state,
+                linked_at: 1,
+                last_synced_at: None,
+            })
+            .collect(),
+        pair_bases: Vec::new(),
+    }
+}
+
+fn comparable_digests(snapshot: &graph::ListSnapshot) -> Vec<String> {
+    match &snapshot.state {
+        ContentState::Ready(snapshot) => snapshot.normalized.comparable_line_digests.clone(),
+        other => panic!("应可读：{other:?}"),
+    }
+}
+
+/// 验收 6：换组成员 → 指纹变化 → 列表快照必须重算（不能命中旧口径的缓存）。
+#[test]
+fn list_snapshot_cache_recomputes_when_group_members_change() {
+    let src = "0a1b2c3d-1111-4aaa-8bbb-0123456789ab";
+    let copy = "9f8e7d6c-2222-4ccc-9ddd-abcdef012345";
+    let third = "5a5a5a5a-3333-4eee-8fff-112233445566";
+    let dir = std::env::temp_dir().join(format!(
+        "wb_shift_r10_mask_cache_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("建临时目录");
+    let path = dir.join(format!("{copy}.jsonl"));
+    // 正文里额外提到第三个成员的 id：集合变了，比较口径的结果也必须跟着变。
+    std::fs::write(&path, dirty_copy_body(copy, src, Some(third))).expect("写正文");
+
+    let two = GroupMask::of(&group_of(
+        "g-2",
+        vec![
+            ("uid-a", src, MemberState::Active),
+            ("uid-b", copy, MemberState::Active),
+        ],
+    ));
+    let three = GroupMask::of(&group_of(
+        "g-3",
+        vec![
+            ("uid-a", src, MemberState::Active),
+            ("uid-b", copy, MemberState::Active),
+            ("uid-c", third, MemberState::Active),
+        ],
+    ));
+
+    let narrow = graph::read_list_snapshot(&path, copy, &two);
+    // 同一指纹再读一次：命中缓存，结果一致（缓存本身工作正常）。
+    let narrow_again = graph::read_list_snapshot(&path, copy, &two);
+    assert_eq!(comparable_digests(&narrow), comparable_digests(&narrow_again));
+
+    // 换组成员（多一个成员）→ 指纹变化 → 必须重算：第三行里的 id 现在也被遮蔽。
+    assert_ne!(two.fingerprint(), three.fingerprint());
+    let wide = graph::read_list_snapshot(&path, copy, &three);
+    assert_ne!(
+        comparable_digests(&narrow),
+        comparable_digests(&wide),
+        "换组成员后必须重算比较口径（缓存键缺指纹就会返回旧结果）"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 验收 6：**只改历史成员状态**（active → superseded）也必须使缓存键变化。
+#[test]
+fn list_snapshot_cache_key_changes_when_member_state_changes() {
+    let src = "0a1b2c3d-1111-4aaa-8bbb-0123456789ab";
+    let copy = "9f8e7d6c-2222-4ccc-9ddd-abcdef012345";
+    let active = GroupMask::of(&group_of(
+        "g-1",
+        vec![
+            ("uid-a", src, MemberState::Active),
+            ("uid-b", copy, MemberState::Active),
+        ],
+    ));
+    let superseded = GroupMask::of(&group_of(
+        "g-1",
+        vec![
+            ("uid-a", src, MemberState::Active),
+            ("uid-b", copy, MemberState::Superseded),
+        ],
+    ));
+    // id 集合相同（历史成员仍进集合），但状态不同 → 指纹必须不同：
+    // 组矩阵与组摘要与状态有关，缓存键漏掉它就会在「成员刚被替换」时命中旧结论。
+    assert_eq!(active.ids(), superseded.ids());
+    assert_ne!(active.fingerprint(), superseded.fingerprint());
+}

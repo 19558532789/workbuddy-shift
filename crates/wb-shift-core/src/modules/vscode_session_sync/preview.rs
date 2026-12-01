@@ -235,6 +235,21 @@ pub(super) fn record_count_of(content: &ContentState) -> usize {
     }
 }
 
+/// 组遮蔽上下文（比较口径）：一个组算一次，见 `session_link::GroupMask`。
+fn masked_content_of(
+    context: &SyncContext<'_>,
+    uid: &str,
+    conversation_id: &str,
+    mask: &session_link::GroupMask,
+) -> ContentState {
+    match context.dir_of(uid, conversation_id) {
+        Some(dir) => {
+            vscode_session_link::read_session_content_masking(&dir, conversation_id, mask.ids())
+        }
+        None => ContentState::Missing,
+    }
+}
+
 /// 单个关联组的预览项（形状对齐 WorkBuddy 侧 `preview_group_item`）。
 ///
 /// 记录数与差集只用于向用户解释；能否勾选只由判定结果决定（design §3.2）。
@@ -276,8 +291,21 @@ pub(super) fn preview_group_item(context: &SyncContext<'_>, group: &LinkGroup) -
         &source_member.member_id,
         &target_member.member_id,
     );
-    let source_content = context.content_of(context.source_uid, &source_member.session_id);
-    let target_content = context.content_of(context.target_uid, &target_member.session_id);
+    // 比较口径必须遮蔽同组全部成员 id（含历史成员，issue #46 / #49）：副本 `extra` 里的
+    // 残留源 id 不是用户改动。写路径仍读原口径正文，字节不受影响。
+    let mask = session_link::GroupMask::of(group);
+    let source_content = masked_content_of(
+        context,
+        context.source_uid,
+        &source_member.session_id,
+        &mask,
+    );
+    let target_content = masked_content_of(
+        context,
+        context.target_uid,
+        &target_member.session_id,
+        &mask,
+    );
     let decision = session_link::decide_sync(&source_content, &target_content, &baseline);
     let reason = decision.reason.clone();
     let modes: Vec<&str> = decision

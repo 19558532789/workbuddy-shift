@@ -6,6 +6,7 @@ use super::preview::*;
 use super::sync_decision::*;
 use crate::modules::session::SessionPaths;
 use crate::modules::session_backup;
+use crate::modules::session_link::GroupMask;
 use crate::modules::variant::WbVariant;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -122,6 +123,8 @@ include!("content_repair_qa.rs");
 include!("content_repair_qa2.rs");
 
 include!("content_repair_qa3.rs");
+
+include!("comparable_mask.rs");
 
 include!("link_store.rs");
 

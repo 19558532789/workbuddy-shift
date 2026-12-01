@@ -22,6 +22,21 @@ pub(super) fn message_id(message: &Value) -> Option<String> {
 ///
 /// 同一逻辑会话的源与副本 id 不同但**顺序一致**，因此两侧得到同一套占位符，逐条摘要可比。
 pub(super) fn placeholder_map(index: &Value, conversation_id: &str) -> BTreeMap<String, String> {
+    placeholder_map_with_ids(index, conversation_id, &[])
+}
+
+/// [`placeholder_map`] + **同组其它成员的会话 id**（issue #46 / #49 的插件侧等价物）。
+///
+/// 为什么需要它：副本的 `extra` 里可能仍引用**另一个成员的**会话 id（复制时源 id 与目标 id
+/// 的翻译只覆盖「自己的」那一条；成员被替换/失效后旧 id 也仍留在旧副本里）。只把本副本 id
+/// 换成标记时，这些残留就是摘要差异，与 WorkBuddy 侧 `_meta.baggage` 残留是同一类问题。
+///
+/// 传入的 id 一律换成同一个 [`SESSION_ID_MARKER`]；为空时行为与 [`placeholder_map`] 完全一致。
+pub(super) fn placeholder_map_with_ids(
+    index: &Value,
+    conversation_id: &str,
+    sibling_ids: &[String],
+) -> BTreeMap<String, String> {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     if let Some(messages) = index.get("messages").and_then(Value::as_array) {
         for (index, message) in messages.iter().enumerate() {
@@ -47,6 +62,12 @@ pub(super) fn placeholder_map(index: &Value, conversation_id: &str) -> BTreeMap<
     let own_id = conversation_id.trim();
     if !own_id.is_empty() {
         map.insert(own_id.to_string(), SESSION_ID_MARKER.to_string());
+    }
+    for id in sibling_ids {
+        let id = id.trim();
+        if !id.is_empty() {
+            map.insert(id.to_string(), SESSION_ID_MARKER.to_string());
+        }
     }
     map
 }
