@@ -1,5 +1,17 @@
 //! 复制写库：目标账号空间（spaces 表）映射、创建与回滚。
 use super::*;
+/// 源 space 的一条目录行（`space_folders` 的 `path` + `sort_order`）。
+///
+/// 两个用途必须共用同一份数据，否则「匹配到哪个空间」与「最终绑了哪些目录」会分叉：
+/// - 匹配目标账号空间（只看 `path`）；
+/// - 新建空间时补齐 `space_folders`（`sort_order` 决定客户端的目录顺序）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::modules::session) struct SpaceFolderRow {
+    pub(in crate::modules::session) path: String,
+    /// 源行的排序值；`space_folders` 缺列 / 值为 NULL 时为 None（照原样搬运）。
+    pub(in crate::modules::session) sort_order: Option<i64>,
+}
+
 /// 一条 space 行里「会话复制」需要的信息。
 ///
 /// 目标账号按 `name` 找自己的同名 space；新 space 行要跟客户端自建的行同构，
@@ -14,10 +26,25 @@ pub(in crate::modules::session) struct SpaceMeta {
     /// 项目文件夹（实测真实行有值，如 `D:\ResumeForge`；`primary_folder_path` 才是 NULL）。
     /// 新建 space 时沿用源行同列，**不**拿会话的 `cwd` 硬猜——`cwd` 可能是项目子目录。
     pub(in crate::modules::session) create_folder_path: Option<String>,
-    /// 源 space 绑定过的目录（`space_folders.path` 全部 + 两个路径列，去重前的原始值）。
+    /// 项目主目录（`spaces.primary_folder_path`）。实测 35 个真实 space 只有 2 个非空，
+    /// 因此不能当「必须补齐的列」；但源值非空时丢掉它，客户端的项目主目录就空了。
+    pub(in crate::modules::session) primary_folder_path: Option<String>,
+    /// 源空间的排序值（`spaces.sort_order`）。实测 9/35 有值；没有时保持 NULL ——
+    /// 真实行本来就有大量 NULL，凭空编一个数字反而与客户端排序规则不一致。
+    pub(in crate::modules::session) sort_order: Option<i64>,
+    /// 源空间的最后活跃时间（`spaces.last_activity_at`）。
     ///
-    /// 只用于**匹配**目标账号的空间，不搬到目标账号（目标机器可能没有这些目录）。
-    pub(in crate::modules::session) folder_paths: Vec<String>,
+    /// 生产里**不**用它决定写入值：副本固定写本次时刻——透传源值的旧时间戳会让副本在
+    /// 「最近活动」里沉底，与「刚复制过来」的事实矛盾。保留这份读取，是为了让「源库缺列」
+    /// 与「值为 NULL」两条退化路径有可验证的入口
+    /// （见 `space_meta_degrades_when_new_columns_missing`），因此只有测试构建会读到它。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::modules::session) last_activity_at: Option<i64>,
+    /// 源 space 绑定过的目录（`space_folders` 全部 + `create_folder_path` +
+    /// `primary_folder_path`，按源顺序）。
+    ///
+    /// 匹配目标账号空间时全部参与比较；新建空间时只搬**本机存在**的目录。
+    pub(in crate::modules::session) folders: Vec<SpaceFolderRow>,
     /// 源空间的置顶标记（`spaces.pinned`）。老库没有该列、或该行为 NULL 时为 None。
     ///
     /// 新建 space 时透传：源项目已置顶却不在目标账号里置顶，等于悄悄丢掉用户的整理
@@ -52,7 +79,7 @@ pub(in crate::modules::session) const SPACE_AMBIGUOUS_NOTE: &str =
 /// - 目标账号取不到可用的 `device_id`，新建分组失败（`insert_target_space` 返回 None）。
 ///
 /// 不报警就等于「会话在列表里，用户按项目怎么都找不到，也没有任何解释」。
-/// 源会话本身没有项目（`space_id` 为 NULL）是正常情况，**不**发这条诊断。
+/// 源会话本身没有项目（`space_id` 为 NULL / 客户端哨兵 `-1`）是正常情况，**不**发这条诊断。
 pub(in crate::modules::session) const SPACE_UNASSIGNED_NOTE: &str =
     "目标账号里未能定位或新建项目分组，副本未归入任何项目";
 
@@ -118,7 +145,10 @@ pub(in crate::modules::session) fn space_meta_from_row(
         device_id: row_text(row, "device_id"),
         source_kind: row_text(row, "source_kind"),
         create_folder_path: row_text(row, "create_folder_path"),
-        folder_paths: Vec::new(),
+        primary_folder_path: row_text(row, "primary_folder_path"),
+        sort_order: row_int(row, "sort_order"),
+        last_activity_at: row_int(row, "last_activity_at"),
+        folders: Vec::new(),
         pinned: row_int(row, "pinned"),
     })
 }
@@ -136,7 +166,7 @@ pub(in crate::modules::session) fn read_source_space_meta(
 ) -> Option<SpaceMeta> {
     if let Some(row) = read_space_row(conn, space_id) {
         if let Some(mut meta) = space_meta_from_row(&row) {
-            meta.folder_paths = space_folder_paths(conn, space_id, &meta);
+            meta.folders = space_folder_rows(conn, space_id, &meta);
             return Some(meta);
         }
     }
@@ -150,39 +180,71 @@ pub(in crate::modules::session) fn read_source_space_meta(
     // 源档只读：跨档复制不触碰源档的 WAL 恢复。
     let src_conn = open_db(&src_db, true)?;
     let mut meta = space_meta_from_row(&read_space_row(&src_conn, space_id)?)?;
-    meta.folder_paths = space_folder_paths(&src_conn, space_id, &meta);
+    meta.folders = space_folder_rows(&src_conn, space_id, &meta);
     Some(meta)
 }
 
-/// 源 space 绑定过的全部目录：`space_folders.path` + 两个路径列（去重）。
-fn space_folder_paths(conn: &Connection, space_id: &str, meta: &SpaceMeta) -> Vec<String> {
-    let mut paths: Vec<String> = Vec::new();
-    if let Some(folder) = &meta.create_folder_path {
-        paths.push(folder.clone());
+/// 目录去重：同一路径键只保留**首次**出现的那条（大小写/分隔符差异视为同一目录）。
+///
+/// 去重必须在这里显式做：`space_folders` 的主键对大小写不敏感，靠 `INSERT OR IGNORE`
+/// 静默丢后一条会让「保留哪个 sort_order」变成玄学。
+fn push_unique_folder(
+    planned: &mut Vec<SpaceFolderRow>,
+    seen: &mut std::collections::BTreeSet<String>,
+    path: &str,
+    sort_order: Option<i64>,
+) {
+    let path = path.trim();
+    if path.is_empty() {
+        return;
+    }
+    let key = space_path_key(path);
+    if key.is_empty() || !seen.insert(key) {
+        return;
+    }
+    planned.push(SpaceFolderRow {
+        path: path.to_string(),
+        sort_order,
+    });
+}
+
+/// 源 space 绑定过的全部目录（含排序值）：`create_folder_path` → `space_folders.path`
+/// （按源 `sort_order`）→ `primary_folder_path`，按路径键去重、保留首次出现的排序值。
+///
+/// 同一份列表既用于匹配目标账号空间，也用于新建时补 `space_folders`——两处若各读一次
+/// 就可能分叉（匹配到 A 却把 B 的目录搬过去）。
+fn space_folder_rows(conn: &Connection, space_id: &str, meta: &SpaceMeta) -> Vec<SpaceFolderRow> {
+    let mut rows: Vec<SpaceFolderRow> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if let Some(folder) = meta.create_folder_path.as_deref() {
+        push_unique_folder(&mut rows, &mut seen, folder, None);
     }
     if table_exists(conn, "space_folders") && column_exists(conn, "space_folders", "path") {
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT path FROM space_folders WHERE space_id = ?1 ORDER BY sort_order")
-        {
-            if let Ok(rows) = stmt.query_map([space_id], |row| row.get::<_, Option<String>>(0)) {
-                for path in rows.flatten().flatten() {
-                    paths.push(path);
+        let has_sort = column_exists(conn, "space_folders", "sort_order");
+        let sql = if has_sort {
+            "SELECT path, sort_order FROM space_folders WHERE space_id = ?1 ORDER BY sort_order"
+        } else {
+            "SELECT path, NULL FROM space_folders WHERE space_id = ?1"
+        };
+        if let Ok(mut stmt) = conn.prepare(sql) {
+            if let Ok(mapped) = stmt.query_map([space_id], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                ))
+            }) {
+                for (path, sort_order) in mapped.flatten() {
+                    if let Some(path) = path {
+                        push_unique_folder(&mut rows, &mut seen, &path, sort_order);
+                    }
                 }
             }
         }
     }
-    if table_exists(conn, "spaces") && column_exists(conn, "spaces", "primary_folder_path") {
-        if let Ok(Some(path)) = conn.query_row(
-            "SELECT primary_folder_path FROM spaces WHERE id = ?1",
-            [space_id],
-            |row| row.get::<_, Option<String>>(0),
-        ) {
-            paths.push(path);
-        }
+    if let Some(folder) = meta.primary_folder_path.as_deref() {
+        push_unique_folder(&mut rows, &mut seen, folder, None);
     }
-    paths.retain(|path| !path.trim().is_empty());
-    paths.dedup();
-    paths
+    rows
 }
 
 /// 目标账号的空间匹配：**路径优先 → 同名兜底 → 新建**（R5-20）。
@@ -204,9 +266,9 @@ pub(in crate::modules::session) fn find_target_space_id(
         return SpaceLookup::default();
     }
     let mut keys: std::collections::BTreeSet<String> = meta
-        .folder_paths
+        .folders
         .iter()
-        .map(|path| space_path_key(path))
+        .map(|folder| space_path_key(&folder.path))
         .filter(|key| !key.is_empty())
         .collect();
     let cwd_key = space_path_key(cwd);
@@ -369,9 +431,17 @@ pub(in crate::modules::session) fn insert_target_space(
     };
     let new_id = uuid::Uuid::new_v4().to_string();
     let now = now_ms();
-    // 只写「有把握」的列：`create_folder_path` 沿用源行（客户端靠它展示/打开项目）；
-    // 其余可空列（`primary_folder_path`、sort_order、conversation_origin）一律留 NULL，
-    // 实测真实行这些本来就是 NULL，写进来反而会引入源账号的残留值。
+    // 只写「有把握」的列：
+    // - `create_folder_path` / `primary_folder_path` 沿用源行（客户端靠它展示/打开项目），
+    //   但主目录必须**本机存在**才写——否则目标机器上会出现打不开的幽灵项目；
+    // - `sort_order` 有就透传、没有留 NULL（真实行 9/35 有值，凭空编号会打乱客户端排序）；
+    // - `last_activity_at` 写本次时刻而不是源值：副本刚复制过来，透传旧时间戳会让它
+    //   在「最近活动」里沉底，与「刚复制过来的事实」矛盾；
+    // - 其余可空列（`conversation_origin`）一律留 NULL。
+    let primary_folder_path = match &meta.primary_folder_path {
+        Some(path) if path_is_dir(path) => rusqlite::types::Value::Text(path.clone()),
+        _ => rusqlite::types::Value::Null,
+    };
     let candidates: Vec<(&str, rusqlite::types::Value)> = vec![
         ("id", rusqlite::types::Value::Text(new_id.clone())),
         (
@@ -394,6 +464,15 @@ pub(in crate::modules::session) fn insert_target_space(
                 None => rusqlite::types::Value::Null,
             },
         ),
+        ("primary_folder_path", primary_folder_path),
+        (
+            "sort_order",
+            match meta.sort_order {
+                Some(order) => rusqlite::types::Value::Integer(order),
+                None => rusqlite::types::Value::Null,
+            },
+        ),
+        ("last_activity_at", rusqlite::types::Value::Integer(now)),
         ("status", rusqlite::types::Value::Text("active".to_string())),
         (
             "transport",
@@ -427,8 +506,15 @@ pub(in crate::modules::session) fn insert_target_space(
     conn.execute(&sql, rusqlite::params_from_iter(params))
         .map_err(|error| format!("项目空间记录保存失败：{error}"))?;
     // 客户端建空间必然同时写 `space_folders`（`createMigratedSpace` 的 folders 参数），
-    // 少了它目标账号里这个分组「没有工作目录」。只绑会话 cwd；源空间的其它目录不搬。
-    bind_space_folders(conn, &new_id, cwd, meta.create_folder_path.as_deref())?;
+    // 少了它目标账号里这个分组「没有工作目录」。绑 cwd + 源 space 的全部目录（只搬本机
+    // 存在的），而不是只绑会话 cwd —— 否则多目录项目的副本会丢掉其余目录。
+    bind_space_folders(
+        conn,
+        &new_id,
+        cwd,
+        meta.create_folder_path.as_deref(),
+        &meta.folders,
+    )?;
     Ok(Some(new_id))
 }
 
@@ -450,13 +536,25 @@ fn device_id_from_store_root(paths: &SessionPaths) -> Option<String> {
     None
 }
 
+/// 路径是否在本机存在且是目录（幽灵目录会让客户端「打开项目」失败）。
+///
+/// 只用于**新建空间**时判定要不要搬目录；匹配阶段不用它（见 [`space_path_key`]）。
+fn path_is_dir(path: &str) -> bool {
+    std::path::Path::new(path.trim()).is_dir()
+}
+
 /// 给新空间补 `space_folders` 行：会话 cwd 记 `sort_order = 0`，`create_folder_path`
-/// 与 cwd 不同时再补一条 `sort_order = 1`。目标库没有该表（旧客户端）时整步跳过。
+/// 与 cwd 不同时再补一条 `sort_order = 1`，其余沿用源 `space_folders` 行（保留源排序值）。
+///
+/// 源目录只搬**本机存在**的：跨账号复制都发生在同一台机器上，存在的路径照搬即可；
+/// 不存在的（换机复制、盘符变了）跳过——造一条打不开的幽灵目录比少一条更糟。
+/// 目标库没有该表（旧客户端）时整步跳过。
 fn bind_space_folders(
     conn: &Connection,
     space_id: &str,
     cwd: &str,
     create_folder_path: Option<&str>,
+    source_folders: &[SpaceFolderRow],
 ) -> Result<(), String> {
     if !table_exists(conn, "space_folders")
         || !column_exists(conn, "space_folders", "space_id")
@@ -465,32 +563,42 @@ fn bind_space_folders(
         return Ok(());
     }
     let has_sort = column_exists(conn, "space_folders", "sort_order");
-    let mut folders: Vec<(String, i64)> = Vec::new();
-    let cwd = cwd.trim();
-    if !cwd.is_empty() {
-        folders.push((cwd.to_string(), 0));
-    }
+    // 先规划再去重（按路径键），避免同一目录写两次由 `INSERT OR IGNORE` 静默丢弃。
+    let mut planned: Vec<SpaceFolderRow> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    push_unique_folder(&mut planned, &mut seen, cwd, Some(0));
     if let Some(folder) = create_folder_path {
-        let folder = folder.trim();
-        if !folder.is_empty() && space_path_key(folder) != space_path_key(cwd) {
-            folders.push((folder.to_string(), 1));
-        }
+        push_unique_folder(&mut planned, &mut seen, folder, Some(1));
     }
-    for (path, sort_order) in folders {
+    for folder in source_folders {
+        if !path_is_dir(&folder.path) {
+            continue;
+        }
+        push_unique_folder(&mut planned, &mut seen, &folder.path, folder.sort_order);
+    }
+    for folder in planned {
         let result = if has_sort {
             conn.execute(
                 "INSERT OR IGNORE INTO space_folders (space_id, path, sort_order) VALUES (?1, ?2, ?3)",
-                rusqlite::params![space_id, path, sort_order],
+                rusqlite::params![space_id, folder.path, folder.sort_order],
             )
         } else {
             conn.execute(
                 "INSERT OR IGNORE INTO space_folders (space_id, path) VALUES (?1, ?2)",
-                rusqlite::params![space_id, path],
+                rusqlite::params![space_id, folder.path],
             )
         };
         result.map_err(|error| format!("项目空间目录保存失败：{error}"))?;
     }
     Ok(())
+}
+
+/// 客户端用 `-1` 标记「会话已脱离项目」——它不是 `spaces` 里的行，也不是缺失。
+///
+/// 真实库实测：`space_id` 为 NULL 表示「从未归属项目」，`-1` 表示「用户主动移出项目」。
+/// 两者对复制的意义相同（目标写 NULL、不建组），但都不该报「未能定位项目」的诊断。
+fn is_unassigned_space_id(space_id: &str) -> bool {
+    space_id.trim() == "-1"
 }
 
 /// 把源会话的 `space_id` 映射成**目标账号自己的** space id（本缺陷的修复核心）。
@@ -502,6 +610,7 @@ fn bind_space_folders(
 /// 返回语义（R5-20 起按**路径优先**匹配）：
 /// - 源 `space_id` 为空 → `Ok((None, None))`：目标写 NULL，**不**新建 space，也不发诊断
 ///   （源会话本来就没有项目，属于正常情况）；
+/// - 源 `space_id` 是 `-1`（客户端「已脱离项目」哨兵）→ 同上，按「本就没有项目」处理；
 /// - 目标账号有空间绑定同一目录（唯一命中）→ 用它的 id；
 /// - 同一目录命中多个空间 → `ambiguous`，退回同名兜底，仍未命中则新建并带诊断；
 /// - 都没有 → 为目标账号插一条同构 space 行（含 `space_folders`），用新 id；
@@ -520,11 +629,19 @@ pub(in crate::modules::session) fn map_target_space_id(
     let Some(space_id) = row_text(source_row, "space_id") else {
         return Ok((None, None));
     };
+    // 客户端用 `-1` 表示「会话已脱离项目」（不是真实的 space 行）。当成「查不到」会
+    // 误报 `SPACE_UNASSIGNED_NOTE`：用户明明是主动把会话移出项目的。
+    if is_unassigned_space_id(&space_id) {
+        return Ok((None, None));
+    }
     let Some(meta) = read_source_space_meta(conn, source_paths, same_db, &space_id) else {
         return Ok((None, Some(SPACE_UNASSIGNED_NOTE)));
     };
     let lookup = find_target_space_id(conn, target_uid, &meta, cwd);
     if let Some(existing) = lookup.id {
+        // 命中已有空间就不再建：同一目录若被两个 space 绑着，客户端的
+        // `resolveUniqueSpaceByCwd` 会判成 ambiguous 而不让用——这正是「目标账号里那个
+        // 分组无法新建任务」的一种成因，重复建组只会把问题放大。
         return Ok((Some(existing), None));
     }
     // 新建失败（三级 device_id 兜底全部取不到 / 目标库没有 spaces 表）时同样要有诊断：
