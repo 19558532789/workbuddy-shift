@@ -1,6 +1,6 @@
 import { CircleAlert, Loader2 } from "lucide-react";
 import { creditResourceName } from "@/lib/credit-package-names";
-import { type CreditBarTones, useCreditBarTones } from "@/lib/credit-bar-palette";
+import { creditBarTone, isUrgentExpiry, type CreditBarTones, useCreditBarTones } from "@/lib/credit-bar-palette";
 import { formatAmount, formatDateTime, formatFullDateTime, pad2 } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type {
@@ -24,15 +24,11 @@ function expiryMoment(expireAt: number | null): string {
   return shortMoment(expireAt) ?? "长期";
 }
 
-/** 24 小时内到期：即将失效，用危险红顶格提醒（已过期的包不展示，所以红色专门留给这一档）。 */
-const URGENT_WINDOW_MS = 24 * 60 * 60 * 1000;
-
-/** 距到期是否已进入最后 24 小时（含已到期）。到期时间缺失 = 长期包，永远不算紧急。 */
-export function isUrgentExpiry(resource: CreditResource, now: number): boolean {
-  const expireAt = resource.expireAt;
-  if (typeof expireAt !== "number" || !Number.isFinite(expireAt)) return false;
-  return expireAt - now <= URGENT_WINDOW_MS;
-}
+/**
+ * 24 小时内到期 = 红色。判定本体在 `lib/credit-bar-palette`，此处只做再导出：
+ * 账号卡片的积分条与明细表必须用同一份口径（两处各写一份必然漂移）。
+ */
+export { isUrgentExpiry } from "@/lib/credit-bar-palette";
 
 /**
  * 迷你条的配色，三档，优先级从高到低：
@@ -42,11 +38,11 @@ export function isUrgentExpiry(resource: CreditResource, now: number): boolean {
  * 2. **7 天内到期（临近但还有一天以上）→ 橙**，即后端的 `expiringSoon`。
  * 3. **其余一律正常色**（跟随设置里的主题蓝 / 绿橙红）。**未使用的包也用正常色**，
  *    不再有灰色档：灰色会被读成「已用完/不可用」，而这批包恰恰是完整可用的。
+ *
+ * 判定与账号卡片共用 `lib/credit-bar-palette` 的同一份实现，避免两处漂移。
  */
 function barTone(resource: CreditResource, tones: CreditBarTones, now: number): string {
-  if (isUrgentExpiry(resource, now)) return tones.expired;
-  if (resource.expiringSoon) return tones.expiringSoon;
-  return tones.normal;
+  return creditBarTone(resource, tones, now);
 }
 
 /**

@@ -6,7 +6,7 @@ import { chipClass } from "./status-chips";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { creditResourceName } from "@/lib/credit-package-names";
-import { useCreditBarTones } from "@/lib/credit-bar-palette";
+import { useCreditBarTones, creditBarTone } from "@/lib/credit-bar-palette";
 import { formatAmount, formatFullDateTime } from "@/lib/format";
 import type { AccountMeta, CreditExpiry, CreditResource } from "@/lib/types";
 
@@ -108,6 +108,8 @@ export function AccountCreditSection({ account, compact, credit, creditLoading, 
             <div className="max-h-[60vh] min-w-0 overflow-y-auto divide-y divide-border/60">
               {resources.map((resource, index) => {
                 const ratio = resource.total > 0 ? Math.min(100, Math.max(0, (resource.remaining / resource.total) * 100)) : 0;
+                // 「24 小时内到期」是相对当下判定的；渲染时取一次，避免每行各取一次时钟。
+                const now = Date.now();
                 return (
                   <div key={`${resource.packageCode || resource.packageName || "resource"}-${index}`} className="min-w-0 py-3 first:pt-0 last:pb-0">
                     <div className="flex min-w-0 items-start justify-between gap-3">
@@ -123,7 +125,7 @@ export function AccountCreditSection({ account, compact, credit, creditLoading, 
                       </div>
                     </div>
                     <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-muted" aria-hidden="true">
-                      <div className={cn("h-full rounded-full", resource.expired ? tones.expired : resource.expiringSoon ? tones.expiringSoon : tones.normal)} style={{ width: `${ratio}%` }} />
+                      <div className={cn("h-full rounded-full", creditBarTone(resource, tones, now))} style={{ width: `${ratio}%` }} />
                     </div>
                   </div>
                 );
@@ -163,13 +165,10 @@ export function CreditResourceRow({ resource, compact, placeholderLabel }: { res
   const expiryText = resource ? formatCreditExpiry(resource.expireAt) : "\u00a0";
   const expiryTitle = resource?.expireAt ? `${expiryText} 到期` : expiryText;
   const ratio = resource && resource.total > 0 ? Math.min(100, Math.max(0, (resource.remaining / resource.total) * 100)) : 0;
-  // 三态与「全部积分包」弹窗、积分明细页保持一致：已过期红 / 即将过期橙 / 正常可用色
-  // （正常可用默认主题蓝，可在「设置 → 外观 → 积分条状态色」切成绿 / 橙 / 红）。
-  const barTone = resource?.expired
-    ? tones.expired
-    : resource?.expiringSoon
-      ? tones.expiringSoon
-      : tones.normal;
+  // 三档与「全部积分包」弹窗、积分明细页保持一致（判定本体在 lib/credit-bar-palette，
+  // 两处共用同一份实现）：24 小时内到期红 / 即将过期橙 / 正常可用色。
+  // 正常可用默认主题蓝，可在「设置 → 外观 → 积分条状态色」切成绿。
+  const barTone = resource ? creditBarTone(resource, tones, Date.now()) : tones.normal;
   const title = resource ? `${name} · 剩余 ${formatAmount(resource.remaining)} / ${formatAmount(resource.total)} · ${expiryTitle}` : undefined;
   return (
     <div className={cn("min-w-0", placeholder && "invisible")} aria-hidden={placeholder || undefined} title={title}>

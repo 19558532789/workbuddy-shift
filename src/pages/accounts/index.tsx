@@ -64,7 +64,12 @@ export default function AccountsPage() {
             onInstall={() => void page.onInstallCodebuddyCli()}
           />
 
-          <section className="mt-7 min-w-0" aria-labelledby="accounts-list-title">
+          {/*
+            `mt-7` → `mt-10`：说明文字与「账号」小标题之间原本只有 28px，视觉上跟同一段
+            内容挨在一起，看不出「这里是列表的开始」。加大到 40px 后，页头（标题+说明）
+            与账号列表成为两段，扫读时先看到"这是哪个页面"、再看到"这里是账号列表"。
+          */}
+          <section className="mt-10 min-w-0" aria-labelledby="accounts-list-title">
             <AccountListToolbar
               accountCount={page.visibleAccounts.length}
               accountTypeLabel={page.accountTypeLabel}

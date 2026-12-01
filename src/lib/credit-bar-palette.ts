@@ -5,6 +5,7 @@ import {
   writePreference,
   type PersistedPreferenceOptions,
 } from "@/lib/persisted-preference";
+import type { CreditResource } from "@/lib/types";
 
 /**
  * 积分进度条「正常可用」状态的配色方案（设置 → 外观里可选）。
@@ -106,4 +107,39 @@ export function useCreditBarPaletteState(): [CreditBarPalette, (palette: CreditB
 /** 当前配色对应的三态类名（组件内取一次，避免每个条形重复读偏好）。 */
 export function useCreditBarTones(): CreditBarTones {
   return creditBarTones(useCreditBarPalette());
+}
+
+/**
+ * 「24 小时内到期」的窗口。
+ *
+ * 这是**红色**这一档的判定口径，与配色偏好无关：临期橙与过期红两套配色完全相同，
+ * 因为这两态表达风险，不该被用户偏好改掉。
+ */
+export const URGENT_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * 距到期是否已进入最后 24 小时（含已到期）。
+ *
+ * 到期时间缺失或非法 = 长期包，永远不算紧急（否则 `null - now` 会被算成负数命中）。
+ *
+ * 放在 `lib` 而不是某个页面里：积分明细页与账号卡片的积分条是**同一套三档语义**，
+ * 两处各写一份判定必然漂移——账号卡片此前只认 `expired`/`expiringSoon` 两个后端字段，
+ * 于是「24 小时内到期」永远不会变红，和明细页对不上（2026-12-01 用户实证）。
+ */
+export function isUrgentExpiry(resource: CreditResource, now: number): boolean {
+  const expireAt = resource.expireAt;
+  if (typeof expireAt !== "number" || !Number.isFinite(expireAt)) return false;
+  return expireAt - now <= URGENT_WINDOW_MS;
+}
+
+/**
+ * 三档条形颜色：24 小时内到期红 > 临期橙 > 正常色。
+ *
+ * **已用完的包不参与判定**：它没有「再不用就没了」的紧迫性，调用方应先按
+ * `remaining > 0` 过滤；这里不做过滤是为了让纯函数可单独测试。
+ */
+export function creditBarTone(resource: CreditResource, tones: CreditBarTones, now: number): string {
+  if (isUrgentExpiry(resource, now)) return tones.expired;
+  if (resource.expiringSoon) return tones.expiringSoon;
+  return tones.normal;
 }
