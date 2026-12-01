@@ -20,7 +20,7 @@ import type {
 } from "@/lib/types";
 
 import { cn } from "@/lib/utils";
-import { AccordionSettingsRow, INSET_PANEL, SettingsGroup } from "./rows";
+import { AccordionSettingsRow, INSET_PANEL } from "./rows";
 
 /** 外观：主题选择（持久化到 localStorage）。 */
 const NOTIFICATION_LEVEL_LABEL: Record<AppNotification["level"], string> = {
@@ -47,7 +47,7 @@ function formatNotificationTime(at: number): string {
 }
 
 /** 通知历史：最近 100 条应用内提示，供事后核对。 */
-export function NotificationHistoryCard() {
+export function NotificationHistoryContent() {
   /** 手风琴展开的面板：应用内提示存档，默认收起。 */
   const [openSections, setOpenSections] = useState<string[]>([]);
   const open = openSections.includes("history");
@@ -91,8 +91,7 @@ export function NotificationHistoryCard() {
   }
 
   return (
-    <SettingsGroup id="settings-notifications" title="通知历史">
-      <CardContent className="space-y-0 p-0">
+    <CardContent className="space-y-0 p-0">
         <Accordion type="multiple" value={openSections} onValueChange={setOpenSections}>
           <AccordionSettingsRow
             value="history"
@@ -157,7 +156,6 @@ export function NotificationHistoryCard() {
             </div>
           </AccordionSettingsRow>
         </Accordion>
-      </CardContent>
-    </SettingsGroup>
+    </CardContent>
   );
 }

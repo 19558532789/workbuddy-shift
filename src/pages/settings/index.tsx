@@ -3,27 +3,28 @@ import { useMemo, useState, type ReactElement } from "react";
 import * as api from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { AboutCard } from "./about-card";
-import { AppearanceCard } from "./appearance-card";
-import { ArchiveSyncCard } from "./archive-sync-card";
+import { AppearanceContent } from "./appearance-card";
+import { ArchiveSyncContent } from "./archive-sync-card";
 import { AutoCheckinCard } from "./auto-checkin-card";
 import { AutoRotateCard } from "./auto-rotate-card";
 import { AutomationSyncCard } from "./automation-sync-card";
-import { CompanionCard } from "./companion-card";
-import { CredentialCard } from "./credential-card";
-import { DiagnosticsCard } from "./diagnostics-card";
-import { PendingWritesCard } from "./pending-writes-card";
-import { ErrorLogCard } from "./error-log-card";
-import { NotificationHistoryCard } from "./notification-history-card";
-import { PermissionCheckCard } from "./permission-check-card";
+import { CompanionContent } from "./companion-card";
+import { CredentialContent } from "./credential-card";
+import { DiagnosticsContent } from "./diagnostics-card";
+import { PendingWritesContent } from "./pending-writes-card";
+import { ErrorLogContent } from "./error-log-card";
+import { NotificationHistoryContent } from "./notification-history-card";
+import { PermissionCheckContent } from "./permission-check-card";
 import { RateLimitCard } from "./rate-limit-card";
-import { SettingsBundleCard } from "./settings-bundle-card";
+import { SettingsBundleContent } from "./settings-bundle-card";
 import { SettingsSearch } from "./settings-search";
-import { SettingsSyncCard } from "./settings-sync-card";
+import { SettingsSyncContent } from "./settings-sync-card";
 import { SettingsToc } from "./settings-toc";
-import { StartupCard } from "./startup-card";
+import { StartupContent } from "./startup-card";
 import { SupportedToolsCard } from "./supported-tools-card";
 import { TokenHistoryCard } from "./token-history-card";
-import { UpdateCard } from "./update-card";
+import { UpdateContent } from "./update-card";
+import { SettingsMergedCard } from "./rows";
 import { filterSections, groupSettingsSections, visibleSettingsSections } from "./sections";
 
 /**
@@ -64,29 +65,83 @@ export default function SettingsPage() {
   /**
    * 注册表 id → 卡片。用 `Record` 而不是 switch：漏写一节时这里为 undefined，
    * `sections.test.ts` 会断言「每个注册节都有渲染器」，不会静默渲染出一片空白。
+   *
+   * 合并卡的键是合并后的节 id，值里按 `segments` 顺序拼出各段内容——
+   * 段标题由 `SettingsMergedCard` 统一渲染，所以这里只给内容组件。
    */
   const renderers = useMemo<Record<string, () => ReactElement>>(
     () => ({
-      "settings-appearance": () => <AppearanceCard />,
       "settings-tools": () => <SupportedToolsCard />,
-      "settings-archive-sync": () => <ArchiveSyncCard />,
-      "settings-sync": () => <SettingsSyncCard />,
+      "settings-account-sync": () => (
+        <SettingsMergedCard
+          id="settings-account-sync"
+          title="切号与同步"
+          sections={[
+            { id: "settings-archive-sync", title: "", children: <ArchiveSyncContent /> },
+            { id: "settings-sync", title: "", children: <SettingsSyncContent /> },
+          ]}
+        />
+      ),
       "settings-automation-sync": () => <AutomationSyncCard />,
-      "settings-permission": () => <PermissionCheckCard />,
+      // 凭据与权限合并：两者都在回答「能不能读到（并解密）账号数据」。
+      "settings-credential-permission": () => (
+        <SettingsMergedCard
+          id="settings-credential-permission"
+          title="凭据与权限"
+          sections={[
+            { id: "settings-credential", title: "", children: <CredentialContent /> },
+            { id: "settings-permission", title: "", children: <PermissionCheckContent /> },
+          ]}
+        />
+      ),
       "settings-auto-checkin": () => <AutoCheckinCard />,
       "settings-auto-rotate": () => <AutoRotateCard />,
       "settings-rate-limit": () => <RateLimitCard />,
-      "settings-companion": () => <CompanionCard />,
-      "settings-startup": () => <StartupCard />,
-      "settings-notifications": () => <NotificationHistoryCard />,
-      "settings-error-log": () => <ErrorLogCard />,
-      "settings-credential": () => <CredentialCard />,
+      "settings-desktop-behavior": () => (
+        <SettingsMergedCard
+          id="settings-desktop-behavior"
+          title="外观与交互"
+          sections={[
+            { id: "settings-appearance", title: "", children: <AppearanceContent /> },
+            { id: "settings-companion", title: "", children: <CompanionContent /> },
+            { id: "settings-startup", title: "", children: <StartupContent /> },
+          ]}
+        />
+      ),
+      "settings-logs": () => (
+        <SettingsMergedCard
+          id="settings-logs"
+          title="日志与历史"
+          sections={[
+            { id: "settings-notifications", title: "", children: <NotificationHistoryContent /> },
+            { id: "settings-error-log", title: "", children: <ErrorLogContent /> },
+          ]}
+        />
+      ),
       "settings-token-history": () => <TokenHistoryCard />,
-      "settings-diagnostics": () => <DiagnosticsCard />,
-      "settings-pending-writes": () => <PendingWritesCard />,
-      "settings-updates": () => <UpdateCard />,
-      "settings-bundle": () => (
-        <SettingsBundleCard onImported={() => setReloadKey((current) => current + 1)} />
+      "settings-repair": () => (
+        <SettingsMergedCard
+          id="settings-repair"
+          title="诊断与修复"
+          sections={[
+            { id: "settings-diagnostics", title: "", children: <DiagnosticsContent /> },
+            { id: "settings-pending-writes", title: "", children: <PendingWritesContent /> },
+          ]}
+        />
+      ),
+      "settings-update-bundle": () => (
+        <SettingsMergedCard
+          id="settings-update-bundle"
+          title="更新与设置包"
+          sections={[
+            { id: "settings-updates", title: "", children: <UpdateContent /> },
+            {
+              id: "settings-bundle",
+              title: "",
+              children: <SettingsBundleContent onImported={() => setReloadKey((current) => current + 1)} />,
+            },
+          ]}
+        />
       ),
       "settings-about": () => <AboutCard />,
     }),

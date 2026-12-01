@@ -6,7 +6,6 @@ import { CardContent } from "@/components/ui/card";
 import * as api from "@/lib/api";
 import { DemoAction } from "@/components/demo-action";
 import { useAccountsStore } from "@/stores/accounts";
-import { SettingsGroup } from "./rows";
 import { useAuthFile } from "./update-card";
 
 /**
@@ -22,7 +21,7 @@ import { useAuthFile } from "./update-card";
  * 所有按钮都必须 try/catch 并给可见反馈：后端已经不再吞 spawn 失败，前端也不能用
  * 裸 `void` 把 reject 丢掉（那正是「点了完全没反应」的另一半原因）。
  */
-export function PermissionCheckCard() {
+export function PermissionCheckContent() {
   const authFile = useAuthFile();
   const variant = useAccountsStore((s) => s.variant);
   const [checking, setChecking] = useState(false);
@@ -64,11 +63,7 @@ export function PermissionCheckCard() {
   }
 
   return (
-    <SettingsGroup
-      id="settings-permission"
-      title="权限检测"
-    >
-      <CardContent className="space-y-0 p-0">
+    <CardContent className="space-y-0 p-0">
         <div className="break-all border-b border-border/60 bg-muted/25 px-4 py-3 font-mono text-[11px] leading-5 text-muted-foreground sm:px-5">
           {authFile || "认证文件路径未获取"}
         </div>
@@ -160,7 +155,6 @@ export function PermissionCheckCard() {
             </ol>
           </div>
         )}
-      </CardContent>
-    </SettingsGroup>
+    </CardContent>
   );
 }

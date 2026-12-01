@@ -9,8 +9,26 @@ import {
 } from "./sections";
 
 /**
+ * 全部可跳转的锚点 id：顶层节 id + 合并卡里的段 id。
+ *
+ * 合并（2026-11-30）后，被合并的小卡片不再出现在顶层，但它们的 id 作为段锚点
+ * 仍然存在——旧深链（`/settings#settings-error-log`）跳到段标题上，用户看到的仍是
+ * 同一张卡里对应的那一块。因此下面的历史清单必须按「顶层 + 段」合并后检查，
+ * 只看顶层会误判成「锚点被删了」。
+ */
+function allAnchorIds(): string[] {
+  const ids: string[] = [];
+  for (const section of SETTINGS_SECTIONS) {
+    ids.push(section.id);
+    for (const segment of section.segments ?? []) ids.push(segment.id);
+  }
+  return ids;
+}
+
+/**
  * 历史锚点：这些 id 曾被文档、深链（`/settings#settings-startup`）与截图证据引用，
- * 改名等于让旧链接静默失效。新增节只能追加，不能重命名或删除已发布的 id。
+ * 改名等于让旧链接静默失效。新增节只能追加，不能重命名或删除已发布的 id；
+ * 合并只能把它挪进 `segments`，不能丢。
  */
 const LEGACY_SECTION_IDS = [
   "settings-appearance",
@@ -29,38 +47,49 @@ const LEGACY_SECTION_IDS = [
   "settings-notifications",
   "settings-error-log",
   "settings-updates",
+  "settings-token-history",
+  "settings-diagnostics",
+  "settings-credential",
+  "settings-pending-writes",
 ];
 
 describe("设置页节注册表", () => {
-  it("保留全部历史锚点 id", () => {
-    const ids = new Set(SETTINGS_SECTIONS.map((section) => section.id));
-    for (const id of LEGACY_SECTION_IDS) expect(ids.has(id)).toBe(true);
+  it("保留全部历史锚点 id（含合并卡里的段锚点）", () => {
+    const ids = new Set(allAnchorIds());
+    for (const id of LEGACY_SECTION_IDS) expect(ids.has(id), `缺少锚点 ${id}`).toBe(true);
   });
 
-  it("每个节的 id 唯一，且分组都是四个固定组之一", () => {
+  it("锚点 id 全局唯一（顶层与段之间也不能重名）", () => {
+    const ids = allAnchorIds();
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it("每个节的 id 唯一，且分组都是固定组之一", () => {
     const ids = SETTINGS_SECTIONS.map((section) => section.id);
     expect(new Set(ids).size).toBe(ids.length);
     const groupIds = new Set(SETTINGS_GROUPS.map((group) => group.id));
     for (const section of SETTINGS_SECTIONS) expect(groupIds.has(section.group)).toBe(true);
   });
 
-  it("分组顺序固定：通用 → 账号与同步 → 自动化 → 桌面与维护", () => {
+  it("分组顺序固定：通用 → 账号与同步 → 自动化 → 数据与日志 → 更新与关于", () => {
     expect(SETTINGS_GROUPS.map((group) => group.title)).toEqual([
       "通用",
       "账号与同步",
       "自动化",
-      "桌面与维护",
+      "数据与日志",
+      "更新与关于",
     ]);
     // 渲染顺序 = 注册表顺序：分组结果里各组的首次出现顺序必须与 SETTINGS_GROUPS 一致。
     const order = groupSettingsSections(SETTINGS_SECTIONS).map((entry) => entry.group.id);
     expect(order).toEqual(SETTINGS_GROUPS.map((group) => group.id));
   });
 
-  it("搜索「开机」「令牌」「签到」都能命中对应节，清空后恢复全部", () => {
+  it("搜索「开机」「令牌」「签到」都能命中对应卡片，清空后恢复全部", () => {
     const sections = SETTINGS_SECTIONS;
 
+    // 「开机」是被合并进「外观与交互」的段行标题，命中应落在合并卡上。
     const boot = filterSections(sections, "开机").map((section) => section.id);
-    expect(boot).toContain("settings-startup");
+    expect(boot).toContain("settings-desktop-behavior");
 
     const token = filterSections(sections, "令牌").map((section) => section.id);
     expect(token).toContain("settings-auto-checkin");
@@ -77,33 +106,110 @@ describe("设置页节注册表", () => {
     const ids = (query: string) => filterSections(SETTINGS_SECTIONS, query).map((s) => s.id);
     // 节标题
     expect(ids("限额监听")).toContain("settings-rate-limit");
-    // 行标题
-    expect(ids("更新代理地址")).toEqual(["settings-updates"]);
+    // 行标题（「更新代理地址」在合并后的「更新与设置包」里）
+    expect(ids("更新代理地址")).toEqual(["settings-update-bundle"]);
     // 同义词 / 英文词
     expect(ids("license")).toEqual(["settings-about"]);
-    expect(ids("GITHUB")).toContain("settings-updates");
+    expect(ids("GITHUB")).toContain("settings-update-bundle");
     // 不存在的词 → 空结果（页面据此显示空态）
     expect(ids("这个词不该命中任何设置")).toEqual([]);
   });
 
-  it("按环境过滤后仍然包含目录会用到的全部节（node 环境视作桌面端）", () => {
+  it("按环境过滤后仍然包含目录会用到的全部卡片（node 环境视作桌面端）", () => {
     const visible = visibleSettingsSections().map((section) => section.id);
     // node 环境 isDesktop() 为 true、isDemoMode() 为 false → 除「桌面专属」外全部可见。
-    expect(visible).toContain("settings-startup");
-    expect(visible).toContain("settings-updates");
-    expect(visible).toContain("settings-bundle");
+    expect(visible).toContain("settings-desktop-behavior");
+    expect(visible).toContain("settings-update-bundle");
     expect(visible).toContain("settings-about");
   });
 
-  it("诊断包一节可被「诊断 / 导出 / 日志 / 反馈 / issue / 排障」搜到，且所有形态都可见", () => {
+  it("「诊断与修复」可被「诊断 / 导出 / 日志 / 反馈 / issue / 排障」搜到", () => {
     const ids = (query: string) => filterSections(SETTINGS_SECTIONS, query).map((s) => s.id);
-    for (const query of ["诊断", "导出", "日志", "反馈", "issue", "排障"]) {
-      expect(ids(query), `关键词「${query}」应命中诊断包`).toContain("settings-diagnostics");
+    for (const query of ["诊断", "导出", "日志", "反馈", "issue", "排障", "未完成", "卡住"]) {
+      expect(ids(query), `关键词「${query}」应命中诊断与修复`).toContain("settings-repair");
     }
-    // 网页版也要能复制 / 下载诊断包（服务端不落盘），因此不能是桌面专属可见性。
-    const section = SETTINGS_SECTIONS.find((entry) => entry.id === "settings-diagnostics");
-    expect(section?.availability).toBe("always");
+    // 合并了「未完成的写入」（演示模式没有后端），可见性取更严的那一个。
+    const section = SETTINGS_SECTIONS.find((entry) => entry.id === "settings-repair");
+    expect(section?.availability).toBe("not-demo");
     // 行标题必须与卡片里渲染的控件文字一致，否则搜不到眼前这一行。
-    expect(section?.rows).toEqual(["预览诊断包", "导出诊断包"]);
+    expect(section?.rows).toEqual(["预览诊断包", "导出诊断包", "查看与结束"]);
+  });
+
+  /**
+   * 层级精简：合并卡内部**不再出现小标题**（2026-12-01 用户反馈「小标题和分类都很杂乱」）。
+   *
+   * 此前一张卡里可能有「组 → 卡 → 段」三层标题，而段标题往往只是父标题的复述
+   * （「更新与设置包」下面是「自动更新」「设置包」）。现在段标题一律为空，卡内改用
+   * 细分隔线分区；段 `id` 与 `rows` 仍保留——前者让旧深链照常定位，后者让搜索仍能命中。
+   */
+  it("合并卡的段不显示小标题，但 id 与行标题仍完整保留", () => {
+    for (const section of SETTINGS_SECTIONS) {
+      for (const segment of section.segments ?? []) {
+        expect(segment.title, `${segment.id} 不应再有段小标题`).toBe("");
+        // 行标题不能因为去掉小标题而丢：搜索靠它命中。
+        expect(segment.rows.length).toBeGreaterThan(0);
+        for (const row of segment.rows) {
+          expect(section.rows, `${section.id} 缺少段行标题「${row}」`).toContain(row);
+        }
+      }
+    }
+  });
+
+  it("合并卡的段 id 与父节 id 不重复，且作为锚点仍可深链", () => {
+    for (const section of SETTINGS_SECTIONS) {
+      for (const segment of section.segments ?? []) {
+        expect(segment.id).not.toBe(section.id);
+        // 段 id 必须也进锚点集合（旧深链 `#settings-error-log` 的落点）。
+        expect(allAnchorIds()).toContain(segment.id);
+      }
+    }
+  });
+
+  /**
+   * 外观相关的内容必须收在同一张卡里（2026-12-01 用户实证）。
+   *
+   * 曾经「外观」与「外观与交互」是两张独立卡片，中间还夹着「支持工具」——同一个
+   * 「外观」概念被拆成两处，用户看到「第一个是外观、后面又有外观与交互」，以为分组乱了。
+   * 现在合并成一张「外观与交互」，三段：主题与显示 / 会话悬浮窗 / 启动设置。
+   */
+  it("外观相关内容收在同一张卡里，不再分散成两张", () => {
+    const titles = SETTINGS_SECTIONS.map((section) => section.title);
+    expect(titles).not.toContain("外观");
+    // 「外观」这个旧 id 只能作为合并卡里的**段**存在。
+    const appearance = SETTINGS_SECTIONS.find((section) => section.id === "settings-desktop-behavior");
+    expect(appearance?.title).toBe("外观与交互");
+    expect(appearance?.segments?.map((segment) => segment.id)).toEqual([
+      "settings-appearance",
+      "settings-companion",
+      "settings-startup",
+    ]);
+  });
+
+  it("外观段与悬浮窗同卡后，可见性取更严的桌面专属（网页版不出现点不动的开关）", () => {
+    const section = SETTINGS_SECTIONS.find((entry) => entry.id === "settings-desktop-behavior");
+    // 「外观」本身是 `always`，但悬浮窗/开机启动是桌面专属，合并后整卡按更严的走。
+    expect(section?.availability).toBe("desktop-or-demo");
+  });
+
+  /**
+   * 「权限检测」与「凭据」合并：「能不能解密账号数据」和「能不能读到账号文件」是同一个
+   * 问题的两半。此前它们分在「账号与同步」与「数据与日志」两组，排查时要跨组翻。
+   */
+  it("凭据与权限合并成一张卡，两个旧 id 都保留为段锚点", () => {
+    const titles = SETTINGS_SECTIONS.map((section) => section.title);
+    expect(titles).not.toContain("凭据");
+    expect(titles).not.toContain("权限检测");
+    const merged = SETTINGS_SECTIONS.find((entry) => entry.id === "settings-credential-permission");
+    expect(merged?.title).toBe("凭据与权限");
+    expect(merged?.group).toBe("account");
+    expect(merged?.segments?.map((segment) => segment.id)).toEqual([
+      "settings-credential",
+      "settings-permission",
+    ]);
+  });
+
+  it("「支持工具」归入账号与同步（它控制账号页的档位开关）", () => {
+    const section = SETTINGS_SECTIONS.find((entry) => entry.id === "settings-tools");
+    expect(section?.group).toBe("account");
   });
 });

@@ -3,10 +3,10 @@ import { toast } from "sonner";
 import { CardContent } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
 import * as api from "@/lib/api";
-import { SettingsFieldRow, SettingsGroup } from "./rows";
+import { SettingsFieldRow } from "./rows";
 
 /** 开机自启（仅桌面端渲染）：开关直接反映系统自启注册状态，切换立即生效。 */
-export function StartupCard() {
+export function StartupContent() {
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -44,11 +44,7 @@ export function StartupCard() {
   }
 
   return (
-    <SettingsGroup
-      id="settings-startup"
-      title="启动设置"
-    >
-      <CardContent className="space-y-0 p-0">
+    <CardContent className="space-y-0 p-0">
         <SettingsFieldRow
           className="border-b-0"
           label="开机时静默启动到托盘"
@@ -64,7 +60,6 @@ export function StartupCard() {
             aria-label="开机时静默启动到托盘"
           />
         </SettingsFieldRow>
-      </CardContent>
-    </SettingsGroup>
+    </CardContent>
   );
 }
