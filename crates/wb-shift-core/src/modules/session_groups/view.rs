@@ -429,6 +429,8 @@ pub(super) fn group_payload(
     } = *context;
     let root = client.data_root();
     let spec = client.store_spec();
+    // 组遮蔽上下文一个组只算一次：成员 id 集合与指纹都要按整组建，逐个成员算就是平方级。
+    let mask = GroupMask::of(group);
     let mut views = group
         .members
         .iter()
@@ -443,8 +445,18 @@ pub(super) fn group_payload(
                 .and_then(|account| account::get_str(account, "id"))
                 .or_else(|| member.account_id.clone())
                 .unwrap_or_else(|| member.uid.clone());
-            let (title, project_label, updated_at, content) =
-                member_snapshot(client, &root, spec, group, member, cache, member_paths);
+            let (title, project_label, updated_at, content) = member_snapshot(
+                client,
+                &root,
+                spec,
+                cache,
+                member_paths,
+                MemberScope {
+                    group,
+                    member,
+                    mask: &mask,
+                },
+            );
             let mut member = member.clone();
             // Correct legacy plugin labels from the account library; region never selects its data root.
             // 插件型客户端（VS Code / JetBrains）的存储与地区无关，档位一律取账号库。
@@ -639,15 +651,29 @@ pub(super) struct MemberContent {
     pub(super) display: Option<session_link::ContentSnapshot>,
 }
 
+/// 装配一个成员时需要的「组上下文 + 成员身份 + 组遮蔽集合」。
+///
+/// 三样必须一起传：少了遮蔽集合，列表就退回单侧口径，副本的 `_meta` 残留立刻被当成用户
+/// 改动（issue #46 / #49）。打成一个入参，也让 `member_snapshot` 的参数表不继续膨胀。
+pub(super) struct MemberScope<'a> {
+    pub(super) group: &'a LinkGroup,
+    pub(super) member: &'a LinkMember,
+    pub(super) mask: &'a GroupMask,
+}
+
 pub(super) fn member_snapshot(
     client: SessionClient,
     root: &Option<PathBuf>,
     spec: Option<SessionStoreSpec>,
-    group: &LinkGroup,
-    member: &LinkMember,
     cache: &mut HashMap<(String, String), Arc<Vec<Value>>>,
     member_paths: MemberPaths<'_>,
+    scope: MemberScope<'_>,
 ) -> (String, String, i64, MemberContent) {
+    let MemberScope {
+        group,
+        member,
+        mask,
+    } = scope;
     match client {
         SessionClient::Workbuddy => {
             let variant = session_link::member_variant(group, member);
@@ -690,7 +716,8 @@ pub(super) fn member_snapshot(
                 // （复制 / 同步）不经过这里，仍读全文（见 graph::read_list_snapshot）。
                 match session::find_project_jsonl(&paths, &member.session_id) {
                     Some(path) => {
-                        let snapshot = super::graph::read_list_snapshot(&path, &member.session_id);
+                        let snapshot =
+                            super::graph::read_list_snapshot(&path, &member.session_id, mask);
                         (snapshot.state, snapshot.diagnostic, snapshot.display)
                     }
                     None => (ContentState::Missing, None, None),

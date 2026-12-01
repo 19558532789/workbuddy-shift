@@ -234,16 +234,21 @@ fn fingerprint_binding(
 /// 远低于「打开 106 个组后 RSS 增长 < 30 MB」的验收口径。
 pub(in crate::modules::session) const PREVIEW_DECISION_CAPACITY: usize = 2048;
 
-/// 预览判定的缓存键：**两侧内容身份 + 共同基线**，绝不能只按 session_id。///
+/// 预览判定的缓存键：**两侧内容身份 + 共同基线 + 组遮蔽指纹**，绝不能只按 session_id。///
 /// 两侧身份取 [`ContentStamp`]（规范化绝对路径 + session_id + len + mtime_ns）：
 /// `len` 与 `mtime_ns` 任一变化就换了一个键，因此内容真正变了必然 miss，
 /// 不会返回陈旧判定；`session_id` 必须在键里——归一化摘要按本副本 session_id 归一，
 /// 漏掉它会把不同成员的摘要串味（R5-16 记的最危险错误）。
+///
+/// `mask` 是「同组 id 集合 + 成员状态」的指纹（见 `session_link::GroupMask`）：比较口径
+/// 依赖它，而它变化时磁盘上的字节一个都没变（换成员、成员失效/被替换）。漏掉它就会在
+/// 换组员后命中旧判定（验收 6）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(in crate::modules::session) struct PreviewDecisionKey {
     pub(in crate::modules::session) source: ContentStamp,
     pub(in crate::modules::session) target: ContentStamp,
     pub(in crate::modules::session) baseline: BaselineKey,
+    pub(in crate::modules::session) mask: u64,
 }
 
 /// 共同基线的身份：可验证基线的内容身份（总摘要 + 记录数），或不可验证的形态。
@@ -330,6 +335,8 @@ struct ContentProbe {
     state: Option<ContentState>,
     /// 本次实读时得到的可操作诊断（命中指纹缓存的一侧为 `None`：缓存只存可读内容）。
     diagnostic: Option<ContentDiagnostic>,
+    /// 同组 id 集合（比较口径的遮蔽输入）。补读时要用它，否则补读出来的判定会退回单侧口径。
+    mask_ids: std::sync::Arc<Vec<String>>,
 }
 
 impl ContentProbe {
@@ -340,7 +347,8 @@ impl ContentProbe {
             None => {
                 // 补读时顺手把诊断留下：预览项要告诉用户「哪一行坏了」，
                 // 而补读是本次唯一一次读文件的机会。
-                let (state, diagnostic) = state_and_diagnostic_of_stamp(&self.stamp);
+                let (state, diagnostic) =
+                    state_and_diagnostic_of_stamp(&self.stamp, &self.mask_ids);
                 self.diagnostic = diagnostic;
                 state
             }
@@ -352,14 +360,20 @@ impl ContentProbe {
 ///
 /// 只有真的读不出内容时才会有 `Some(diagnostic)`。判定口径仍是 `Strict`（预览是**判定**
 /// 视图：放宽它会让预览说「可同步」、执行时却拒绝），诊断只多告诉用户「坏在哪一行」，
-/// 不改变任何判定结论。
+/// 不改变任何判定结论。比较口径带上同组 id 集合（issue #46 / #49）。
 fn state_and_diagnostic_of_stamp(
     stamp: &ContentStamp,
+    sibling_ids: &[String],
 ) -> (ContentState, Option<ContentDiagnostic>) {
     match stamp {
         ContentStamp::Stamped {
             path, session_id, ..
-        } => session_link::read_content_snapshot_diag(path, session_id, ReadPolicy::Strict),
+        } => session_link::read_content_snapshot_masking_diag(
+            path,
+            session_id,
+            sibling_ids,
+            ReadPolicy::Strict,
+        ),
         // 没有正文文件：与 `member_content_state` 同口径按 Missing 处理（不当作空正文）。
         ContentStamp::Missing => (ContentState::Missing, None),
         // 元数据不可信时没有失效依据：调用方在 `probe_member` 里已经实读过，
@@ -372,13 +386,22 @@ fn state_and_diagnostic_of_stamp(
 ///
 /// `Missing` / `Unavailable` 一律不写缓存（文件可能马上被创建或修复），
 /// 且身份不可信的成员**必须回落到真实读取**，不得沿用任何陈旧指纹。
-fn probe_member(paths: &SessionPaths, session_id: &str) -> ContentProbe {
+///
+/// `mask` 是同组遮蔽上下文：指纹缓存本身与它无关（`normalized_digest` 是存储口径的总摘要），
+/// 但它必须跟着探测结果走，补读时才能用同一套口径。
+fn probe_member(
+    paths: &SessionPaths,
+    session_id: &str,
+    mask: &session_link::GroupMask,
+) -> ContentProbe {
+    let mask_ids = mask.ids_shared();
     let Some(path) = find_project_jsonl(paths, session_id) else {
         return ContentProbe {
             stamp: ContentStamp::Missing,
             fingerprint: FingerprintedContent::Missing,
             state: Some(ContentState::Missing),
             diagnostic: None,
+            mask_ids,
         };
     };
     let stamp = stamp_content(&path, session_id);
@@ -390,10 +413,15 @@ fn probe_member(paths: &SessionPaths, session_id: &str) -> ContentProbe {
             state: None,
             // 缓存只存「可读」内容：命中即代表读得出来，没有诊断可给。
             diagnostic: None,
+            mask_ids,
         };
     }
-    let (state, diagnostic) =
-        session_link::read_content_snapshot_diag(&path, session_id, ReadPolicy::Strict);
+    let (state, diagnostic) = session_link::read_content_snapshot_masking_diag(
+        &path,
+        session_id,
+        mask.ids(),
+        ReadPolicy::Strict,
+    );
     let fingerprint = FingerprintedContent::from_state(&state, session_id, &stamp);
     if let FingerprintedContent::Ready(ready) = &fingerprint {
         fingerprint_cache().store(&stamp, ready.clone());
@@ -403,6 +431,7 @@ fn probe_member(paths: &SessionPaths, session_id: &str) -> ContentProbe {
         fingerprint,
         state: Some(state),
         diagnostic,
+        mask_ids,
     }
 }
 
@@ -411,12 +440,14 @@ fn decision_key(
     source: &ContentStamp,
     target: &ContentStamp,
     baseline: &BaselineState,
+    mask: u64,
 ) -> Option<PreviewDecisionKey> {
     match (source, target) {
         (ContentStamp::Stamped { .. }, ContentStamp::Stamped { .. }) => Some(PreviewDecisionKey {
             source: source.clone(),
             target: target.clone(),
             baseline: BaselineKey::of(baseline),
+            mask,
         }),
         _ => None,
     }
@@ -443,8 +474,9 @@ fn cached_decision(
     source: &mut ContentProbe,
     target: &mut ContentProbe,
     baseline: &BaselineState,
+    mask: u64,
 ) -> PreviewDecisionEntry {
-    let key = decision_key(&source.stamp, &target.stamp, baseline);
+    let key = decision_key(&source.stamp, &target.stamp, baseline, mask);
     if let Some(hit) = key.as_ref().and_then(|key| preview_decisions().get(key)) {
         return hit;
     }
@@ -747,8 +779,10 @@ pub(in crate::modules::session) fn preview_group_item(
         &target_member.member_id,
     );
     // R5-16：先做身份探测（一次 metadata），判定走进程内缓存——命中时零次正文读取。
-    let mut source_probe = probe_member(&source_paths, &source_member.session_id);
-    let mut target_probe = probe_member(&target_paths, &target_member.session_id);
+    // 组遮蔽上下文一个组算一次：比较口径要遮蔽同组全部成员 id（含历史成员，issue #46 / #49）。
+    let mask = session_link::GroupMask::of(group);
+    let mut source_probe = probe_member(&source_paths, &source_member.session_id, &mask);
+    let mut target_probe = probe_member(&target_paths, &target_member.session_id, &mask);
     let rows_match = member_row_owned_by(&source_paths, source_member)
         && member_row_owned_by(&target_paths, target_member);
     let PreviewDecisionEntry {
@@ -757,7 +791,12 @@ pub(in crate::modules::session) fn preview_group_item(
         target: target_content,
         diagnostic,
     } = if rows_match {
-        cached_decision(&mut source_probe, &mut target_probe, &baseline)
+        cached_decision(
+            &mut source_probe,
+            &mut target_probe,
+            &baseline,
+            mask.fingerprint(),
+        )
     } else {
         // 会话行缺失/归属异常：成员实际已失效，与内容不可验证同等对待。
         // 这一路径不复用任何缓存结论（前提条件已经变了）。
@@ -904,6 +943,11 @@ mod tests {
         (root, paths)
     }
 
+    /// 用例里的空遮蔽上下文（只遮蔽各自的 id，与改造前口径一致）。
+    fn empty_mask() -> crate::modules::session_link::GroupMask {
+        crate::modules::session_link::GroupMask::from_ids(Vec::new())
+    }
+
     fn stamp_of(len: u64, session_id: &str) -> ContentStamp {
         ContentStamp::Stamped {
             path: PathBuf::from(format!("C:/proj/ws/{session_id}.jsonl")),
@@ -918,6 +962,7 @@ mod tests {
             source: stamp_of(index as u64, "sess-a"),
             target: stamp_of(index as u64, "sess-b"),
             baseline: BaselineKey::Missing,
+            mask: index as u64,
         }
     }
 
@@ -925,29 +970,29 @@ mod tests {
     #[test]
     fn decision_key_separates_identity_and_baseline() {
         let baseline = BaselineState::Missing;
-        let key = decision_key(&stamp_of(1, "sess-a"), &stamp_of(2, "sess-b"), &baseline)
+        let key = decision_key(&stamp_of(1, "sess-a"), &stamp_of(2, "sess-b"), &baseline, 0)
             .expect("两侧身份完整时应给出键");
         assert_eq!(
             key,
-            decision_key(&stamp_of(1, "sess-a"), &stamp_of(2, "sess-b"), &baseline).unwrap(),
+            decision_key(&stamp_of(1, "sess-a"), &stamp_of(2, "sess-b"), &baseline, 0).unwrap(),
             "同样的输入必须给出同样的键"
         );
 
         // len 变化（= mtime 变化，测试里两者同步推进）→ 换键。
         assert_ne!(
             key,
-            decision_key(&stamp_of(9, "sess-a"), &stamp_of(2, "sess-b"), &baseline).unwrap(),
+            decision_key(&stamp_of(9, "sess-a"), &stamp_of(2, "sess-b"), &baseline, 0).unwrap(),
             "来源 len 变化必须换键"
         );
         assert_ne!(
             key,
-            decision_key(&stamp_of(1, "sess-a"), &stamp_of(9, "sess-b"), &baseline).unwrap(),
+            decision_key(&stamp_of(1, "sess-a"), &stamp_of(9, "sess-b"), &baseline, 0).unwrap(),
             "目标 len 变化必须换键"
         );
         // session_id 变化 → 换键（归一化摘要按本副本 sessionId 归一，串味最危险）。
         assert_ne!(
             key,
-            decision_key(&stamp_of(1, "sess-x"), &stamp_of(2, "sess-b"), &baseline).unwrap(),
+            decision_key(&stamp_of(1, "sess-x"), &stamp_of(2, "sess-b"), &baseline, 0).unwrap(),
             "session_id 必须进键"
         );
         // 路径变化 → 换键（不同文件可能凑巧同长同 mtime）。
@@ -957,7 +1002,7 @@ mod tests {
         }
         assert_ne!(
             key,
-            decision_key(&other_path, &stamp_of(2, "sess-b"), &baseline).unwrap(),
+            decision_key(&other_path, &stamp_of(2, "sess-b"), &baseline, 0).unwrap(),
             "路径必须进键"
         );
         // 共同基线变化 → 换键。
@@ -975,18 +1020,22 @@ mod tests {
             decision_key(
                 &stamp_of(1, "sess-a"),
                 &stamp_of(2, "sess-b"),
-                &baseline_ready
+                &baseline_ready,
+                0
             )
             .unwrap(),
             "基线变化必须换键"
         );
 
         // 任一侧身份不可信 → 不给键（Missing / Unavailable 从不入缓存）。
-        assert!(decision_key(&ContentStamp::Missing, &stamp_of(2, "sess-b"), &baseline).is_none());
+        assert!(
+            decision_key(&ContentStamp::Missing, &stamp_of(2, "sess-b"), &baseline, 0).is_none()
+        );
         assert!(decision_key(
             &ContentStamp::Unavailable("permission denied".to_string()),
             &stamp_of(2, "sess-b"),
-            &baseline
+            &baseline,
+            0
         )
         .is_none());
     }
@@ -997,7 +1046,7 @@ mod tests {
         let (root, paths) = probe_env("probe");
         std::fs::write(paths.projects_dir().join("sess-a.jsonl"), body("sess-a")).unwrap();
 
-        let first = probe_member(&paths, "sess-a");
+        let first = probe_member(&paths, "sess-a", &empty_mask());
         assert_eq!(first.fingerprint.record_count(), 2);
         assert!(
             first.state.is_some(),
@@ -1005,7 +1054,7 @@ mod tests {
         );
         let reads_after_first = real_read_count();
 
-        let second = probe_member(&paths, "sess-a");
+        let second = probe_member(&paths, "sess-a", &empty_mask());
         assert_eq!(
             real_read_count(),
             reads_after_first,
@@ -1016,7 +1065,7 @@ mod tests {
         assert_eq!(second.stamp, first.stamp);
 
         // 正文不存在 → Missing，且不写缓存。
-        let missing = probe_member(&paths, "sess-none");
+        let missing = probe_member(&paths, "sess-none", &empty_mask());
         assert_eq!(missing.fingerprint, FingerprintedContent::Missing);
         assert_eq!(missing.stamp, ContentStamp::Missing);
         let _ = std::fs::remove_dir_all(&root);
@@ -1031,17 +1080,17 @@ mod tests {
         std::fs::write(paths.projects_dir().join("sess-b.jsonl"), body("sess-b")).unwrap();
         let baseline = BaselineState::Missing;
 
-        let mut source = probe_member(&paths, "sess-a");
-        let mut target = probe_member(&paths, "sess-b");
-        let first = cached_decision(&mut source, &mut target, &baseline);
+        let mut source = probe_member(&paths, "sess-a", &empty_mask());
+        let mut target = probe_member(&paths, "sess-b", &empty_mask());
+        let first = cached_decision(&mut source, &mut target, &baseline, 0);
         assert_eq!(first.decision.verdict, SyncVerdict::Identical);
         assert_eq!(first.source.record_count(), 2);
         assert_eq!(first.target.record_count(), 2);
 
         let reads_before = real_read_count();
-        let mut source = probe_member(&paths, "sess-a");
-        let mut target = probe_member(&paths, "sess-b");
-        let second = cached_decision(&mut source, &mut target, &baseline);
+        let mut source = probe_member(&paths, "sess-a", &empty_mask());
+        let mut target = probe_member(&paths, "sess-b", &empty_mask());
+        let second = cached_decision(&mut source, &mut target, &baseline, 0);
         assert_eq!(real_read_count(), reads_before, "判定命中必须零次正文读取");
         assert_eq!(second, first, "命中返回同一条判定与同一份指纹");
 
@@ -1052,9 +1101,9 @@ mod tests {
             json!({"type": "user", "sessionId": "sess-a", "text": "more"})
         ));
         std::fs::write(&source_path, &text).unwrap();
-        let mut source = probe_member(&paths, "sess-a");
-        let mut target = probe_member(&paths, "sess-b");
-        let third = cached_decision(&mut source, &mut target, &baseline);
+        let mut source = probe_member(&paths, "sess-a", &empty_mask());
+        let mut target = probe_member(&paths, "sess-b", &empty_mask());
+        let third = cached_decision(&mut source, &mut target, &baseline, 0);
         assert!(
             real_read_count() > reads_before,
             "内容变化必须回落到真实读取"

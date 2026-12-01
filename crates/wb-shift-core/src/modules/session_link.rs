@@ -40,11 +40,15 @@ pub(crate) use content::{
 #[cfg(test)]
 pub(crate) use content::real_read_count;
 pub(crate) use content::{
-    full_digest_of, line_digest_of, normalize_jsonl, normalize_jsonl_with_latest,
-    normalize_last_incomplete, read_content_snapshot, read_content_snapshot_diag, to_hex,
-    total_digest_of, ContentDiagnostic, ContentSnapshot, ContentState, DroppedLine, ListFacts,
-    NormalizedContent, ReadPolicy, RepairSummary, NORMALIZATION_VERSION, SESSION_ID_MARKER,
+    full_digest_of, line_digest_of, normalize_jsonl, normalize_jsonl_masking_with_latest,
+    normalize_jsonl_with_latest, normalize_last_incomplete, read_content_snapshot,
+    read_content_snapshot_masking, read_content_snapshot_masking_diag, to_hex, total_digest_of,
+    ContentDiagnostic, ContentSnapshot, ContentState, DroppedLine, ListFacts, NormalizedContent,
+    ReadPolicy, RepairSummary, NORMALIZATION_VERSION, SESSION_ID_MARKER,
 };
+// 单测专用：按策略读取的诊断入口（生产只用 `read_content_snapshot_masking_diag`）。
+#[cfg(test)]
+pub(crate) use content::read_content_snapshot_diag;
 // 正文记录的毫秒时间戳：只服务 `sessions.last_activity_at`（复制/同步写库时取正文最新值），
 // 与内容判定口径无关。
 pub(crate) use content::latest_record_timestamp;
@@ -80,6 +84,104 @@ pub use preview::PREVIEW_TOKEN_VERSION;
 pub(crate) use sync_decision::{
     decide_sync, unverifiable_sides, SyncDecision, SyncMode, SyncVerdict,
 };
+
+// ---------------------------------------------------------------------------
+// 同组遮蔽（issue #46 / #49）：所有判定通道共用同一份取值口径
+// ---------------------------------------------------------------------------
+//
+// 三条规则只写在这里一次，四个通道（组矩阵、切换预览 / 执行前复核、IDE 新库预览、插件预览）
+// 都必须走它：任一通道自己拼 id 集合，就会出现「列表说可同步、预览说分歧」这类按客户端不同
+// 而不同的判定。详见 `content::ComparableMask`。
+
+/// 组内全部成员的 `(session_id, 成员状态)`，**不过滤 `state`**。
+///
+/// `stale` / `superseded` 的历史成员必须留在集合里：成员被替换/失效后，它的 id 仍然留在
+/// 副本的 `$._meta.baggage` 里，过滤掉就遮不到，「换过一次账号」的组会重新报分歧。
+pub(crate) fn group_mask_members(group: &LinkGroup) -> Vec<(String, String)> {
+    group
+        .members
+        .iter()
+        .filter(|member| !member.session_id.trim().is_empty())
+        .map(|member| {
+            (
+                member.session_id.trim().to_string(),
+                member.state.as_str().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// 组内全部成员的会话 id（比较口径的遮蔽集合）。
+pub(crate) fn group_mask_ids(group: &LinkGroup) -> Vec<String> {
+    group_mask_members(group)
+        .into_iter()
+        .map(|(session_id, _)| session_id)
+        .collect()
+}
+
+/// 组内成员 id 集合 + 状态的指纹：列表快照缓存与预览判定缓存的键要素。
+///
+/// 成员状态也参与指纹：遮蔽集合本身与状态无关，但组矩阵与组摘要与状态有关——成员从
+/// `active` 变 `superseded` 之后必须重算（验收 6）。
+pub(crate) fn group_mask_fingerprint(group: &LinkGroup) -> u64 {
+    let members = group_mask_members(group);
+    let rows: Vec<(&str, &str)> = members
+        .iter()
+        .map(|(session_id, state)| (session_id.as_str(), state.as_str()))
+        .collect();
+    content::sibling_fingerprint(&rows)
+}
+
+/// 一个组的遮蔽上下文：成员 id 集合 + 指纹，**一个组只算一次**。
+///
+/// 组内成员数可达上千（#49 是 1170）：逐成员重算 id 集合是平方级开销，`Arc` 让每个成员的
+/// 探测/读取都只付一次引用计数的代价。
+#[derive(Debug, Clone)]
+pub(crate) struct GroupMask {
+    ids: std::sync::Arc<Vec<String>>,
+    fingerprint: u64,
+}
+
+impl GroupMask {
+    /// 由组算出遮蔽集合与指纹。
+    pub(crate) fn of(group: &LinkGroup) -> Self {
+        Self {
+            ids: std::sync::Arc::new(group_mask_ids(group)),
+            fingerprint: group_mask_fingerprint(group),
+        }
+    }
+
+    /// 由显式 id 集合构造（用例，以及只有 id 没有成员的调用方）。
+    ///
+    /// 指纹口径与 [`Self::of`] 一致（同样的 id 集合得到同样的结果），但没有成员状态可言，
+    /// 因此状态位一律按空串参与哈希——生产路径不要用它，避免两条口径悄悄分叉。
+    #[cfg(test)]
+    pub(crate) fn from_ids(ids: Vec<String>) -> Self {
+        let fingerprint = {
+            let rows: Vec<(&str, &str)> = ids.iter().map(|id| (id.as_str(), "")).collect();
+            content::sibling_fingerprint(&rows)
+        };
+        Self {
+            ids: std::sync::Arc::new(ids),
+            fingerprint,
+        }
+    }
+
+    /// 遮蔽用的 id 集合（含全部成员，不过滤状态）。
+    pub(crate) fn ids(&self) -> &[String] {
+        self.ids.as_slice()
+    }
+
+    /// 可共享的 id 集合（缓存条目、`ContentProbe` 之类要跨调用持有它）。
+    pub(crate) fn ids_shared(&self) -> std::sync::Arc<Vec<String>> {
+        self.ids.clone()
+    }
+
+    /// 集合 + 成员状态的指纹（缓存键要素）。
+    pub(crate) fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+}
 
 #[cfg(test)]
 mod tests;
