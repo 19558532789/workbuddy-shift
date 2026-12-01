@@ -65,14 +65,17 @@ describe("sourceNotes 断更提示", () => {
 });
 
 describe("sourceNotes 合并说明", () => {
-  it("合并过的 IDE 来源写明重叠与「未归属」含 CLI 用量", () => {
+  it("合并过的 IDE 来源写明重叠与「未归属」的 CLI 用量", () => {
     const notes = sourceNotes(input());
     expect(notes.mergeNote).toContain("旧索引历史 + CLI 共用日志（含终端 CLI）合并显示");
     expect(notes.mergeNote).toContain("与「CodeBuddy CLI」标签页数字重叠");
     expect(notes.mergeNote).toContain("终端 CLI 的历史用量也会计入本标签");
+    // R10-02a：CLI 已有账号归因，只剩「读不到账号库」的用量落「未归属」。
     expect(notes.unassignedNote).toBe(
-      "「未归属」包含 CLI 日志（不记录账号）的用量，切到具体账号时数字会相应减少。",
+      "「未归属」包含 CLI 共用日志里读不到会话归属的用量（CodeBuddy 账号库被占用或版本较旧），" +
+        "切到具体账号时数字会相应减少。",
     );
+    expect(notes.unassignedNote).not.toContain("不记录账号");
   });
 
   it("升级时点从数据里取，不硬编码日期", () => {

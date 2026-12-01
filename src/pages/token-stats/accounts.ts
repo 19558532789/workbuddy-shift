@@ -125,14 +125,35 @@ function accountsForSource(source: SourceKey, accounts: AccountMeta[]): AccountM
     return withUid.filter((account) => account.variant === "ai");
   }
   // IDE：路径 uid 与账号库 uid 可能对不上，仍然列出全部账号（对不上就显示 0）。
-  // CLI：日志不记录账号（见 `cliAccountsUnsupported`），只留 所有/未归属。
+  // CLI（R10-02a）：uid 来自 CodeBuddy 自己的账号库（`codebuddy.db` 的
+  // `conversations.user_id`），与本工具的账号库（WorkBuddy 档位）不是同一套标识，
+  // 列出来只会是一排「（无用量）」。这里返回空数组，实际用到的 uid 由
+  // `accountOptions` 的兜底循环补进下拉——既不会漏掉用量，也不塞噪音。
   if (source === "codebuddy-cli") return [];
   return withUid;
 }
 
-/** CLI 的 JSONL 不写账号字段：下拉只有「所有账号 / 未归属」，页面必须说明原因。 */
-export function cliAccountsUnsupported(source: SourceKey): boolean {
-  return source === "codebuddy-cli";
+/**
+ * 来源的账号维度说明（`null` = 不需要解释）。
+ *
+ * R10-02a 起 CodeBuddy CLI 的用量也有账号归因（会话 id → `conversations.user_id`），
+ * 但这层归因**依赖本地客户端库**：库正在被客户端写入、WAL 未回放、版本较旧没有
+ * `conversations` 表时，后端 fail-open 成空表，这段用量只能落「未归属」。
+ *
+ * 只在**确实存在未归属用量**时提示：归因正常时不该给用户看一句莫名其妙的免责声明，
+ * 反过来漏掉提示会让用户把「数字没拆开」当成筛选 bug。
+ */
+export function accountAttributionNotice(
+  source: SourceKey,
+  usedAccounts: TokenStatsAccount[] | undefined,
+): string | null {
+  if (source !== "codebuddy-cli") return null;
+  const unassigned = (usedAccounts ?? []).find((account) => account.uid === "");
+  if (!unassigned || unassigned.summary.records === 0) return null;
+  return (
+    "部分用量没能从 CodeBuddy 账号库（codebuddy.db）读到归属，已记为「未归属」：" +
+    "客户端正在写入或版本较旧时会这样，稍后刷新即可。"
+  );
 }
 
 /**

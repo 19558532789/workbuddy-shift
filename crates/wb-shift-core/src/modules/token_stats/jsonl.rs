@@ -384,27 +384,14 @@ impl SourceCollector {
 /// outputs share the same decode, cutoff, dedupe, and `subagents`-exclusion
 /// pipeline so a detail row can never disagree with the aggregate totals.
 ///
-/// CLI 日志不按账号分目录，也没有账号字段：这里不传 uid 映射，全部记录归「未归属」。
-/// **禁止**用当前登录账号反推历史用量——切过号就会错归属。
-///
-/// 生产路径一律走 [`source_with_sessions`]（历史库要按会话落盘）；本包装只留给单测，
-/// 免得每个用例都写一遍 `.0` 解构。
+/// 生产路径一律走带归属的 [`super::codebuddy_lib::source_with_sessions_attributed`]
+/// （既要按会话落历史库，也要按会话归账号）；本包装只留给单测，免得每个用例都写一遍
+/// `.0` 解构与空的归属参数。空 uid 表 + `namespace = None` 时全部记录归「未归属」。
 #[cfg(test)]
 pub(super) fn source(root: PathBuf, name: &str, cutoff: Option<i64>, detail: bool) -> Value {
-    source_with_sessions(root, name, cutoff, detail).0
-}
-
-/// 与 [`source`] 同口径，额外交出**按会话**的快照（历史库写入用）。
-pub(super) fn source_with_sessions(
-    root: PathBuf,
-    name: &str,
-    cutoff: Option<i64>,
-    detail: bool,
-) -> (Value, Vec<SessionTotals>) {
-    // CLI：没有账号归因也没有归属索引，指纹集合独立（不与 WorkBuddy 共用，避免少计）。
     let mut attribution = Attribution::empty();
-    source_from_roots_with_sessions(
-        std::slice::from_ref(&root),
+    super::codebuddy_lib::source_with_sessions_attributed(
+        root,
         name,
         cutoff,
         detail,
@@ -412,6 +399,7 @@ pub(super) fn source_with_sessions(
         &mut attribution,
         None,
     )
+    .0
 }
 
 /// 读 `workbuddy.db` 的 `sessions(id, user_id)`，得到「会话 id → 归属账号 uid」。
@@ -491,6 +479,11 @@ pub(super) fn source_from_roots(
 }
 
 /// 与 [`source_from_roots`] 同口径，额外把**按会话**的快照交出来（历史库写入用）。
+///
+/// `attribution` 提供三样东西：归属索引（只读）、本轮存活键（GC 用）、WorkBuddy 两个档位
+/// **共用**的指纹集合。三者是同一个结构的不同字段，这里拆开借用交给 [`scan_roots`]，
+/// 让「哪一个指纹集合参与去重」成为调用方的显式选择（CodeBuddy 新库另有独立集合，见
+/// [`super::codebuddy_lib::source_with_sessions_attributed`]）。
 pub(super) fn source_from_roots_with_sessions(
     roots: &[PathBuf],
     name: &str,
@@ -499,6 +492,49 @@ pub(super) fn source_from_roots_with_sessions(
     uid_by_session: &HashMap<String, String>,
     attribution: &mut Attribution,
     namespace: Option<&'static str>,
+) -> (Value, Vec<SessionTotals>) {
+    let Attribution {
+        origin,
+        alive_keys,
+        workbuddy_seen,
+        ..
+    } = attribution;
+    let spec = ScanSpec {
+        cutoff,
+        detail,
+        uid_by_session,
+    };
+    // `origin` 只读、`alive_keys` 与 `workbuddy_seen` 取可变：三者是 `Attribution`
+    // 的不同字段，拆开借用后交给扫描核心，指纹集合的选择因此是显式的。
+    let origin = namespace.map(|namespace| (&*origin, namespace));
+    scan_roots(roots, name, &spec, origin, alive_keys, workbuddy_seen)
+}
+
+/// 一次来源扫描的纯输入。
+///
+/// [`scan_roots`] 还要接三份借用（归属索引、存活键、指纹集合），参数再多一个就得逐字
+/// 记住顺序；把纯输入收进结构体后，剩下的借用都是 `&mut`，读调用点不会看错位置。
+pub(super) struct ScanSpec<'a> {
+    pub(super) cutoff: Option<i64>,
+    pub(super) detail: bool,
+    pub(super) uid_by_session: &'a HashMap<String, String>,
+}
+
+/// 多根合并统计：同一档位下的多个 jsonl 根合并成**一个** source
+/// （[`source_from_roots_with_sessions`] 的实现）。
+///
+/// 国际版数据根与国内版不同构（实测无 `projects/`、只有 `sessions/`），因此按
+/// 「存在的根」探测；一个都不存在时返回空集且不报错（前端显示空状态）。
+///
+/// `origin = None` 表示这个来源没有账号归因：记录一律归「未归属」，存活键也不登记。
+/// `seen` 是参与「副本重放去重」的指纹集合，由调用方决定愿意与谁共用。
+pub(super) fn scan_roots(
+    roots: &[PathBuf],
+    name: &str,
+    spec: &ScanSpec<'_>,
+    origin: Option<(&OriginIndex, &'static str)>,
+    alive_keys: &mut HashSet<String>,
+    seen: &mut HashSet<WbFingerprint>,
 ) -> (Value, Vec<SessionTotals>) {
     let mut targets: Vec<Target> = Vec::new();
     for root in roots {
@@ -511,14 +547,14 @@ pub(super) fn source_from_roots_with_sessions(
         );
     }
     let mut collector = SourceCollector {
-        collect_requests: detail,
+        collect_requests: spec.detail,
         ..SourceCollector::default()
     };
 
     // Copied/forked sessions replay the parent history (including usage
     // records with their original timestamps) into their own JSONL, so the
     // same request would otherwise be counted once per copy. Fingerprints are
-    // shared across the CN/AI sources (`attribution.workbuddy_seen`) and the
+    // shared across the CN/AI sources (`Attribution::workbuddy_seen`) and the
     // first hit wins, so the usage stays attributed to the file where it first
     // appeared — and across variants it is only counted once at all.
     //
@@ -531,16 +567,22 @@ pub(super) fn source_from_roots_with_sessions(
         // （留一天余量吸收时钟回拨）。注意 `filesScanned` 仍按发现的文件总数
         // 返回，裁剪只影响读盘量。
         let session_id = target.session_id();
-        if let Some(namespace) = namespace {
+        if let Some((_, namespace)) = origin {
             // 存活键用于统计结束后的 GC：文件还在就说明会话还在（与窗口无关）。
-            attribution.note_alive(namespace, &session_id);
+            if !session_id.is_empty() {
+                alive_keys.insert(key_of(namespace, &session_id));
+            }
         }
-        if target.is_outside(cutoff) {
+        if target.is_outside(spec.cutoff) {
             continue;
         }
-        // 文件级归属账号：文件名（conversation id）在 `sessions.user_id` 里的映射；
-        // 查不到即未归属。逐条记录会先按归属索引的段覆盖它（R6-07）。
-        let file_uid = uid_by_session.get(&session_id).cloned().unwrap_or_default();
+        // 文件级归属账号：文件名（conversation id）在账号表里的映射；查不到即未归属。
+        // 逐条记录会先按归属索引的段覆盖它（R6-07）。
+        let file_uid = spec
+            .uid_by_session
+            .get(&session_id)
+            .cloned()
+            .unwrap_or_default();
         let fallback_project = project_name(&target.root, &target.path);
         let Some(parsed) = parsed_file(&target.path) else {
             collector.note_parse_error();
@@ -560,7 +602,10 @@ pub(super) fn source_from_roots_with_sessions(
         for record in &parsed.records {
             // Records with a missing timestamp are excluded from a bounded
             // range rather than guessed from file mtime or browser time.
-            if cutoff.is_some_and(|minimum| record.timestamp.is_none_or(|ts| ts < minimum)) {
+            if spec
+                .cutoff
+                .is_some_and(|minimum| record.timestamp.is_none_or(|ts| ts < minimum))
+            {
                 continue;
             }
             // Fingerprint = (timestamp, full usage, model). Records without a
@@ -569,7 +614,7 @@ pub(super) fn source_from_roots_with_sessions(
             // window. The interned model name is shared, so building the
             // fingerprint key costs no allocation.
             let duplicate = record.timestamp.is_some_and(|ts| {
-                !attribution.workbuddy_seen.insert((
+                !seen.insert((
                     ts,
                     record.usage.input,
                     record.usage.output,
@@ -583,10 +628,10 @@ pub(super) fn source_from_roots_with_sessions(
             }
             // 记录级归属（R6-07）：按记录自身时间戳落段，命中即用段里的账号；
             // 没有索引条目 / 记录晚于所有段 / 没有时间戳 → 回退文件 uid。
-            let uid = match namespace {
-                Some(namespace) => {
-                    attribution.uid_for(namespace, &session_id, record.timestamp, &file_uid)
-                }
+            let uid = match origin {
+                Some((index, namespace)) => index
+                    .attribute(namespace, &session_id, record.timestamp)
+                    .unwrap_or_else(|| file_uid.clone()),
                 None => file_uid.clone(),
             };
             let project = record.project.as_deref().unwrap_or(&fallback_project);

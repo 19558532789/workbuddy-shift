@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::modules::usage_origin::{key_of, IdeClientSource, OriginIndex};
+use crate::modules::usage_origin::{IdeClientSource, OriginIndex};
 
 /// WorkBuddy JSONL 记录的指纹：`(时间戳, 输入, 输出, 读, 写, 模型)`。
 ///
@@ -20,6 +20,10 @@ pub(super) type WbFingerprint = (i64, u64, u64, u64, u64, Arc<str>);
 ///
 /// 共享是 R6-07 的核心：同一段历史散落在 CN/AI 两个档位（或 IDE 三个客户端）时，
 /// 只有共用指纹集合才能「只计一次、归首次命中的账号」。
+///
+/// 扫描侧（`jsonl::scan_roots` / `ide::ide_source_from_paths`）按字段拆开借用：
+/// `origin` 只读、`alive_keys` 与选中的那份 `*_seen` 取 `&mut`，因此 `origin` 的
+/// 方法都是**只读查询**，写入存活键和指纹由调用方直接操作字段。
 pub(super) struct Attribution {
     /// 归属索引（每轮只 load 一次，逐条记录按 ts 落段）。
     pub(super) origin: OriginIndex,
@@ -48,13 +52,6 @@ impl Attribution {
         Self::new(OriginIndex::empty())
     }
 
-    /// 记一个「这一轮确实存在」的会话键（GC 依据）。
-    pub(super) fn note_alive(&mut self, namespace: &str, session_id: &str) {
-        if !session_id.is_empty() {
-            self.alive_keys.insert(key_of(namespace, session_id));
-        }
-    }
-
     /// 统计结束：GC 死条目并落盘。
     ///
     /// `alive_keys` 为空时**不 GC**：那说明这一轮一个会话都没读到（DB 被锁、目录被删、
@@ -70,19 +67,6 @@ impl Attribution {
         if let Err(error) = self.origin.save_at(store_root) {
             eprintln!("[usage-origin] 归属索引清理结果保存失败：{error}");
         }
-    }
-
-    /// 记录级归属：命中段就用段里的 uid，否则回退文件自身 uid。
-    pub(super) fn uid_for(
-        &self,
-        namespace: &str,
-        session_id: &str,
-        ts: Option<i64>,
-        file_uid: &str,
-    ) -> String {
-        self.origin
-            .attribute(namespace, session_id, ts)
-            .unwrap_or_else(|| file_uid.to_string())
     }
 
     /// IDE 来源的命名空间：未知客户端返回 `None`（不做覆盖，回退文件 uid）。
