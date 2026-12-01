@@ -250,7 +250,7 @@ pub(crate) fn quit_item_spec(busy: TrayBusy) -> (String, bool) {
     }
 }
 
-/// 底部版本号文案（禁用灰字）。
+/// 版本号文案（菜单里只出现在「更多 → 关于」这一项）。
 pub(crate) fn version_label() -> String {
     format!("v{}", update::APP_VERSION)
 }
@@ -359,6 +359,15 @@ pub(crate) fn tray_menu_rows(state: &TrayMenuState) -> Vec<MenuRow> {
                     enabled: true,
                     checked: None,
                 },
+                // R10-04：版本号从菜单根部收进「更多」，并且从禁用灰字改成可点——
+                // 点它打开主界面并跳到设置「关于」节（`#settings-about`）。
+                // 菜单根部因此以「退出应用」收尾（通用桌面软件的惯例）。
+                MenuItemSpec {
+                    id: ID_MORE_ABOUT,
+                    label: format!("关于 WorkBuddy Shift {}", version_label()),
+                    enabled: true,
+                    checked: None,
+                },
             ],
         },
         MenuRow::Separator,
@@ -366,12 +375,6 @@ pub(crate) fn tray_menu_rows(state: &TrayMenuState) -> Vec<MenuRow> {
             id: ID_QUIT,
             label: quit_label,
             enabled: quit_enabled,
-            checked: None,
-        }),
-        MenuRow::Item(MenuItemSpec {
-            id: ID_VERSION,
-            label: version_label(),
-            enabled: false,
             checked: None,
         }),
     ]
