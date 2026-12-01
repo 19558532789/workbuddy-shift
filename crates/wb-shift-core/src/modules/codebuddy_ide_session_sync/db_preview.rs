@@ -170,10 +170,7 @@ pub(crate) fn member_content_ready(session_id: &str) -> bool {
 ///
 /// `pub(super)`：执行前复核（`db_sync::plan_one`）必须用**同一个**口径重算，否则会出现
 /// 「预览说可同步、执行时被跳过」——#49 的另一半症状。
-pub(super) fn content_of_masked(
-    session_id: &str,
-    mask: &session_link::GroupMask,
-) -> ContentState {
+pub(super) fn content_of_masked(session_id: &str, mask: &session_link::GroupMask) -> ContentState {
     let state = content_of(session_id);
     let ContentState::Ready(mut snapshot) = state else {
         return state;
