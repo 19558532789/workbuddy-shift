@@ -409,7 +409,11 @@ pub fn get(c: &Collector) -> Value {
         let (status,message) = result.unwrap_or_else(|e|("error",e));
         json!({"source":source,"kind":kind_of(source),"status":status,"message":message,"locations":locations,"automatic":c.integration_automatic(source),"lastEventAt":c.last_hook_at.get(*source)})
     }).collect();
-    json!({"sources":sources})
+    // R10-03：采集器此刻在做什么也随接入状态一起下发。设置页「刷新」一直转圈时，
+    // 用户只要复制这份返回就能看出是哪个来源慢（`stageKey` 供测试与 issue 检索，
+    // `stage` 是给人看的中文名）。与自定义接入的 `diagnostics` 同一个口径：
+    // 诊断信息不做新通道，挂在已有的只读响应里。
+    json!({"sources":sources,"worker":c.stage.snapshot().to_json()})
 }
 pub fn set(c: &mut Collector, p: &Value) -> Result<Value, String> {
     let source = p["source"]
