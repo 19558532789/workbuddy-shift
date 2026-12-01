@@ -1,208 +1,210 @@
-# WorkBuddy Shift
+<div align="center">
+  <img src="public/icon-transparent.png" width="104" alt="WorkBuddy Shift" />
 
-> 非官方第三方工具，与腾讯 / WorkBuddy / CodeBuddy 无任何关联。
-> 本项目基于 workbuddy-switch（MIT）二次开发，是独立产品线，**不兼容原项目的用户数据与更新通道**。
+  <h1>WorkBuddy Shift</h1>
 
-WorkBuddy、CodeBuddy IDE、CodeBuddy CLI、VS Code CodeBuddy 插件与 JetBrains IDE 插件的账号切换桌面 App（Tauri）。
+  <p><strong>多个 WorkBuddy / CodeBuddy 账号，一套界面管完。</strong></p>
+  <p>一键切换 WorkBuddy、CodeBuddy IDE、CodeBuddy CLI、VS Code 与 JetBrains 插件账号；<br />
+  把会话带到另一个账号并持续同步；积分到期、请求用量与 Token 消耗一眼看清。</p>
 
-多账号共享登录态：一键切换各客户端账号，把会话以新 id 复制给其他账号并建立跨账号关联；同时汇总积分到期、官方请求用量、Token 消耗与模型限额。
+  <p>
+    <a href="https://github.com/magicapple123/workbuddy-shift/releases/latest"><img src="https://img.shields.io/github/v/release/magicapple123/workbuddy-shift?label=release" alt="release" /></a>
+    <a href="https://github.com/magicapple123/workbuddy-shift/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/magicapple123/workbuddy-shift/test.yml?branch=main&amp;label=CI" alt="CI" /></a>
+    <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-6e7781" alt="platform" />
+    <a href="./LICENSE"><img src="https://img.shields.io/github/license/magicapple123/workbuddy-shift?color=3fb950" alt="license" /></a>
+  </p>
 
-<p align="center">
-  <img src="public/icon-transparent.png" alt="WorkBuddy Shift 图标" width="128" />
-</p>
+  <p>
+    <a href="https://github.com/magicapple123/workbuddy-shift/releases/latest"><strong>下载安装</strong></a>
+    &nbsp;·&nbsp;
+    <a href="https://magicapple123.github.io/workbuddy-shift/"><strong>在线演示</strong></a>
+    &nbsp;·&nbsp;
+    <a href="docs/FAQ.md">常见问题</a>
+  </p>
 
-**在线演示**：[打开 GitHub Pages 演示](https://magicapple123.github.io/workbuddy-shift/)（只读演示；账号、积分与请求记录均为虚构数据，业务操作已禁用，另含可交互的会话悬浮栏演示）
+  <sub>在线演示为只读模式，数据全部虚构，业务操作已禁用</sub>
+</div>
 
-## 快速开始
+![账号管理：所有账号的登录状态、积分余额与到期资源集中在一页](docs/images/accounts-overview.png)
 
-前往 [GitHub Releases](https://github.com/magicapple123/workbuddy-shift/releases/latest) 下载对应平台的安装包：
+<sub>文中截图均取自内置演示模式，账号、积分与会话全部是虚构数据。</sub>
 
-| 平台 | 安装包 | 安装方式 |
-| --- | --- | --- |
-| macOS Apple Silicon（M 系列，arm64） | `workbuddy-shift_<版本>_aarch64.dmg` | 打开 DMG，将 `WorkBuddy Shift.app` 拖入「应用程序」 |
-| macOS Intel（x86_64） | `workbuddy-shift_<版本>_x86_64.dmg` | 打开 DMG，将 `WorkBuddy Shift.app` 拖入「应用程序」 |
-| Windows x64 | `workbuddy-shift_<版本>_x64-setup.exe` | 运行安装程序并按提示完成安装 |
-| Linux x64 | `workbuddy-shift_<版本>_amd64.deb` / `workbuddy-shift_<版本>_amd64.AppImage` | Debian/Ubuntu 安装 `.deb`；其他发行版给 AppImage 添加执行权限后直接运行 |
+> **非官方第三方工具**，与腾讯 / WorkBuddy / CodeBuddy 无任何关联。本项目基于 workbuddy-switch（MIT）二次开发，是独立产品线，**不兼容原项目的用户数据与更新通道**。
 
-macOS 首次启动若提示无法验证开发者，先在 Finder 中按住 Control 点击应用并选择「打开」，或前往「系统设置 → 隐私与安全性」选择「仍要打开」。仅当安装包来自上述官方 Releases、且系统仍提示「已损坏」时，再执行：
+## 它解决什么问题
 
-```bash
-xattr -rd com.apple.quarantine "/Applications/WorkBuddy Shift.app"
-```
-
-应用能启动但切换账号时提示无权限，请参阅下方 [macOS 权限说明](#macos-权限说明)。
-
-另有 npm / webui 与 Docker 两种形态可在浏览器中使用，见文末 [npm / webui 版本](#npm--webui-版本) 与 [Docker 版本](#docker-版本)。
-
-## 功能
-
-| 模块 | 说明 |
+| 你遇到的 | 它会做的 |
 | --- | --- |
-| 账号管理 | OAuth 扫码登录、备份导入导出、删除账号；可为账号添加备注并选择卡片上显示的字段 |
-| 账号切换 | 一键切换 WorkBuddy、CodeBuddy IDE、CodeBuddy CLI、VS Code 插件与 JetBrains 插件账号，切换过程实时显示进度 |
-| 会话复制 | 把当前账号勾选的会话以新 id 复制给目标账号：源账号数据不受影响，云端归属目标账号（WorkBuddy / CodeBuddy IDE / VS Code 插件）；历史消耗归来源账号，副本只记录自己的新增 |
-| 关联会话 | 复制过的会话自动建立跨账号关联；按客户端集中查看同一会话在各账号中的副本状态，支持增量同步、跨组批量同步（一次把多个待同步组的安全快进副本同步完，分歧组自动跳过并说明原因）、分歧处理与新增 / 解除关联；会话已被删除的失效组不再列出，可一键清理关联关系 |
-| 积分到期查询 | 自动查询每个账号的积分剩余量与到期时间；7 天内到期高亮，并按紧迫程度排序、标注「建议优先使用」 |
-| 积分统计 | 汇总官方请求用量：总览、近 30 天趋势、账号消耗构成、按模型分类与请求明细；可导出 CSV |
-| Token 统计 | 按来源（WorkBuddy / 国际版 / CLI / IDE）查看 Token 总览与趋势、构成占比、活跃热力图、项目与模型 Top 10、会话排行；可导出 CSV。默认保留已删除会话的历史用量（设置中可关闭并清空），历史行标「已删除（历史）」 |
-| 统计加载 | 统计数据缓存在应用进程内，启动后在后台预热；同一次运行中再次打开统计页直接显示上次结果，不必重新等全量扫描，也可随时手动刷新 |
-| 存储管理 | 看清工具数据、客户端数据、会话资产包与回收站的体积构成；按分类或单个会话清理（先预览再确认），删除先进回收站、可恢复，也可点「在文件夹中显示」打开所在目录 |
-| 模型限额 | 合并本机日志与客户端 hook 信号，显示「哪个账号的哪个模型被限流、官方给出的恢复时刻」；hook 可一键接入 / 卸载 |
-| 自动签到 | 在设定的时间段内为允许的账号核验签到状态并补签，可按账号单独关闭 |
-| 自动旅行 | 按官方状态自动派发或领取「派猫猫旅行」奖励，切换开关后立即生效 |
-| 自动轮换 | 后台把积分最紧迫的账号设为 CodeBuddy CLI 的默认账号；检测到有 CLI 会话在运行时跳过本次切换并提示 |
-| 会话悬浮窗 | 桌面版内置悬浮栏，集中显示 Codex / WorkBuddy / CodeBuddy IDE / VS Code 插件的运行中、待确认、已完成状态 |
-| 打开客户端 | 账号页页头的 WorkBuddy、CodeBuddy IDE、CodeBuddy CLI 图标：运行中点击聚焦到前台（不新开实例），未运行则启动，未安装只重新检测 |
-| 外观与入口 | 浅色 / 深色 / 跟随系统；按客户端开关入口与状态轮询；可隐藏「关联会话」菜单；积分条可选主题蓝或绿 / 橙 / 红状态色（默认主题蓝） |
-| 设置同步 | 切换 WorkBuddy 账号且本次切换重启客户端时，把当前账号的界面 / 通用设置（主题、外观资源、权限模式、提示音、语言）同步到目标账号；默认开启，可在设置中关闭；覆盖前自动备份，备份失败则不写入 |
-| 定时任务 | 切号时把当前账号可搬运的 WorkBuddy 定时任务复制到目标账号，并把原任务改为暂停（不删除）；含技能、连接器或项目空间引用的任务只提示、不复制；默认关闭，可在设置中开启 |
-| 通知与日志 | 应用内提示存档（保留最近 100 条）；前端错误落盘，可在设置中打开日志目录 |
-| 开机自启 | 桌面版可设为登录时自动启动 |
-| 自动更新 | 从 GitHub Releases 检查新版本，整包更新经签名校验 |
+| 一台机器上好几个账号，来回退出、重新登录 | 账号集中管理，五类客户端一键切换，切完自动把客户端拉起来 |
+| 换了账号，之前的会话在新账号里看不到 | 把会话复制或迁移到目标账号，之后还能持续同步 |
+| 不知道哪个账号积分快过期、这个月到底花了多少 | 积分到期倒计时 + 官方请求用量 + Token 统计，可导出 CSV / Excel |
+| 磁盘被会话、备份和回收站一点点吃满 | 四类占用一眼看清，清理先进回收站，随时可恢复 |
+
+## 核心功能
+
+### 1. 账号：一个界面，管住所有客户端
+
+- **添加**：OAuth 扫码登录，或用备份文件导入 / 导出整个账号库；账号可以加备注，卡片上显示账号名 / 手机号 / 备注由你决定。
+- **一眼看清**：卡片上直接有登录状态、积分余额、最近到期的积分包与「即将限额」标记；临期积分会高亮，还能按紧迫程度排序。
+- **一键切换**：每张卡片都能把账号切到 WorkBuddy（国内 / 国际）、CodeBuddy IDE（国内 / 国际）、CodeBuddy CLI、VS Code 插件与 JetBrains 插件；桌面客户端会自动关闭并用新账号重启，切完就能继续用。
+- **客户端入口**：页头的客户端图标可以聚焦已运行的窗口，或拉起没开的那个；用不到的客户端入口能在设置里关掉。
+
+### 2. 会话：换账号，会话跟着走
+
+把当前账号的会话带到另一个账号，有两种方式：
+
+- **复制**：生成新 id 的副本，源账号原样保留，云端归属目标账号——WorkBuddy、VS Code 插件与「关联会话」页用的是这种方式。
+- **迁移**：直接改会话归属，源账号不再显示——CodeBuddy IDE 的切号弹窗用的是这种方式，弹窗里会写明是迁移还是复制。
+
+复制过的会话会自动建立**关联**：同一会话在各账号里的副本归成一组，按客户端集中查看。
+
+- **同步**：只把来源账号的新增内容增量同步过去，也可以一次把多个待同步组安全快进——有分歧的组自动跳过并说明原因。
+- **分歧**：真的出现内容分歧时，打开「会话关联图」选择保留哪一份，统一到其他账号。
+- **清理**：关联组支持批量删除；会话已被删除的失效组可以一键清理关联关系，不动账号里的内容。
+
+「新增关联会话」可以从会话树里勾选要复制的会话，顺带把来源账号的工作记忆（`MEMORY.md`）追加到目标账号——只补目标里没有的行，不覆盖已有内容。
+
+会话正文有坏行时，不再整个会话都读不出来：会指出是哪个文件、第几行、多少字节，可以复制诊断；确认后跳过坏行继续复制，并在回执里逐行记账。
+
+![关联会话：同一会话在 5 个账号中的副本，共同旧版与两条独立更新分支](docs/images/session-links-branches.png)
+
+### 3. 用量：积分什么时候到期，Token 花在哪
+
+- **积分到期**：自动查询每个账号的剩余积分与到期时间，7 天内到期高亮并标注「建议优先使用」。
+- **积分统计**：汇总官方请求用量——总览、近 30 天趋势、账号消耗构成、按模型分类、请求明细与资源包明细（获取 / 到期精确到秒，24 小时内到期标红）。
+- **Token 统计**：按来源（WorkBuddy 国内版 / 国际版、CodeBuddy IDE、CLI、VS Code、JetBrains）查看总量与趋势、构成占比、活跃热力图、项目与模型 Top 10、会话排行。默认保留已删除会话的历史用量，可在设置里关闭并清空。
+- **导出与缓存**：两页都能导出 CSV 与 Excel；统计数据在后台预热并缓存在进程内，再次打开不必重新全量扫描，也可以随时手动刷新。
+
+![积分统计：官方请求用量、每日趋势与账号消耗构成](docs/images/credit-statistics.png)
+
+![Token 统计：按来源汇总的 Token 总览、趋势与构成](docs/images/token-statistics.png)
+
+### 4. 自动化：签到、旅行、轮换、限额
+
+- **自动签到**：在设定时间段内为允许的账号核验签到状态并补签；可设保活阈值、惰性刷新，按账号单独关闭，签到结果有日志。
+- **派猫猫旅行**：按官方状态自动派发或领取奖励，开关即时生效（仅国内版）。
+- **CodeBuddy CLI 自动轮换**：后台把积分最紧迫的账号设为 CLI 默认账号；检测到有 CLI 会话在运行时会跳过本次切换并提示。
+- **限额监听**：合并本机日志与客户端 hook 信号，显示「哪个账号的哪个模型被限流、官方给出的恢复时刻」；hook 可一键接入 / 卸载，IDE 与 VS Code 插件走本地日志扫描。
+
+### 5. 磁盘与桌面：清理、悬浮窗、外观
+
+**存储管理**把工具数据、客户端数据、会话资产包与回收站四类体积拆开算清，可以按分类或单个会话清理：先预览要删的内容再确认，删除先进回收站、可恢复，也能一键在文件夹中显示。客户端正在运行时，会话类清理会被锁定，不会删到正在写入的文件。
+
+**会话悬浮窗**是桌面版自带的常驻悬浮栏，把 Codex、WorkBuddy、CodeBuddy IDE 与 VS Code 插件的任务状态集中到桌面：运行中、待确认、已完成一眼可见，悬停看信息卡，点击回到对应的窗口或会话。详见[会话悬浮窗文档](docs/companion.md)。
+
+外观支持浅色 / 深色 / 跟随系统，积分条可选主题蓝或绿橙红状态色，也可以隐藏不用的「关联会话」菜单。
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/images/settings.png" alt="设置页：按节收纳，支持搜索与深链" /></td>
+    <td width="50%"><img src="docs/images/accounts-dark.png" alt="深色模式下的账号管理" /></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>设置：按节收纳，可搜索、可深链</sub></td>
+    <td align="center"><sub>深色模式</sub></td>
+  </tr>
+</table>
+
+## 更多能力
+
+| 能力 | 说明 |
+| --- | --- |
+| 设置跨账号同步 | 切换 WorkBuddy 账号并重启客户端时，把主题、外观资源、权限模式、提示音与语言同步到目标账号；覆盖前自动备份，备份失败则不写入 |
+| 定时任务搬运 | 切号时把能搬运的 WorkBuddy 定时任务复制到目标账号，原任务改为暂停；含技能、连接器或项目空间引用的任务只提示、不复制 |
+| 设置包 | 把签到、旅行、轮换、限额四份配置导出成一个 JSON 跨机搬运；导入前自动备份，任一字段不合法则整体拒绝 |
+| 诊断与修复 | 一键预览 / 导出诊断包；「未完成的写入」可查看与结束；同步记录损坏时可自助修复 |
+| 通知与日志 | 应用内提示存档最近 100 条；前端错误落盘，可在设置中打开日志目录 |
+| 开机自启 | 桌面版可设为登录时静默启动到托盘 |
+| 自动更新 | 从 GitHub Releases 检查新版本，整包更新经签名校验；侧栏版本号点一下就能检查 |
 | 权限检测 | macOS「App 管理 / 完全磁盘访问」授权的引导与检测 |
 
 ## 支持的工具
 
 | 工具 | 账号切换 | 会话复制 | 自动关闭重开 | 自动轮换 | 悬浮窗监听 |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| WorkBuddy 国内版 | ✅ | ✅ | ✅ | — | ✅ |
-| WorkBuddy 国际版 | ✅ | ✅ | ✅ | — | ✅ |
-| CodeBuddy IDE（国内版 / 国际版） | ✅ | ✅ | ✅ | — | ✅ |
-| CodeBuddy CLI | ✅ | — | — | ✅ | — |
-| VS Code CodeBuddy 插件 | ✅ | ✅ | ✅ | — | ✅ |
-| JetBrains IDE 插件（IDE 全家桶 / Android Studio） | ✅ | ✅ ¹ | ✅ | — | — |
+| WorkBuddy 国内版 | ✓ | ✓ | ✓ | — | ✓ |
+| WorkBuddy 国际版 | ✓ | ✓ | ✓ | — | ✓ |
+| CodeBuddy IDE（国内版 / 国际版） | ✓ | ✓ | ✓ | — | ✓ |
+| CodeBuddy CLI | ✓ | — | — | ✓ | — |
+| VS Code CodeBuddy 插件 | ✓ | ✓ | ✓ | — | ✓ |
+| JetBrains IDE 插件（IDE 全家桶 / Android Studio） | ✓ | ✓ ¹ | ✓ | — | — |
 
-✅ 表示支持，— 表示不支持。设置 →「支持工具」可按客户端逐个开启 / 关闭入口（WorkBuddy 国内版与国际版是两个独立开关）；关闭后该端入口、状态轮询与数据视图（关联会话的客户端标签、Token 统计来源、积分客户端筛选）一并隐藏，不影响账号库与其它端。**只有用户显式关闭才生效**：JetBrains 端默认关闭只影响入口，历史数据视图仍保留，可在设置中随时打开。
+✓ 表示支持，— 表示不支持。
 
-> ¹ JetBrains 的会话复制入口在「关联会话 → 新增关联会话」，不在切号弹窗。
+- 设置 →「支持工具」可以按客户端逐个开关入口（WorkBuddy 国内版与国际版是两个独立开关）；关掉后该端入口、状态轮询与相关数据视图一并隐藏，不影响账号库与其它端。
+- ¹ JetBrains 的会话复制入口在「关联会话 → 新增关联会话」，不在切号弹窗。
+- CodeBuddy CLI 切换时会先关闭正在运行的 CLI，当前会话会中断且不会自动重开；其余各端可以在客户端运行时自动完成切换。
+- CodeBuddy IDE 首次使用前需要手动打开并登录一次。
 
-CodeBuddy CLI 切换时会先关闭正在运行的 CLI，当前会话会中断且不会自动重开；其余各端可在客户端运行时自动完成切换。CodeBuddy IDE 首次使用前需手动打开并登录一次。
+## 安装
 
-### 会话悬浮窗
+前往 [Releases](https://github.com/magicapple123/workbuddy-shift/releases/latest) 下载对应平台的安装包：
 
-桌面版内置会话悬浮栏（不再依赖外部组件）：把各 AI Agent 的任务状态集中到桌面，一眼看出谁还在运行、谁需要你确认；悬停查看信息卡，支持跳转时点击即可回到原会话。悬浮栏可拖动调整位置，托盘可随时显示 / 隐藏。
+| 平台 | 安装包 | 安装方式 |
+| --- | --- | --- |
+| macOS Apple Silicon（M 系列） | `workbuddy-shift_<版本>_aarch64.dmg` | 打开 DMG，把 `WorkBuddy Shift.app` 拖进「应用程序」 |
+| macOS Intel | `workbuddy-shift_<版本>_x86_64.dmg` | 同上 |
+| Windows x64 | `workbuddy-shift_<版本>_x64-setup.exe` | 运行安装程序，按提示完成 |
+| Linux x64 | `workbuddy-shift-linux-x86_64.deb` / `workbuddy-shift-linux-x86_64.AppImage` | Debian / Ubuntu 装 `.deb`；其他发行版给 AppImage 加执行权限后直接运行 |
 
-| 监听来源 | 跳转到指定会话 | 点击后的行为 |
-| --- | :---: | --- |
-| Codex（Desktop / CLI） | ✅ | 打开 Codex Desktop 中的指定任务 |
-| WorkBuddy（国内版 / 国际版） | ✅ | 打开对应版本中的指定对话 |
-| CodeBuddy IDE（国内版 / 国际版） | — | 有工程路径时打开工程，否则只唤起 CodeBuddy |
-| CodeBuddy VS Code 插件 | — | 尝试打开会话所属的 VS Code 工程，无法确定时只唤起 VS Code |
+<details>
+<summary><strong>macOS 首次打开被拦下 / 切换账号提示无权限</strong></summary>
 
-各来源都会显示运行中 / 待确认 / 已完成状态；CodeBuddy CLI 与 JetBrains 插件不在监听范围内。开启方式：左下角悬浮窗图标，或设置 → 会话悬浮窗；首次使用在「悬浮窗设置」中完成接入（依赖对应客户端的 Hooks / Webhook），监听来源与外观样式也在那里调整。
+首次启动若提示「无法验证开发者」，在 Finder 中按住 Control 点击应用并选择「打开」，或到「系统设置 → 隐私与安全性」选择「仍要打开」。
 
-演示页里的悬浮栏：一条已完成、一条失败的会话，悬停即可展开信息卡，点击可跳回原窗口（数据为虚构）。
+仅当安装包来自上面的官方 Releases、系统仍提示「已损坏」时，再执行：
 
-![会话悬浮栏演示：已完成与失败两条会话，悬停展开信息卡](docs/images/companion-demo-rail.png)
+```bash
+xattr -rd com.apple.quarantine "/Applications/WorkBuddy Shift.app"
+```
 
-更多说明见[会话悬浮窗模块文档](docs/companion.md)。
+切换账号需要写入 WorkBuddy 的认证文件，macOS 要求授权「App 管理」（或「完全磁盘访问」）：
 
-## 使用
+1. 首次切换报「无权限」时，点「打开系统设置」；
+2. 优先在 **App 管理** 里打开 WorkBuddy Shift 的开关；没有这一项，就去 **完全磁盘访问** 把 WorkBuddy Shift 拖进带箭头的框；
+3. 授权后重启本应用生效；设置页的「权限检测」可以随时验证。
 
-1. **添加与导出账号**：账号页 →「OAuth 扫码登录」「导入备份」；「导出」可将勾选账号备份为 JSON
-2. **切换账号与账号信息**：账号卡片 →「切换」，可勾选复制当前会话；「账号信息」可添加备注，并选择卡片上显示账号名 / 手机号 / 备注
-3. **查看积分与统计**：账号页自动查询各账号积分到期情况，点「刷新积分」手动更新；侧栏「Token 统计」「积分统计」查看用量明细，两页都可「导出 CSV」
-4. **切换各客户端账号**：CodeBuddy CLI、CodeBuddy IDE、VS Code 插件、JetBrains 插件均可在账号卡片一键切换；CodeBuddy IDE 与 VS Code 插件支持在弹窗中勾选复制当前账号的会话；JetBrains 插件的会话复制入口在「关联会话 → 新增关联会话」，不在切号弹窗（写 JetBrains 会话要先关掉所有装了插件且在运行的 IDE，不宜绑到每次切号上，见 [FAQ](docs/FAQ.md)）
-5. **管理关联会话**：侧栏「关联会话」按客户端查看同一会话在各账号中的副本状态，把新增内容增量同步到目标账号、处理内容分歧；「新增关联会话」可把会话复制到新账号并建立关联；会话已被删除的组不再列出，点「清理失效关联组」只移除关联关系，不动账号内的会话内容
-6. **清理磁盘占用**：侧栏「存储管理」查看工具数据、客户端数据、会话资产与回收站的体积构成；按分类或单个会话清理（先预览再确认），删除进回收站可恢复，也可点「在文件夹中显示」打开所在目录。客户端运行中时会话类清理会被锁定
-7. **自动化**：设置 →「自动签到」「自动旅行」按官方状态补签与领取奖励；「CodeBuddy CLI 自动轮换」按积分紧迫程度自动设置默认账号
-8. **限额监听**：设置 →「限额监听」接入 hook（CLI / WorkBuddy 实时上报），IDE 与 VS Code 插件端走本地日志扫描
-9. **开关入口与外观**：设置 →「支持工具」按客户端开关入口；「外观」切换主题、选择积分条状态色、隐藏关联会话菜单、设置切换时是否默认勾选归档同步；「设置跨账号同步」在切换 WorkBuddy 账号并重启客户端时把界面 / 通用设置同步到目标账号，默认开启、可在设置中关闭
-10. **更新与自启**：应用自动检查公开 GitHub Releases，发现新版本可在左下角直接升级；「启动设置」可设为登录时启动
+</details>
 
-常见问题（令牌保活多久、为什么反复弹钥匙串、限额标记从哪来、复制后「共消耗」为什么不是两边相加、为什么切号弹窗里 JetBrains 没有「复制会话」、为什么 A 账号的历史 Token 算到了 B 账号、能不能手动复制 jsonl 当副本、账号会不会被风控）见 [docs/FAQ.md](docs/FAQ.md)。
+### 第一次使用
 
-## 界面预览
+1. 打开应用 → 点「OAuth 扫码添加」登录账号（或「导入备份」导入已有的账号备份）。
+2. 在账号卡片上点切换图标，选择要切到哪个客户端；运行中的客户端会自动关闭并重启。
+3. 需要把当前会话带过去，就在弹窗里勾上「复制会话 / 迁移会话」再切换。
+4. 侧栏的「关联会话」「积分统计」「Token 统计」「存储管理」可以查看副本状态、用量明细与磁盘占用。
 
-以下截图取自内置演示数据，账号与用量均为虚构。
+## 其它形态
 
-### 管理 WorkBuddy 与 CodeBuddy 账号
+### npm / WebUI
 
-账号卡片集中展示登录状态、积分余额和到期资源，临期积分直接标注在对应卡片内，并按紧迫程度优先排列。
-
-![账号管理页面（数据为虚构）](docs/images/accounts-overview.png)
-
-### 关联会话
-
-复制到其他账号的会话会自动建立关联：按客户端（WorkBuddy / CodeBuddy IDE / CodeBuddy 插件）集中展示同一会话在各账号中的副本状态，可把来源账号的新增内容增量同步到目标账号；出现内容分歧时选择要保留的一份，也可把会话复制到新账号并建立关联。
-
-![关联会话页面](docs/images/session-links.png)
-
-打开任一关联组可查看「会话关联图」：同一会话在各账号中的副本以分支图呈现，内容分歧时标出共同旧版与各自的独立更新，选定要保留的一份即可统一到其他账号。
-
-![关联会话详情：内容分歧时的分支图](docs/images/session-links-branches.png)
-
-### 积分统计
-
-积分统计页展示官方请求用量、每日趋势、账号消耗构成、模型分类与请求明细，数据来源与更新时间会明确显示。
-
-![积分统计页面](docs/images/credit-statistics.png)
-
-### Token 统计
-
-Token 统计页按来源展示 Token 总览与趋势、构成占比、活跃热力图、项目/模型 Top 10 与会话排行。
-
-![Token 统计页面](docs/images/token-statistics.png)
-
-### 存储管理
-
-存储管理页把「工具数据 / 客户端数据 / 会话资产包 / 回收站」四类体积汇总成卡片，可按分类或单个会话清理：先预览要删除的内容再确认，删除先进回收站，可恢复（目标位置已有同名内容时拒绝覆盖），客户端运行中时会话类清理会被锁定。
-
-![存储管理页面](docs/images/storage.png)
-
-### 设置
-
-设置页按四组收纳，宽屏（`xl` 及以上）左侧目录可跳转（也支持 `/settings#settings-startup` 这类深链），顶部搜索框可按节标题、行标题与同义词筛选：
-
-- **通用**：外观（主题、积分条状态色、显示关联会话菜单）、支持工具（WorkBuddy 国内版 / 国际版 / CodeBuddy IDE / CodeBuddy CLI / VS Code 插件 / JetBrains 插件的入口开关）
-- **账号与同步**：切号时同步归档、设置跨账号同步、定时任务（切号时同步 WorkBuddy 定时任务，原任务改为暂停）、权限检测
-- **自动化**：自动签到（含派猫猫旅行，后者仅国内版）、CodeBuddy CLI 自动轮换、限额监听
-- **桌面与维护**：会话悬浮窗、启动设置（开机静默启动）、通知历史、错误日志、诊断包（预览、导出）、凭据（只读解密、写操作解密、平台探测状态）、未完成的写入（查看与结束）、自动更新、设置包（导出/导入）、关于（版本、工具数据目录、许可证、问题反馈）
-
-自动签到（含保活阈值、惰性刷新）、CodeBuddy CLI 自动轮换与限额监听的参数支持「恢复默认」（默认值来自后端，不在前端硬编码）；派猫猫旅行只有一个开关，没有可调参数。「设置包」可把签到、旅行、轮换、限额四份配置导出成一个 JSON 跨机搬运，导入前自动备份、任一字段不合法则整体拒绝。
-
-![设置页面](docs/images/settings.png)
-
-## macOS 权限说明
-
-切换账号需要写入 WorkBuddy 认证文件，macOS 要求授权「App 管理」（或「完全磁盘访问」）：
-
-1. 首次切换报「无权限」时，点「打开系统设置」
-2. 优先在 **App 管理** 里打开 WorkBuddy Shift 开关；若没有，则去 **完全磁盘访问** 把 WorkBuddy Shift 拖进带箭头的框
-3. 授权后重启本应用生效；设置页「权限检测」可随时验证
-
-## npm / webui 版本
+在浏览器里用，界面与桌面版一致：
 
 ```bash
 npm i -g workbuddy-shift
-workbuddy-shift              # 启动本地服务 + 自动打开浏览器
-workbuddy-shift status       # 终端查看当前账号
+workbuddy-shift          # 启动本地服务并自动打开浏览器
+workbuddy-shift status   # 在终端查看当前账号
 ```
 
-> 国内镜像（npmmirror）同步可能延迟；若安装时提示找不到最新版本，可加
-> `--registry=https://registry.npmjs.org`，或等镜像同步。
+WebUI 不提供会话悬浮窗、开机自启与自动更新（桌面版专属）；自动签到、派猫猫旅行与自动轮换由服务端后台执行，关掉网页也会继续跑。支持 macOS（Apple Silicon / Intel）、Windows x64、Linux x64 与 Linux ARM64。npm 镜像同步可能延迟，安装不到最新版时可加 `--registry=https://registry.npmjs.org`。
 
-**备用渠道：GitHub Packages**（内容与 npmjs 同号，可在仓库的「Packages」页看到）：
+<details>
+<summary>npmjs 不可用时的备用渠道</summary>
+
+GitHub Packages 上有同号内容（仓库 →「Packages」）：
 
 ```bash
-npm login --registry=https://npm.pkg.github.com   # 需要 GitHub token（至少 read:packages）
+npm login --registry=https://npm.pkg.github.com   # 需要 GitHub token，至少 read:packages
 npm i -g @magicapple123/workbuddy-shift --registry=https://npm.pkg.github.com
 ```
 
-> `npm login` 只写入 token，不建立 `@magicapple123` 的 registry 映射，所以安装时要带
-> `--registry`（否则 scoped 包会去 npmjs 找、必然 404）。长期使用可把 scope 映射写进
-> `~/.npmrc`（`npm config set @magicapple123:registry https://npm.pkg.github.com`），之后不必每次带。
+`npm login` 只写入 token，不建立 scope 映射，所以安装时要带 `--registry`。长期使用可以执行
+`npm config set @magicapple123:registry https://npm.pkg.github.com`，之后不必每次带。
 
-GitHub Packages 对公开包也要求登录 token，所以**主渠道仍是 npmjs**，这条只是 npmjs 不可用时的兜底。
+</details>
 
-> 维护提示：镜像包首次发布后要确认包可见性（仓库 →「Packages」→ 包 → *Package settings*）；
-> 若显示 Private 需改成 Public，否则未登录的安装方即使带上 token 也拿不到包。
+### Docker
 
-界面与桌面 App 一致，功能覆盖上方全部模块，但不提供会话悬浮窗、开机自启与自动更新（桌面版专属；网页版设置页顶部也会写明这三项）。自动签到、派猫猫旅行与自动轮换由服务端后台执行，关掉网页也会继续跑。webui 模式下的 macOS 权限由启动服务的终端进程决定；若终端已授权完全磁盘访问则无需额外操作。
-
-npm 版支持 macOS（Apple Silicon / Intel）、Windows x64、Linux x64 与 Linux ARM64；Linux ARM64 只提供 npm / webui 形态，桌面安装包仍只有 x64。
-
-## Docker 版本
+适合 NAS / 家庭服务器长期在线：
 
 ```bash
 docker run -d --name workbuddy-shift --restart unless-stopped \
@@ -210,46 +212,51 @@ docker run -d --name workbuddy-shift --restart unless-stopped \
   -e TZ=Asia/Shanghai ghcr.io/magicapple123/workbuddy-shift:latest
 ```
 
-仓库根也带 `docker-compose.yml`：`docker compose up -d` 即可。默认只发布到宿主机 `127.0.0.1`，
-适合 NAS / 家庭服务器长期在线跑自动签到与统计；容器看不到宿主机进程，客户端相关功能需要
-额外挂载客户端目录。数据卷、局域网与反向代理、UID/GID、已知限制与安全须知见
-[Docker 部署](docs/docker.md)。
+仓库根目录也带 `docker-compose.yml`，`docker compose up -d` 即可。默认只监听宿主机 `127.0.0.1`；容器看不到宿主机进程，客户端相关功能需要额外挂载客户端目录。详见 [Docker 部署](docs/docker.md)。
 
-> 镜像随 `v*` 发版推送到 GHCR；尚未发布、或想跑当前仓库的改动时，用
-> `docker compose up -d --build`（或按 [docs/docker.md](docs/docker.md) 的「本地构建与多架构」自行构建）。
+## 数据与安全
+
+- **只在本机读写**：账号库、统计与会话都在你自己的磁盘上；应用不提供云端账号，也不上传任何数据。
+- **写前先备份**：复制、同步、设置同步都会把目标位置的原件备份到唯一目录；备份失败就中止，目标一个字节都不改。
+- **删除可恢复**：清理先进回收站，恢复时若目标位置已有同名内容会拒绝覆盖。
+- **凭据默认只读解密**：需要写入时才开启「写操作解密」。
+- **更新包签名校验**：自动更新只接受通过签名校验的整包。
+
+发现安全问题请按 [SECURITY.md](SECURITY.md) 私下报告，不要开公开 Issue。
+
+## 常见问题
+
+- 令牌能保活多久？为什么反复弹钥匙串？
+- 限额标记是从哪来的？
+- 复制之后「共消耗」为什么不是两边相加？
+- 为什么切号弹窗里 JetBrains 没有「复制会话」？
+- 为什么 A 账号的历史 Token 算到了 B 账号？
+- 能不能手动复制 jsonl 当副本？账号会不会被风控？
+
+以上问题都在 [docs/FAQ.md](docs/FAQ.md) 里有详细说明；遇到报错可以先用「设置 → 诊断与修复」导出诊断包，再带上它提 issue。
 
 ## 开发
 
+<details>
+<summary>本地开发、测试与构建</summary>
+
 ```bash
-corepack enable pnpm    # 或 npm i -g pnpm；版本由 package.json 的 packageManager 固定
-pnpm install            # 根目录一次装完根工程与 companion-ui
-pnpm run tauri dev      # 前端（Vite）+ 桌面壳；首次会构建内置悬浮窗资源
+corepack enable pnpm      # 或 npm i -g pnpm；版本由 package.json 的 packageManager 固定
+pnpm install              # 根目录一次装完根工程与 companion-ui
+pnpm run tauri dev        # 前端（Vite）+ 桌面壳；首次会构建内置悬浮窗资源
 
-pnpm run typecheck      # tsc strict
-pnpm run lint           # ESLint，warnings 上限 9（棘轮，新增即失败）
-pnpm test               # 前端单元测试（vitest）
-pnpm run build          # 生产构建：先清悬浮窗演示产物（build-companion.mjs clean），再 tsc + vite build
-
-# 提交前：Rust 侧（先 pnpm run build 产出 dist/，并在 src-tauri/binaries/ 准备 companion-runtime 占位）
-cargo fmt --all -- --check
-cargo clippy -p wb-shift-core -p wb-shift-server -p workbuddy-shift-desktop -p companion-core -p companion-runtime -p companion-desktop --all-targets --no-deps -- -D warnings
-cargo test -p wb-shift-core
-cargo test -p wb-shift-server
-# 其余 crate（desktop / companion-*）的测试由 CI 按平台拆分执行，见 docs/DEVELOPMENT.md
-
-# 仓库级契约检查（CI 执行同一批）
-node scripts/check-versions.mjs
-node scripts/check-command-routes.mjs
-node scripts/check-api-contract.mjs
-node scripts/check-rust-locks.mjs
-node scripts/check-structure.mjs
-node scripts/check-companion-contract.mjs
+pnpm run typecheck        # tsc strict
+pnpm run lint             # ESLint，warnings 上限 9（棘轮，新增即失败）
+pnpm test                 # 前端单元测试（vitest）
+pnpm run build            # 生产构建
 ```
 
-CI 的 clippy 按平台与包执行（Linux / Windows job 各跑对应 cfg 的 crate 子集），上面这条 clippy 取自 macOS lint job 的全量命令；完整矩阵见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+贡献流程、提交前检查与 PR 要求见 [CONTRIBUTING.md](CONTRIBUTING.md)；Rust 侧检查与仓库级契约检查见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。工程约定与 AI / 人工协作入口见 [AGENTS.md](AGENTS.md)，分层与目录职责见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
-Windows 也可直接双击 `dev-start.cmd`（沙箱家目录、单实例检测都在脚本里）。**工程约定与 AI/人工协作入口见 [AGENTS.md](AGENTS.md)**；分层与目录职责见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；构建、打包、图标生成与诊断脚本的说明见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) 与 [scripts/README.md](scripts/README.md)。
+</details>
 
 ## 许可
 
-[MIT](./LICENSE)
+[MIT](./LICENSE)。基于 workbuddy-switch（MIT）二次开发，上游版权声明见 [NOTICE](./NOTICE)。
+
+版本更新记录见 [Releases](https://github.com/magicapple123/workbuddy-shift/releases)。
