@@ -61,17 +61,16 @@ function barTone(resource: CreditResource, tones: CreditBarTones, now: number): 
 /**
  * `<table>` 的最小宽度：放不进卡片时横向滚动，而不是让 `colgroup` 的定宽列被压缩或裁掉。
  *
- * `colgroup` 给账号/获取/到期/已用/剩余/占比 定了 px（110+112+112+56+104+80 = 574），
- * 名称列吃剩余宽度，但它自己的左右 padding 与表头「资源包」仍是硬下限：单账号合计
- * 约 496px、跨账号约 606px。外层 `Card` 是 `overflow-hidden`（`account-details.tsx`），
- * `<table>` 一旦比卡片宽，右侧「剩余 / 总量」「占比」会被直接裁掉（375px 宽下实证）。
+ * 各列定宽之和：单账号 176+100+104+56+116+84 = **636**；跨账号再加 104 = **740**。
+ * 外层 `Card` 是 `overflow-hidden`（`account-details.tsx`），`<table>` 一旦比卡片宽，
+ * 右侧「剩余 / 总量」「占比」会被直接裁掉（375px 宽下实证）。
  *
- * 取 640 / 740 是留余量（金额可能到千万级）：宁可早一点出现滚动条，也不要把半列内容
- * 裁掉——时分秒精度是本次改动的目的（同一天多个包要能按时分秒区分），不能为了塞进
+ * 取 640 / 744 略高于列宽之和：宁可早一点出现滚动条，也不要把半列内容裁掉——
+ * 时分秒精度是本次改动的目的（同一天多个包要能按时分秒区分），不能为了塞进
  * 375px 退回到只显示 `MM/DD`。
  */
 const MIN_TABLE_WIDTH = "min-w-[640px]";
-const MIN_TABLE_WIDTH_WITH_ACCOUNT = "min-w-[740px]";
+const MIN_TABLE_WIDTH_WITH_ACCOUNT = "min-w-[744px]";
 
 /** 一行待展示的资源包：`accountName` 只在跨账号混排时出现。 */
 interface ResourceRow {
@@ -186,28 +185,38 @@ export function ResourceTable({
           不让 `overflow-hidden` 的卡片把右侧列裁掉（对齐 official-usage.tsx 的请求明细表）。
           上面那行「共 N 个资源包 · 合计剩余」在滚动区外，横滚时保持不动。 */}
       <div className="min-w-0 overflow-x-auto">
+        {/*
+          **必须 `table-fixed`**：`table-auto` 会按内容重新分配宽度，`colgroup` 里的定宽
+          只是「建议值」——实测「资源包」「账号」两列被撑到 240~270px，而「获取」「到期」
+          「已用」「剩余」「占比」全被压回内容最小宽，数值和条形挤成一串
+          （2026-12-01 用户实证：改了两次列宽都没效果，就是因为还在 table-auto 下）。
+          固定布局下 `col` 的 width 是权威值，列宽才可预期。
+        */}
         <table
           className={cn(
-            "w-full table-auto border-collapse text-xs",
+            "w-full table-fixed border-collapse text-xs",
             showAccount ? MIN_TABLE_WIDTH_WITH_ACCOUNT : MIN_TABLE_WIDTH,
           )}
         >
           <colgroup>
-            {/* 名称列吃掉剩余宽度；其余列由内容宽度决定。 */}
-            <col />
-            {showAccount && <col className="w-[110px]" />}
-            <col className="w-[112px]" />
-            <col className="w-[112px]" />
-            <col className="w-[56px]" />
-            <col className="w-[104px]" />
             {/*
-              「占比」必须比条形本身（`w-16` = 64px）更宽。
-              两者曾都是 64px：条形靠右顶到列边，与左边「剩余 / 总量」的数字之间
-              一个像素的缝都没有，读起来像「100/100▬▬」粘成一串（2026-12-01 实证截图）。
-              加宽到 80px 后多出的 16px 就是这一段留白——列定宽不变时，
-              多出的宽度会把左边的数值列整体往左推，正好是「分开一点」的效果。
+              名称列给固定宽（不是 `auto`）：卡片在 1080 宽窗口下有 1000px 以上可用，
+              若让名称列吃剩余宽度，它会独占四百多像素，把右侧数字挤到角落。
+              名称过长按 `truncate` 省略，完整内容在 `title` 上。
             */}
-            <col className="w-[80px]" />
+            <col className="w-[176px]" />
+            {showAccount && <col className="w-[104px]" />}
+            <col className="w-[100px]" />
+            <col className="w-[104px]" />
+            <col className="w-[56px]" />
+            {/* 「剩余 / 总量」放得下四位数金额 + 「/ 100」 */}
+            <col className="w-[116px]" />
+            {/*
+              「占比」比条形本身（`w-16` = 64px）宽，多出的部分用 `pl-4` 变成
+              数值与条形之间的固定留白；两者曾一样宽、又都被 table-auto 压到 64px，
+              读起来像「100/100▬▬」粘成一串。
+            */}
+            <col className="w-[84px]" />
           </colgroup>
           <thead>
             <tr className="border-b border-border/40 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
@@ -215,7 +224,7 @@ export function ResourceTable({
                 资源包
               </th>
               {showAccount && (
-                <th scope="col" className="px-0 py-1 text-left font-medium">
+                <th scope="col" className="px-2 py-1 text-left font-medium">
                   账号
                 </th>
               )}
@@ -231,7 +240,7 @@ export function ResourceTable({
               <th scope="col" className="px-0 py-1 text-right font-medium">
                 剩余 / 总量
               </th>
-              <th scope="col" className="px-0 py-1 text-right font-medium sm:pr-5">
+              <th scope="col" className="pl-4 pr-0 py-1 text-right font-medium sm:pr-5">
                 占比
               </th>
             </tr>
@@ -250,11 +259,11 @@ export function ResourceTable({
                   key={`${rowAccount ?? ""}-${resource.packageCode || resource.packageName || "resource"}-${index}`}
                   className="h-[34px]"
                 >
-                  <td className="max-w-0 truncate px-4 font-medium sm:px-5" title={name}>
+                  <td className="truncate px-4 font-medium sm:px-5" title={name}>
                     {name}
                   </td>
                   {showAccount && (
-                    <td className="max-w-0 truncate px-0 text-muted-foreground" title={rowAccount || "未命名账号"}>
+                    <td className="truncate px-2 text-muted-foreground" title={rowAccount || "未命名账号"}>
                       {rowAccount || "—"}
                     </td>
                   )}
@@ -294,7 +303,12 @@ export function ResourceTable({
                       / {formatAmount(resource.total)}
                     </span>
                   </td>
-                  <td className="px-0 text-right sm:pr-5">
+                  {/*
+                    `pl-4` 是数值与条形之间那段固定留白：只在「占比」这一侧加，
+                    不用改列宽——上一次靠加宽列宽没生效，因为当时还是 `table-auto`，
+                    列宽会被内容重新分配掉。
+                  */}
+                  <td className="pl-4 pr-0 text-right sm:pr-5">
                     <span
                       className="ml-auto inline-block h-1.5 w-16 overflow-hidden rounded-full bg-muted align-middle"
                       aria-hidden="true"
