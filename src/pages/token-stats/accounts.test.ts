@@ -3,9 +3,9 @@ import { describe, expect, it } from "vitest";
 import type { AccountMeta, TokenStatsSource, TokenStatsTotals } from "@/lib/types";
 
 import {
+  accountAttributionNotice,
   accountLabel,
   accountOptions,
-  cliAccountsUnsupported,
   emptyTotals,
   filterSourceByAccount,
   parseSelection,
@@ -82,13 +82,35 @@ describe("Token 账号维度", () => {
 
   });
 
-  it("零用量账号仍列出（显示 0），CLI 只有 所有/未归属", () => {
+  it("零用量账号仍列出（显示 0），CLI 的有用量 uid 靠兜底补进下拉", () => {
     const partial = accountOptions("workbuddy", ACCOUNTS, [account("uid-a", 200)]);
     const zeroUsage = partial.find((option) => option.value === "uid:uid-c");
     expect(zeroUsage?.hasUsage).toBe(false);
-    expect(cliAccountsUnsupported("codebuddy-cli")).toBe(true);
-    const cli = accountOptions("codebuddy-cli", ACCOUNTS, [account("", 5)]);
-    expect(cli.map((option) => option.value)).toEqual(["all", "unassigned"]);
+    // R10-02a：CLI 的 uid 来自 CodeBuddy 自己的账号库（`conversations.user_id`），
+    // 与本工具的账号库不是同一套标识，列出来只会是一排「（无用量）」；
+    // 但**有用量的 uid 必须补进下拉**，否则这部分用量只能从「所有账号」里看到。
+    const cli = accountOptions("codebuddy-cli", ACCOUNTS, [account("cb-uid-1", 7), account("", 5)]);
+    expect(cli.map((option) => option.value)).toEqual(["all", "uid:cb-uid-1", "unassigned"]);
+    expect(cli[1]?.label).toBe(accountLabel("cb-uid-1", ACCOUNTS));
+    expect(cli[1]?.hasUsage).toBe(true);
+    expect(cli[2]?.hasUsage).toBe(true);
+  });
+
+  it("CLI 只在真的有未归属用量时提示「读不到归属」", () => {
+    // 旧后端没有 accounts 字段 / 归因全部成功 → 不打扰用户。
+    expect(accountAttributionNotice("codebuddy-cli", undefined)).toBeNull();
+    expect(accountAttributionNotice("codebuddy-cli", [account("cb-uid-1", 9)])).toBeNull();
+    // 「未归属」桶里一条记录都没有时不提示（空分组不算「读不到归属」）。
+    const emptyUnassigned = { ...account("", 0), summary: { ...emptyTotals(), records: 0 } };
+    expect(accountAttributionNotice("codebuddy-cli", [emptyUnassigned])).toBeNull();
+    // 其它来源不显示这条说明（WorkBuddy 的账号就在本机账号库里）。
+    expect(accountAttributionNotice("workbuddy", [account("", 5)])).toBeNull();
+    const notice = accountAttributionNotice("codebuddy-cli", [
+      account("cb-uid-1", 9),
+      account("", 5),
+    ]);
+    expect(notice).toContain("codebuddy.db");
+    expect(notice).toContain("未归属");
   });
 
   it("账号库为空时不崩：只有 所有/未归属", () => {

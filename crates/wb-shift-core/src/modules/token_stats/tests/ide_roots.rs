@@ -278,8 +278,13 @@ fn stats_roots_include_cli_and_cn_project_roots() {
     let roots = stats_roots_at(&probe);
 
     assert_eq!(
-        roots.codebuddy_cli,
+        roots.codebuddy_cli(),
         probe.join(".codebuddy").join("projects")
+    );
+    assert_eq!(
+        roots.codebuddy_home,
+        probe.join(".codebuddy"),
+        "账号表（codebuddy.db）与 JSONL 根必须来自同一个 CodeBuddy 用户目录"
     );
     assert_eq!(
         roots.workbuddy,

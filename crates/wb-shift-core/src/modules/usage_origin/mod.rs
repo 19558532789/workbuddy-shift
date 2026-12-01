@@ -14,7 +14,7 @@
 //!   因此「复制之后目标自己新增的记录」天然归目标账号，不需要额外标记。
 //!
 //! 键必须带命名空间前缀（`wb:cn:` / `wb:ai:` / `ide:vscode:` / `ide:jetbrains:` /
-//! `ide:codebuddy-ide:`）：不同客户端的 sessionId 生成规则不同，裸 id 会跨客户端碰撞。
+//! `ide:codebuddy-ide:` / `cb:library:`）：不同客户端的 sessionId 生成规则不同，裸 id 会跨客户端碰撞。
 //!
 //! 落盘格式版本化、原子写；读取失败（缺失 / 损坏 / 版本不符）一律退化成空索引，
 //! **不报错、不 panic**——归属索引只影响归属，绝不能让整次统计失败。
@@ -62,6 +62,15 @@ pub const NS_IDE_VSCODE: &str = "ide:vscode";
 pub const NS_IDE_JETBRAINS: &str = "ide:jetbrains";
 /// CodeBuddy IDE 的键命名空间。
 pub const NS_IDE_CODEBUDDY: &str = "ide:codebuddy-ide";
+/// CodeBuddy 新版会话库（`~/.codebuddy/codebuddy.db`）的键命名空间。
+///
+/// 2026-11-27 起 IDE 改用 CLI 内核，会话正文写在共用的
+/// `~/.codebuddy/projects/<工作区>/<sessionId>.jsonl`，账号归属记在库里的
+/// `conversations.user_id`。同一批文件会被 **IDE 与 CLI 两个入口**读到，既不属于
+/// `wb:cn` / `wb:ai`（不同账号体系），也不属于任何一个 IDE 客户端（`ide:vscode` /
+/// `ide:jetbrains` / `ide:codebuddy-ide` 是「扩展数据根 + 客户端目录」的旧索引），
+/// 因此单开一个命名空间，免得与旧索引的会话 id 撞键。
+pub const NS_CODEBUDDY_LIB: &str = "cb:library";
 
 /// 工具存储根（生产路径：`config::store_dir()`，认 `WB_SHIFT_HOME`）。
 pub fn store_root() -> PathBuf {
