@@ -97,9 +97,12 @@ function demoTokenRequests(scale: number): TokenStatsRequestRow[] {
 }
 
 function demoTokenSource(source: TokenStatsSource["source"], scale: number): TokenStatsSource {
-  const daily = Array.from({ length: 14 }, (_, index) => {
-    const wave = [0.62, 0.86, 1.1, 0.72, 1.3, 0.94, 0.38][index % 7] * scale;
-    return demoTokenGroup(localDate(13 - index), Math.round(7_600_000 * wave), Math.round(480_000 * wave), Math.round(6_650_000 * wave), Math.round(95_000 * wave), Math.round(24 * wave));
+  // 演示：铺满「近 30 天」窗口——按原 14 天的总量摊平（14/30），总量与模型占比保持不变，
+  // 否则「近 30 天」视图左侧会空出半个月，看起来像数据缺失。
+  const demoDays = 30;
+  const daily = Array.from({ length: demoDays }, (_, index) => {
+    const wave = [0.62, 0.86, 1.1, 0.72, 1.3, 0.94, 0.38][index % 7] * scale * (14 / demoDays);
+    return demoTokenGroup(localDate(demoDays - 1 - index), Math.round(7_600_000 * wave), Math.round(480_000 * wave), Math.round(6_650_000 * wave), Math.round(95_000 * wave), Math.round(24 * wave));
   });
   const summary = daily.reduce((sum, row) => demoTokenTotals(sum.input + row.input, sum.output + row.output, sum.cacheRead + row.cacheRead, sum.cacheWrite + row.cacheWrite, sum.records + row.records), demoTokenTotals(0, 0, 0, 0, 0));
   const hours = Array.from({ length: 7 * 24 }, (_, index) => {
@@ -128,7 +131,7 @@ function demoTokenSource(source: TokenStatsSource["source"], scale: number): Tok
     source, summary, models, projects, sessions, daily, hours,
     filesScanned: source === "workbuddy" ? 63 : source === "codebuddy-ide" ? 17 : 41,
     parseErrors: 0,
-    coverageStartAt: now - 13 * 86_400_000,
+    coverageStartAt: now - 29 * 86_400_000,
     coverageEndAt: now,
     // 只有 CodeBuddy CLI 来源返回请求明细，与真实后端行为一致。
     ...(source === "codebuddy-cli" ? { requests: demoTokenRequests(scale) } : {}),
