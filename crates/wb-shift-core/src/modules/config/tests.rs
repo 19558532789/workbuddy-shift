@@ -18,6 +18,7 @@ use super::configs::ROTATE_NOTIFY_FILE_NAME;
 use super::failure::classify_body;
 use super::failure::diagnostic_summary;
 use super::failure::failure_response;
+use super::failure::failure_response_with_auth;
 use super::failure::is_html_failure;
 use super::failure::sanitize_error_payload;
 use super::failure::strip_markup;
@@ -27,6 +28,7 @@ use super::failure::DIAGNOSTIC_LIMIT;
 use super::failure::FAILURE_KIND_FIELD;
 use super::failure::HTTP_STATUS_FIELD;
 use super::http::http_client_builder;
+use super::http::http_request;
 use super::http::is_route_missing;
 use super::http::normalize_error_body;
 use super::http::DEFAULT_HTTP_USER_AGENT;
@@ -1279,4 +1281,147 @@ fn user_message_for_body_matches_classifier() {
         "服务端返回了网页而不是数据，可能是代理或网关拦截"
     );
     assert_eq!(user_message_for_body(200, ""), "返回格式异常（HTTP 200）");
+}
+
+const APISIX_401_HTML: &str = "<html>\n<head><title>401 Authorization Required</title></head>\n\
+    <body>\n<center><h1>401 Authorization Required</h1></center>\n\
+    <hr><center>APISIX/3.9.1</center>\n</body>\n</html>\n";
+
+const APISIX_BEARER_INVALID_TOKEN_AUTH: &str = r#"Bearer realm="copilot", error="invalid_token", error_description="Session has been revoked, please login again""#;
+
+#[test]
+fn failure_response_with_auth_upgrades_apisix_401_bearer_invalid_token_to_login_expired() {
+    // classify_body 与裸 failure_response 保持 GatewayHtml，不因响应体含 Authorization 误判。
+    assert_eq!(classify_body(APISIX_401_HTML), FailureKind::GatewayHtml);
+    assert_eq!(
+        failure_response(401, APISIX_401_HTML)[FAILURE_KIND_FIELD],
+        "gateway_html"
+    );
+
+    for auth in [
+        APISIX_BEARER_INVALID_TOKEN_AUTH,
+        r#"bearer error="expired_token""#,
+        r#"BEARER REALM="copilot", ERROR = "INVALID_TOKEN""#,
+        r#"Bearer error = invalid_token"#,
+        r#"Bearer error=expired_token, realm="copilot""#,
+        r#"Basic realm="x", Bearer realm="copilot", error="invalid_token""#,
+    ] {
+        let resp = failure_response_with_auth(401, APISIX_401_HTML, Some(auth));
+        assert_eq!(resp["code"], 401, "auth={auth}");
+        assert_eq!(resp["message"], "登录已失效，需要重新登录", "auth={auth}");
+        assert_eq!(resp[FAILURE_KIND_FIELD], "login_expired", "auth={auth}");
+        assert_eq!(resp[HTTP_STATUS_FIELD], 401, "auth={auth}");
+        assert_no_markup(resp["message"].as_str().unwrap_or_default());
+    }
+}
+
+#[test]
+fn failure_response_with_auth_keeps_gateway_html_when_not_bearer_invalid_token() {
+    for auth in [
+        None,
+        Some(""),
+        Some(r#"Basic realm="copilot""#),
+        Some(r#"Basic realm="Bearer", error="invalid_token""#),
+        Some(r#"Bearer realm="copilot""#),
+        Some(r#"Bearer error="invalid_request""#),
+        Some(r#"Bearer error="insufficient_scope""#),
+        Some(r#"Bearer error_description="invalid_token""#),
+        Some(r#"Bearer error="invalid_token_extra""#),
+    ] {
+        let resp = failure_response_with_auth(401, APISIX_401_HTML, auth);
+        assert_eq!(resp["code"], 401, "auth={auth:?}");
+        assert_eq!(resp[FAILURE_KIND_FIELD], "gateway_html", "auth={auth:?}");
+        assert_eq!(resp[HTTP_STATUS_FIELD], 401, "auth={auth:?}");
+    }
+
+    // 非 401 的网关 HTML（403 / 502）与非 HTML 401（空/纯文本）均不改档位。
+    for (status, body, expected_kind) in [
+        (403, APISIX_401_HTML, "gateway_html"),
+        (502, GATEWAY_PAGE, "gateway_html"),
+        (401, "", "malformed"),
+        (401, "plain text", "malformed"),
+    ] {
+        let resp = failure_response_with_auth(status, body, Some(APISIX_BEARER_INVALID_TOKEN_AUTH));
+        assert_eq!(resp["code"], status);
+        assert_eq!(resp[FAILURE_KIND_FIELD], expected_kind);
+        assert_eq!(resp[HTTP_STATUS_FIELD], status);
+    }
+}
+
+async fn spawn_http_response_once(
+    status_line: &str,
+    extra_headers: &str,
+    body: &str,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local test listener");
+    let addr = listener.local_addr().expect("listener local_addr");
+    let response = format!(
+        "HTTP/1.1 {status_line}\r\n\
+         {extra_headers}\
+         Content-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {body}",
+        body.len()
+    );
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept client");
+        let mut req_buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut chunk).await.expect("read request");
+            if n == 0 {
+                break;
+            }
+            req_buf.extend_from_slice(&chunk[..n]);
+            if req_buf.len() > 16 * 1024 {
+                break;
+            }
+        }
+        stream
+            .write_all(response.as_bytes())
+            .await
+            .expect("write response");
+        stream.flush().await.expect("flush response");
+        let _ = stream.shutdown().await;
+    });
+
+    (addr, server)
+}
+
+#[tokio::test]
+async fn http_request_classifies_apisix_401_bearer_invalid_token_as_login_expired() {
+    let headers = format!("WWW-Authenticate: {APISIX_BEARER_INVALID_TOKEN_AUTH}\r\n");
+    let (addr, server) =
+        spawn_http_response_once("401 Authorization Required", &headers, APISIX_401_HTML).await;
+
+    let url = format!("http://{addr}/v2/billing/meter");
+    let result = http_request(&url, "GET", None, None).await;
+    server.await.expect("server task finished");
+
+    assert_eq!(result["code"], 401, "{result}");
+    assert_eq!(result["message"], "登录已失效，需要重新登录", "{result}");
+    assert_eq!(result[FAILURE_KIND_FIELD], "login_expired", "{result}");
+    assert_eq!(result[HTTP_STATUS_FIELD], 401, "{result}");
+}
+
+#[tokio::test]
+async fn http_request_keeps_bare_401_html_without_bearer_header_as_gateway_html() {
+    let (addr, server) =
+        spawn_http_response_once("401 Authorization Required", "", APISIX_401_HTML).await;
+
+    let url = format!("http://{addr}/v2/billing/meter");
+    let result = http_request(&url, "GET", None, None).await;
+    server.await.expect("server task finished");
+
+    assert_eq!(result["code"], 401, "{result}");
+    assert_eq!(result[FAILURE_KIND_FIELD], "gateway_html", "{result}");
+    assert_eq!(result[HTTP_STATUS_FIELD], 401, "{result}");
 }

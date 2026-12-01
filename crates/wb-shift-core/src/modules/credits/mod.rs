@@ -51,17 +51,20 @@ pub async fn get_credit_expiry_for(account: &Value, mode: at_rest::AccessMode) -
     // 企业版分流（issue #167）：企业配额不在个人版资源接口里。必须放在 cn/ai
     // 分派之前——官方国内/国际版企业账号都走企业接口（两侧 asar 已验证同构）。
     if is_enterprise_account(account) {
-        let enterprise_id = match enterprise_id_of(account) {
-            Some(enterprise_id) => Some(enterprise_id),
-            // 兜底判定命中但缺 ID（历史备份）：补拉一次。
-            None => resolve_enterprise_id(account).await,
+        let (enterprise_id, enterprise_account) = match enterprise_id_of(account) {
+            Some(enterprise_id) => (Some(enterprise_id), account.clone()),
+            // 兜底判定命中但缺 ID（历史备份）：补拉一次，并把更新后的账号传给配额请求。
+            None => resolve_enterprise_id(account.clone()).await,
         };
         return match enterprise_id {
-            Some(enterprise_id) => fetch_enterprise_credit(account, &enterprise_id, now).await,
-            // 补不到 ID 时给出可读错误，不得回落个人版接口把企业账号显示成「暂无可用积分」。
-            None => {
-                credit_error_result(account, "企业账号缺少企业 ID，无法查询企业配额".to_string())
+            Some(enterprise_id) => {
+                fetch_enterprise_credit(enterprise_account, &enterprise_id, now).await
             }
+            // 补不到 ID 时给出可读错误，不得回落个人版接口把企业账号显示成「暂无可用积分」。
+            None => credit_error_result(
+                &enterprise_account,
+                "企业账号缺少企业 ID，无法查询企业配额".to_string(),
+            ),
         };
     }
 
@@ -82,11 +85,7 @@ pub async fn get_credit_expiry_for(account: &Value, mode: at_rest::AccessMode) -
     let mut response = fetch_legacy_user_resource(&fallback_account).await;
     if is_unauthorized(&response)
         && !responses.refresh_attempted
-        && !fallback_account
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .is_empty()
+        && crate::modules::refresh::should_retry_refresh_on_unauthorized(&fallback_account)
     {
         // 新接口没有触发过 401 刷新时，仍保留旧接口原有的一次重试能力；
         // 若新接口已刷新过，则禁止这里再次刷新，保证一次查询最多一次 401 refresh。
@@ -99,7 +98,7 @@ pub async fn get_credit_expiry_for(account: &Value, mode: at_rest::AccessMode) -
 use http::*;
 use resources::*;
 
-mod http;
+pub(crate) mod http;
 mod resources;
 
 pub use http::{api_base_for, authenticated_post};

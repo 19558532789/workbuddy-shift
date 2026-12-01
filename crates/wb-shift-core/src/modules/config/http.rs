@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use super::failure::{failure_response, sanitize_error_payload};
+use super::failure::{failure_response_with_auth, sanitize_error_payload};
 
 /// 官网套餐页桌面 Chrome UA（plans-usage 捕获）。
 pub const DEFAULT_HTTP_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
@@ -73,7 +73,8 @@ fn http_client() -> &'static reqwest::Client {
 /// - HTTP 错误且 body 是 JSON：原样返回其 JSON（业务码一个都不动），只清掉「夹带网页
 ///   正文的文案」（[`sanitize_error_payload`]）；
 /// - body 不是 JSON（整页 HTML 登录页 / 网关错误页 / 空响应 / 纯文本）：交给
-///   [`failure_response`] 统一分类，**绝不把正文塞进 `message`**（issue #189）；
+///   [`super::failure::failure_response`] 口径（结合 `WWW-Authenticate` 头）统一分类，
+///   **绝不把正文塞进 `message`**（issue #189）；
 /// - 网络错误：`{"code": -1, "message": <原因>}`。
 ///
 /// 这里是全仓上游请求的唯一收口点：积分、签到、旅行、企业配额、刷新令牌、OAuth、
@@ -123,6 +124,12 @@ pub async fn http_request_with_proxy(
     match req.send().await {
         Ok(resp) => {
             let status = resp.status().as_u16();
+            // `resp.text().await` 会消费 `resp`，需在此之前提取 `WWW-Authenticate`。
+            let www_authenticate = resp
+                .headers()
+                .get(reqwest::header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
             let text = resp.text().await.unwrap_or_default();
             match serde_json::from_str::<Value>(&text) {
                 // 合法 JSON：成功时逐字返回；错误时只做「夹带网页正文」这一项净化，
@@ -137,7 +144,7 @@ pub async fn http_request_with_proxy(
                 }
                 // 不是 JSON：整页 HTML（登录页 / 网关错误页）、空响应、纯文本。
                 // 统一分类成结构化错误，用户看到的是分类文案，正文只进日志。
-                Err(_) => failure_response(status, &text),
+                Err(_) => failure_response_with_auth(status, &text, www_authenticate.as_deref()),
             }
         }
         Err(e) => json!({"code": -1, "message": error_chain(&e)}),

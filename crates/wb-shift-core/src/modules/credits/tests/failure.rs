@@ -107,3 +107,340 @@
         assert!(result.get("failureKind").is_none());
         assert!(result.get("httpStatus").is_none());
     }
+
+    // -----------------------------------------------------------------------
+    // 401 刷新冷却守卫 + 凭据沿调用链传播（TcpListener + SandboxHome）
+    // -----------------------------------------------------------------------
+
+    static CREDITS_API_BASE_OVERRIDE: std::sync::Mutex<Option<(String, String)>> =
+        std::sync::Mutex::new(None);
+
+    pub(super) fn api_base_override(account: &Value) -> Option<String> {
+        let guard = crate::modules::locks::recover(&CREDITS_API_BASE_OVERRIDE);
+        let (key, base) = guard.as_ref()?;
+        ["id", "uid"]
+            .iter()
+            .any(|f| account.get(*f).and_then(Value::as_str) == Some(key.as_str()))
+            .then(|| base.clone())
+    }
+
+    struct CreditsApiBaseGuard;
+    impl CreditsApiBaseGuard {
+        fn set(id: &str, base: String) -> Self {
+            *crate::modules::locks::recover(&CREDITS_API_BASE_OVERRIDE) =
+                Some((id.to_string(), base));
+            Self
+        }
+    }
+    impl Drop for CreditsApiBaseGuard {
+        fn drop(&mut self) {
+            *crate::modules::locks::recover(&CREDITS_API_BASE_OVERRIDE) = None;
+        }
+    }
+
+    struct CreditsSandboxHome {
+        root: std::path::PathBuf,
+        previous: Option<std::ffi::OsString>,
+    }
+    impl CreditsSandboxHome {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "workbuddy-shift-credits-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&root).expect("创建 credits 沙箱家目录");
+            let previous = std::env::var_os(crate::modules::config::HOME_ENV_VAR);
+            std::env::set_var(crate::modules::config::HOME_ENV_VAR, &root);
+            Self { root, previous }
+        }
+    }
+    impl Drop for CreditsSandboxHome {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(v) => std::env::set_var(crate::modules::config::HOME_ENV_VAR, v),
+                None => std::env::remove_var(crate::modules::config::HOME_ENV_VAR),
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn write_sandbox_live(path: &std::path::Path, uid: &str, at: &str, rt: &str, now: i64) {
+        std::fs::create_dir_all(path.parent().expect("live 父目录")).expect("创建沙箱 live 目录");
+        let body = json!({
+            "account": {"uid": uid},
+            "auth": {
+                "accessToken": at,
+                "refreshToken": rt,
+                "lastRefreshTime": now - 1_000,
+                "expiresAt": now + 72 * 3600 * 1000,
+            },
+        });
+        std::fs::write(path, body.to_string()).expect("写入沙箱 live 凭据");
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RecordedHttpCall {
+        method: String,
+        path: String,
+        auth: Option<String>,
+    }
+
+    async fn read_stub_req(socket: &mut tokio::net::TcpStream) -> RecordedHttpCall {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line).await;
+        let mut parts = line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let (mut auth, mut len) = (None, 0usize);
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" || line == "\n"
+            {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("authorization") {
+                    auth = Some(v.trim().to_string());
+                } else if k.trim().eq_ignore_ascii_case("content-length") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        if len > 0 {
+            let mut buf = vec![0u8; len];
+            let _ = reader.read_exact(&mut buf).await;
+        }
+        RecordedHttpCall { method, path, auth }
+    }
+
+    async fn spawn_credits_stub_server<F>(
+        max_requests: usize,
+        mut handler: F,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<RecordedHttpCall>>>,
+        tokio::task::JoinHandle<()>,
+    )
+    where
+        F: FnMut(usize, &RecordedHttpCall) -> (u16, Value) + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定本地测试端口");
+        let base_url = format!("http://{}", listener.local_addr().expect("读取本地端口"));
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded_clone = std::sync::Arc::clone(&recorded);
+        let handle = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            for idx in 0..max_requests {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let call = read_stub_req(&mut socket).await;
+                let (status, body) = handler(idx, &call);
+                crate::modules::locks::recover(&recorded_clone).push(call);
+                let payload = body.to_string();
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    _ => "Error",
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (base_url, recorded, handle)
+    }
+
+    #[tokio::test]
+    async fn authenticated_post_with_account_skips_401_refresh_during_relogin_cooldown() {
+        let _env = crate::modules::TEST_ENV_LOCK.lock().await;
+        let _sandbox = CreditsSandboxHome::new();
+        let now = now_ms();
+        let cooling = json!({
+            "id": "acc-credits-cooling", "uid": "uid-credits-cooling", "variant": "cn",
+            "access_token": "AT1", "refresh_token": "RT1",
+            "expiresAt": now + 48 * 3600 * 1000, "refreshedAt": now - 100_000,
+            "needs_relogin": true, "needs_relogin_fail_count": 1, "needs_relogin_checked_at": now - 10_000,
+        });
+        crate::modules::account::save_accounts(std::slice::from_ref(&cooling))
+            .expect("写入沙箱账号库");
+
+        let (base_url, recorded, handle) = spawn_credits_stub_server(4, |_, _| {
+            (401, json!({"code": 401, "message": "unauthorized"}))
+        })
+        .await;
+        let endpoint = format!("{base_url}/billing/meter/test");
+
+        let (resp1, updated1) =
+            authenticated_post_with_account(cooling, &endpoint, json!({})).await;
+        assert_eq!(resp1["code"], 401);
+        assert_eq!(updated1["access_token"], "AT1");
+
+        // 内存快照无标记、但盘上处于冷却窗口内同样跳过 401 刷新重试。
+        let unmarked = json!({
+            "id": "acc-credits-cooling", "uid": "uid-credits-cooling", "variant": "cn",
+            "access_token": "AT1", "refresh_token": "RT1",
+            "expiresAt": now + 48 * 3600 * 1000, "refreshedAt": now - 100_000,
+        });
+        let (resp2, updated2) =
+            authenticated_post_with_account(unmarked, &endpoint, json!({})).await;
+        handle.abort();
+
+        assert_eq!(resp2["code"], 401);
+        assert_eq!(updated2["needs_relogin"], true);
+        let calls = crate::modules::locks::recover(&recorded).clone();
+        assert_eq!(calls.len(), 2, "两次调用均不应触发 401 重试：{calls:?}");
+        assert!(calls.iter().all(|c| c.auth.as_deref() == Some("Bearer AT1")));
+    }
+
+    #[tokio::test]
+    async fn authenticated_post_with_account_refreshes_on_401_when_unmarked_or_cooldown_expired() {
+        let _env = crate::modules::TEST_ENV_LOCK.lock().await;
+        let _sandbox = CreditsSandboxHome::new();
+        let now = now_ms();
+        let live_path = WbVariant::Cn.auth_file_path();
+
+        let unmarked = json!({
+            "id": "acc-credits-unmarked", "uid": "uid-credits-unmarked", "variant": "cn",
+            "access_token": "AT1", "refresh_token": "RT1",
+            "expiresAt": now + 48 * 3600 * 1000, "refreshedAt": now - 100_000,
+        });
+        crate::modules::account::save_accounts(std::slice::from_ref(&unmarked))
+            .expect("写入沙箱账号库");
+
+        let live1 = live_path.clone();
+        let (base1, rec1, h1) = spawn_credits_stub_server(4, move |idx, _| {
+            if idx == 0 {
+                write_sandbox_live(&live1, "uid-credits-unmarked", "AT2", "RT2", now);
+                (401, json!({"code": 401, "message": "unauthorized"}))
+            } else {
+                (200, json!({"code": 0, "data": {"ok": true}}))
+            }
+        })
+        .await;
+        let (resp1, updated1) =
+            authenticated_post_with_account(unmarked, &format!("{base1}/billing/meter/test"), json!({}))
+                .await;
+        h1.abort();
+        assert_eq!(resp1["code"], 0);
+        assert_eq!(updated1["access_token"], "AT2");
+        assert_eq!(updated1["refresh_token"], "RT2");
+        let calls1 = crate::modules::locks::recover(&rec1).clone();
+        assert_eq!(calls1.len(), 2);
+        assert_eq!(calls1[0].auth.as_deref(), Some("Bearer AT1"));
+        assert_eq!(calls1[1].auth.as_deref(), Some("Bearer AT2"));
+
+        // 冷却期已过的 needs_relogin 账号同样允许 401 刷新自愈。
+        let _ = std::fs::remove_file(&live_path);
+        crate::modules::account::save_accounts(&[]).expect("清空沙箱账号库");
+        let expired = json!({
+            "id": "acc-credits-cooldown-expired", "uid": "uid-credits-cooldown-expired", "variant": "cn",
+            "access_token": "AT1", "refresh_token": "RT1",
+            "expiresAt": now + 48 * 3600 * 1000, "refreshedAt": now - 200_000,
+            "needs_relogin": true, "needs_relogin_fail_count": 1, "needs_relogin_checked_at": now - 120_000,
+        });
+        let (base2, rec2, h2) = spawn_credits_stub_server(4, move |idx, _| {
+            if idx == 0 {
+                write_sandbox_live(&live_path, "uid-credits-cooldown-expired", "AT2", "RT2", now);
+                (401, json!({"code": 401, "message": "unauthorized"}))
+            } else {
+                (200, json!({"code": 0, "data": {"ok": true}}))
+            }
+        })
+        .await;
+        let (resp2, updated2) =
+            authenticated_post_with_account(expired, &format!("{base2}/billing/meter/test"), json!({}))
+                .await;
+        h2.abort();
+        tokio::task::yield_now().await;
+        assert_eq!(resp2["code"], 0);
+        assert_eq!(updated2["access_token"], "AT2");
+        assert!(updated2.get("needs_relogin").is_none());
+        let calls2 = crate::modules::locks::recover(&rec2).clone();
+        assert_eq!(calls2.len(), 2);
+        assert_eq!(calls2[0].auth.as_deref(), Some("Bearer AT1"));
+        assert_eq!(calls2[1].auth.as_deref(), Some("Bearer AT2"));
+    }
+
+    #[tokio::test]
+    async fn enterprise_credit_reuses_token_refreshed_during_resolve_enterprise_id() {
+        let _env = crate::modules::TEST_ENV_LOCK.lock().await;
+        let _sandbox = CreditsSandboxHome::new();
+        let now = now_ms();
+        let live_path = WbVariant::Cn.auth_file_path();
+
+        let account = json!({
+            "id": "acc-ent-refresh", "uid": "uid-ent-refresh", "variant": "cn",
+            "type": "ultimate", "access_token": "AT1", "refresh_token": "RT1",
+            "expiresAt": now + 48 * 3600 * 1000, "refreshedAt": now - 100_000,
+        });
+        crate::modules::account::save_accounts(std::slice::from_ref(&account))
+            .expect("写入沙箱账号库");
+
+        let (base_url, recorded, handle) = spawn_credits_stub_server(5, move |idx, call| {
+            if idx == 0 && call.path == ENTERPRISE_ACCOUNTS_PATH {
+                write_sandbox_live(&live_path, "uid-ent-refresh", "AT2", "RT2", now);
+                (401, json!({"code": 401, "message": "unauthorized"}))
+            } else if call.path == ENTERPRISE_ACCOUNTS_PATH {
+                (200, json!({"code": 0, "data": {"accounts": [{"enterpriseId": "ent-42"}]}}))
+            } else {
+                (200, json!({"code": 0, "data": {"credit": 100, "limitNum": 1000}}))
+            }
+        })
+        .await;
+        let _base_guard = CreditsApiBaseGuard::set("acc-ent-refresh", base_url);
+        let result = get_credit_expiry(&account).await;
+        handle.abort();
+
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["totalRemaining"], 900.0);
+        let calls = crate::modules::locks::recover(&recorded).clone();
+        assert_eq!(calls.len(), 3);
+        assert_eq!((calls[0].method.as_str(), calls[0].auth.as_deref()), ("GET", Some("Bearer AT1")));
+        assert_eq!((calls[1].method.as_str(), calls[1].auth.as_deref()), ("GET", Some("Bearer AT2")));
+        assert_eq!(
+            (calls[2].method.as_str(), calls[2].path.as_str(), calls[2].auth.as_deref()),
+            ("POST", ENTERPRISE_USAGE_PATH, Some("Bearer AT2"))
+        );
+    }
+
+    #[tokio::test]
+    async fn credit_queries_skip_401_refresh_during_relogin_cooldown() {
+        let _env = crate::modules::TEST_ENV_LOCK.lock().await;
+        let _sandbox = CreditsSandboxHome::new();
+        let now = now_ms();
+        let cn = json!({
+            "id": "acc-cn-credit-cool", "uid": "uid-cn-credit-cool", "variant": "cn",
+            "access_token": "AT1", "refresh_token": "RT1", "expiresAt": now + 48 * 3600 * 1000,
+            "needs_relogin": true, "needs_relogin_fail_count": 1, "needs_relogin_checked_at": now - 10_000,
+        });
+        let ai = json!({
+            "id": "acc-ai-credit-cool", "uid": "uid-ai-credit-cool", "variant": "ai",
+            "access_token": "AT-AI-1", "refresh_token": "RT-AI-1", "expiresAt": now + 48 * 3600 * 1000,
+            "needs_relogin": true, "needs_relogin_fail_count": 1, "needs_relogin_checked_at": now - 10_000,
+        });
+        crate::modules::account::save_accounts(&[cn.clone(), ai.clone()]).expect("写入沙箱账号库");
+
+        let (base_url, recorded, handle) = spawn_credits_stub_server(10, |_, _| {
+            (401, json!({"code": 401, "message": "unauthorized"}))
+        })
+        .await;
+        {
+            let _g = CreditsApiBaseGuard::set("acc-cn-credit-cool", base_url.clone());
+            assert_eq!(get_credit_expiry(&cn).await["ok"], false);
+        }
+        {
+            let _g = CreditsApiBaseGuard::set("acc-ai-credit-cool", base_url);
+            assert_eq!(get_credit_expiry(&ai).await["ok"], false);
+        }
+        handle.abort();
+        let calls = crate::modules::locks::recover(&recorded).clone();
+        assert_eq!(calls.len(), 5, "冷却期内不应有任何 401 刷新重试：{calls:?}");
+    }

@@ -17,7 +17,7 @@
 //!
 //! | 档位 | 判据 | 用户可见文案 |
 //! | --- | --- | --- |
-//! | [`FailureKind::LoginExpired`] | HTML 且像登录页（`login` / `signin` / `oauth` …） | 登录已失效，需要重新登录 |
+//! | [`FailureKind::LoginExpired`] | HTML 且像登录页（`login` / `signin` / `oauth` …），或 HTTP 401 网关 HTML 附带 `WWW-Authenticate: Bearer ... error="invalid_token"` / `"expired_token"` | 登录已失效，需要重新登录 |
 //! | [`FailureKind::GatewayHtml`] | HTML 但不是登录页（网关 / 代理错误页） | 服务端返回了网页而不是数据，可能是代理或网关拦截 |
 //! | [`FailureKind::Upstream`] | JSON 里有 `error` / `message` | 原样使用（官方给的人话） |
 //! | [`FailureKind::Malformed`] | 空响应 / 非 JSON 文本 | 返回格式异常（HTTP xxx） |
@@ -64,7 +64,7 @@ pub const HTTP_STATUS_FIELD: &str = "httpStatus";
 /// 失败档位（四档，见模块文档）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
-    /// 服务端给的是网页，且像官方登录页：登录态已失效，需要重新登录。
+    /// 服务端给的是网页，且像官方登录页（或 401 网关页附带 Bearer `invalid_token`/`expired_token`）：登录态已失效，需要重新登录。
     LoginExpired,
     /// 服务端给的是网页，但不是登录页：代理 / 网关拦下来了。
     GatewayHtml,
@@ -223,6 +223,121 @@ pub fn user_message_for_body(status: u16, body: &str) -> String {
     classify_body(body).message(status)
 }
 
+fn split_outside_quotes(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quotes = true,
+            ',' => {
+                parts.push(&input[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+fn parse_auth_param_value(rest: &str) -> Option<(&str, &str)> {
+    let trimmed = rest.trim_start();
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        let mut escaped = false;
+        for (idx, ch) in after_open.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => escaped = true,
+                '"' => {
+                    let val = &after_open[..idx];
+                    let tail = &after_open[idx + 1..];
+                    if tail.is_empty() || tail.starts_with(char::is_whitespace) {
+                        return Some((val, tail.trim_start()));
+                    }
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        return None;
+    }
+    let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let val = &trimmed[..end];
+    if val.is_empty() {
+        return None;
+    }
+    Some((val, trimmed[end..].trim_start()))
+}
+
+/// `WWW-Authenticate` 是否带有 `Bearer` 的 `invalid_token` / `expired_token` 鉴权错误。
+///
+/// APISIX/3.9.1 等网关在令牌被吊销或失效时会返回 `HTTP 401` + 通用 HTML 错误页，
+/// 同时携带 `WWW-Authenticate: Bearer realm="copilot", error="invalid_token", ...`。
+fn is_bearer_invalid_token_auth(www_authenticate: Option<&str>) -> bool {
+    let Some(raw) = www_authenticate else {
+        return false;
+    };
+    let mut in_bearer = false;
+    for segment in split_outside_quotes(raw) {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let token_end = seg
+            .find(|c: char| c.is_whitespace() || c == '=')
+            .unwrap_or(seg.len());
+        let first = &seg[..token_end];
+        let after_first = seg[token_end..].trim_start();
+        let mut rest = if after_first.starts_with('=') {
+            seg
+        } else {
+            in_bearer = first.eq_ignore_ascii_case("bearer");
+            after_first
+        };
+        if !in_bearer {
+            continue;
+        }
+        while !rest.is_empty() {
+            let key_end = rest
+                .find(|c: char| c.is_whitespace() || c == '=')
+                .unwrap_or(rest.len());
+            let key = &rest[..key_end];
+            let after_key = rest[key_end..].trim_start();
+            let Some(after_eq) = after_key.strip_prefix('=') else {
+                break;
+            };
+            let Some((value, next_rest)) = parse_auth_param_value(after_eq) else {
+                break;
+            };
+            if key.eq_ignore_ascii_case("error")
+                && (value.eq_ignore_ascii_case("invalid_token")
+                    || value.eq_ignore_ascii_case("expired_token"))
+            {
+                return true;
+            }
+            rest = next_rest;
+        }
+    }
+    false
+}
+
 /// 非 JSON / 无可用正文的响应 → 结构化失败对象。**这是唯一出口。**
 ///
 /// 返回形状：
@@ -243,7 +358,25 @@ pub fn user_message_for_body(status: u16, body: &str) -> String {
 ///   **绝不能保留 200**：那会让 `status_from_response` 之类把「网关返回的登录页」
 ///   读成「签到状态正常」。
 pub fn failure_response(status: u16, body: &str) -> Value {
-    let kind = classify_body(body);
+    failure_response_with_auth(status, body, None)
+}
+
+/// 带 `WWW-Authenticate` 响应头的失败分类入口（由 [`super::http`] 调用）。
+///
+/// 当且仅当 `status == 401`、正文被判为 [`FailureKind::GatewayHtml`] 且响应头携带
+/// `Bearer` `invalid_token` / `expired_token` 时，把档位提升为 [`FailureKind::LoginExpired`]。
+pub(super) fn failure_response_with_auth(
+    status: u16,
+    body: &str,
+    www_authenticate: Option<&str>,
+) -> Value {
+    let mut kind = classify_body(body);
+    if status == 401
+        && kind == FailureKind::GatewayHtml
+        && is_bearer_invalid_token_auth(www_authenticate)
+    {
+        kind = FailureKind::LoginExpired;
+    }
     // 正文只在这里落一行日志；返回值里一个字节的原文都不带。
     eprintln!(
         "[http] 响应不是预期 JSON（{}）：{}",

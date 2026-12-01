@@ -412,3 +412,87 @@
     fn due_fixture() -> (Value, i64) {
         (json!({"id": "due-a"}), day_target_ms("2026-09-21", "due-a"))
     }
+
+    struct SandboxHome(std::path::PathBuf, Option<std::ffi::OsString>);
+    impl SandboxHome {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("wb-ci-{}", uuid::Uuid::new_v4().simple()));
+            let _ = std::fs::create_dir_all(&root);
+            let prev = std::env::var_os(crate::modules::config::HOME_ENV_VAR);
+            std::env::set_var(crate::modules::config::HOME_ENV_VAR, &root);
+            Self(root, prev)
+        }
+    }
+    impl Drop for SandboxHome {
+        fn drop(&mut self) {
+            *crate::modules::locks::recover(&CHECKIN_ENDPOINT_OVERRIDE) = None;
+            match &self.1 { Some(v) => std::env::set_var(crate::modules::config::HOME_ENV_VAR, v), None => std::env::remove_var(crate::modules::config::HOME_ENV_VAR) }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn write_live_cn(p: &std::path::Path, uid: &str, at: &str, refreshed_at: i64, exp: i64) {
+        let _ = std::fs::create_dir_all(p.parent().expect("parent"));
+        let _ = std::fs::write(p, json!({"account": {"uid": uid}, "auth": {"accessToken": at, "refreshToken": "RT2", "lastRefreshTime": refreshed_at, "expiresAt": exp}}).to_string());
+    }
+    async fn spawn_checkin_stub<F: FnMut(usize, &str, &str) -> (u16, Value) + Send + 'static>(mut f: F) -> (String, std::sync::Arc<Mutex<Vec<(String, String)>>>, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let log = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let lr = std::sync::Arc::clone(&log);
+        let h = tokio::spawn(async move {
+            for idx in 0..8 {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let (mut b, mut c) = (Vec::new(), [0u8; 512]);
+                let end = loop {
+                    if let Some(p) = b.windows(4).position(|w| w == b"\r\n\r\n") { break p + 4; }
+                    match s.read(&mut c).await { Ok(n) if n > 0 => b.extend_from_slice(&c[..n]), _ => break b.len() }
+                };
+                let hdr = String::from_utf8_lossy(&b[..end]).to_string();
+                let path = hdr.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("").to_string();
+                let (mut auth, mut len) = (String::new(), 0usize);
+                for (k, v) in hdr.lines().skip(1).filter_map(|l| l.split_once(':')) {
+                    if k.eq_ignore_ascii_case("authorization") { auth = v.trim().into(); }
+                    else if k.eq_ignore_ascii_case("content-length") { len = v.trim().parse().unwrap_or(0); }
+                }
+                while b.len() < end + len { match s.read(&mut c).await { Ok(n) if n > 0 => b.extend_from_slice(&c[..n]), _ => break } }
+                crate::modules::locks::recover(&lr).push((path.clone(), auth.clone()));
+                let (code, body) = f(idx, &path, &auth);
+                let j = body.to_string();
+                let _ = s.write_all(format!("HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}", j.len()).as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), log, h)
+    }
+    async fn run_refresh_case(id: &str, uid: &str, now: i64, live: &std::path::Path, activity_resp: (u16, Value), is_status: bool) -> Vec<(String, String)> {
+        let acc = json!({"id": id, "uid": uid, "variant": "cn", "access_token": "AT1", "refresh_token": "RT1", "expiresAt": now + 48 * 3600 * 1000, "refreshedAt": now - 120_000});
+        crate::modules::account::save_accounts(std::slice::from_ref(&acc)).expect("save");
+        let _ = std::fs::remove_file(live);
+        let (live_c, uid_s) = (live.to_path_buf(), uid.to_string());
+        let (ep, log, srv) = spawn_checkin_stub(move |i, path, _| {
+            if i == 0 { write_live_cn(&live_c, &uid_s, "AT2", now - 2_000, now + 48 * 3600 * 1000); (401, json!({"code": 401})) }
+            else if path.ends_with("/checkin-activity-status") { activity_resp.clone() }
+            else if path.ends_with("/checkin-status") { (200, json!({"code": 0, "data": {"today_checked_in": false}})) }
+            else { (200, json!({"code": 0, "data": {}})) }
+        }).await;
+        *crate::modules::locks::recover(&CHECKIN_ENDPOINT_OVERRIDE) = Some((id.into(), ep));
+        if is_status { assert_eq!(get_checkin_status(&acc).await["ok"], true); } else { assert_eq!(checkin_account(&acc).await["result"], "success"); }
+        srv.abort();
+        let out = crate::modules::locks::recover(&log).clone(); out
+    }
+    #[tokio::test]
+    async fn checkin_401_cooldown_skip_and_token_propagation() {
+        let _env = crate::modules::TEST_ENV_LOCK.lock().await;
+        let (_sb, now, live) = (SandboxHome::new(), now_ms(), WbVariant::Cn.auth_file_path());
+        let disk = json!({"id": "acc-ci-cd", "uid": "uid-ci-cd", "variant": "cn", "access_token": "AT1", "refresh_token": "RT1", "needs_relogin": true, "needs_relogin_fail_count": 1, "needs_relogin_checked_at": now - 10_000});
+        crate::modules::account::save_accounts(std::slice::from_ref(&disk)).expect("save");
+        write_live_cn(&live, "uid-ci-cd", "AT2", now - 1_000, now + 7_200_000);
+        let (ep0, log0, srv0) = spawn_checkin_stub(|_, _, _| (401, json!({"code": 401}))).await;
+        *crate::modules::locks::recover(&CHECKIN_ENDPOINT_OVERRIDE) = Some(("acc-ci-cd".into(), ep0));
+        assert_eq!(checkin_request_once("/v2/billing/meter/daily-checkin", &json!({"id": "acc-ci-cd", "uid": "uid-ci-cd", "variant": "cn", "access_token": "AT1", "refresh_token": "RT1"}), WbVariant::Cn).await["code"], 401);
+        srv0.abort();
+        assert_eq!(crate::modules::locks::recover(&log0).as_slice(), &[("/v2/billing/meter/daily-checkin".into(), "Bearer AT1".into())]);
+        assert_eq!(run_refresh_case("acc-ci-st", "uid-ci-st", now, &live, (500, json!({"code": 500})), true).await[2], ("/v2/billing/meter/checkin-status".into(), "Bearer AT2".into()));
+        assert_eq!(run_refresh_case("acc-ci-flow", "uid-ci-flow", now, &live, (200, json!({"code": 0, "data": {"today_checked_in": false}})), false).await, vec![("/v2/billing/meter/checkin-activity-status".into(), "Bearer AT1".into()), ("/v2/billing/meter/checkin-activity-status".into(), "Bearer AT2".into()), ("/v2/billing/meter/daily-checkin".into(), "Bearer AT2".into())]);
+    }

@@ -92,7 +92,7 @@ pub async fn depart_travel_for_account(account: &Value) -> Value {
     let uid = acc.get("uid").and_then(Value::as_str).map(String::from);
     let uid_ref = uid.as_deref();
 
-    let config = fetch_travel_config(&acc).await;
+    let (config, mut acc) = fetch_travel_config(acc).await;
     if config.get("ok").and_then(Value::as_bool) != Some(true) {
         return depart_result(
             &acc,
@@ -126,8 +126,8 @@ pub async fn depart_travel_for_account(account: &Value) -> Value {
 
     let mut last_unavailable = false;
     for location in &locations {
-        let location_id = location.get("id").cloned().unwrap_or(Value::Null);
-        let res = depart_travel(&acc, &location_id).await;
+        let (res, next_acc) = depart_travel(acc, location.get("id").unwrap_or(&Value::Null)).await;
+        acc = next_acc;
         if res.get("ok").and_then(Value::as_bool) == Some(true) {
             let mut result = depart_result(
                 &acc,
@@ -145,7 +145,7 @@ pub async fn depart_travel_for_account(account: &Value) -> Value {
             if let Some(name) = nonempty_str(location.get("name").unwrap_or(&Value::Null)) {
                 result["locationName"] = json!(name);
             }
-            let status = fetch_travel_status(&acc).await;
+            let (status, _) = fetch_travel_status(acc).await;
             if status.get("ok").and_then(Value::as_bool) == Some(true) {
                 apply_status_record(&mut result, &status);
             }
@@ -236,7 +236,7 @@ async fn claim_travel_for_account(account: &Value, prior: &Value) -> Value {
     let account = resolved.as_ref().unwrap_or(account);
     let acc = ensure_fresh_token(account.clone(), &cfg).await;
 
-    let status = fetch_travel_status(&acc).await;
+    let (status, acc) = fetch_travel_status(acc).await;
     if status.get("ok").and_then(Value::as_bool) != Some(true) {
         result["skip"] = json!("status-error");
         result["message"] = json!(status
@@ -257,7 +257,7 @@ async fn claim_travel_for_account(account: &Value, prior: &Value) -> Value {
         }
         "arrived" => {
             apply_status_record(&mut result, &status);
-            apply_claim_response(&acc, &mut result, record_id).await;
+            apply_claim_response(acc, &mut result, record_id).await;
         }
         "idle" => {
             let daily_limit = status
@@ -269,7 +269,7 @@ async fn claim_travel_for_account(account: &Value, prior: &Value) -> Value {
             } else if result_claimed(&result) {
                 result["state"] = json!("idle");
             } else if result.get("ok").and_then(Value::as_bool) == Some(true) {
-                apply_claim_response(&acc, &mut result, record_id).await;
+                apply_claim_response(acc, &mut result, record_id).await;
             } else {
                 result["claimed"] = json!(false);
                 result["state"] = json!("idle");
@@ -284,8 +284,8 @@ async fn claim_travel_for_account(account: &Value, prior: &Value) -> Value {
     result
 }
 
-async fn apply_claim_response(account: &Value, result: &mut Value, record_id: i64) {
-    let claim = claim_travel(account, record_id).await;
+async fn apply_claim_response(account: Value, result: &mut Value, record_id: i64) {
+    let (claim, _) = claim_travel(account, record_id).await;
     if claim.get("ok").and_then(Value::as_bool) == Some(true) {
         mark_claimed(
             result,
@@ -324,7 +324,7 @@ pub(super) async fn sync_account_for_dispatch(account: &Value, prior: Option<&Va
     let uid = acc.get("uid").and_then(Value::as_str).map(String::from);
     let uid_ref = uid.as_deref();
 
-    let status = fetch_travel_status(&acc).await;
+    let (status, acc) = fetch_travel_status(acc).await;
     if status.get("ok").and_then(Value::as_bool) != Some(true) {
         return depart_result(
             &acc,
@@ -363,7 +363,7 @@ pub(super) async fn sync_account_for_dispatch(account: &Value, prior: Option<&Va
             let stub = prior.cloned().unwrap_or_else(|| {
                 depart_result(&acc, uid_ref, true, true, None, Some("arrived"), "已到达")
             });
-            claim_travel_for_account(account, &stub).await
+            claim_travel_for_account(&acc, &stub).await
         }
         TravelAction::SkipDailyLimit => {
             let mut result = prior.cloned().unwrap_or_else(|| {
@@ -380,7 +380,7 @@ pub(super) async fn sync_account_for_dispatch(account: &Value, prior: Option<&Va
             apply_daily_limit_reached(&mut result, &status);
             result
         }
-        TravelAction::Depart => depart_travel_for_account(account).await,
+        TravelAction::Depart => depart_travel_for_account(&acc).await,
         TravelAction::StatusError => depart_result(
             &acc,
             uid_ref,

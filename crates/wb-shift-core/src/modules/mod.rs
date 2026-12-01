@@ -52,3 +52,9 @@ pub mod vscode_ext;
 pub mod vscode_session;
 pub mod vscode_session_link;
 pub mod vscode_session_sync;
+
+/// 单测用环境变量（`WB_SHIFT_HOME`）串行守卫：所有在单测里改写进程级 `WB_SHIFT_HOME`
+/// 的模块共享同一把 `tokio::sync::Mutex`，保证 `cargo test -p wb-shift-core` 并行执行时
+/// 沙箱互不串扰（跨 `.await` 持有异步锁，不触发 `clippy::await_holding_lock`）。
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

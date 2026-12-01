@@ -263,3 +263,233 @@
             "traveling"
         );
     }
+
+    struct SandboxHome(std::path::PathBuf, Option<std::ffi::OsString>);
+
+    impl SandboxHome {
+        fn new() -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("wb-shift-tr-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&root).expect("sandbox dir");
+            let prev = std::env::var_os(crate::modules::config::HOME_ENV_VAR);
+            std::env::set_var(crate::modules::config::HOME_ENV_VAR, &root);
+            Self(root, prev)
+        }
+
+        fn set_endpoint(&self, id: &str, ep: String) {
+            *crate::modules::locks::recover(&TRAVEL_ENDPOINT_OVERRIDE) = Some((id.into(), ep));
+        }
+
+        fn write_live(&self, uid: &str, at: &str, refreshed_at: i64, expires_at: i64) {
+            let p = crate::modules::variant::WbVariant::Cn.auth_file_path();
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            let body = json!({
+                "account": {"uid": uid},
+                "auth": {
+                    "accessToken": at,
+                    "refreshToken": "RT2",
+                    "lastRefreshTime": refreshed_at,
+                    "expiresAt": expires_at,
+                }
+            });
+            std::fs::write(p, body.to_string()).expect("write live");
+        }
+    }
+
+    impl Drop for SandboxHome {
+        fn drop(&mut self) {
+            *crate::modules::locks::recover(&TRAVEL_ENDPOINT_OVERRIDE) = None;
+            match &self.1 {
+                Some(v) => std::env::set_var(crate::modules::config::HOME_ENV_VAR, v),
+                None => std::env::remove_var(crate::modules::config::HOME_ENV_VAR),
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn spawn_travel_stub<F>(
+        mut handler: F,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+        tokio::task::JoinHandle<()>,
+    )
+    where
+        F: FnMut(usize, &str, &str, &str) -> (u16, Value) + Send + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log_ref = std::sync::Arc::clone(&log);
+        let handle = tokio::spawn(async move {
+            for idx in 0..16 {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let (mut buf, mut ch) = (Vec::with_capacity(1024), [0u8; 1024]);
+                let end = loop {
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                    let n = s.read(&mut ch).await.unwrap_or(0);
+                    if n == 0 {
+                        break buf.len();
+                    }
+                    buf.extend_from_slice(&ch[..n]);
+                };
+                let hdr = String::from_utf8_lossy(&buf[..end]).to_string();
+                let mut lines = hdr.lines();
+                let mut parts = lines.next().unwrap_or("").split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let (mut auth, mut len) = (String::new(), 0usize);
+                for l in lines {
+                    if let Some((k, v)) = l.split_once(':') {
+                        if k.eq_ignore_ascii_case("authorization") {
+                            auth = v.trim().to_string();
+                        } else if k.eq_ignore_ascii_case("content-length") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                while buf.len() < end + len {
+                    let n = s.read(&mut ch).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&ch[..n]);
+                }
+                crate::modules::locks::recover(&log_ref).push((
+                    method.clone(),
+                    path.clone(),
+                    auth.clone(),
+                ));
+                let (status, body) = handler(idx, &method, &path, &auth);
+                let payload = body.to_string();
+                let reply = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = s.write_all(reply.as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), log, handle)
+    }
+
+    #[tokio::test]
+    async fn travel_request_skips_401_refresh_when_in_relogin_cooldown() {
+        let _env = crate::modules::TEST_ENV_LOCK.lock().await;
+        let sb = SandboxHome::new();
+        let now = now_ms();
+        let account = json!({
+            "id": "acc-travel-cooldown",
+            "uid": "uid-travel-cooldown",
+            "variant": "cn",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+            "needs_relogin": true,
+            "needs_relogin_fail_count": 1,
+            "needs_relogin_checked_at": now - 10_000,
+        });
+        account::save_accounts(std::slice::from_ref(&account)).expect("save");
+        sb.write_live("uid-travel-cooldown", "AT2", now - 1_000, now + 7_200_000);
+        let (ep, log, srv) =
+            spawn_travel_stub(|_, _, _, _| (401, json!({"code": 401, "message": "unauthorized"})))
+                .await;
+        sb.set_endpoint("acc-travel-cooldown", ep);
+
+        let resp =
+            travel_request("/activity/growth/buddy/travel/status", "GET", None, &account).await;
+        srv.abort();
+        assert_eq!(resp["code"], 401);
+        let seen = crate::modules::locks::recover(&log).clone();
+        assert_eq!(seen.len(), 1, "冷却期内遇到 401 不得刷新或重试：{seen:?}");
+        assert_eq!(seen[0].2, "Bearer AT1");
+    }
+
+    #[tokio::test]
+    async fn sync_account_for_dispatch_passes_refreshed_token_to_claim_and_depart() {
+        let _env = crate::modules::TEST_ENV_LOCK.lock().await;
+        let sb = SandboxHome::new();
+        let now = now_ms();
+        let live_path = crate::modules::variant::WbVariant::Cn.auth_file_path();
+
+        // 场景 A：Claim 路径（ensure_fresh_token 预刷新后进入 claim_travel_for_account，不重发旧 AT1）
+        let stale_claim = json!({
+            "id": "acc-travel-claim",
+            "uid": "uid-travel-claim",
+            "variant": "cn",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+            "expiresAt": now - 10_000,
+            "refreshedAt": now - 120_000,
+        });
+        account::save_accounts(std::slice::from_ref(&stale_claim)).expect("save claim");
+        sb.write_live("uid-travel-claim", "AT2", now - 5_000, now + 48 * 3600 * 1000);
+        let (ep, log_claim, srv) = spawn_travel_stub(|_, _, path, _| {
+            if path.ends_with("/status") {
+                (
+                    200,
+                    json!({"code": 0, "data": {"state": "arrived", "record_id": 77}}),
+                )
+            } else {
+                (200, json!({"code": 0, "data": {"reward_credit": 12}}))
+            }
+        })
+        .await;
+        sb.set_endpoint("acc-travel-claim", ep);
+        let claim_res = sync_account_for_dispatch(&stale_claim, None).await;
+        srv.abort();
+        assert_eq!(claim_res["claimed"], true);
+        assert_eq!(claim_res["rewardCredit"], 12);
+        let claim_reqs = crate::modules::locks::recover(&log_claim).clone();
+        assert_eq!(claim_reqs.len(), 3, "{claim_reqs:?}");
+        assert!(claim_reqs.iter().all(|(_, _, auth)| auth == "Bearer AT2"), "{claim_reqs:?}");
+
+        // 场景 B：Depart 路径（fetch_travel_status 遇 401 刷新 AT1->AT2，随后 depart_travel_for_account 全链路复用 AT2）
+        let fresh_depart = json!({
+            "id": "acc-travel-depart",
+            "uid": "uid-travel-depart",
+            "variant": "cn",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+            "expiresAt": now + 48 * 3600 * 1000,
+            "refreshedAt": now - 120_000,
+        });
+        account::save_accounts(std::slice::from_ref(&fresh_depart)).expect("save depart");
+        let _ = std::fs::remove_file(&live_path);
+        let live_for_stub = live_path.clone();
+        let (ep, log_depart, srv) = spawn_travel_stub(move |idx, _, path, auth| {
+            if idx == 0 {
+                let _ = std::fs::create_dir_all(live_for_stub.parent().expect("parent"));
+                let body = json!({
+                    "account": {"uid": "uid-travel-depart"},
+                    "auth": {"accessToken": "AT2", "refreshToken": "RT2", "lastRefreshTime": now - 2_000, "expiresAt": now + 48 * 3600 * 1000}
+                });
+                let _ = std::fs::write(&live_for_stub, body.to_string());
+                return (401, json!({"code": 401, "message": "unauthorized"}));
+            }
+            if path.ends_with("/config") {
+                (200, json!({"code": 0, "data": {"enabled": true, "locations": [{"id": 1, "name": "森之谷"}]}}))
+            } else if path.ends_with("/depart") {
+                (200, json!({"code": 0, "data": {"state": "traveling"}}))
+            } else {
+                let state = if auth == "Bearer AT2" && idx == 1 { "idle" } else { "traveling" };
+                (200, json!({"code": 0, "data": {"state": state, "arrive_at": 1_700_000_000}}))
+            }
+        })
+        .await;
+        sb.set_endpoint("acc-travel-depart", ep);
+        let depart_res = sync_account_for_dispatch(&fresh_depart, None).await;
+        srv.abort();
+        assert_eq!(depart_res["ok"], true);
+        assert_eq!(depart_res["state"], "traveling");
+        let depart_reqs = crate::modules::locks::recover(&log_depart).clone();
+        assert_eq!(depart_reqs.len(), 5, "{depart_reqs:?}");
+        assert_eq!(depart_reqs[0].2, "Bearer AT1");
+        assert!(depart_reqs[1..].iter().all(|(_, _, auth)| auth == "Bearer AT2"), "{depart_reqs:?}");
+    }

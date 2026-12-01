@@ -97,7 +97,7 @@ pub async fn checkin_account(account: &Value) -> Value {
     let account = resolved.as_ref().unwrap_or(account);
     let acc = ensure_fresh_token(account.clone(), &cfg).await;
     let variant = variant_of(&acc).as_str();
-    let status = get_checkin_status(&acc).await;
+    let (status, acc) = get_checkin_status_with_account(acc).await;
     match decide_from_status(&status) {
         StatusDecision::Already => return json!({"result": "already"}),
         StatusDecision::Error(error) => {
@@ -114,7 +114,7 @@ pub async fn checkin_account(account: &Value) -> Value {
         "email": account_display_name(&acc),
         "variant": variant,
     });
-    let res = perform_checkin(&acc).await;
+    let (res, _acc) = perform_checkin_with_account(acc).await;
     if res.get("inactive").and_then(|v| v.as_bool()) == Some(true) {
         // inactive 语义（新增）：既不能记为成功，也不应让统计页计为失败，
         // 因此**不写签到日志**（写了必然被算作 success 或 failed 之一），

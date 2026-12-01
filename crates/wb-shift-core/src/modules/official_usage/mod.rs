@@ -21,7 +21,6 @@ use tokio::task::JoinSet;
 
 use crate::modules::account::{account_display_name, get_str, variant_of};
 use crate::modules::config::{atomic_write, now_ms, official_usage_cache_file, store_dir};
-use crate::modules::credits::authenticated_post;
 use crate::modules::variant::WbVariant;
 use parse::local_date_at;
 

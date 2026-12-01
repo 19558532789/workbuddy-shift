@@ -89,7 +89,7 @@
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use crate::modules::account::{
     account_meta, build_auth_headers, credential_source, has_unexpired_plain_token, is_envelope,
@@ -1082,6 +1082,104 @@ fn apply_live_credentials(account: &mut Value, credentials: &LiveCredentials) {
     clear_relogin_marker(account);
 }
 
+static ACCOUNT_REFRESH_LOCKS: OnceLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+/// 获取同账号进程内异步互斥体：同一进程并发刷新同一账号时串行排队，避免重复打刷新接口。
+async fn account_refresh_mutex(account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let locks = ACCOUNT_REFRESH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    // 映射只保存 Weak<tokio::sync::Mutex<()>> 句柄用于进程内按账号排队，不含任何业务状态；
+    // 即使维护映射时发生 panic 导致锁中毒，清理失效弱引用并按账号重建互斥体即可安全恢复。
+    // 同步 MutexGuard 在本函数内（任何 .await 之前）即刻释放，不会跨 await 持有。
+    let mut guard = crate::modules::locks::recover(locks);
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = guard.get(account_id).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let mutex = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(account_id.to_string(), Arc::downgrade(&mutex));
+    mutex
+}
+
+/// 账号快照与 `accounts.json` 盘上最新记录的对账结果。
+#[derive(Debug, Clone, PartialEq)]
+enum StoredReconcile {
+    /// 盘上凭据已是客户端加密信封：不刷新、不覆盖，转交信封跳过流程。
+    SkipEncrypted(Value),
+    /// 盘上已有可用新凭据（并发刷新 / 重登刚写入）：直接采信盘上记录，零请求不回写。
+    Adopt(Value),
+    /// 盘上同一对令牌已被标记 `needs_relogin`：直接采信已标记记录，避免重复请求。
+    AdoptMarked(Value),
+    /// 使用合并后的基础记录继续后续判定或刷新。
+    Proceed(Value),
+}
+
+/// 将调用方快照与 `accounts.json` 中的最新记录对账（纯函数，`now` 由调用方注入）。
+fn reconcile_with_stored_account(
+    input: &Value,
+    stored: Option<Value>,
+    now: i64,
+) -> StoredReconcile {
+    let Some(stored) = stored else {
+        return StoredReconcile::Proceed(input.clone());
+    };
+    if has_envelope_credential(&stored) {
+        return StoredReconcile::SkipEncrypted(stored);
+    }
+
+    let in_at = input
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let in_rt = input
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let in_exp = input.get("expiresAt").and_then(Value::as_i64);
+    let in_refreshed = input.get("refreshedAt").and_then(Value::as_i64);
+
+    let st_at = stored
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let st_rt = stored
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let st_exp = stored.get("expiresAt").and_then(Value::as_i64);
+    let st_refreshed = stored.get("refreshedAt").and_then(Value::as_i64);
+
+    let tokens_differ = st_at != in_at || st_rt != in_rt;
+
+    if !has_relogin_marker(&stored)
+        && !st_at.is_empty()
+        && (!st_rt.is_empty() || st_exp.is_some_and(|e| e > now))
+        && (has_relogin_marker(input)
+            || (in_rt.is_empty() && !st_rt.is_empty())
+            || (tokens_differ
+                && (st_refreshed > in_refreshed
+                    || (st_refreshed == in_refreshed && st_exp > in_exp))))
+    {
+        return StoredReconcile::Adopt(stored);
+    }
+
+    if !has_relogin_marker(input) && has_relogin_marker(&stored) && st_at == in_at && st_rt == in_rt
+    {
+        return StoredReconcile::AdoptMarked(stored);
+    }
+
+    let input_strictly_newer = in_refreshed > st_refreshed
+        || (in_refreshed == st_refreshed && in_exp > st_exp)
+        || (!in_rt.is_empty() && st_rt.is_empty())
+        || (!has_relogin_marker(input) && has_relogin_marker(&stored) && tokens_differ);
+    let base = if input_strictly_newer {
+        input.clone()
+    } else {
+        stored
+    };
+    StoredReconcile::Proceed(base)
+}
+
 /// 刷新单账号 token（POST /v2/plugin/auth/token/refresh），成功则落盘并返回新账号。
 ///
 /// 失败按 [`classify_refresh_failure`] 分级：
@@ -1099,7 +1197,8 @@ fn apply_live_credentials(account: &mut Value, credentials: &LiveCredentials) {
 /// 2. 凭据是加密信封（`access_token` 或 `refresh_token`）→ 直接返回，outcome
 ///    `skipped_encrypted`；顺带惰性清理 R6-02 的历史误标。
 ///
-/// 然后抢 `credentials.lock` 并判定 live 认证文件（[`decide_live_action`]）：
+/// 然后获取同账号进程内锁与跨进程 `credentials.lock`，在锁内重读 `accounts.json` 对账，
+/// 再判定 live 认证文件（[`decide_live_action`]）：
 /// - live 是明文且更新 → **adopt**：只回填账号库，不发请求、不写 live；
 /// - live 是信封且库内明文仍有效 → **保留明文**（`kept_plaintext`）；
 /// - live 是信封且不该刷新 → **跳过**（`skipped_encrypted`）；
@@ -1127,15 +1226,48 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
     if has_envelope_credential(&account) {
         return skip_encrypted_credential(account);
     }
-    let previous_access_token = account
+    // 同账号进程内互斥：让同进程并发刷新排队，后进者在锁内通过 `accounts.json` 对账直接 adopt。
+    let account_id = account_identity(&account);
+    let _account_lock = match account_id.as_deref() {
+        Some(id) => Some(account_refresh_mutex(id).await.lock_owned().await),
+        None => None,
+    };
+    let mut previous_access_token = account
         .get("access_token")
         .and_then(|value| value.as_str())
         .map(str::to_string);
-    let rt = account
+    let mut rt = account
         .get("refresh_token")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .unwrap_or_default();
+    if rt.is_empty() {
+        if let Some(stored) = account_id
+            .as_deref()
+            .and_then(crate::modules::account::find_account)
+        {
+            match reconcile_with_stored_account(&account, Some(stored.clone()), now_ms()) {
+                StoredReconcile::SkipEncrypted(s) => {
+                    return skip_encrypted_credential(s);
+                }
+                _ => {
+                    let disk_rt = stored
+                        .get("refresh_token")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !disk_rt.is_empty() {
+                        account = stored;
+                        previous_access_token = account
+                            .get("access_token")
+                            .and_then(|value| value.as_str())
+                            .map(str::to_string);
+                        rt = disk_rt;
+                    }
+                }
+            }
+        }
+    }
     if rt.is_empty() {
         // 没有 refresh token 属于「确实无法续期」，按吊销处理。
         //
@@ -1164,7 +1296,49 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
         Err(reason) => return refresh_skipped_by_credential_lock(account, reason),
     };
 
-    // ② 锁内重读 live 认证文件，先判定「这是不是当前登录的账号」。
+    // ② 锁内重读 `accounts.json` 并对账：同账号并发刷新/切换/重登可能刚把最新凭据或标记落盘，
+    // 必须在 `decide_live_action` 与发出刷新请求之前完成，否则会拿旧 RT 再刷一次把新令牌顶废。
+    let stored = account_id
+        .as_deref()
+        .and_then(crate::modules::account::find_account);
+    match reconcile_with_stored_account(&account, stored, now_ms()) {
+        StoredReconcile::SkipEncrypted(s) => {
+            drop(lock);
+            return skip_encrypted_credential(s);
+        }
+        StoredReconcile::Adopt(mut s) => {
+            drop(lock);
+            let recovered_token = s.get("access_token").and_then(Value::as_str);
+            if cfg!(windows) && recovered_token != previous_access_token.as_deref() {
+                let _ = crate::modules::codebuddy_cli::sync_windows_env_for_account(
+                    &s,
+                    previous_access_token.as_deref(),
+                );
+            }
+            s[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_ADOPTED);
+            credential_events::record_for_account(&s, ACTION_ADOPTED, REASON_OK);
+            return s;
+        }
+        StoredReconcile::AdoptMarked(mut s) => {
+            drop(lock);
+            s[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_REFRESHED);
+            return s;
+        }
+        StoredReconcile::Proceed(merged) => {
+            account = merged;
+            previous_access_token = account
+                .get("access_token")
+                .and_then(|value| value.as_str())
+                .map(str::to_string);
+            rt = account
+                .get("refresh_token")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+        }
+    }
+
+    // ③ 锁内重读 live 认证文件，先判定「这是不是当前登录的账号」。
     //
     // 必须在锁内、且必须在构造请求之前：`credentials.lock` 是「谁在改本机凭据」的唯一
     // 互斥，锁外读到的新鲜度可能在这之后被一次切号改掉；而一旦发出刷新请求，服务端就会
@@ -1391,13 +1565,26 @@ pub async fn ensure_fresh_token(mut account: Value, cfg: &Value) -> Value {
         account[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_SKIPPED_AT_REST);
         return account;
     }
+    let now = now_ms();
+    if let Some(stored) = account_identity(&account)
+        .as_deref()
+        .and_then(crate::modules::account::find_account)
+    {
+        account = match reconcile_with_stored_account(&account, Some(stored), now) {
+            StoredReconcile::Adopt(s)
+            | StoredReconcile::AdoptMarked(s)
+            | StoredReconcile::SkipEncrypted(s)
+            | StoredReconcile::Proceed(s) => s,
+        };
+    }
     let lazy_h = cfg
         .get("lazy_refresh_hours")
         .and_then(|v| v.as_i64())
         .unwrap_or(24);
     let exp = account.get("expiresAt").and_then(|v| v.as_i64());
+    let now = now_ms();
     let stale = match exp {
-        Some(e) => now_ms() >= e || e - now_ms() < lazy_h * 3600 * 1000,
+        Some(e) => now >= e || e - now < lazy_h * 3600 * 1000,
         None => true,
     };
     let has_rt = !account
@@ -1405,10 +1592,11 @@ pub async fn ensure_fresh_token(mut account: Value, cfg: &Value) -> Value {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .is_empty();
-    let will_refresh = stale && has_rt;
-    // 只有「本次不会内联刷新」且「确实有 refresh token 可试」时才旁路复核：
+    let in_relogin_cooldown = has_relogin_marker(&account) && !should_verify_relogin(&account, now);
+    let will_refresh = stale && has_rt && !in_relogin_cooldown;
+    // 只有「本次不会内联刷新」「确实有 refresh token 可试」且不在冷却窗口内时才旁路复核：
     // 没有 refresh token 的账号刷新必然失败，spawn 出去也只是白读一次账号库。
-    if should_spawn_verify(stale, has_rt, has_relogin_marker(&account)) {
+    if !in_relogin_cooldown && should_spawn_verify(stale, has_rt, has_relogin_marker(&account)) {
         if let Some(account_id) = account_identity(&account) {
             spawn_verify_relogin(account_id);
         }
@@ -1417,6 +1605,43 @@ pub async fn ensure_fresh_token(mut account: Value, cfg: &Value) -> Value {
         account = refresh_account_token(account).await;
     }
     account
+}
+
+/// 401 未授权后是否允许再打一次刷新接口做重试（纯只读守卫，供调用方共享）。
+///
+/// 覆盖三类「不应继续用 refresh token 重试」的场景：
+/// - `__at_rest` 临时副本 / 加密信封 / 缺少 `refresh_token`；
+/// - 调用方手里的记录或盘上最新记录已成加密信封；
+/// - 调用方手里的记录或盘上最新记录带 `needs_relogin` 且仍在退避冷却窗口内。
+pub(crate) fn should_retry_refresh_on_unauthorized(account: &Value) -> bool {
+    if is_at_rest_temp(account) || has_envelope_credential(account) {
+        return false;
+    }
+    if account
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .is_empty()
+    {
+        return false;
+    }
+    let now = now_ms();
+    let blocked_by_marker_cooldown = |record: &Value| {
+        has_envelope_credential(record)
+            || (has_relogin_marker(record) && !should_verify_relogin(record, now))
+    };
+    if blocked_by_marker_cooldown(account) {
+        return false;
+    }
+    if let Some(stored) = account_identity(account)
+        .as_deref()
+        .and_then(crate::modules::account::find_account)
+    {
+        if blocked_by_marker_cooldown(&stored) {
+            return false;
+        }
+    }
+    true
 }
 
 /// `ensure_fresh_token` 是否应当旁路复核（纯函数，便于单测固定「内联刷新时不 spawn」）。
@@ -1561,7 +1786,7 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::path::PathBuf;
-    use std::sync::{Arc, Barrier};
+    use std::sync::Barrier;
 
     // -----------------------------------------------------------------------
     // 分级（R5-08 A）
@@ -2394,17 +2619,16 @@ mod tests {
     /// 环境变量串行守卫：`WB_SHIFT_HOME` 是**进程级**状态，而 `cargo test` 默认多线程并行，
     /// 两个用例同时改它就会读到对方的沙箱（一个用例的 live 文件落进另一个的目录）。
     ///
-    /// 用 `tokio::sync::Mutex` 而不是 `std::sync::Mutex`：守卫必须**跨 await 持有**
-    /// （被测函数内部要 await 一次刷新请求），而那正是 `std` 版会触发
+    /// 委托给 crate 级共享锁 [`crate::modules::TEST_ENV_LOCK`]，避免不同模块并行跑测试时
+    /// 互相覆盖 `WB_SHIFT_HOME`。用 `tokio::sync::Mutex` 而不是 `std::sync::Mutex`：守卫必须
+    /// **跨 await 持有**（被测函数内部要 await 一次刷新请求），而那正是 `std` 版会触发
     /// `clippy::await_holding_lock` 的形态——异步互斥量表达的本来就是「跨 await 的临界区」，
-    /// 不需要额外豁免。`const_new` 让它在 `static` 里可常量初始化。
+    /// 不需要额外豁免。
     ///
     /// 顺带丢掉中毒语义：`tokio` 的锁不中毒，某个用例 panic 不会让后来者拿到
     /// `PoisonError`，因此也不必再走 `locks::recover` 那条「中毒后取回 `()`」的路径。
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     async fn lock_env() -> tokio::sync::MutexGuard<'static, ()> {
-        ENV_LOCK.lock().await
+        crate::modules::TEST_ENV_LOCK.lock().await
     }
 
     /// 临时家目录夹具：把 `WB_SHIFT_HOME` 指向临时目录，`Drop` 时恢复原值并删掉目录。
@@ -3215,5 +3439,681 @@ mod tests {
         assert!(!is_at_rest_temp(&json!({"id": "acc", "__at_rest": false})));
         assert!(!is_at_rest_temp(&json!({"id": "acc", "__at_rest": "true"})));
         assert!(is_at_rest_temp(&json!({"id": "acc", "__at_rest": true})));
+    }
+
+    // -----------------------------------------------------------------------
+    // 并发锁 / 盘上对账 / 冷却闸门 / 401 重试守卫
+    // -----------------------------------------------------------------------
+
+    struct RefreshUrlOverrideGuard;
+
+    impl RefreshUrlOverrideGuard {
+        fn set(account_id: &str, url: String) -> Self {
+            let _ = crate::modules::locks::recover(&REFRESH_URL_OVERRIDE)
+                .replace((account_id.to_string(), url));
+            Self
+        }
+    }
+
+    impl Drop for RefreshUrlOverrideGuard {
+        fn drop(&mut self) {
+            clear_refresh_url_override();
+        }
+    }
+
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut collected = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 1024];
+        loop {
+            match socket.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    collected.extend_from_slice(&chunk[..n]);
+                    if let Some(header_end) = collected
+                        .windows(4)
+                        .position(|window| window == b"\r\n\r\n")
+                    {
+                        let headers = String::from_utf8_lossy(&collected[..header_end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if collected.len() >= header_end + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn spawn_mock_refresh_server(
+        responses: Vec<(u16, Value)>,
+        delay_ms: u64,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定本地测试端口");
+        let addr = listener.local_addr().expect("读取本地测试端口");
+        let url = format!("http://{addr}/v2/plugin/auth/token/refresh");
+        let served = Arc::new(AtomicUsize::new(0));
+        let served_clone = Arc::clone(&served);
+        let handle = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            for (status, body) in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                read_http_request(&mut socket).await;
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+                served_clone.fetch_add(1, Ordering::SeqCst);
+                let payload = serde_json::to_string(&body).expect("序列化 mock 响应");
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    _ => "Error",
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (url, served, handle)
+    }
+
+    /// `reconcile_with_stored_account` 全分支矩阵。
+    #[test]
+    fn reconcile_with_stored_account_matrix() {
+        let now = 1_700_000_000_000i64;
+        let base_input = json!({
+            "id": "acc-rec",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+            "expiresAt": now + 10_000,
+            "refreshedAt": now - 10_000,
+        });
+
+        // 1. 盘上不存在 -> Proceed(input)
+        assert_eq!(
+            reconcile_with_stored_account(&base_input, None, now),
+            StoredReconcile::Proceed(base_input.clone())
+        );
+
+        // 2. 盘上是加密信封 -> SkipEncrypted(stored)
+        let stored_env = json!({
+            "id": "acc-rec",
+            "access_token": envelope(),
+            "refresh_token": envelope(),
+        });
+        assert_eq!(
+            reconcile_with_stored_account(&base_input, Some(stored_env.clone()), now),
+            StoredReconcile::SkipEncrypted(stored_env)
+        );
+
+        // 3. 盘上无标记且可用 + input 带标记 -> Adopt(stored)
+        let marked_input = json!({
+            "id": "acc-rec",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+            "expiresAt": now + 10_000,
+            "refreshedAt": now - 10_000,
+            "needs_relogin": true,
+        });
+        let stored_clean = json!({
+            "id": "acc-rec",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+            "expiresAt": now + 10_000,
+            "refreshedAt": now - 10_000,
+            "note": "disk",
+        });
+        assert_eq!(
+            reconcile_with_stored_account(&marked_input, Some(stored_clean.clone()), now),
+            StoredReconcile::Adopt(stored_clean.clone())
+        );
+
+        // 3b. 盘上无标记且未过期（即使无 RT）+ input 带标记 -> Adopt(stored)
+        let stored_at_only_valid = json!({
+            "id": "acc-rec",
+            "access_token": "AT-fresh",
+            "refresh_token": "",
+            "expiresAt": now + 60_000,
+        });
+        assert_eq!(
+            reconcile_with_stored_account(&marked_input, Some(stored_at_only_valid.clone()), now),
+            StoredReconcile::Adopt(stored_at_only_valid)
+        );
+
+        // 3c. input 缺 RT 而盘上有 RT -> Adopt(stored)
+        let no_rt_input = json!({
+            "id": "acc-rec",
+            "access_token": "AT1",
+            "refresh_token": "",
+        });
+        assert_eq!(
+            reconcile_with_stored_account(&no_rt_input, Some(stored_clean.clone()), now),
+            StoredReconcile::Adopt(stored_clean.clone())
+        );
+
+        // 3d. token 变化且盘上 refreshedAt 更新 -> Adopt(stored)
+        let stored_newer_refreshed = json!({
+            "id": "acc-rec",
+            "access_token": "AT2",
+            "refresh_token": "RT2",
+            "expiresAt": now + 10_000,
+            "refreshedAt": now - 5_000,
+        });
+        assert_eq!(
+            reconcile_with_stored_account(&base_input, Some(stored_newer_refreshed.clone()), now),
+            StoredReconcile::Adopt(stored_newer_refreshed)
+        );
+
+        // 3e. token 变化且 refreshedAt 相同、盘上 expiresAt 更新 -> Adopt(stored)
+        let stored_newer_exp = json!({
+            "id": "acc-rec",
+            "access_token": "AT2",
+            "refresh_token": "RT2",
+            "expiresAt": now + 50_000,
+            "refreshedAt": now - 10_000,
+        });
+        assert_eq!(
+            reconcile_with_stored_account(&base_input, Some(stored_newer_exp.clone()), now),
+            StoredReconcile::Adopt(stored_newer_exp)
+        );
+
+        // 4. input 无标记、盘上同对 token 已标 needs_relogin -> AdoptMarked(stored)
+        let stored_marked_same = json!({
+            "id": "acc-rec",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+            "expiresAt": now + 10_000,
+            "refreshedAt": now - 10_000,
+            "needs_relogin": true,
+            "needs_relogin_fail_count": 1,
+        });
+        assert_eq!(
+            reconcile_with_stored_account(&base_input, Some(stored_marked_same.clone()), now),
+            StoredReconcile::AdoptMarked(stored_marked_same.clone())
+        );
+
+        // 4b. input 也带 needs_relogin（例如 verify_relogin 到点重试）-> Proceed(stored)，不走 AdoptMarked
+        assert_eq!(
+            reconcile_with_stored_account(&marked_input, Some(stored_marked_same.clone()), now),
+            StoredReconcile::Proceed(stored_marked_same.clone())
+        );
+
+        // 5. Proceed 分支选择规则：同新旧优先取盘上；input 严格更新时保留 input
+        assert_eq!(
+            reconcile_with_stored_account(&base_input, Some(stored_clean.clone()), now),
+            StoredReconcile::Proceed(stored_clean.clone())
+        );
+
+        let newer_input = json!({
+            "id": "acc-rec",
+            "access_token": "AT2",
+            "refresh_token": "RT2",
+            "expiresAt": now + 20_000,
+            "refreshedAt": now,
+        });
+        assert_eq!(
+            reconcile_with_stored_account(&newer_input, Some(stored_clean.clone()), now),
+            StoredReconcile::Proceed(newer_input.clone())
+        );
+
+        let newer_exp_input = json!({
+            "id": "acc-rec",
+            "access_token": "AT2",
+            "refresh_token": "RT2",
+            "expiresAt": now + 30_000,
+            "refreshedAt": now - 10_000,
+        });
+        assert_eq!(
+            reconcile_with_stored_account(&newer_exp_input, Some(stored_clean), now),
+            StoredReconcile::Proceed(newer_exp_input)
+        );
+
+        let stored_without_rt = json!({
+            "id": "acc-rec",
+            "access_token": "AT1",
+            "refresh_token": "",
+            "expiresAt": now - 1_000,
+            "refreshedAt": now,
+        });
+        assert_eq!(
+            reconcile_with_stored_account(&base_input, Some(stored_without_rt), now),
+            StoredReconcile::Proceed(base_input.clone())
+        );
+
+        // input 无标记且带不同新 token，而盘上旧 token 带标记 -> 保留 input
+        let fresh_diff_input = json!({
+            "id": "acc-rec",
+            "access_token": "AT-oauth-new",
+            "refresh_token": "RT-oauth-new",
+        });
+        assert_eq!(
+            reconcile_with_stored_account(&fresh_diff_input, Some(stored_marked_same), now),
+            StoredReconcile::Proceed(fresh_diff_input)
+        );
+    }
+
+    /// 并发 `refresh_account_token` 同账号只发 1 次 HTTP 请求，两者都拿到 AT2/RT2，盘上保持 RT2。
+    #[tokio::test]
+    async fn concurrent_refresh_same_account_coalesces_to_single_http_call() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let now = now_ms();
+
+        let account = json!({
+            "id": "acc-concurrent",
+            "uid": "uid-concurrent",
+            "variant": "cn",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+            "expiresAt": now + 1_000,
+            "refreshedAt": now - 100_000,
+        });
+        seed_accounts(&account);
+
+        let (url, server_calls, server_handle) = spawn_mock_refresh_server(
+            vec![
+                (
+                    200,
+                    json!({
+                        "code": 0,
+                        "data": {
+                            "accessToken": "AT2",
+                            "refreshToken": "RT2",
+                            "expiresIn": 7200
+                        }
+                    }),
+                ),
+                (
+                    401,
+                    json!({
+                        "code": 12153,
+                        "message": "invalid_grant: Invalid refresh token"
+                    }),
+                ),
+            ],
+            30,
+        )
+        .await;
+        let _override_guard = RefreshUrlOverrideGuard::set("acc-concurrent", url);
+
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        let (r1, r2) = tokio::join!(
+            refresh_account_token(account.clone()),
+            refresh_account_token(account),
+        );
+        server_handle.abort();
+
+        assert_eq!(
+            REFRESH_HTTP_CALLS.load(Ordering::SeqCst),
+            calls_before + 1,
+            "同账号并发刷新必须合并成 1 次 HTTP 请求"
+        );
+        assert_eq!(server_calls.load(Ordering::SeqCst), 1);
+        for res in [&r1, &r2] {
+            assert_eq!(res["access_token"], "AT2");
+            assert_eq!(res["refresh_token"], "RT2");
+            assert!(!has_relogin_marker(res));
+        }
+        let outcomes = [refresh_outcome(&r1), refresh_outcome(&r2)];
+        assert!(outcomes.contains(&Some(REFRESH_OUTCOME_REFRESHED)));
+        assert!(outcomes.contains(&Some(REFRESH_OUTCOME_ADOPTED)));
+
+        let stored = crate::modules::account::load_accounts();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0]["access_token"], "AT2");
+        assert_eq!(stored[0]["refresh_token"], "RT2");
+        assert!(!has_relogin_marker(&stored[0]));
+        assert!(stored[0].get(REFRESH_OUTCOME_FIELD).is_none());
+    }
+
+    /// 并发 `refresh_account_token` 遇到 12153 吊销时只打 1 次接口，后进者直接采信已标记录。
+    #[tokio::test]
+    async fn concurrent_refresh_revoked_adopts_marked_without_duplicate_call() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let now = now_ms();
+
+        let account = json!({
+            "id": "acc-concurrent-revoked",
+            "uid": "uid-concurrent-revoked",
+            "variant": "cn",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+            "expiresAt": now + 1_000,
+            "refreshedAt": now - 100_000,
+        });
+        seed_accounts(&account);
+
+        let (url, server_calls, server_handle) = spawn_mock_refresh_server(
+            vec![
+                (
+                    401,
+                    json!({
+                        "code": 12153,
+                        "message": "invalid_grant: Invalid refresh token"
+                    }),
+                ),
+                (
+                    401,
+                    json!({
+                        "code": 12153,
+                        "message": "duplicate call should not happen"
+                    }),
+                ),
+            ],
+            30,
+        )
+        .await;
+        let _override_guard = RefreshUrlOverrideGuard::set("acc-concurrent-revoked", url);
+
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        let (r1, r2) = tokio::join!(
+            refresh_account_token(account.clone()),
+            refresh_account_token(account),
+        );
+        server_handle.abort();
+
+        assert_eq!(REFRESH_HTTP_CALLS.load(Ordering::SeqCst), calls_before + 1);
+        assert_eq!(server_calls.load(Ordering::SeqCst), 1);
+        for res in [&r1, &r2] {
+            assert!(has_relogin_marker(res));
+            assert_eq!(res["needs_relogin_fail_count"], json!(1));
+            assert_eq!(refresh_outcome(res), Some(REFRESH_OUTCOME_REFRESHED));
+        }
+
+        let stored = crate::modules::account::load_accounts();
+        assert_eq!(stored.len(), 1);
+        assert!(has_relogin_marker(&stored[0]));
+        assert_eq!(stored[0]["needs_relogin_fail_count"], json!(1));
+    }
+
+    /// 传入快照缺 RT 时先查盘上记录：信封走跳过，有 RT 则用盘上记录继续刷新，均缺才标重登。
+    #[tokio::test]
+    async fn refresh_missing_rt_checks_disk_before_marking_relogin() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let now = now_ms();
+
+        // 1. 盘上是加密信封 -> 跳过且不写 needs_relogin
+        let disk_env = json!({
+            "id": "acc-empty-rt-env",
+            "uid": "uid-empty-rt-env",
+            "variant": "cn",
+            "access_token": envelope(),
+            "refresh_token": envelope(),
+        });
+        seed_accounts(&disk_env);
+        let stale_empty = json!({
+            "id": "acc-empty-rt-env",
+            "uid": "uid-empty-rt-env",
+            "variant": "cn",
+            "access_token": "AT1",
+            "refresh_token": "",
+        });
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        let res_env = refresh_account_token(stale_empty).await;
+        assert_eq!(
+            refresh_outcome(&res_env),
+            Some(REFRESH_OUTCOME_SKIPPED_ENCRYPTED)
+        );
+        assert!(!has_relogin_marker(&res_env));
+        assert_eq!(REFRESH_HTTP_CALLS.load(Ordering::SeqCst), calls_before);
+
+        // 2. 盘上有可用 RT -> 用盘上记录继续刷新成功
+        let disk_valid = json!({
+            "id": "acc-empty-rt-recover",
+            "uid": "uid-empty-rt-recover",
+            "variant": "cn",
+            "access_token": "AT1",
+            "refresh_token": "RT-disk",
+            "expiresAt": now + 1_000,
+        });
+        seed_accounts(&disk_valid);
+        let (url, _, server_handle) = spawn_mock_refresh_server(
+            vec![(
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "accessToken": "AT2",
+                        "refreshToken": "RT2",
+                        "expiresIn": 7200
+                    }
+                }),
+            )],
+            0,
+        )
+        .await;
+        let _override_guard = RefreshUrlOverrideGuard::set("acc-empty-rt-recover", url);
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        let res_recover = refresh_account_token(json!({
+            "id": "acc-empty-rt-recover",
+            "uid": "uid-empty-rt-recover",
+            "variant": "cn",
+            "access_token": "AT1",
+            "refresh_token": "",
+        }))
+        .await;
+        server_handle.abort();
+        assert_eq!(REFRESH_HTTP_CALLS.load(Ordering::SeqCst), calls_before + 1);
+        assert_eq!(res_recover["access_token"], "AT2");
+        assert_eq!(res_recover["refresh_token"], "RT2");
+        assert!(!has_relogin_marker(&res_recover));
+
+        // 3. 盘上同样缺 RT -> 写入「缺少 refresh token」标记
+        let disk_missing = json!({
+            "id": "acc-both-missing-rt",
+            "uid": "uid-both-missing-rt",
+            "variant": "cn",
+            "access_token": "AT1",
+            "refresh_token": "",
+        });
+        seed_accounts(&disk_missing);
+        let res_missing = refresh_account_token(disk_missing).await;
+        assert!(has_relogin_marker(&res_missing));
+        assert_eq!(
+            res_missing["needs_relogin_reason"],
+            json!(MISLABELED_RELOGIN_REASONS[0])
+        );
+    }
+
+    /// `should_retry_refresh_on_unauthorized` + `ensure_fresh_token` 遵守冷却窗口并在退避过期后允许重试。
+    #[tokio::test]
+    async fn cooldown_gate_and_401_retry_predicate_respect_backoff() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let now = now_ms();
+        let cfg = json!({"lazy_refresh_hours": 24});
+
+        // 1. 守卫纯逻辑与盘上记录检查
+        assert!(!should_retry_refresh_on_unauthorized(&json!({
+            "id": "acc-retry-guard",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+            "__at_rest": true,
+        })));
+        assert!(!should_retry_refresh_on_unauthorized(&json!({
+            "id": "acc-retry-guard",
+            "access_token": envelope(),
+            "refresh_token": "RT1",
+        })));
+        assert!(!should_retry_refresh_on_unauthorized(&json!({
+            "id": "acc-retry-guard",
+            "access_token": "AT1",
+            "refresh_token": "",
+        })));
+        assert!(!should_retry_refresh_on_unauthorized(&json!({
+            "id": "acc-retry-guard",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+            "needs_relogin": true,
+            "needs_relogin_fail_count": 1,
+            "needs_relogin_checked_at": now - 10_000,
+        })));
+        assert!(!should_retry_refresh_on_unauthorized(&json!({
+            "id": "acc-retry-guard",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+            "needs_relogin": true,
+            "needs_relogin_fail_count": 2,
+            "needs_relogin_checked_at": now - 60_000,
+        })));
+        assert!(should_retry_refresh_on_unauthorized(&json!({
+            "id": "acc-retry-guard",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+            "needs_relogin": true,
+            "needs_relogin_fail_count": 1,
+            "needs_relogin_checked_at": now - 120_000,
+        })));
+
+        // 内存快照无标记，但盘上记录处于冷却窗口内 -> 拒绝 401 重试
+        seed_accounts(&json!({
+            "id": "acc-disk-cooling",
+            "uid": "uid-disk-cooling",
+            "variant": "cn",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+            "expiresAt": now - 1_000,
+            "needs_relogin": true,
+            "needs_relogin_fail_count": 1,
+            "needs_relogin_checked_at": now - 10_000,
+        }));
+        let unmarked_snap = json!({
+            "id": "acc-disk-cooling",
+            "uid": "uid-disk-cooling",
+            "variant": "cn",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+            "expiresAt": now - 1_000,
+        });
+        assert!(!should_retry_refresh_on_unauthorized(&unmarked_snap));
+
+        // 盘上冷却期内调用 ensure_fresh_token -> 0 HTTP 请求
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        let cooling_res = ensure_fresh_token(unmarked_snap.clone(), &cfg).await;
+        assert_eq!(REFRESH_HTTP_CALLS.load(Ordering::SeqCst), calls_before);
+        assert!(has_relogin_marker(&cooling_res));
+
+        // 盘上已有未过期（28 天）新凭据而输入快照过期 -> ensure_fresh_token 对账采信，0 请求
+        seed_accounts(&json!({
+            "id": "acc-disk-fresh",
+            "uid": "uid-disk-fresh",
+            "variant": "cn",
+            "access_token": "AT2",
+            "refresh_token": "RT2",
+            "expiresAt": now + 28 * 24 * 3600 * 1000i64,
+            "refreshedAt": now - 1_000,
+        }));
+        let stale_snap = json!({
+            "id": "acc-disk-fresh",
+            "uid": "uid-disk-fresh",
+            "variant": "cn",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+            "expiresAt": now - 10_000,
+            "refreshedAt": now - 100_000,
+        });
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        let adopted_res = ensure_fresh_token(stale_snap, &cfg).await;
+        assert_eq!(REFRESH_HTTP_CALLS.load(Ordering::SeqCst), calls_before);
+        assert_eq!(adopted_res["access_token"], "AT2");
+        assert_eq!(adopted_res["refresh_token"], "RT2");
+
+        // 冷却窗口过期后：should_retry_refresh_on_unauthorized 为 true 且 ensure_fresh_token 允许重试并自愈
+        let expired_backoff_account = json!({
+            "id": "acc-backoff-expired",
+            "uid": "uid-backoff-expired",
+            "variant": "cn",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+            "expiresAt": now - 1_000,
+            "refreshedAt": now - 200_000,
+            "needs_relogin": true,
+            "needs_relogin_fail_count": 1,
+            "needs_relogin_checked_at": now - 120_000,
+        });
+        seed_accounts(&expired_backoff_account);
+        assert!(should_retry_refresh_on_unauthorized(
+            &expired_backoff_account
+        ));
+
+        let (url, server_calls, server_handle) = spawn_mock_refresh_server(
+            vec![(
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "accessToken": "AT2",
+                        "refreshToken": "RT2",
+                        "expiresIn": 28 * 24 * 3600
+                    }
+                }),
+            )],
+            0,
+        )
+        .await;
+        let _override_guard = RefreshUrlOverrideGuard::set("acc-backoff-expired", url);
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        let recovered = ensure_fresh_token(expired_backoff_account, &cfg).await;
+        server_handle.abort();
+
+        assert_eq!(REFRESH_HTTP_CALLS.load(Ordering::SeqCst), calls_before + 1);
+        assert_eq!(server_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(recovered["access_token"], "AT2");
+        assert_eq!(recovered["refresh_token"], "RT2");
+        assert!(!has_relogin_marker(&recovered));
+        let stored = crate::modules::account::find_account("acc-backoff-expired")
+            .expect("自愈后盘上记录必须存在");
+        assert_eq!(stored["access_token"], "AT2");
+        assert_eq!(stored["refresh_token"], "RT2");
+        assert!(!has_relogin_marker(&stored));
+
+        // 内存明文、盘上已成加密信封 -> 拒绝 401 重试
+        seed_accounts(&json!({
+            "id": "acc-disk-envelope",
+            "uid": "uid-disk-envelope",
+            "variant": "cn",
+            "access_token": envelope(),
+            "refresh_token": envelope(),
+        }));
+        assert!(!should_retry_refresh_on_unauthorized(&json!({
+            "id": "acc-disk-envelope",
+            "uid": "uid-disk-envelope",
+            "variant": "cn",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+        })));
+
+        // 默认 24h 惰性刷新窗口保持不变：剩余 25h 不刷新，剩余 23h 才刷新
+        let fresh_25h = json!({
+            "id": "acc-window-25h",
+            "uid": "uid-window-25h",
+            "variant": "cn",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+            "expiresAt": now + 25 * 3600 * 1000,
+        });
+        seed_accounts(&fresh_25h);
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        let kept_25h = ensure_fresh_token(fresh_25h, &cfg).await;
+        assert_eq!(REFRESH_HTTP_CALLS.load(Ordering::SeqCst), calls_before);
+        assert_eq!(kept_25h["access_token"], "AT1");
     }
 }

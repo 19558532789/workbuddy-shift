@@ -300,3 +300,188 @@
         assert!(error.failure_kind.is_none());
         assert!(error.http_status.is_none());
     }
+
+    // -----------------------------------------------------------------------
+    // 多页分页：第 1 页 401 刷新后的 AT2 必须传播到第 2 页
+    // -----------------------------------------------------------------------
+
+    struct UsageSandboxHome {
+        root: std::path::PathBuf,
+        previous: Option<std::ffi::OsString>,
+    }
+    impl UsageSandboxHome {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "workbuddy-shift-usage-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&root).expect("创建 official_usage 沙箱家目录");
+            let previous = std::env::var_os(crate::modules::config::HOME_ENV_VAR);
+            std::env::set_var(crate::modules::config::HOME_ENV_VAR, &root);
+            Self { root, previous }
+        }
+    }
+    impl Drop for UsageSandboxHome {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(v) => std::env::set_var(crate::modules::config::HOME_ENV_VAR, v),
+                None => std::env::remove_var(crate::modules::config::HOME_ENV_VAR),
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    struct UsageUrlOverrideGuard;
+    impl UsageUrlOverrideGuard {
+        fn set(account_id: &str, url: String) -> Self {
+            fetch::set_usage_url_override(Some((account_id.to_string(), url)));
+            Self
+        }
+    }
+    impl Drop for UsageUrlOverrideGuard {
+        fn drop(&mut self) {
+            fetch::set_usage_url_override(None);
+        }
+    }
+
+    async fn read_usage_stub_req(socket: &mut tokio::net::TcpStream) -> (Option<String>, String) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line).await;
+        let (mut auth, mut len) = (None, 0usize);
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" || line == "\n"
+            {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("authorization") {
+                    auth = Some(v.trim().to_string());
+                } else if k.trim().eq_ignore_ascii_case("content-length") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut buf = vec![0u8; len];
+        if len > 0 {
+            let _ = reader.read_exact(&mut buf).await;
+        }
+        (auth, String::from_utf8_lossy(&buf).to_string())
+    }
+
+    #[tokio::test]
+    async fn multi_page_fetch_account_usage_uses_refreshed_token_on_page_two() {
+        let _env = crate::modules::TEST_ENV_LOCK.lock().await;
+        let _sandbox = UsageSandboxHome::new();
+        let now = now_ms();
+        let today = local_date_at(now);
+        let yesterday = today - Duration::days(1);
+        let base_noon = Local
+            .with_ymd_and_hms(yesterday.year(), yesterday.month(), yesterday.day(), 12, 0, 0)
+            .single()
+            .expect("有效本地测试时间");
+
+        let account = json!({
+            "id": "acc-usage-page2", "uid": "uid-usage-page2", "variant": "cn",
+            "access_token": "AT1", "refresh_token": "RT1",
+            "expiresAt": now + 48 * 3600 * 1000, "refreshedAt": now - 100_000,
+        });
+        crate::modules::account::save_accounts(std::slice::from_ref(&account))
+            .expect("写入沙箱账号库");
+
+        let page1_rows: Vec<Value> = (0..OFFICIAL_USAGE_PAGE_SIZE)
+            .map(|idx| {
+                let ts = (base_noon + Duration::seconds(idx as i64 + 1))
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string();
+                json!({
+                    "requestId": format!("req-p1-{idx}"), "credit": 1.0,
+                    "model": "model-a", "client": "cli", "requestTime": ts,
+                })
+            })
+            .collect();
+        let page1_payload =
+            json!({ "code": 0, "data": { "total": OFFICIAL_USAGE_PAGE_SIZE, "data": page1_rows } })
+                .to_string();
+        let page2_ts = (base_noon + Duration::seconds(OFFICIAL_USAGE_PAGE_SIZE as i64 + 60))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let page2_payload = json!({
+            "code": 0,
+            "data": { "total": 1, "data": [{
+                "requestId": "req-p2-1", "credit": 2.5, "model": "model-a",
+                "client": "cli", "requestTime": page2_ts,
+            }] }
+        })
+        .to_string();
+
+        let live_path = WbVariant::Cn.auth_file_path();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定本地测试端口");
+        let stub_url = format!(
+            "http://{}/billing/meter/get-user-request-usage",
+            listener.local_addr().expect("读取本地端口")
+        );
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = std::sync::Arc::clone(&seen);
+
+        let handle = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            for step in 0..3 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let req = read_usage_stub_req(&mut socket).await;
+                crate::modules::locks::recover(&seen_clone).push(req);
+                let (status, reason, payload) = match step {
+                    0 => {
+                        std::fs::create_dir_all(live_path.parent().expect("live 父目录"))
+                            .expect("创建 live 目录");
+                        let live = json!({
+                            "account": {"uid": "uid-usage-page2"},
+                            "auth": {
+                                "accessToken": "AT2", "refreshToken": "RT2",
+                                "lastRefreshTime": now - 1_000, "expiresAt": now + 72 * 3600 * 1000,
+                            },
+                        });
+                        std::fs::write(&live_path, live.to_string()).expect("写入沙箱 live 凭据");
+                        (401, "Unauthorized", r#"{"code":401,"message":"unauthorized"}"#.to_string())
+                    }
+                    1 => (200, "OK", page1_payload.clone()),
+                    _ => (200, "OK", page2_payload.clone()),
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let _url_guard = UsageUrlOverrideGuard::set("acc-usage-page2", stub_url);
+        let fetched = fetch::fetch_account_usage(&account, yesterday, today)
+            .await
+            .expect("多页用量拉取应成功");
+        handle.abort();
+
+        let requests = crate::modules::locks::recover(&seen).clone();
+        assert_eq!(requests.len(), 3, "第1页(401) + 第1页重试 + 第2页共3次请求");
+        assert_eq!(requests[0].0.as_deref(), Some("Bearer AT1"));
+        assert_eq!(requests[1].0.as_deref(), Some("Bearer AT2"));
+        assert_eq!(
+            requests[2].0.as_deref(),
+            Some("Bearer AT2"),
+            "第 2 页必须使用第 1 页刷新后的 AT2，不能退回旧 AT1"
+        );
+        let page2_req: Value = serde_json::from_str(&requests[2].1).expect("合法 JSON");
+        let expected_p2_start = (base_noon + Duration::seconds(OFFICIAL_USAGE_PAGE_SIZE as i64))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        assert_eq!(page2_req["startTime"], expected_p2_start);
+        assert_eq!(fetched.reported_total, OFFICIAL_USAGE_PAGE_SIZE + 1);
+        assert_eq!(fetched.fetched_raw, OFFICIAL_USAGE_PAGE_SIZE + 1);
+    }

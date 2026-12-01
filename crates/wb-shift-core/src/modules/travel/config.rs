@@ -30,50 +30,92 @@ pub(super) fn build_travel_headers(account: &Value) -> HashMap<String, String> {
     headers
 }
 
+#[cfg(test)]
+pub(super) static TRAVEL_ENDPOINT_OVERRIDE: std::sync::Mutex<Option<(String, String)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn test_travel_endpoint(account: &Value) -> Option<String> {
+    // `TRAVEL_ENDPOINT_OVERRIDE` 是单测的注入点：中毒只可能来自用例自身 panic，
+    // 取回内部值继续用即可（不涉及任何业务状态），因此走 `recover`。
+    let guard = crate::modules::locks::recover(&TRAVEL_ENDPOINT_OVERRIDE);
+    let (key, endpoint) = guard.as_ref()?;
+    let matched = ["id", "uid"].iter().any(|field| {
+        account
+            .get(*field)
+            .and_then(Value::as_str)
+            .is_some_and(|value| value == key)
+    });
+    matched.then(|| endpoint.clone())
+}
+
+#[cfg(test)]
+fn travel_endpoint(account: &Value) -> String {
+    test_travel_endpoint(account).unwrap_or_else(|| WORKBUDDY_API_ENDPOINT.to_string())
+}
+
+#[cfg(not(test))]
+fn travel_endpoint(_account: &Value) -> &'static str {
+    WORKBUDDY_API_ENDPOINT
+}
+
 pub(super) use crate::modules::config::is_unauthorized;
 
-/// 发旅行接口请求；遇到未授权且存在 refresh token 时刷新一次并重试。
+/// 发旅行接口请求；遇到未授权且允许重试刷新时刷新一次并重试，返回 `(响应, 更新后账号)`。
+async fn travel_request_with_account(
+    path: &str,
+    method: &str,
+    body: Option<Value>,
+    account: Value,
+) -> (Value, Value) {
+    // R6-06：先尝试用本机 live 凭据解出临时副本（写开关打开时才生效）；
+    // 解不出来才回退信封提示（issue #94 的文案与形状逐字不变）。
+    let resolved = match crate::modules::at_rest::resolve_or_envelope_error(
+        &account,
+        crate::modules::at_rest::AccessMode::Write,
+    ) {
+        Ok(temp) => temp,
+        Err(err) => return (json!({"code": -2, "message": err}), account),
+    };
+    let mut working_account = resolved.unwrap_or(account);
+    let url = format!("{}{path}", travel_endpoint(&working_account));
+    let headers = build_travel_headers(&working_account);
+    let mut resp = http_request(&url, method, body.clone(), Some(&headers)).await;
+    if crate::modules::at_rest::is_temp(&working_account) {
+        // 临时副本的令牌来自客户端：401 只重读 live 一次，**绝不**调刷新接口。
+        if is_unauthorized(&resp) {
+            if let Some(fresh) =
+                crate::modules::at_rest::reread_after_unauthorized(&working_account)
+            {
+                let headers = build_travel_headers(&fresh);
+                resp = http_request(&url, method, body, Some(&headers)).await;
+                working_account = fresh;
+            }
+        }
+        return (resp, working_account);
+    }
+    if is_unauthorized(&resp)
+        && crate::modules::refresh::should_retry_refresh_on_unauthorized(&working_account)
+    {
+        let refreshed = refresh_account_token(working_account).await;
+        let headers = build_travel_headers(&refreshed);
+        resp = http_request(&url, method, body, Some(&headers)).await;
+        working_account = refreshed;
+    }
+    (resp, working_account)
+}
+
+/// 发旅行接口请求；遇到未授权且允许重试刷新时刷新一次并重试。
+#[cfg(test)]
 pub(super) async fn travel_request(
     path: &str,
     method: &str,
     body: Option<Value>,
     account: &Value,
 ) -> Value {
-    // R6-06：先尝试用本机 live 凭据解出临时副本（写开关打开时才生效）；
-    // 解不出来才回退信封提示（issue #94 的文案与形状逐字不变）。
-    let resolved = match crate::modules::at_rest::resolve_or_envelope_error(
-        account,
-        crate::modules::at_rest::AccessMode::Write,
-    ) {
-        Ok(temp) => temp,
-        Err(err) => return json!({"code": -2, "message": err}),
-    };
-    let account = resolved.as_ref().unwrap_or(account);
-    let url = format!("{WORKBUDDY_API_ENDPOINT}{path}");
-    let headers = build_travel_headers(account);
-    let mut resp = http_request(&url, method, body.clone(), Some(&headers)).await;
-    if crate::modules::at_rest::is_temp(account) {
-        // 临时副本的令牌来自客户端：401 只重读 live 一次，**绝不**调刷新接口。
-        if is_unauthorized(&resp) {
-            if let Some(fresh) = crate::modules::at_rest::reread_after_unauthorized(account) {
-                let headers = build_travel_headers(&fresh);
-                resp = http_request(&url, method, body, Some(&headers)).await;
-            }
-        }
-        return resp;
-    }
-    if is_unauthorized(&resp)
-        && !account
-            .get("refresh_token")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .is_empty()
-    {
-        let refreshed = refresh_account_token(account.clone()).await;
-        let headers = build_travel_headers(&refreshed);
-        resp = http_request(&url, method, body, Some(&headers)).await;
-    }
-    resp
+    travel_request_with_account(path, method, body, account.clone())
+        .await
+        .0
 }
 
 pub(super) fn resp_error(resp: &Value, fallback_code: i64) -> String {
@@ -84,9 +126,11 @@ pub(super) fn resp_error(resp: &Value, fallback_code: i64) -> String {
         .unwrap_or_else(|| format!("code={fallback_code}"))
 }
 
-/// 读取旅行配置（地点列表等）。返回 `{ ok, enabled, locations: [{ id, name }] }`。
-pub(super) async fn fetch_travel_config(account: &Value) -> Value {
-    let resp = travel_request(&format!("{TRAVEL_API_PREFIX}/config"), "GET", None, account).await;
+/// 读取旅行配置（地点列表等）。返回 `({ ok, enabled, locations: [{ id, name }] }, 更新后账号)`。
+pub(super) async fn fetch_travel_config(account: Value) -> (Value, Value) {
+    let (resp, account) =
+        travel_request_with_account(&format!("{TRAVEL_API_PREFIX}/config"), "GET", None, account)
+            .await;
     let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
     if code == 0 || code == 200 {
         let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
@@ -104,68 +148,85 @@ pub(super) async fn fetch_travel_config(account: &Value) -> Value {
                 })
             })
             .collect();
-        return json!({
-            "ok": true,
-            "enabled": enabled_flag && !locations.is_empty(),
-            "locations": locations,
-        });
+        return (
+            json!({
+                "ok": true,
+                "enabled": enabled_flag && !locations.is_empty(),
+                "locations": locations,
+            }),
+            account,
+        );
     }
-    json!({
-        "ok": false,
-        "error": resp_error(&resp, code),
-    })
+    (
+        json!({
+            "ok": false,
+            "error": resp_error(&resp, code),
+        }),
+        account,
+    )
 }
 
 /// 读取当前旅行状态。缺 state / 未知 state 视为失败，避免被当成 idle 后误标已领取。
 ///
 /// 官方以 `data.state` + `data.daily_limit_reached` 判断能否派出：
 /// arrived → 领奖；traveling → 等待；idle 且未达每日上限 → 可 depart。
-pub(super) async fn fetch_travel_status(account: &Value) -> Value {
-    let resp = travel_request(&format!("{TRAVEL_API_PREFIX}/status"), "GET", None, account).await;
+pub(super) async fn fetch_travel_status(account: Value) -> (Value, Value) {
+    let (resp, account) =
+        travel_request_with_account(&format!("{TRAVEL_API_PREFIX}/status"), "GET", None, account)
+            .await;
     let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
     if code == 0 || code == 200 {
         let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
         let raw_state = data.get("state").and_then(Value::as_str);
         let Some(state) = parse_travel_state(raw_state) else {
-            return json!({
-                "ok": false,
-                "error": match raw_state {
-                    Some(value) if !value.trim().is_empty() => format!("unknown travel state: {value}"),
-                    _ => "missing travel state".to_string(),
-                },
-            });
+            return (
+                json!({
+                    "ok": false,
+                    "error": match raw_state {
+                        Some(value) if !value.trim().is_empty() => format!("unknown travel state: {value}"),
+                        _ => "missing travel state".to_string(),
+                    },
+                }),
+                account,
+            );
         };
-        return json!({
-            "ok": true,
-            "state": state,
-            "locationId": data
-                .get("location")
-                .and_then(|l| l.get("id"))
-                .cloned()
-                .unwrap_or(Value::Null),
-            "departAt": data.get("depart_at").and_then(Value::as_i64).unwrap_or(0),
-            "arriveAt": data.get("arrive_at").and_then(Value::as_i64).unwrap_or(0),
-            "dailyLimitReached": data.get("daily_limit_reached").and_then(Value::as_bool).unwrap_or(false),
-            "buddyId": data.get("buddy_id").and_then(Value::as_i64).unwrap_or(0),
-            "recordId": data.get("record_id").and_then(Value::as_i64).unwrap_or(0),
-            "serverNow": data.get("server_now").and_then(Value::as_i64).unwrap_or(0),
-            "locationName": data
-                .get("location")
-                .and_then(|location| location.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-            "rewardCredit": data.get("reward_credit").cloned().unwrap_or(Value::Null),
-        });
+        return (
+            json!({
+                "ok": true,
+                "state": state,
+                "locationId": data
+                    .get("location")
+                    .and_then(|l| l.get("id"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                "departAt": data.get("depart_at").and_then(Value::as_i64).unwrap_or(0),
+                "arriveAt": data.get("arrive_at").and_then(Value::as_i64).unwrap_or(0),
+                "dailyLimitReached": data.get("daily_limit_reached").and_then(Value::as_bool).unwrap_or(false),
+                "buddyId": data.get("buddy_id").and_then(Value::as_i64).unwrap_or(0),
+                "recordId": data.get("record_id").and_then(Value::as_i64).unwrap_or(0),
+                "serverNow": data.get("server_now").and_then(Value::as_i64).unwrap_or(0),
+                "locationName": data
+                    .get("location")
+                    .and_then(|location| location.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                "rewardCredit": data.get("reward_credit").cloned().unwrap_or(Value::Null),
+            }),
+            account,
+        );
     }
-    json!({
-        "ok": false,
-        "error": resp_error(&resp, code),
-    })
+    (
+        json!({
+            "ok": false,
+            "error": resp_error(&resp, code),
+        }),
+        account,
+    )
 }
 
-/// 派猫猫旅行（depart）。返回 `{ ok, state }` 或 `{ ok:false, message }`。
-pub(super) async fn depart_travel(account: &Value, location_id: &Value) -> Value {
-    let resp = travel_request(
+/// 派猫猫旅行（depart）。返回 `({ ok, state } | { ok:false, message }, 更新后账号)`。
+pub(super) async fn depart_travel(account: Value, location_id: &Value) -> (Value, Value) {
+    let (resp, account) = travel_request_with_account(
         &format!("{TRAVEL_API_PREFIX}/depart"),
         "POST",
         Some(json!({ "location_id": location_id })),
@@ -175,26 +236,32 @@ pub(super) async fn depart_travel(account: &Value, location_id: &Value) -> Value
     let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
     if code == 0 || code == 200 {
         let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
-        return json!({
-            "ok": true,
-            "state": data.get("state").and_then(Value::as_str).unwrap_or("traveling"),
-        });
+        return (
+            json!({
+                "ok": true,
+                "state": data.get("state").and_then(Value::as_str).unwrap_or("traveling"),
+            }),
+            account,
+        );
     }
-    json!({
-        "ok": false,
-        "code": code,
-        "message": resp_error(&resp, code),
-    })
+    (
+        json!({
+            "ok": false,
+            "code": code,
+            "message": resp_error(&resp, code),
+        }),
+        account,
+    )
 }
 
-/// 领取旅行奖励（state==='arrived' 时调用）。返回 `{ ok, rewardCredit }` 或 `{ ok:false, message }`。
-pub(super) async fn claim_travel(account: &Value, record_id: i64) -> Value {
+/// 领取旅行奖励（state==='arrived' 时调用）。返回 `({ ok, rewardCredit } | { ok:false, message }, 更新后账号)`。
+pub(super) async fn claim_travel(account: Value, record_id: i64) -> (Value, Value) {
     let payload = if record_id > 0 {
         json!({ "record_id": record_id })
     } else {
         json!({})
     };
-    let resp = travel_request(
+    let (resp, account) = travel_request_with_account(
         &format!("{TRAVEL_API_PREFIX}/claim"),
         "POST",
         Some(payload),
@@ -207,11 +274,17 @@ pub(super) async fn claim_travel(account: &Value, record_id: i64) -> Value {
         let reward_credit = data
             .get("reward_credit")
             .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)));
-        return json!({ "ok": true, "rewardCredit": reward_credit });
+        return (
+            json!({ "ok": true, "rewardCredit": reward_credit }),
+            account,
+        );
     }
-    json!({
-        "ok": false,
-        "code": code,
-        "message": resp_error(&resp, code),
-    })
+    (
+        json!({
+            "ok": false,
+            "code": code,
+            "message": resp_error(&resp, code),
+        }),
+        account,
+    )
 }

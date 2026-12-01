@@ -126,56 +126,79 @@ pub(super) fn is_transport_error(response: &Value) -> bool {
             .is_some_and(|message| !message.trim().is_empty())
 }
 
-/// 发起需要账号身份的 JSON POST 请求。
-///
-/// 资源查询和官方用量查询必须共用这条链路：先按现有惰性策略保证 token
-/// 新鲜，遇到未授权时使用 refresh token 重试一次。调用方只拿到上游 JSON，
-/// 不会把认证字段拼进返回值。
-pub async fn authenticated_post(account: &Value, url: &str, body: Value) -> Value {
-    // R6-06：先尝试用本机 live 凭据解出临时副本（信封账号 + 只读开关打开时才生效）；
-    // 解不出来才回退信封提示（issue #94 的文案与形状逐字不变）。
-    let resolved = match at_rest::resolve_or_envelope_error(account, at_rest::AccessMode::ReadOnly)
-    {
-        Ok(temp) => temp,
-        Err(err) => return json!({"code": -2, "message": err}),
-    };
-    let account = resolved.as_ref().unwrap_or(account);
-    if at_rest::is_temp(account) {
-        // 临时副本没有 refresh token：401 时只重读 live 一次，**绝不**调刷新接口。
-        let mut response = post_with_account(account, url, body.clone()).await;
-        if is_unauthorized(&response) {
-            if let Some(fresh) = at_rest::reread_after_unauthorized(account) {
-                response = post_with_account(&fresh, url, body).await;
-            }
-        }
-        return response;
-    }
-    let config = load_checkin_config();
-    let mut working_account = ensure_fresh_token(account.clone(), &config).await;
-    let mut response = post_with_account(&working_account, url, body.clone()).await;
-
-    if is_unauthorized(&response)
-        && !working_account
-            .get("refresh_token")
-            .and_then(|value| value.as_str())
-            .unwrap_or("")
-            .is_empty()
-    {
-        working_account = refresh_account_token(working_account).await;
-        response = post_with_account(&working_account, url, body).await;
-    }
-
-    response
+pub(crate) async fn authenticated_post_with_account(
+    account: Value,
+    url: &str,
+    body: Value,
+) -> (Value, Value) {
+    authenticated_request(account, url, "POST", Some(body), true).await
 }
 
-async fn post_with_account(account: &Value, url: &str, body: Value) -> Value {
-    let headers = resource_auth_headers(account, request_origin(url));
-    let response = http_request(url, "POST", Some(body.clone()), Some(&headers)).await;
-    if is_transport_error(&response) {
-        http_request(url, "POST", Some(body), Some(&headers)).await
+/// 发起需要账号身份的 JSON POST 请求。
+///
+/// 保持既有的只读返回签名，内部转发到 [`authenticated_post_with_account`]。
+pub async fn authenticated_post(account: &Value, url: &str, body: Value) -> Value {
+    authenticated_post_with_account(account.clone(), url, body)
+        .await
+        .0
+}
+
+async fn send_req(
+    account: &Value,
+    url: &str,
+    method: &str,
+    body: Option<&Value>,
+    resource_headers: bool,
+) -> Value {
+    let headers = if resource_headers {
+        resource_auth_headers(account, request_origin(url))
+    } else {
+        build_auth_headers(account)
+    };
+    let response = http_request(url, method, body.cloned(), Some(&headers)).await;
+    if method == "POST" && is_transport_error(&response) {
+        http_request(url, method, body.cloned(), Some(&headers)).await
     } else {
         response
     }
+}
+
+async fn authenticated_request(
+    account: Value,
+    url: &str,
+    method: &str,
+    body: Option<Value>,
+    res_hdrs: bool,
+) -> (Value, Value) {
+    // R6-06：先尝试用本机 live 凭据解出临时副本（信封账号 + 只读开关打开时才生效）；
+    // 解不出来才回退信封提示（issue #94 的文案与形状逐字不变）。
+    let resolved = match at_rest::resolve_or_envelope_error(&account, at_rest::AccessMode::ReadOnly)
+    {
+        Ok(temp) => temp,
+        Err(err) => return (json!({"code": -2, "message": err}), account),
+    };
+    let mut working_account = resolved.unwrap_or(account);
+    if at_rest::is_temp(&working_account) {
+        // 临时副本没有 refresh token：401 时只重读 live 一次，**绝不**调刷新接口。
+        let mut resp = send_req(&working_account, url, method, body.as_ref(), res_hdrs).await;
+        if is_unauthorized(&resp) {
+            if let Some(fresh) = at_rest::reread_after_unauthorized(&working_account) {
+                working_account = fresh;
+                resp = send_req(&working_account, url, method, body.as_ref(), res_hdrs).await;
+            }
+        }
+        return (resp, working_account);
+    }
+    let config = load_checkin_config();
+    working_account = ensure_fresh_token(working_account, &config).await;
+    let mut resp = send_req(&working_account, url, method, body.as_ref(), res_hdrs).await;
+    if is_unauthorized(&resp)
+        && crate::modules::refresh::should_retry_refresh_on_unauthorized(&working_account)
+    {
+        working_account = refresh_account_token(working_account).await;
+        resp = send_req(&working_account, url, method, body.as_ref(), res_hdrs).await;
+    }
+    (resp, working_account)
 }
 
 pub(super) fn request_origin(url: &str) -> &'static str {
@@ -269,16 +292,24 @@ pub fn api_base_for(account: &Value) -> &'static str {
     }
 }
 
+fn request_base_for(account: &Value) -> std::borrow::Cow<'static, str> {
+    #[cfg(test)]
+    if let Some(base) = super::tests::api_base_override(account) {
+        return std::borrow::Cow::Owned(base);
+    }
+    std::borrow::Cow::Borrowed(api_base_for(account))
+}
+
 /// 依次尝试路径候选，**只有 404 才回落**到下一个候选。
 ///
 /// 401/403/10085/传输错误都必须原样返回：把它们当成「路径不对」会掩盖真因，
 /// 也会让上层误判为可重试（见 design D4 与 credits 既有契约）。
 async fn post_with_fallback(account: &Value, paths: &[String], body: Value) -> Value {
-    let base = api_base_for(account);
+    let base = request_base_for(account);
     let mut last = json!({"code": -1, "message": "无可用接口路径"});
     for (index, path) in paths.iter().enumerate() {
         let url = format!("{base}{path}");
-        let response = post_with_account(account, &url, body.clone()).await;
+        let response = send_req(account, &url, "POST", Some(&body), true).await;
         if index + 1 == paths.len() || !is_route_missing(&response) {
             return response;
         }
@@ -337,11 +368,7 @@ pub(super) async fn fetch_new_resource_responses(account: &Value) -> NewResource
         };
     }
 
-    let can_refresh = working_account
-        .get("refresh_token")
-        .and_then(Value::as_str)
-        .is_some_and(|token| !token.trim().is_empty());
-    if !can_refresh {
+    if !crate::modules::refresh::should_retry_refresh_on_unauthorized(&working_account) {
         return NewResourceResponses {
             account: working_account,
             summary,
@@ -405,16 +432,12 @@ pub(super) async fn fetch_legacy_credit(account: &Value, now: i64) -> Value {
     let mut working_account = ensure_fresh_token(account.clone(), &config).await;
     let mut response = fetch_legacy_user_resource(&working_account).await;
     if is_unauthorized(&response)
-        && !working_account
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .is_empty()
+        && crate::modules::refresh::should_retry_refresh_on_unauthorized(&working_account)
     {
         working_account = refresh_account_token(working_account).await;
         response = fetch_legacy_user_resource(&working_account).await;
     }
-    legacy_credit_result(account, &response, now)
+    legacy_credit_result(&working_account, &response, now)
 }
 
 /// 旧接口响应 → 积分结果：成功走正常投影，失败带可读错误。
@@ -430,15 +453,14 @@ pub(super) fn legacy_credit_result(account: &Value, response: &Value, now: i64) 
     credit_failure_result(account, response)
 }
 
-/// 企业配额取数：注入企业 ID 后复用 `authenticated_post`（惰性刷新 + 401 重试一次
+/// 企业配额取数：注入企业 ID 后复用 `authenticated_post_with_account`（惰性刷新 + 401 重试一次
 /// + 信封短路全部继承），域名沿用 `api_base_for` 的档位分派。
 pub(super) async fn fetch_enterprise_credit(
-    account: &Value,
+    mut account: Value,
     enterprise_id: &str,
     now: i64,
 ) -> Value {
-    let mut working_account = account.clone();
-    if let Some(object) = working_account.as_object_mut() {
+    if let Some(object) = account.as_object_mut() {
         // 补拉场景账号数据里没有 enterpriseId：先注入再发请求，
         // 让既有请求头链路带上 X-Enterprise-Id / X-Tenant-Id。
         object.insert(
@@ -446,17 +468,18 @@ pub(super) async fn fetch_enterprise_credit(
             Value::String(enterprise_id.to_string()),
         );
     }
-    let url = format!("{}{ENTERPRISE_USAGE_PATH}", api_base_for(&working_account));
-    let response = authenticated_post(&working_account, &url, json!({})).await;
-    enterprise_credit_result(account, &response, now)
+    let url = format!("{}{ENTERPRISE_USAGE_PATH}", request_base_for(&account));
+    let (response, updated_account) =
+        authenticated_post_with_account(account, &url, json!({})).await;
+    enterprise_credit_result(&updated_account, &response, now)
 }
 
 /// `type` 兜底判定为企业版但账号数据缺 `enterpriseId`（如历史备份）时，
 /// 从 `/console/accounts` 补拉一次（对齐 WorkDaddy `resolveEnterpriseId`）。
-/// 单次尝试、不触发 token 刷新；失败返回 `None`，由调用方给出可读错误。
-pub(super) async fn resolve_enterprise_id(account: &Value) -> Option<String> {
-    let url = format!("{}{ENTERPRISE_ACCOUNTS_PATH}", api_base_for(account));
-    let headers = build_auth_headers(account);
-    let response = http_request(&url, "GET", None, Some(&headers)).await;
-    enterprise_id_from_accounts(&response)
+/// 按惰性策略保证 token 新鲜并在 401 且允许重试时刷新一次，返回 `(enterpriseId, 更新后账号)`。
+pub(super) async fn resolve_enterprise_id(account: Value) -> (Option<String>, Value) {
+    let url = format!("{}{ENTERPRISE_ACCOUNTS_PATH}", request_base_for(&account));
+    let (response, working_account) =
+        authenticated_request(account, &url, "GET", None, false).await;
+    (enterprise_id_from_accounts(&response), working_account)
 }

@@ -4,12 +4,41 @@ use super::aggregate::*;
 use super::parse::*;
 use super::*;
 
+#[cfg(test)]
+static USAGE_URL_OVERRIDE: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(super) fn set_usage_url_override(entry: Option<(String, String)>) {
+    // 仅用于单测按账号 id/uid 注入本地 TcpListener 桩地址；中毒只来自测试 panic，可安全恢复。
+    *crate::modules::locks::recover(&USAGE_URL_OVERRIDE) = entry;
+}
+
+fn fetch_usage_url(account: &Value) -> std::borrow::Cow<'static, str> {
+    #[cfg(test)]
+    {
+        // 单测按账号 id/uid 匹配本地桩地址，避免影响并行用例的 official_usage_url_for 断言。
+        let guard = crate::modules::locks::recover(&USAGE_URL_OVERRIDE);
+        if let Some((key, url)) = guard.as_ref() {
+            let matched = ["id", "uid"].iter().any(|field| {
+                account
+                    .get(*field)
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| value == key)
+            });
+            if matched {
+                return std::borrow::Cow::Owned(url.clone());
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(official_usage_url_for(account))
+}
+
 pub(super) async fn fetch_account_usage(
     account: &Value,
     range_start: NaiveDate,
     range_end: NaiveDate,
 ) -> Result<AccountFetch, UsageFetchError> {
-    let url = official_usage_url_for(account);
+    let url = fetch_usage_url(account);
     let end_time = format!("{range_end} 23:59:59");
     let mut start_time = format!("{range_start} 00:00:00");
     let mut rounds = 0usize;
@@ -17,11 +46,12 @@ pub(super) async fn fetch_account_usage(
     let mut rows = Vec::new();
     let mut seen_request_ids = HashSet::new();
     let mut previous_newest: Option<i64> = None;
+    let mut working_account = account.clone();
 
     loop {
-        let response = authenticated_post(
-            account,
-            url,
+        let (response, updated) = crate::modules::credits::http::authenticated_post_with_account(
+            working_account,
+            &url,
             json!({
                 "startTime": start_time,
                 "endTime": end_time,
@@ -30,6 +60,7 @@ pub(super) async fn fetch_account_usage(
             }),
         )
         .await;
+        working_account = updated;
         let page = parse_page(&response)?;
         fetched_raw += page.raw_len;
         let newest_ts = page.rows.iter().map(|row| row.request_ts).max();
