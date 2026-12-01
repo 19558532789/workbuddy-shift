@@ -11,7 +11,12 @@ import type {
   GithubConfig,
   UpdateInfo,
 } from "@/lib/types";
-import { GITHUB_RELEASE_URL, GITHUB_REPOSITORY_URL, openReleaseUrl } from "@/lib/update";
+import {
+  GITHUB_RELEASE_URL,
+  GITHUB_REPOSITORY_URL,
+  isUpdateBusyMessage,
+  openReleaseUrl,
+} from "@/lib/update";
 import { useUpdateState } from "@/hooks/use-update-state";
 import { demoModeEnabled } from "@/lib/demo-mode";
 import { cn } from "@/lib/utils";
@@ -165,8 +170,8 @@ export function UpdateCard() {
       setInfo(r);
       if (!r.ok) {
         // BUSY 是「有任务在跑」而不是失败：用 info 级别的提示，不吓用户。
-        const busy = /正在进行|请稍候/.test(r.message ?? r.error ?? "");
-        const notify = busy ? toast.info : toast.error;
+        // 判据与侧栏版本号入口同源（`@/lib/update`），不在这里再维护一份正则。
+        const notify = isUpdateBusyMessage(r.message, r.error) ? toast.info : toast.error;
         notify("检查更新失败", { description: r.message || r.error });
       }
     } catch (e) {
