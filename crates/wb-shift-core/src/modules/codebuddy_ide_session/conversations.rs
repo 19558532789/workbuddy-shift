@@ -400,6 +400,10 @@ pub(super) fn migrate_sessions(
 /// 迁移内核（库路径与备份 kind 根已解析），供单测注入临时目录。
 ///
 /// `backup_root` 是**kind 根**：每次调用在它下面新建唯一目录，且**绝不删除**已有备份。
+///
+/// 事务提交成功后为每条**真的改了归属**的会话写一条归属边界（R10-02b）：迁移把整段历史
+/// 整行换到目标账号，文件级归属随之翻到目标；没有这条边界，迁移前（来源账号）的历史也会
+/// 一起算到目标头上。
 pub(super) fn migrate_sessions_in(
     path: &Path,
     backup_root: &Path,
@@ -410,6 +414,12 @@ pub(super) fn migrate_sessions_in(
     if !is_safe_uid(source_uid) || !is_safe_uid(target_uid) {
         return Err("账号 uid 非法，无法迁移会话".to_string());
     }
+    // 归属边界的时刻：取在**动库之前**（备份 + 事务都在它之后）。用提交后的时刻会把
+    // 「迁移过程中已经写进正文的行」算成来源历史，而那些行本就属于目标账号。
+    let boundary_ms = crate::modules::config::now_ms();
+    // 索引落在工具存储根下：由备份 kind 根（`<store>/backups/<kind>`）反推；反推不出来
+    // （单测注入的临时目录）就整块跳过，绝不把索引写到不相干的目录里。
+    let origin_store_root = crate::modules::usage_origin::store_root_from_backup_root(backup_root);
     let conn =
         Connection::open(path).map_err(|error| format!("打开 CodeBuddy 会话库失败：{error}"))?;
     conn.busy_timeout(BUSY_TIMEOUT)
@@ -425,6 +435,8 @@ pub(super) fn migrate_sessions_in(
     let mut copied: Vec<Value> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();
     let mut errors: Vec<Value> = Vec::new();
+    // 本轮**真的改了归属**的会话 id（事务提交后才写归属边界）。
+    let mut migrated: Vec<String> = Vec::new();
     // `revision` / `conversation_runtime_sources` 是「尽力而为」的附加信息：旧版 CLI 没有时
     // 只改归属，不因此整次失败。
     let update_conversation = if has_column(&conn, "conversations", "revision") {
@@ -480,6 +492,7 @@ pub(super) fn migrate_sessions_in(
             "newId": id,
             "messages": 0,
         }));
+        migrated.push(id.clone());
     }
     // 报告条目带 `store = db`：前端按**条目**区分「迁移」与「旧目录树的真复制」。
     for item in copied.iter_mut().chain(errors.iter_mut()) {
@@ -487,6 +500,21 @@ pub(super) fn migrate_sessions_in(
     }
     tx.commit()
         .map_err(|error| format!("提交会话库事务失败：{error}"))?;
+
+    // 事务已提交（库里那一行的 `user_id` 已经是目标账号）：这时才写归属边界。
+    // 写不进去只影响归属（退回「文件自身 uid」），**不得**把一次已经成功的迁移报成失败
+    // ——`record_migrate_quiet` 的签名里没有 `Result`，从类型上就不可能冒泡。
+    if let Some(store_root) = &origin_store_root {
+        for session_id in &migrated {
+            crate::modules::usage_origin::record_migrate_quiet(
+                store_root,
+                crate::modules::usage_origin::NS_CODEBUDDY_LIB,
+                session_id,
+                boundary_ms,
+                source_uid,
+            );
+        }
+    }
 
     Ok(json!({
         "sourceUid": source_uid,

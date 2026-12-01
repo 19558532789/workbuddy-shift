@@ -235,6 +235,10 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
 
     let cn_roots = existing_roots(&roots.workbuddy);
     let cn_complete = !cn_roots.is_empty();
+    // 来源根存在才允许按存活键回收该命名空间（根缺失时不能判定会话已消失）。
+    if cn_complete {
+        attribution.note_scanned(namespace_for_variant(WbVariant::Cn));
+    }
     let (mut workbuddy, cn_sessions) = source_from_roots_with_sessions(
         &cn_roots,
         "workbuddy",
@@ -255,6 +259,9 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
     // 同一段历史只计一次，归属取首次命中的段（否则跨档位合计会翻倍）。
     let ai_roots = existing_roots(&roots.workbuddy_ai);
     let ai_complete = !ai_roots.is_empty();
+    if ai_complete {
+        attribution.note_scanned(namespace_for_variant(WbVariant::Ai));
+    }
     let (mut workbuddy_ai, ai_sessions) = source_from_roots_with_sessions(
         &ai_roots,
         "workbuddy-ai",
@@ -280,6 +287,11 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
     let codebuddy_uids = session_uid_index_at_codebuddy(&roots.codebuddy_home);
     let codebuddy_cli_root = roots.codebuddy_cli();
     let cli_complete = codebuddy_cli_root.is_dir();
+    // `~/.codebuddy/projects` 不存在时（没装 CLI / 只有 IDE，本机就是这种）**不能**回收
+    // `cb:library`：那会把复制/迁移刚写进去的边界当成死条目清掉（R10-02b）。
+    if cli_complete {
+        attribution.note_scanned(usage_origin::NS_CODEBUDDY_LIB);
+    }
     let (mut cli, cli_sessions) = source_with_sessions_attributed(
         codebuddy_cli_root,
         "codebuddy-cli",
@@ -300,6 +312,8 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
     // `WorkBuddy/` 是 WorkBuddy 客户端内置扩展写的空壳，**不扫**：日常用量已经在
     // 国内版 JSONL 里，扫它会把同一份用量重复计一次。
     // R6-07：三个 IDE 来源共用一份 ide 指纹集合（同名 ids 不会跨客户端撞车）。
+    let vscode_complete = ide_client_root_present(&roots.codebuddy_ide, "VSCode");
+    note_ide_scanned(&mut attribution, "VSCode", vscode_complete);
     let (mut vscode_ext, vscode_sessions) = ide_client_source_with_sessions(
         roots.codebuddy_ide.clone(),
         "VSCode",
@@ -308,7 +322,6 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
         &ide_projects,
         &mut attribution,
     );
-    let vscode_complete = ide_client_root_present(&roots.codebuddy_ide, "VSCode");
     history::record_and_merge(
         &mut history,
         "vscode-ext",
@@ -316,6 +329,8 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
         &vscode_sessions,
         &mut vscode_ext,
     );
+    let jetbrains_complete = ide_client_root_present(&roots.codebuddy_ide, "JetBrains");
+    note_ide_scanned(&mut attribution, "JetBrains", jetbrains_complete);
     let (mut jetbrains, jetbrains_sessions) = ide_client_source_with_sessions(
         roots.codebuddy_ide.clone(),
         "JetBrains",
@@ -324,7 +339,6 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
         &ide_projects,
         &mut attribution,
     );
-    let jetbrains_complete = ide_client_root_present(&roots.codebuddy_ide, "JetBrains");
     history::record_and_merge(
         &mut history,
         "jetbrains",
@@ -333,6 +347,7 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
         &mut jetbrains,
     );
     let ide_complete = ide_client_root_present(&roots.codebuddy_ide, "CodeBuddyIDE");
+    note_ide_scanned(&mut attribution, "CodeBuddyIDE", ide_complete);
     let (mut codebuddy_ide, ide_sessions) = ide_client_source_with_sessions(
         roots.codebuddy_ide,
         "CodeBuddyIDE",
@@ -361,6 +376,17 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
 /// 一次性回填的包一层：失败/已回填都不影响统计（`backfill_at` 内部只记日志）。
 fn backfill_once_at(store_root: &Path) {
     let _ = usage_origin::backfill_at(store_root);
+}
+
+/// 登记「该 IDE 客户端的来源根存在」：GC 只回收登记过的命名空间（见
+/// [`Attribution::note_scanned`]）。
+///
+/// 命名空间由 `client_dir` 反查（与扫描侧同一份映射），不在调用点手拼字符串：客户端名
+/// 一旦改名，两处会同时变。
+fn note_ide_scanned(attribution: &mut Attribution, client: &str, present: bool) {
+    if let (true, Some(namespace)) = (present, Attribution::ide_namespace(client)) {
+        attribution.note_scanned(namespace);
+    }
 }
 
 // ---------------------------------------------------------------------------
