@@ -10,7 +10,7 @@ import { useCreditBarTones, creditBarTone } from "@/lib/credit-bar-palette";
 import { formatAmount, formatFullDateTime } from "@/lib/format";
 import type { AccountMeta, CreditExpiry, CreditResource } from "@/lib/types";
 
-import { expiryClass, formatCreditExpiry, formatCreditUpdatedAt, creditResources } from "./formatters";
+import { expiryTextClass, formatCreditExpiry, formatCreditUpdatedAt, creditResources } from "./formatters";
 interface AccountCreditSectionProps {
   account: AccountMeta;
   compact: boolean;
@@ -168,14 +168,18 @@ export function CreditResourceRow({ resource, compact, placeholderLabel }: { res
   // 三档与「全部积分包」弹窗、积分明细页保持一致（判定本体在 lib/credit-bar-palette，
   // 两处共用同一份实现）：24 小时内到期红 / 即将过期橙 / 正常可用色。
   // 正常可用默认主题蓝，可在「设置 → 外观 → 积分条状态色」切成绿。
-  const barTone = resource ? creditBarTone(resource, tones, Date.now()) : tones.normal;
+  // 条与文字取**同一个** `now`：两次 `Date.now()` 恰好跨过 24 小时边界时，
+  // 会出现「条红字橙」这种只在那一帧出现、却又能被截图下来的分叉。
+  const now = Date.now();
+  const barTone = resource ? creditBarTone(resource, tones, now) : tones.normal;
+  const textTone = resource ? expiryTextClass(resource, now) : undefined;
   const title = resource ? `${name} · 剩余 ${formatAmount(resource.remaining)} / ${formatAmount(resource.total)} · ${expiryTitle}` : undefined;
   return (
     <div className={cn("min-w-0", placeholder && "invisible")} aria-hidden={placeholder || undefined} title={title}>
       <div className={cn("grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3", compact ? "text-[11px]" : "text-xs")}>
         <span className={cn("rounded-lg bg-muted/80 font-medium tabular-nums text-foreground", compact ? "px-1.5 py-0.5" : "px-2 py-1")}>{remainingText}</span>
         <span className="truncate text-muted-foreground">{name}</span>
-        <span className={cn("whitespace-nowrap tabular-nums", resource && expiryClass(resource.expired, resource.expiringSoon))}>{expiryText}</span>
+        <span className={cn("whitespace-nowrap tabular-nums", textTone)}>{expiryText}</span>
       </div>
       <div className={cn("h-1 overflow-hidden rounded-full bg-muted", compact ? "mt-1" : "mt-1.5")} aria-hidden="true">
         <div className={cn("h-full rounded-full", barTone)} style={{ width: `${ratio}%` }} />
