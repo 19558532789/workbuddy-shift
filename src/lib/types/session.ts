@@ -435,6 +435,12 @@ export interface SessionGroupPruneReport {
   groupIds: string[];
 }
 
+/** 「修复同步记录」的结果：只摘失效基线，不动会话内容。 */
+export interface SessionLinkRepairReport {
+  fixedPairs: number;
+  remainingGroups: number;
+}
+
 export interface SessionGroupDetail extends SessionGroupSummary {
   members: SessionGroupMemberDetail[];
   addTargets: AccountMeta[];

@@ -699,3 +699,25 @@ fn throttled_event_shows_count_and_outcomes_sum_by_count() {
 
     std::fs::remove_dir_all(&dir).expect("清理临时目录");
 }
+
+/// R12 / #54：诊断包要能自证「已摘除 N 条失效基线」（对外承诺的一条）。
+#[test]
+fn report_prints_removed_dangling_baselines() {
+    let (dir, log) = temp_log("link-dangling");
+    let facts = ReportFacts {
+        link: Some(facts::LinkFacts {
+            groups: 2,
+            members: 3,
+            active: 3,
+            dangling_pairs: 4,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let report = build_report(&input(), &base_sources(log, facts));
+    assert!(
+        report.contains("已摘除失效基线: 4 条"),
+        "诊断包缺少失效基线计数：\n{report}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

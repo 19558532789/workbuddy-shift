@@ -367,6 +367,17 @@ pub(crate) struct SessionGroupPruneRequest {
     pub(crate) dry_run: bool,
 }
 
+/// `POST /api/session-links/repair`。
+///
+/// 只清理失效的配对基线，不动任何会话内容；没有可修条目时不写盘。
+/// 与 Tauri command `repair_session_links` 的参数逐字一致（`client` + `variantScope`）。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionLinkRepairRequest {
+    pub(crate) client: String,
+    pub(crate) variant_scope: Option<String>,
+}
+
 /// `POST /api/session-groups/copy-linked`。
 ///
 /// 复制由显式来源 / 目标账号决定，WorkBuddy 与两个插件侧的档位取自账号本身；只有

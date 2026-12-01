@@ -128,6 +128,8 @@ include!("comparable_mask.rs");
 
 include!("link_store.rs");
 
+include!("link_store_r12.rs");
+
 // R11-B：基线读取备忘（同一份基线一次装配只读一次 + 失效口径）。
 include!("baseline_memo.rs");
 

@@ -329,6 +329,29 @@ pub(crate) async fn api_prune_session_groups(
     }
 }
 
+/// 修复关联主表：摘除引用了不存在成员的配对基线并落盘（只清理同步进度）。
+///
+/// 结构性损坏不猜，返回明确错误；没有可修条目时不写盘。
+pub(crate) async fn api_repair_session_links(
+    body: Result<Json<SessionLinkRepairRequest>, JsonRejection>,
+) -> Response {
+    let request = match parse_body(body) {
+        Ok(request) => request,
+        Err(rejection) => return invalid_body(rejection),
+    };
+    let (client, scope) = match client_scope(&request.client, request.variant_scope.as_deref()) {
+        Ok(value) => value,
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
+    match session_groups::repair_session_links(client, scope) {
+        Ok(report) => match serde_json::to_value(report) {
+            Ok(value) => json_ok(value),
+            Err(error) => json_err(error.to_string(), StatusCode::INTERNAL_SERVER_ERROR),
+        },
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 签到 / 保活
 // ---------------------------------------------------------------------------
