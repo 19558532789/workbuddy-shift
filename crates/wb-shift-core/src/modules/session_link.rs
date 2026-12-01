@@ -56,9 +56,10 @@ pub(crate) use content::latest_record_timestamp;
 pub(crate) use content_repair::{repair_jsonl_for_copy, repair_jsonl_for_copy_with, JsonlRepair};
 pub(crate) use link_store::{
     active_member_for, add_active_member, find_group_for_identity, find_member, find_pair_base,
-    inheritable_baseline, load_baseline, load_pair_baseline, load_store, member_variant,
-    representative_member, save_baseline, set_member_state, set_pair_base, with_link_store_write,
-    BaselineState, LinkGroup, LinkMember, LinkStore, MemberState, StoreState,
+    inheritable_baseline, load_baseline, load_pair_baseline, load_pair_baseline_cached, load_store,
+    member_variant, representative_member, save_baseline, set_member_state, set_pair_base,
+    with_link_store_write, BaselineMemo, BaselineState, LinkGroup, LinkMember, LinkStore,
+    MemberState, StoreState,
 };
 // 旧公开路径：其它模块的单测仍按 `session_link::X` 取这些项（生产路径不直接使用）。
 pub use link_store::{

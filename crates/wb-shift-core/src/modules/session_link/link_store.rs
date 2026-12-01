@@ -4,8 +4,8 @@ mod baseline;
 mod store;
 
 pub use baseline::{
-    inheritable_baseline, load_baseline, load_pair_baseline, save_baseline, BaselineRecord,
-    BaselineState, BASELINE_VERSION,
+    inheritable_baseline, load_baseline, load_pair_baseline, load_pair_baseline_cached,
+    save_baseline, BaselineMemo, BaselineRecord, BaselineState, BASELINE_VERSION,
 };
 pub use store::{
     active_member_for, add_active_member, find_group_for_identity, find_member, find_pair_base,

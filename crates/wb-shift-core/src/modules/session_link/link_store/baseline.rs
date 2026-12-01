@@ -8,7 +8,8 @@ use crate::modules::config::now_ms;
 use crate::modules::session::SessionPaths;
 use crate::modules::session_backup;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 /// 配对基线记录格式版本。
 pub const BASELINE_VERSION: u32 = 1;
@@ -99,24 +100,180 @@ pub fn inheritable_baseline(
 ///
 /// 归一化版本不符、文件缺失或损坏都返回 [`BaselineState::Unverifiable`]——
 /// 不能与「从未建立过基线」混为一谈，两者都不允许快进。
+///
+/// 每次都**真正**读文件：一次性调用（预览、执行前复核）用它；列表里成百上千次读取
+/// 同一对基线的情形用 [`load_pair_baseline_cached`]。
 pub fn load_pair_baseline(
     paths: &SessionPaths,
     group: &LinkGroup,
     member_a: &str,
     member_b: &str,
 ) -> BaselineState {
-    let Some(pair) = find_pair_base(group, member_a, member_b) else {
-        return BaselineState::Missing;
-    };
-    if pair.normalization_version != NORMALIZATION_VERSION {
-        return BaselineState::Unverifiable(format!(
+    match find_pair_base(group, member_a, member_b) {
+        None => BaselineState::Missing,
+        Some(pair) => match version_state(pair) {
+            Some(state) => state,
+            None => match load_baseline(paths, &pair.baseline_ref) {
+                Some(record) => BaselineState::Ready(record),
+                None => unreadable_state(),
+            },
+        },
+    }
+}
+
+/// [`load_pair_baseline`] 的备忘版本：同一次组载荷装配内，同一份基线文件只解析一次。
+///
+/// 为什么需要：列表的组矩阵是 `active × active`，一对成员被正反各查一次，而多个成员对
+/// 常常共享同一份基线文件（本机真实库 259 组 6118 次查询只对应 1085 份文件，5.6 倍重复）。
+/// 每一份基线要 `read_to_string` + serde + 逐行 SHA256 自洽校验，单份平均 120 KB。
+///
+/// 备忘由调用方持有（见 [`BaselineMemo`]），生命周期只到一次组载荷装配结束，
+/// **不是**进程级缓存：这样「写完基线后立刻读到新值」由作用域天然保证（写路径都在
+/// 装配之外），不会把旧基线留在内存里让下一次判定误判成「可安全同步」。
+pub fn load_pair_baseline_cached(
+    paths: &SessionPaths,
+    group: &LinkGroup,
+    member_a: &str,
+    member_b: &str,
+    memo: &mut BaselineMemo,
+) -> BaselineState {
+    match find_pair_base(group, member_a, member_b) {
+        None => BaselineState::Missing,
+        Some(pair) => memo.state_of(paths, pair),
+    }
+}
+
+/// 归一化版本不符时的不可验证状态（`None` = 版本可用，可以继续读文件）。
+fn version_state(pair: &PairBase) -> Option<BaselineState> {
+    (pair.normalization_version != NORMALIZATION_VERSION).then(|| {
+        BaselineState::Unverifiable(format!(
             "记录格式版本 {} 不受支持（当前 {}）",
             pair.normalization_version, NORMALIZATION_VERSION
-        ));
+        ))
+    })
+}
+
+/// 有基线引用但文件读不出来（缺失 / 损坏 / 归一化版本不符）时的统一状态。
+fn unreadable_state() -> BaselineState {
+    BaselineState::Unverifiable("上次同步的记录缺失或已损坏".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// 基线读取备忘
+
+/// 备忘的条目上限：一组成员的成员对数量有限（本机最大 26 份），留一倍余量。
+const MEMO_MAX_ENTRIES: usize = 64;
+/// 备忘的字节上限：单份基线平均 120 KB，16 MB 可装下任何一组，且保证内存不随组数增长。
+const MEMO_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// 基线文件身份：缓存键的全部要素，一次 `metadata` 即可拿到。
+///
+/// 三者任一变化即视为另一个条目：`save_baseline` 走 `durable_write_str`（临时文件 +
+/// 原子替换），长度与 mtime 必然前进。行摘要是定长的，若只认长度，同一会话行数不变的
+/// 一次重写就会撞上旧条目——所以 mtime 必须进键。mtime 读不出来时干脆不缓存（见
+/// [`stamp_of`]），宁可多读一次也不猜。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BaselineStamp {
+    path: PathBuf,
+    len: u64,
+    mtime_ns: i128,
+}
+
+/// 文件身份探测；读不出来（不存在 / 权限 / 没有 mtime）时返回 `None`，该次读取不进缓存。
+fn stamp_of(path: &Path) -> Option<BaselineStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let mtime_ns = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos() as i128;
+    Some(BaselineStamp {
+        path: path.to_path_buf(),
+        len: meta.len(),
+        mtime_ns,
+    })
+}
+
+/// 一次组载荷装配内的基线备忘（容量与字节数都有上限，见 [`MEMO_MAX_ENTRIES`] /
+/// [`MEMO_MAX_BYTES`]）。
+///
+/// 只缓存的条目是**已经通过自洽校验**的 [`BaselineState::Ready`]：不可验证的状态
+/// （缺失 / 损坏 / 版本不符）不缓存，理由与 `content.rs` 的指纹缓存一致——文件可能马上
+/// 出现或被修复，缓存一个「读不出来」的结论没有收益，只会让下一次装配多一次未命中。
+///
+/// 条目里只有行摘要（判定唯一需要的部分），没有正文；上限按字节数兜底，因此一个异常大
+/// 的组也不会把内存顶上去——超预算的条目直接不缓存，读到的结果照常返回。
+#[derive(Default)]
+pub struct BaselineMemo {
+    entries: HashMap<BaselineStamp, BaselineState>,
+    /// 已占用的字节数（按行摘要估：每条 64 字节正文 + `String` 头部）。
+    bytes: usize,
+    /// 真正的文件读取次数（用例断言「同一份文件只读一次」；生产不读）。
+    #[cfg(test)]
+    reads: usize,
+}
+
+impl BaselineMemo {
+    pub fn new() -> Self {
+        Self::default()
     }
-    match load_baseline(paths, &pair.baseline_ref) {
-        Some(record) => BaselineState::Ready(record),
-        None => BaselineState::Unverifiable("上次同步的记录缺失或已损坏".to_string()),
+
+    /// 真正的文件读取次数（只用于用例）
+    #[cfg(test)]
+    pub fn reads(&self) -> usize {
+        self.reads
+    }
+
+    /// 当前条目数与占用字节数（只用于用例）
+    #[cfg(test)]
+    pub fn usage(&self) -> (usize, usize) {
+        (self.entries.len(), self.bytes)
+    }
+
+    /// 读取（或命中）某个成员对的基线状态。
+    fn state_of(&mut self, paths: &SessionPaths, pair: &PairBase) -> BaselineState {
+        if let Some(state) = version_state(pair) {
+            return state;
+        }
+        let path = baseline_file(paths, &pair.baseline_ref);
+        // 读前身份：命中就直接返回，连文件都不打开。
+        let before = stamp_of(&path);
+        if let Some(stamp) = before.as_ref() {
+            if let Some(hit) = self.entries.get(stamp) {
+                return hit.clone();
+            }
+        }
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
+        let state = match load_baseline(paths, &pair.baseline_ref) {
+            Some(record) => BaselineState::Ready(record),
+            None => unreadable_state(),
+        };
+        // 只有「读到的内容确实对应读前的身份」才进缓存：读期间被改写的记录不能挂在旧键上
+        // （挂上去就等于在下次判定里把旧摘要当成最新基线）。
+        if let (BaselineState::Ready(record), Some(before)) = (&state, before) {
+            if stamp_of(&path).as_ref() == Some(&before) {
+                self.store(before, record);
+            }
+        }
+        state
+    }
+
+    /// 写入备忘并维持字节 / 条目上限；超预算的条目不写（不是淘汰，避免抖动）。
+    fn store(&mut self, stamp: BaselineStamp, record: &BaselineRecord) {
+        let size = record
+            .line_digests
+            .iter()
+            .map(|digest| digest.len() + std::mem::size_of::<String>())
+            .sum::<usize>();
+        if self.entries.len() >= MEMO_MAX_ENTRIES || self.bytes + size > MEMO_MAX_BYTES {
+            return;
+        }
+        self.bytes += size;
+        self.entries
+            .insert(stamp, BaselineState::Ready(record.clone()));
     }
 }
 

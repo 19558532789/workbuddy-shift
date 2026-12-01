@@ -72,6 +72,7 @@ pub use query::{
 };
 pub(crate) use query::{
     current_user_uid_at, find_project_jsonl, list_sessions_for_user_at, open_db, table_exists,
+    ProjectIndex,
 };
 // 会话行存活索引与「组内是否还有存活成员」判定：`session_groups` 的列表过滤与批量清理复用。
 pub use discard::{

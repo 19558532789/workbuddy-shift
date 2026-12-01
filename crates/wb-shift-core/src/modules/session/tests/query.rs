@@ -496,3 +496,4 @@ fn live_session_rows_has_no_index_without_a_data_root() {
 
     let _ = std::fs::remove_dir_all(&store_root);
 }
+
