@@ -246,3 +246,114 @@
         let ide = remove_member(SessionClient::CodebuddyIde, None, "g-1", "m-a").unwrap_err();
         assert!(ide.contains("必须指定 cn 或 ai"));
     }
+
+    // -----------------------------------------------------------------------
+    // R11 / issue #54：批量删除关联组（一次锁、一次写盘）
+    // -----------------------------------------------------------------------
+
+    /// 批量删除注入版：显式传 `TempStore` 的关联存储路径，绝不碰真实用户目录。
+    fn delete_groups_at_test(
+        paths: &SessionPaths,
+        group_ids: &[&str],
+    ) -> super::DeleteGroupsOutcome {
+        let ids: Vec<String> = group_ids.iter().map(|id| id.to_string()).collect();
+        super::delete_groups_at(paths, SessionClient::Workbuddy, None, &ids)
+            .expect("批量删除应成功")
+    }
+
+    /// 单成员组夹具：成员数固定为 1，断言只看「哪个组还在」。
+    fn batch_group(id: &str, uid: &str) -> LinkGroup {
+        LinkGroup {
+            id: id.to_string(),
+            variant: WbVariant::Cn,
+            created_at: 1,
+            members: vec![stored_member(&format!("m-{uid}"), uid, MemberState::Active)],
+            pair_bases: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn batch_delete_removes_only_the_selected_groups_in_one_write() {
+        let store = TempStore::new("batch-delete");
+        store.seed(vec![
+            batch_group("g-1", "uid-a"),
+            batch_group("g-2", "uid-b"),
+            batch_group("g-3", "uid-c"),
+            batch_group("g-4", "uid-d"),
+        ]);
+        let before = store.links_file_digest();
+
+        let outcome = delete_groups_at_test(&store.paths, &["g-1", "g-2", "g-3"]);
+
+        assert_eq!(outcome.deleted, ["g-1", "g-2", "g-3"]);
+        assert!(outcome.not_found.is_empty());
+        assert_eq!(outcome.removed_members, 3);
+        let saved = store.store();
+        assert_eq!(saved.groups.len(), 1);
+        assert_eq!(saved.groups[0].id, "g-4");
+        // **一次写盘**：每组一次写盘会是 revision + 3，这里必须只 + 1。
+        assert_eq!(saved.revision, 2, "整批只该落一次盘（revision 只 +1）");
+        assert_ne!(store.links_file_digest(), before, "主表应被改写一次");
+        assert!(session_link::validate_store(&saved).is_ok());
+    }
+
+    #[test]
+    fn batch_delete_reports_unknown_groups_without_failing() {
+        let store = TempStore::new("batch-delete-unknown");
+        store.seed(vec![batch_group("g-1", "uid-a"), batch_group("g-2", "uid-b")]);
+
+        let outcome = delete_groups_at_test(&store.paths, &["g-1", "missing"]);
+
+        assert_eq!(outcome.deleted, ["g-1"]);
+        assert_eq!(outcome.not_found, ["missing"]);
+        assert_eq!(outcome.removed_members, 1);
+        let saved = store.store();
+        assert_eq!(saved.revision, 2);
+        assert_eq!(saved.groups.len(), 1);
+        assert_eq!(saved.groups[0].id, "g-2");
+        assert!(session_link::validate_store(&saved).is_ok());
+    }
+
+    #[test]
+    fn batch_delete_deduplicates_repeated_ids() {
+        let store = TempStore::new("batch-delete-duplicate");
+        store.seed(vec![batch_group("g-1", "uid-a"), batch_group("g-2", "uid-b")]);
+
+        let outcome = delete_groups_at_test(&store.paths, &["g-1", "g-1", "g-2"]);
+
+        assert_eq!(outcome.deleted, ["g-1", "g-2"]);
+        assert!(outcome.not_found.is_empty());
+        assert_eq!(outcome.removed_members, 2);
+        let saved = store.store();
+        assert_eq!(saved.revision, 2);
+        assert!(saved.groups.is_empty());
+    }
+
+    #[test]
+    fn batch_delete_without_ids_does_not_touch_the_store() {
+        let store = TempStore::new("batch-delete-empty");
+        store.seed(vec![batch_group("g-1", "uid-a")]);
+        let before = store.links_file_digest();
+
+        let outcome = delete_groups_at_test(&store.paths, &[]);
+
+        assert_eq!(outcome, super::DeleteGroupsOutcome::default());
+        // 空选了却写盘 = 凭空空转一次 revision 与 mtime（用户什么都没删）。
+        assert_eq!(store.links_file_digest(), before, "空数组不得写盘");
+        let saved = store.store();
+        assert_eq!(saved.revision, 1);
+        assert_eq!(saved.groups.len(), 1);
+    }
+
+    #[test]
+    fn batch_delete_rejects_invalid_scope_combinations() {
+        let ids = vec!["g-1".to_string()];
+        let vscode =
+            super::delete_groups(SessionClient::VscodeExt, Some(WbVariant::Ai), &ids).unwrap_err();
+        assert!(vscode.contains("只有 CodeBuddy IDE"));
+        let workbuddy =
+            super::delete_groups(SessionClient::Workbuddy, Some(WbVariant::Cn), &ids).unwrap_err();
+        assert!(workbuddy.contains("只有 CodeBuddy IDE"));
+        let ide = super::delete_groups(SessionClient::CodebuddyIde, None, &ids).unwrap_err();
+        assert!(ide.contains("必须指定 cn 或 ai"));
+    }

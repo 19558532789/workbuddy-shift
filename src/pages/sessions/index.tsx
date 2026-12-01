@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   ChevronLeft,
@@ -8,10 +8,12 @@ import {
   FolderTree,
   Layers3,
   LayoutList,
+  ListChecks,
   Loader2,
   RefreshCw,
   Search,
   SlidersHorizontal,
+  Trash2,
   X,
 } from "lucide-react";
 import { DemoAction } from "@/components/demo-action";
@@ -33,6 +35,7 @@ import { useExplicitToolDisables } from "@/lib/supported-tools";
 import { ScanProgressHint } from "@/components/scan-progress-hint";
 
 import { ClientMark, GroupSkeleton, ProjectSection, SessionGroupCard } from "./group-list";
+import type { GroupSelection } from "./group-list";
 import type { RebuildLinkPrefill, RebuildLinkRequest } from "./blocked-target";
 import { useSessionActions } from "./hooks/use-session-actions";
 import { useSessionDetail } from "./hooks/use-session-detail";
@@ -133,6 +136,29 @@ function SessionsPageContent({ clients }: { clients: SessionClientEntry[] }) {
   const scope = client === "codebuddyIde" ? variantScope : undefined;
   const list = useSessionGroups(client, scope);
   /**
+   * 批量选择（issue #54：50 多个组只能一个个删）。
+   *
+   * 选中态是**页面局部**状态：不进 store、不持久化，切客户端 / 改筛选 / 列表刷新都会清掉。
+   * 唯一可信来源是这里——卡片只按 `selection` 渲染，不各自保存一份勾选。
+   */
+  const [selecting, setSelecting] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  // 切客户端 / 切档位：组集合整体换了，选择模式连同选中一起退出（否则会删到别的客户端的组）。
+  useEffect(() => {
+    setSelecting(false);
+    setSelectedIds([]);
+  }, [client, scope]);
+  // 改搜索 / 状态筛选 / 分组方式 / 列表刷新：只清选中、不退出选择模式（用户可能正连着删）。
+  useEffect(() => {
+    setSelectedIds([]);
+  }, [list.query, list.statusFilter, list.groupMode, list.updatedAt]);
+  // 截断到「当前列表里还在的组」：乐观删除或后端改了数据后，选中态不能指向看不见的组。
+  useEffect(() => {
+    setSelectedIds((previous) => previous.length === 0
+      ? previous
+      : previous.filter((id) => list.groups.some((group) => group.groupId === id)));
+  }, [list.groups]);
+  /**
    * 动作链的刷新一律 `force`：动作可能刚好撞上一次在途的列表请求，默认语义会复用在途结果
    * （那是动作**之前**的数据），所以这里排队等它结束、再拉一次最新的。
    */
@@ -153,7 +179,21 @@ function SessionsPageContent({ clients }: { clients: SessionClientEntry[] }) {
     closeDetail,
     detail,
     reloadGroups: reloadAfterAction,
+    removeGroups: list.removeGroups,
+    clearSelection: () => {
+      setSelectedIds([]);
+      setSelecting(false);
+    },
   });
+
+  /** 批量选择态：卡片与分组节共用同一份（`enabled = false` 时卡片行为完全不变）。 */
+  const selection: GroupSelection = useMemo(() => ({
+    enabled: selecting,
+    checkedIds: new Set(selectedIds),
+    onToggle: (groupId: string) => setSelectedIds((previous) => previous.includes(groupId)
+      ? previous.filter((id) => id !== groupId)
+      : [...previous, groupId]),
+  }), [selecting, selectedIds]);
 
   function closeDetail() {
     setDetailOpen(false);
@@ -251,6 +291,7 @@ function SessionsPageContent({ clients }: { clients: SessionClientEntry[] }) {
             </div>
             <div className="flex max-w-full flex-wrap items-center justify-end gap-2">
               <Button variant="outline" size="sm" className="shrink-0" aria-busy={refreshBusy} onClick={() => void (detailOpen && selectedGroupId ? detail.reloadSelectedGroup() : list.reloadGroups())} disabled={refreshBusy}><RefreshCw className={refreshBusy ? "animate-spin" : undefined} />{refreshBusy ? "刷新中…" : "刷新"}</Button>
+              {list.groups.length > 0 && <Button variant={selecting ? "secondary" : "outline"} size="sm" className="shrink-0" aria-pressed={selecting} onClick={() => { setSelecting((previous) => !previous); setSelectedIds([]); }}><ListChecks />{selecting ? "退出批量" : "批量选择"}</Button>}
               {syncAllCandidates.groupCount > 0 && <Button variant="outline" size="sm" className="shrink-0" onClick={() => actions.requestSyncAll(list.groups)} disabled={actions.actionBusy || list.loading}><RefreshCw className={actions.actionBusy ? "animate-spin" : undefined} />同步 {syncAllCandidates.groupCount} 个待同步组</Button>}
               {showPruneEntry({ client, groupCount: list.groups.length, deadGroupCount: list.deadGroupCount }) && <span className="shrink-0" title={list.pruneBlocked ?? undefined}><Button variant="outline" size="sm" onClick={() => void actions.requestPrune()} disabled={!canPruneGroups({ client, groupCount: list.groups.length, deadGroupCount: list.deadGroupCount, busy: actions.actionBusy || list.loading, blockedReason: list.pruneBlocked })}><Eraser />清理失效关联组</Button></span>}
               <AddLinkedSessionDialog client={client} variantScope={scope} disabled={list.loading} prefill={rebuildPrefill} onPrefillConsumed={() => setRebuildPrefill(null)} onDone={() => void (selectedGroupId ? detail.reloadSelectedGroup() : reloadAfterAction())} requestRestartConfirm={(actionLabel, run) => actions.setRestartPrompt({ actionLabel, run })} />
@@ -271,6 +312,19 @@ function SessionsPageContent({ clients }: { clients: SessionClientEntry[] }) {
             <h2 id="session-groups-title" className="text-base font-semibold tracking-tight">{clients.find((item) => item.id === client)?.title} 会话</h2>
             <Badge variant="secondary" className="h-6 min-w-6 rounded-full border-0 px-1.5 text-[11px] tabular-nums text-muted-foreground shadow-none" aria-label={`${list.groups.length} 个会话组`}>{list.groups.length}</Badge>
           </div>
+          {/* 批量选择条：只在选择模式出现，计数与「删除所选」是入口与出口；`全选` 取的是
+              **筛选结果**（客户端内全部命中）而不是本页 8 条，否则 50 个组仍要翻 7 页。 */}
+          {selecting && (
+            <div role="group" aria-label="批量选择" className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs">
+              <span className="tabular-nums font-medium text-foreground" role="status">已选 {selectedIds.length} 个</span>
+              <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" disabled={list.filteredGroups.length === 0} onClick={() => setSelectedIds(list.filteredGroups.map((group) => group.groupId))}>全选筛选结果（{list.filteredGroups.length}）</Button>
+              <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" disabled={selectedIds.length === 0} onClick={() => setSelectedIds([])}>清空选择</Button>
+              <span className="ml-auto flex items-center gap-2">
+                <Button variant="destructive" size="sm" className="h-7" disabled={selectedIds.length === 0 || actions.actionBusy} onClick={() => actions.requestDeleteGroups(selectedIds)}><Trash2 />删除所选</Button>
+                <Button variant="outline" size="sm" className="h-7" onClick={() => { setSelecting(false); setSelectedIds([]); }}>退出</Button>
+              </span>
+            </div>
+          )}
           <div className="my-4 flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
               {client === "codebuddyIde" && <Select value={variantScope} onValueChange={(value) => { setVariantScope(value as WbVariant); setSelectedGroupId(null); setDetailOpen(false); }}><SelectTrigger size="sm" className="w-32 bg-background text-xs" aria-label="选择 CodeBuddy IDE 档位"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="cn">国内版</SelectItem><SelectItem value="ai">国际版</SelectItem></SelectContent></Select>}
@@ -326,11 +380,11 @@ function SessionsPageContent({ clients }: { clients: SessionClientEntry[] }) {
                分页口径是「按节分页、节内条目全给」，所以同一项目的会话永远落在同一页的同一节里，
                节头里的 N 也是该项目的**全部**会话数。 */
             <div className="min-w-0 space-y-4">
-              {list.visibleSections.map((section) => <ProjectSection key={section.project || "__none__"} section={section} columns={gridColumns} selectedGroupId={selectedGroupId} onSelectGroup={openDetail} onRequestDelete={(group) => actions.setDeleteTarget(group)} />)}
+              {list.visibleSections.map((section) => <ProjectSection key={section.project || "__none__"} section={section} columns={gridColumns} selectedGroupId={selectedGroupId} onSelectGroup={openDetail} onRequestDelete={(group) => actions.setDeleteTarget(group)} selection={selection} />)}
             </div>
           ) : (
             <div className={`grid min-w-0 gap-3 ${gridColumns}`}>
-              {list.visibleGroups.map((group) => <SessionGroupCard key={group.key} group={group} selected={group.groupId === selectedGroupId} onSelect={() => openDetail(group.groupId)} onRequestDelete={() => actions.setDeleteTarget(group)} />)}
+              {list.visibleGroups.map((group) => <SessionGroupCard key={group.key} group={group} selected={group.groupId === selectedGroupId} onSelect={() => openDetail(group.groupId)} onRequestDelete={() => actions.setDeleteTarget(group)} selection={selection} />)}
             </div>
           )}
           {/* 分页条：显隐规则交给 `list.showPagination`（平铺看条目数，分组看节数），
@@ -380,6 +434,21 @@ function SessionsPageContent({ clients }: { clients: SessionClientEntry[] }) {
           <AlertDialogFooter>
             <AlertDialogCancel disabled={actions.actionBusy}>取消</AlertDialogCancel>
             <DemoAction><Button variant="destructive" disabled={actions.actionBusy} onClick={() => void actions.deleteGroup()}>{actions.actionBusy ? "处理中…" : "确认删除关联"}</Button></DemoAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      {/* 批量删除：与单组删除同一套文案口径——只解除关联关系，账号里的会话内容不动。 */}
+      <AlertDialog open={!!actions.deleteBatchTarget} onOpenChange={(open) => { if (!open && !actions.actionBusy) actions.setDeleteBatchTarget(null); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除选中的 {actions.deleteBatchTarget?.length ?? 0} 个关联组？</AlertDialogTitle>
+            <AlertDialogDescription>
+              共 {actions.deleteBatchTarget?.length ?? 0} 个组会一起解除关联，不再参与同步；只删除关联关系，不会删除账号里的会话内容。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={actions.actionBusy}>取消</AlertDialogCancel>
+            <DemoAction><Button variant="destructive" disabled={actions.actionBusy} onClick={() => void actions.confirmDeleteGroups()}>{actions.actionBusy ? "处理中…" : "确认删除关联"}</Button></DemoAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

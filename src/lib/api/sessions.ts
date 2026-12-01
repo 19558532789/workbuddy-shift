@@ -225,6 +225,33 @@ export function deleteSessionGroup(args: {
 }
 
 /**
+ * 批量删除关联组：整批**一次**存储锁、**一次**写盘（issue #54）。
+ *
+ * 语义与 {@link deleteSessionGroup} 完全一致：只解除管理关系，不删除账号内的会话内容。
+ * 未知 id（并发删除、切换过客户端）不报错，回报在 `notFound` 里，`deleted` 才是真正删掉的。
+ */
+export function deleteSessionGroups(args: {
+  client: SessionGroupClient;
+  groupIds: string[];
+  variantScope?: WbVariant;
+}): Promise<{
+  status: "groupsRemoved";
+  client: SessionGroupClient;
+  deleted: string[];
+  notFound: string[];
+  /** 被删除组内的成员总数（「共解除 N 个账号的关联」）。 */
+  removed: number;
+}> {
+  if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
+  const { client, groupIds, variantScope } = args;
+  return call("delete_session_groups", {
+    client,
+    groupIds,
+    ...(variantScope ? { variantScope } : {}),
+  });
+}
+
+/**
  * 批量清理失效关联组：组内**所有**成员指向的会话都已不存活时才删整组。
  *
  * `dryRun: true` 只统计不写盘（页面先用它取数量再弹确认框）；`dryRun: false` 会先备份

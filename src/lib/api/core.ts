@@ -118,6 +118,8 @@ const ROUTES: Record<string, Route> = {
   jetbrains_restart_precheck: { method: "POST", path: "/api/jetbrains/restart-precheck" },
   unlink_session_group_member: { method: "POST", path: "/api/session-groups/unlink" },
   delete_session_group: { method: "POST", path: "/api/session-groups/delete" },
+  // R11 / issue #54：批量删除关联组（整批一次锁、一次写盘）。
+  delete_session_groups: { method: "POST", path: "/api/session-groups/delete-batch" },
   prune_session_groups: { method: "POST", path: "/api/session-groups/prune-dead" },
   get_checkin_status: { method: "GET", path: "/api/checkin/status" },
   get_credit_expiry: { method: "POST", path: "/api/credits" },

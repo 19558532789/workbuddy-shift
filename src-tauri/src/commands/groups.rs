@@ -256,6 +256,26 @@ pub async fn delete_session_group(
     .map_err(|error| error.to_string())?
 }
 
+/// 批量删除关联组：整批**一次**存储锁、**一次**写盘（issue #54：50 多个组逐个删很慢）。
+///
+/// `group_ids` 里未知 / 已被别处删掉的 id 不报错，回报在 `notFound` 里；只解除管理关系，
+/// 不删除任何账号内的会话内容（与单个 `delete_session_group` 同一语义）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn delete_session_groups(
+    client: String,
+    variant_scope: Option<String>,
+    group_ids: Vec<String>,
+) -> Result<Value, String> {
+    let client = session_groups::SessionClient::parse(&client)?;
+    let scope = session_groups::parse_variant_scope(variant_scope.as_deref())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        session_groups::delete_groups(client, scope, &group_ids)
+            .map(|outcome| outcome.report(client))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// 批量清理失效关联组：组内**所有**成员指向的会话行都已不存活时才删整组。
 ///
 /// `dry_run = true` 只统计不写盘（前端先用它取数量再弹确认框）；`dry_run = false` 会先备份
