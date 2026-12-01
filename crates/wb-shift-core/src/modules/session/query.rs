@@ -328,6 +328,72 @@ pub(crate) fn find_project_jsonl(paths: &SessionPaths, cid: &str) -> Option<Path
     None
 }
 
+/// `projects/` 下的「会话 id → 正文路径」索引：**一次目录遍历**，替代逐成员
+/// [`find_project_jsonl`]。
+///
+/// 为什么需要：关联会话列表要为每个成员定位一次正文，`find_project_jsonl` 每次都要
+/// 遍历 `projects/` 并对**每个**工作区子目录各做一次 `is_dir` + 一次 `is_file`
+/// （O(成员 × 工作区) 次 stat）。1170 个成员 × 上百个工作区就是十几万次 stat，
+/// 用户看到的就是「点开关联会话页要等十几秒」。
+///
+/// 口径与 [`find_project_jsonl`] 逐字一致（两层布局、根目录优先、子目录按遍历顺序取第一个
+/// 命中），差别只有「扫一次」还是「每个成员扫一次」；找不到时同样返回 `None`，
+/// 调用方原有的兜底（判 missing）不受影响。
+#[derive(Debug, Default)]
+pub(crate) struct ProjectIndex {
+    /// 会话 id → 正文路径。
+    entries: HashMap<String, PathBuf>,
+}
+
+impl ProjectIndex {
+    /// 扫一遍 `projects/` 建索引；目录不存在或不可读时得到空索引（等价于「一个都没有」）。
+    pub(crate) fn scan(paths: &SessionPaths) -> Self {
+        let mut entries: HashMap<String, PathBuf> = HashMap::new();
+        let projects = paths.projects_dir();
+        let Ok(listing) = std::fs::read_dir(&projects) else {
+            return Self { entries };
+        };
+        // 两层布局：先收子目录里的（保持遍历顺序，取第一个命中的工作区），
+        // 再让根目录的 `{cid}.jsonl` 覆盖——与 `find_project_jsonl` 的「根目录优先」一致。
+        let mut nested: Vec<(String, PathBuf)> = Vec::new();
+        for entry in listing.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let Ok(files) = std::fs::read_dir(&path) else {
+                    continue;
+                };
+                for file in files.flatten() {
+                    let file = file.path();
+                    if let Some(id) = jsonl_session_id(&file) {
+                        nested.push((id, file));
+                    }
+                }
+            } else if let Some(id) = jsonl_session_id(&path) {
+                entries.insert(id, path);
+            }
+        }
+        for (id, path) in nested {
+            entries.entry(id).or_insert(path);
+        }
+        Self { entries }
+    }
+
+    /// 会话正文路径；没索引到（正文不存在 / 只在别的档位）时 `None`。
+    pub(crate) fn path_of(&self, cid: &str) -> Option<&Path> {
+        self.entries.get(cid).map(PathBuf::as_path)
+    }
+}
+
+/// `<cid>.jsonl` 的文件名主干（会话 id）；其它扩展名一律忽略。
+fn jsonl_session_id(path: &Path) -> Option<String> {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+        return None;
+    }
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::to_string)
+}
+
 /// 当前账号库中按 uid 找账号 id（成员 accountId 仅作展示，身份判定仍以 uid 为准）。
 pub(super) fn account_id_for_uid(paths: &SessionPaths, uid: &str) -> Option<String> {
     let accounts = account::load_accounts_at(&account::accounts_file_in(&paths.store_root));

@@ -265,11 +265,13 @@ pub(super) fn build_group_payloads(
         .unwrap_or(1)
         .clamp(1, 12);
     // 列表载荷固定按成员档位解析数据根（生产口径）；注入版本只在 `detail_at` 里用。
+    let project_index = build_project_index(client, groups, &SessionPaths::for_variant);
     let context = PayloadContext {
         client,
         scope,
         paths,
         member_paths: &SessionPaths::for_variant,
+        project_index: &project_index,
     };
     if workers <= 1 || groups.len() <= 1 {
         return groups
@@ -334,6 +336,44 @@ pub(super) struct PayloadContext<'a> {
     pub(super) paths: &'a SessionPaths,
     /// 成员会话行与正文的解析器（生产 = [`SessionPaths::for_variant`]）。
     pub(super) member_paths: MemberPaths<'a>,
+    /// 成员正文路径索引（按档位各扫一次 `projects/`，见 [`build_project_index`]）。
+    pub(super) project_index: &'a ProjectIndexMap,
+}
+
+/// 成员正文路径索引：按成员档位（`"cn"` / `"ai"`）各扫一遍 `projects/`。
+///
+/// 键用档位字符串而不是 `WbVariant`：后者没有实现 `Hash`，为了一处缓存给它加派生
+/// 会把一个纯展示枚举的约束扩散出去。
+pub(super) type ProjectIndexMap = HashMap<&'static str, session::ProjectIndex>;
+
+/// 为本次装配会用到的所有档位建正文索引（见 [`session::ProjectIndex`]）。
+///
+/// 插件 / IDE 客户端（`CodebuddyIde` / `VscodeExt` / `Jetbrains`）的正文不在 `projects/`
+/// 下，走各自的存储，因此不扫：空表即「没有索引」，`member_snapshot` 仍按原路定位。
+///
+/// 索引在**线程启动前**一次性建好：`build_group_payloads` 会按分组切到十几个线程，
+/// 让每个线程各扫一遍 `projects/` 只会把一次目录遍历变成十几次。
+fn build_project_index(
+    client: SessionClient,
+    groups: &[&LinkGroup],
+    member_paths: MemberPaths<'_>,
+) -> ProjectIndexMap {
+    let mut index = ProjectIndexMap::new();
+    if client != SessionClient::Workbuddy {
+        return index;
+    }
+    for group in groups {
+        for member in &group.members {
+            let variant = session_link::member_variant(group, member);
+            if !index.contains_key(variant.as_str()) {
+                index.insert(
+                    variant.as_str(),
+                    session::ProjectIndex::scan(&member_paths(variant)),
+                );
+            }
+        }
+    }
+    index
 }
 
 /// Load one group and all saved members, including stale/superseded entries.
@@ -379,11 +419,14 @@ pub(crate) fn detail_at(
         .find(|group| group.id == group_id && group_is_in_scope(client, scope, group))
         .ok_or_else(|| "会话关联组不存在或不属于当前客户端".to_string())?;
     let accounts = account::load_accounts_at(&account::accounts_file_in(&paths.store_root));
+    // 详情只装配一个组，但仍是「一个成员一次目录扫描」：同样用一次索引替代。
+    let project_index = build_project_index(client, &[group], member_paths);
     let context = PayloadContext {
         client,
         scope,
         paths,
         member_paths,
+        project_index: &project_index,
     };
     let mut cache = HashMap::new();
     Ok(group_payload(&context, group, &accounts, &mut cache, true))
@@ -426,6 +469,7 @@ pub(super) fn group_payload(
         scope,
         paths,
         member_paths,
+        project_index,
     } = *context;
     let root = client.data_root();
     let spec = client.store_spec();
@@ -455,6 +499,7 @@ pub(super) fn group_payload(
                     group,
                     member,
                     mask: &mask,
+                    project_index,
                 },
             );
             let mut member = member.clone();
@@ -495,6 +540,10 @@ pub(super) fn group_payload(
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     let mut matrix: HashMap<(usize, usize), (SyncVerdict, String)> = HashMap::new();
+    // 基线备忘：组矩阵是 `active × active`，一对成员被正反各读一次，且多个成员对常共享
+    // 同一份基线文件（本机真实库 6118 次查询只对应 1085 份文件）。备忘只活到本组装配结束，
+    // 因此不存在「写完基线还拿旧值判定」的窗口（写路径都在装配之外）。
+    let mut baselines = session_link::BaselineMemo::new();
     for &source_index in &active {
         for &target_index in &active {
             if source_index == target_index {
@@ -502,11 +551,12 @@ pub(super) fn group_payload(
             }
             let source = &views[source_index];
             let target = &views[target_index];
-            let baseline = session_link::load_pair_baseline(
+            let baseline = session_link::load_pair_baseline_cached(
                 paths,
                 group,
                 &source.member.member_id,
                 &target.member.member_id,
+                &mut baselines,
             );
             let decision = session_link::decide_sync(&source.content, &target.content, &baseline);
             matrix.insert(
@@ -641,6 +691,26 @@ pub(super) fn group_payload(
     result
 }
 
+/// 成员正文路径：优先用本次装配开头扫好的 [`ProjectIndexMap`]（O(1) 查表）。
+///
+/// 索引覆盖两层布局且「根目录优先」，与 [`session::find_project_jsonl`] 口径一致；
+/// 索引里没有这个 id 就是「正文确实不存在」（与改造前同样判 `Missing`），**不**再退回去扫目录
+/// ——那正是本次要消掉的 O(成员 × 工作区) 次 stat。
+///
+/// 唯一例外是**这一档没有索引**（`ProjectIndexMap` 里根本没有该键）：那属于调用方没建索引
+/// （理论上的异常路径），此时退回逐成员定位，保证结果与改造前逐字相同，宁可慢也不误判缺失。
+fn project_body_path(
+    project_index: &ProjectIndexMap,
+    paths: &SessionPaths,
+    variant: WbVariant,
+    session_id: &str,
+) -> Option<PathBuf> {
+    match project_index.get(variant.as_str()) {
+        Some(index) => index.path_of(session_id).map(Path::to_path_buf),
+        None => session::find_project_jsonl(paths, session_id),
+    }
+}
+
 /// 一个成员的正文读取结果：判定口径 + 诊断 + 展示口径。
 ///
 /// 三者必须一起传：只传 `state`，UI 就只剩「无法确认」；只传 `display`，判定就会被
@@ -651,14 +721,17 @@ pub(super) struct MemberContent {
     pub(super) display: Option<session_link::ContentSnapshot>,
 }
 
-/// 装配一个成员时需要的「组上下文 + 成员身份 + 组遮蔽集合」。
+/// 装配一个成员时需要的「组上下文 + 成员身份 + 组遮蔽集合 + 正文路径索引」。
 ///
-/// 三样必须一起传：少了遮蔽集合，列表就退回单侧口径，副本的 `_meta` 残留立刻被当成用户
+/// 前三样必须一起传：少了遮蔽集合，列表就退回单侧口径，副本的 `_meta` 残留立刻被当成用户
 /// 改动（issue #46 / #49）。打成一个入参，也让 `member_snapshot` 的参数表不继续膨胀。
+/// 第四项是「成员正文在哪」的公用索引（见 [`ProjectIndexMap`]）：它和成员身份一起决定读哪份
+/// 正文，缺了就退回逐成员目录扫描（O(成员 × 工作区) 次 stat）。
 pub(super) struct MemberScope<'a> {
     pub(super) group: &'a LinkGroup,
     pub(super) member: &'a LinkMember,
     pub(super) mask: &'a GroupMask,
+    pub(super) project_index: &'a ProjectIndexMap,
 }
 
 pub(super) fn member_snapshot(
@@ -673,6 +746,7 @@ pub(super) fn member_snapshot(
         group,
         member,
         mask,
+        project_index,
     } = scope;
     match client {
         SessionClient::Workbuddy => {
@@ -714,7 +788,11 @@ pub(super) fn member_snapshot(
                 // 与 `list_sessions_for_user_at` 用同一份解析结果：行与正文必须同源。
                 // 列表/详情只消费摘要、预览与逐行指纹，走轻量缓存；写路径
                 // （复制 / 同步）不经过这里，仍读全文（见 graph::read_list_snapshot）。
-                match session::find_project_jsonl(&paths, &member.session_id) {
+                //
+                // 正文路径取本次装配开头扫好的索引（O(1)），不再逐成员遍历 `projects/`
+                // 及其所有工作区子目录；索引口径与 `find_project_jsonl` 逐字一致，
+                // 索引不到时同样判 `Missing`（与改造前行为相同）。
+                match project_body_path(project_index, &paths, variant, &member.session_id) {
                     Some(path) => {
                         let snapshot =
                             super::graph::read_list_snapshot(&path, &member.session_id, mask);

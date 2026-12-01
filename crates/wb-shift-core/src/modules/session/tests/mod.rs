@@ -418,3 +418,6 @@ include!("copy_repair_qa.rs");
 include!("copy_repair_qa3.rs");
 
 include!("memory.rs");
+
+// R11-B：`projects/` 正文路径索引（单次扫描 vs 逐成员定位的口径一致）。
+include!("query_index.rs");
