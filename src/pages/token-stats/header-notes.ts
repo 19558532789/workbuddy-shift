@@ -13,8 +13,10 @@ import type { SourceKey } from "./data";
  * 2. 「客户端升级后不再写日志」只是 **IDE 来源**的实测结论（2026-11-27 升级后停写
  *    `history/<id>/index.json`）。其它来源两天没用就被告知「客户端升级了」是误报，
  *    必须退回中性文案。
- * 3. 合并后 CLI 用量全部落在 `uid = ""` 桶（CLI 日志不记录账号），切到具体账号时数字会
- *    骤降，需要在合并说明里点名「未归属」，否则会被当成筛选 bug。
+ * 3. 合并后仍可能有 CLI 用量落在 `uid = ""` 桶：R10-02a 起 CLI 会话按
+ *    `~/.codebuddy/codebuddy.db` 的 `conversations.user_id` 归因，但库读不到（客户端
+ *    正在写入 / WAL 未回放 / 版本较旧）时后端 fail-open 成空表，这段就只能记「未归属」。
+ *    切到具体账号时数字会骤降，需要在合并说明里点名「未归属」，否则会被当成筛选 bug。
  */
 
 /** 「最后一条日志距今几天」达到这个值才提示（见 `staleLogDays`）。 */
@@ -56,7 +58,9 @@ const MERGE_NOTE =
   "旧索引历史 + CLI 共用日志（含终端 CLI）合并显示；与「CodeBuddy CLI」标签页数字重叠，" +
   "终端 CLI 的历史用量也会计入本标签。";
 
-const UNASSIGNED_NOTE = "「未归属」包含 CLI 日志（不记录账号）的用量，切到具体账号时数字会相应减少。";
+const UNASSIGNED_NOTE =
+  "「未归属」包含 CLI 共用日志里读不到会话归属的用量（CodeBuddy 账号库被占用或版本较旧），" +
+  "切到具体账号时数字会相应减少。";
 
 /** IDE 来源专属：客户端升级后可能停写本机日志（实测结论，见文件头第 2 条）。 */
 function ideStaleNote(days: number, lastAt: number | null | undefined): string {

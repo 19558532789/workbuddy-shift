@@ -27,7 +27,7 @@ export function TokenAccountSelect({
   value: string;
   onChange: (value: string) => void;
   disabled?: boolean;
-  /** 该来源的账号维度限制说明（例如 CLI 日志不记录账号）。 */
+  /** 该来源的账号维度说明（例如「部分用量读不到归属」的原因）。 */
   notice?: string | null;
 }) {
   return (

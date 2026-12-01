@@ -31,7 +31,7 @@ import { saveCsvFile, saveXlsxFile } from "@/lib/export-download";
 import {
   type AccountSelection,
   accountOptions,
-  cliAccountsUnsupported,
+  accountAttributionNotice,
   filterSourceByAccount,
   hasAccountDimension,
   parseSelection,
@@ -217,9 +217,9 @@ function TokenStatsContent({ sourceTabs }: { sourceTabs: SourceTab[] }) {
     [source, selection],
   );
   const scopeLabel = selectionLabel(selection, accounts);
-  const accountNotice = cliAccountsUnsupported(active)
-    ? "CLI 日志不记录账号，只能按「未归属」统计；IDE 来源按数据目录 uid 归因。"
-    : null;
+  // R10-02a：CLI 也有账号归因（`codebuddy.db` 的 `conversations.user_id`），只有
+  // 读不到库时才会出现「未归属」用量——提示跟着数据走，不再按来源无条件显示。
+  const accountNotice = accountAttributionNotice(active, source?.accounts);
 
   /**
    * 本地日志的实际跨度（首末日期之差，含首尾）。
