@@ -108,7 +108,12 @@ export function AccountListToolbar({
   const rateLimitSortDisabled = rateLimitEnabled === false;
 
   return (
-    <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+    /*
+      `mb-4` → `mb-5`：这一行是列表的标题栏（「账号 4」+ 排序/刷新），与下方第一排卡片
+      贴得太近时标题读起来像卡片的一部分。20px 让标题栏与卡片分开，同时不破坏
+      「标题栏 → 卡片」作为一个整体的紧凑度（2026-12-01 用户反馈「太紧凑」）。
+    */
+    <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
       <div className="flex items-center gap-2">
         <h2 id="accounts-list-title" className="text-base font-semibold tracking-tight">账号</h2>
         <Badge

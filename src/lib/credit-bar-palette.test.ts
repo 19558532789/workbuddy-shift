@@ -3,10 +3,14 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   DEFAULT_CREDIT_BAR_PALETTE,
   CreditBarPalettePreference,
+  URGENT_WINDOW_MS,
+  creditBarTone,
   creditBarTones,
   getCreditBarPalette,
+  isUrgentExpiry,
   setCreditBarPalette,
 } from "@/lib/credit-bar-palette";
+import type { CreditResource } from "@/lib/types";
 
 describe("积分条配色偏好", () => {
   const store = new Map<string, string>();
@@ -87,5 +91,65 @@ describe("积分条配色偏好", () => {
         expect(tone).not.toContain("${");
       }
     }
+  });
+});
+
+const NOW = new Date(2026, 11, 1, 12, 0, 0).getTime();
+const HOUR = 60 * 60 * 1000;
+
+function resource(expireAt: number | null, expiringSoon = false): CreditResource {
+  return {
+    packageCode: "pkg",
+    packageName: "包",
+    total: 100,
+    remaining: 100,
+    used: 0,
+    status: 0,
+    startAt: NOW - 24 * HOUR,
+    expireAt,
+    expired: false,
+    expiringSoon,
+  };
+}
+
+/**
+ * 三档条色的唯一实现：积分明细页与账号卡片共用。
+ *
+ * 账号卡片此前只认后端的 `expired` / `expiringSoon`，于是「24 小时内到期」永远
+ * 不会变红——这正是用户 2026-12-01 反馈「账号卡片颜色和积分统计不一致」的原因。
+ */
+describe("积分条三档配色", () => {
+  it("24 小时内到期 → 红，哪怕后端没标 expiringSoon", () => {
+    const tones = creditBarTones("traffic");
+    expect(creditBarTone(resource(NOW + 1 * HOUR), tones, NOW)).toBe(tones.expired);
+    expect(creditBarTone(resource(NOW + 23 * HOUR), tones, NOW)).toBe(tones.expired);
+  });
+
+  it("恰好 24 小时算紧急，超过 1 秒就不算", () => {
+    const tones = creditBarTones("traffic");
+    expect(URGENT_WINDOW_MS).toBe(24 * HOUR);
+    expect(creditBarTone(resource(NOW + 24 * HOUR), tones, NOW)).toBe(tones.expired);
+    // 超出 1 秒即退出红色档；没有后端 expiringSoon 标记时落回正常色。
+    expect(creditBarTone(resource(NOW + 24 * HOUR + 1000), tones, NOW)).toBe(tones.normal);
+    expect(creditBarTone(resource(NOW + 24 * HOUR + 1000, true), tones, NOW)).toBe(tones.expiringSoon);
+  });
+
+  it("7 天内到期（后端 expiringSoon）→ 橙", () => {
+    const tones = creditBarTones("traffic");
+    expect(creditBarTone(resource(NOW + 3 * 24 * HOUR, true), tones, NOW)).toBe(tones.expiringSoon);
+  });
+
+  it("其余（含长期包）→ 正常色：跟着设置变，未使用的包不再是灰色", () => {
+    for (const palette of ["theme", "traffic"] as const) {
+      const tones = creditBarTones(palette);
+      expect(creditBarTone(resource(NOW + 10 * 24 * HOUR), tones, NOW)).toBe(tones.normal);
+      expect(creditBarTone(resource(null), tones, NOW)).toBe(tones.normal);
+      expect(creditBarTone(resource(Number.NaN), tones, NOW)).toBe(tones.normal);
+    }
+  });
+
+  it("长期包与非法到期时间永远不算紧急", () => {
+    expect(isUrgentExpiry(resource(null), NOW)).toBe(false);
+    expect(isUrgentExpiry(resource(Number.NaN), NOW)).toBe(false);
   });
 });
