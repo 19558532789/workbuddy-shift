@@ -164,6 +164,30 @@ pub fn key_of(namespace: &str, session_id: &str) -> String {
     format!("{namespace}:{session_id}")
 }
 
+/// 全部已知命名空间（[`namespace_of_key`] 的唯一依据）。
+///
+/// 新增命名空间必须同时登记进来：漏登记的命名空间在 GC 里会被当成「未知命名空间」，
+/// 退回「不在存活键里就删」的老行为（见 [`OriginIndex::gc_scoped`]）。
+pub const NAMESPACES: [&str; 6] = [
+    NS_WORKBUDDY_CN,
+    NS_WORKBUDDY_AI,
+    NS_IDE_VSCODE,
+    NS_IDE_JETBRAINS,
+    NS_IDE_CODEBUDDY,
+    NS_CODEBUDDY_LIB,
+];
+
+/// 反解索引键所属的命名空间：`"wb:cn:abc"` → [`NS_WORKBUDDY_CN`]。
+///
+/// 只做前缀比较会让 `"ide:codebuddy-ide:x"` 之类被更短的命名空间误命中，因此前缀之后必须
+/// 紧跟分隔用的 `:`。未知前缀返回 `None`（调用方按「未登记命名空间」处理）。
+pub fn namespace_of_key(key: &str) -> Option<&'static str> {
+    NAMESPACES.into_iter().find(|namespace| {
+        key.strip_prefix(namespace)
+            .is_some_and(|rest| rest.starts_with(':'))
+    })
+}
+
 /// 一段归属：`until_ms` 之前（含）的用量记录属于 `uid`。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -386,9 +410,38 @@ impl OriginIndex {
     ///
     /// 调用方必须保证 `alive_keys` 覆盖**所有客户端**仍然存在的会话键；空集合视为
     /// 「这一轮什么都没读到」，由调用方决定跳过 GC（见 `token_stats::collect_statistics`）。
+    ///
+    /// 不做分域的全局回收**只留给已知「来源根一定存在」的场景**；生产路径用
+    /// [`Self::gc_scoped`]，因为某个客户端的来源根缺失时，它一个存活键都登记不上。
     pub fn gc(&mut self, alive_keys: &HashSet<String>) -> usize {
         let before = self.entries.len();
         self.entries.retain(|key, _| alive_keys.contains(key));
+        before - self.entries.len()
+    }
+
+    /// 按命名空间分域回收：只清「本轮**来源根真的存在**」的那些命名空间。
+    ///
+    /// `alive_keys` 只能证明「这一轮读到了哪些会话」，证明不了「没读到的会话已经不存在」：
+    /// 某个客户端的来源根整体缺失时（换机器、临时移走数据目录、只装了 IDE 没装 CLI），
+    /// 该命名空间一个存活键都登记不上，若照旧全体回收，就会把刚写进去的复制 / 迁移边界
+    /// 当成死条目清掉——下一次统计里归属整体翻回「文件自身 uid」，历史账目被改写。
+    ///
+    /// 因此判定分两步：
+    /// 1. 命名空间不在 `scanned` 里 → **整块保留**（来源根不在，无从判断会话是否还在）；
+    /// 2. 在 `scanned` 里 → 按 `alive_keys` 回收（根在而会话不在，是真的消失了）。
+    ///
+    /// 未知命名空间（不在 [`NAMESPACES`] 里）保持旧行为：不在存活键里就删。宁可让将来新增的
+    /// 命名空间先显式登记，也不让它绕过存活判定永久沉淀。
+    pub fn gc_scoped(
+        &mut self,
+        alive_keys: &HashSet<String>,
+        scanned: &HashSet<&'static str>,
+    ) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|key, _| match namespace_of_key(key) {
+            Some(namespace) => !scanned.contains(namespace) || alive_keys.contains(key),
+            None => alive_keys.contains(key),
+        });
         before - self.entries.len()
     }
 
@@ -540,6 +593,33 @@ pub fn record_sync_quiet(
         target_session_id,
         source_ns,
         source_session_id,
+        boundary_ms,
+        source_uid,
+    )
+}
+
+/// 记录一次**归属迁移**（切号迁移把整段历史整行换到目标账号）。
+///
+/// 与复制 / 同步的差别只有语义：目标会话**就是**来源会话本身（同一命名空间、同一个会话
+/// id），因此来源段直接取自它自己已有的条目，再补一条「本次 boundary 之前属于**更新前**的
+/// 账号」。迁移之后库里那一行的 `user_id` 已经是目标账号，文件级归属会整体翻到目标；
+/// 少了这条边界，迁移前的历史也会跟着翻过去。
+///
+/// 同样**绝不返回错误、绝不 panic**（理由见 [`record_copy_quiet`]）：归属索引写不进去时
+/// 最多退回「文件 uid」，绝不能把一次已经成功的迁移报告成失败。
+pub fn record_migrate_quiet(
+    store_root: &Path,
+    ns: &str,
+    session_id: &str,
+    boundary_ms: i64,
+    source_uid: &str,
+) -> bool {
+    record_inherit(
+        store_root,
+        ns,
+        session_id,
+        ns,
+        session_id,
         boundary_ms,
         source_uid,
     )
