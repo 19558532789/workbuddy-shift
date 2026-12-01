@@ -1,10 +1,13 @@
 //! 数据库写入面：删行前的整库在线备份（带去重）、删行、清理关联成员。单独成文件只为控制规模。
 
 use super::CleanContext;
+use crate::modules::session::{LinkNamespace, SessionPaths};
+use crate::modules::session_link::{load_store, with_link_store_write, LinkStore, StoreState};
 use crate::modules::variant::WbVariant;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -297,47 +300,119 @@ pub(crate) fn delete_rows(data_root: &Path, ids: &[String]) -> Vec<Result<(), St
     results
 }
 
-/// 从关联主表里移除已删除的成员；主表不可读时跳过（行已删，残留成员由维护入口清理）。
+/// 从关联主表里移除已删除的成员，并同步摘除因此失效的配对基线引用。
+///
+/// **必须**走 [`with_link_store_write`]（存储锁内重读 → 修改 → 校验 → 原子写回 → 推进
+/// revision）：旧实现直接读裸 JSON、只摘 `members`，于是 `pair_bases` 里留下指向已删成员的
+/// 悬挂引用，`validate_store` 随即判定整份关联表不一致，所有同步功能一起变 `Unavailable`。
+///
+/// 语义：
+/// - 主表缺失（首次使用）→ `Ok(())`，**不得**凭空创建主表；
+/// - 主表不可用（损坏 / 未知版本 / 锁不可建）→ `Err`，交给上层记录告警，不静默；
+/// - 没有任何成员命中 → `Ok(())` 且不写盘（不推进 revision、不改 mtime）。
 pub(crate) fn remove_group_members(
     store_root: &Path,
     variant: WbVariant,
     session_ids: &[String],
 ) -> Result<(), String> {
-    let file = store_root.join("session_links.json");
-    let Ok(text) = std::fs::read_to_string(&file) else {
-        return Ok(());
-    };
-    let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
-        return Ok(());
-    };
-    let Some(groups) = value.get_mut("groups").and_then(Value::as_array_mut) else {
-        return Ok(());
-    };
-    let mut touched = false;
-    for group in groups.iter_mut() {
-        if group.get("variant").and_then(Value::as_str) != Some(variant.as_str()) {
-            continue;
-        }
-        let Some(members) = group.get_mut("members").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        let before = members.len();
-        members.retain(|member| {
-            let id = member
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            !session_ids.iter().any(|candidate| candidate == id)
-        });
-        if members.len() != before {
-            touched = true;
-        }
-    }
-    if !touched {
+    if session_ids.is_empty() {
         return Ok(());
     }
-    let payload = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
-    crate::modules::config::atomic_write(&file, &payload).map_err(|error| error.to_string())
+    // 不用 `SessionPaths::for_variant`：它读真实 HOME，测试与沙箱会碰真实目录。
+    let paths = SessionPaths {
+        store_root: store_root.to_path_buf(),
+        data_root: PathBuf::new(),
+        auth_file: PathBuf::new(),
+        link_namespace: LinkNamespace::WorkBuddy,
+    };
+    // 锁外预判：`with_link_store_write` 一定会写盘（并推进 revision），
+    // 所以「无事可做」必须在这里就返回，不能交给闭包里的判定。
+    match load_store(&paths) {
+        StoreState::Missing => return Ok(()),
+        StoreState::Unavailable(reason) => return Err(reason),
+        StoreState::Ready(store) => {
+            if !has_removable_member(&store, variant, session_ids) {
+                return Ok(());
+            }
+        }
+    }
+    with_link_store_write(&paths, |store| {
+        // 锁内重判：预判与取锁之间可能有别的写入方已经摘过。
+        if !has_removable_member(store, variant, session_ids) {
+            return Ok(());
+        }
+        // 备份必须在任何内存改动之前完成（此刻磁盘上还是原始内容），失败即中止。
+        backup_links_file(&paths)?;
+        drop_members(store, variant, session_ids);
+        Ok(())
+    })
+}
+
+/// 是否存在要摘的成员（先按组档位过滤，再按 `session_id` 命中）。
+fn has_removable_member(store: &LinkStore, variant: WbVariant, session_ids: &[String]) -> bool {
+    store.groups.iter().any(|group| {
+        group.variant == variant
+            && group
+                .members
+                .iter()
+                .any(|member| session_ids.iter().any(|id| id == &member.session_id))
+    })
+}
+
+/// 摘成员 + 摘因成员消失而失效的配对基线。
+///
+/// 摘除规则：**只摘 `pair_bases` 中 `member_ids` 里存在「不在本组 `members[].member_id`
+/// 中」的条目，其余一概不动**——跨组重复成员、同账号多条有效成员一律保持原样。
+fn drop_members(store: &mut LinkStore, variant: WbVariant, session_ids: &[String]) {
+    for group in store.groups.iter_mut() {
+        if group.variant != variant {
+            continue;
+        }
+        let before = group.members.len();
+        group
+            .members
+            .retain(|member| !session_ids.iter().any(|id| id == &member.session_id));
+        if group.members.len() == before {
+            continue;
+        }
+        // 用「本组现存成员」反向过滤配对：刚摘掉的成员所属条目全部消失，其余不动。
+        let alive: HashSet<String> = group
+            .members
+            .iter()
+            .map(|member| member.member_id.clone())
+            .collect();
+        group
+            .pair_bases
+            .retain(|pair| pair.member_ids.iter().all(|id| alive.contains(id)));
+    }
+}
+
+/// 写盘前把关联主表复制成同目录 `<文件名>.bak-<YYYYMMDD-HHMMSS>`。
+///
+/// 与 `session_groups::maintenance` 里的同名私有函数同口径（那边不导出，这里不跨模块调用）；
+/// 备份不可信时返回 `Err`：调用方据此不写盘。
+fn backup_links_file(paths: &SessionPaths) -> Result<(), String> {
+    let source = paths.session_links_file();
+    let name = source
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .ok_or_else(|| "关联记录主文件名不可用，已取消同步".to_string())?;
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let backup = source.with_file_name(format!("{name}.bak-{stamp}"));
+    std::fs::copy(&source, &backup)
+        .map_err(|error| format!("关联记录备份失败，已取消同步：{error}"))?;
+    let size = std::fs::metadata(&source)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let copied = std::fs::metadata(&backup)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    if size == 0 || size != copied {
+        // 备份内容不可信时不能继续写：原地保留主表，让用户先排查磁盘问题。
+        let _ = std::fs::remove_file(&backup);
+        return Err("关联记录备份校验失败（大小不一致），已取消同步".to_string());
+    }
+    Ok(())
 }
 
 fn now_ms() -> i64 {
