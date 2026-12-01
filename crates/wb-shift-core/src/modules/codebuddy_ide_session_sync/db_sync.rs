@@ -1,6 +1,7 @@
 //! 新版会话库：增量同步（快进追加 / 覆盖替换）与写后自检。
 
 use super::db_common::*;
+use super::db_preview::content_of_masked;
 use crate::modules::codebuddy_ide_session;
 use crate::modules::config::now_ms;
 use crate::modules::rewrite::{rewrite_ids_in_line, rewrite_ids_in_text};
@@ -113,8 +114,13 @@ fn plan_one(
     ) else {
         return Err(skip("对应的会话已失效，检查结果已失效".to_string()));
     };
-    let source_content = content_of(&source_member.session_id);
-    let target_content = content_of(&target_member.session_id);
+    // 比较口径必须与预览一致（同组 id 全遮蔽，#46 / #49）：只用单侧口径时，副本
+    // `$._meta.baggage` 里残留的源 id 会让这里的复核重新判成分歧，用户看到的是
+    // 「预览说可同步、点下去被跳过」。`content_of` 本身保持单侧口径——`db_register`
+    // 登记新关联用的就是它，改了会把两条本来不同的会话登记成「一致」。
+    let mask = session_link::GroupMask::of(group);
+    let source_content = content_of_masked(&source_member.session_id, &mask);
+    let target_content = content_of_masked(&target_member.session_id, &mask);
     let baseline = session_link::load_pair_baseline(
         paths,
         group,
