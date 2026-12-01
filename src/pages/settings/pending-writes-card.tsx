@@ -14,7 +14,6 @@ import {
 } from "@/components/ui/dialog";
 import * as api from "@/lib/api";
 import type { PendingSessionWrite } from "@/lib/types";
-import { SettingsGroup } from "./rows";
 
 /**
  * 未完成的写入：同步写到一半被打断时，工具会保留现场，并**挡住这条会话之后的同步**。
@@ -26,7 +25,7 @@ import { SettingsGroup } from "./rows";
  *
  * 因此确认文案必须把后果说清：目标内容可能不是同步后的状态，备份可能保留。
  */
-export function PendingWritesCard() {
+export function PendingWritesContent() {
   const [items, setItems] = useState<PendingSessionWrite[] | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -68,8 +67,7 @@ export function PendingWritesCard() {
   const count = items?.length ?? 0;
 
   return (
-    <SettingsGroup id="settings-pending-writes" title="未完成的写入">
-      <CardContent className="space-y-0 p-0">
+    <CardContent className="space-y-0 p-0">
         <div className="border-b border-border/50 px-4 py-3 text-xs leading-5 text-muted-foreground sm:px-5">
           切号过程中被中断的同步会留下一份记录，并挡住这条会话之后的同步。结束记录不会修改
           任何会话内容，只是不再尝试这次同步。
@@ -135,7 +133,6 @@ export function PendingWritesCard() {
             ))}
           </ul>
         )}
-      </CardContent>
 
       <Dialog open={confirming !== null} onOpenChange={(open) => !open && setConfirming(null)}>
         <DialogContent className="max-w-md">
@@ -167,6 +164,6 @@ export function PendingWritesCard() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </SettingsGroup>
+    </CardContent>
   );
 }

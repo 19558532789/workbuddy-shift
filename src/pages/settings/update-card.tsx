@@ -20,7 +20,7 @@ import { publishedLabel } from "@/components/update-prompt";
 import { DemoAction } from "@/components/demo-action";
 import { useAccountsStore } from "@/stores/accounts";
 import { isProxyDirty, normalizeProxy, validateProxyUrl } from "./helpers";
-import { SettingsFieldRow, SettingsGroup } from "./rows";
+import { SettingsFieldRow } from "./rows";
 
 export function useAuthFile(): string | undefined {
   return useAccountsStore((s) => s.status?.authFile);
@@ -53,7 +53,7 @@ function usableReleaseName(info: UpdateInfo | null): string | undefined {
 }
 
 /** 自动更新：检查公开 GitHub Releases 源 + 安装签名更新。 */
-export function UpdateCard() {
+export function UpdateContent() {
   const version = useAccountsStore((s) => s.status?.version);
   // 阶段与进度来自 Rust 更新服务（托盘同源）：下载完成时按钮换成「重启以完成升级」。
   const snapshot = useUpdateState();
@@ -204,11 +204,7 @@ export function UpdateCard() {
   }
 
   return (
-    <SettingsGroup
-      id="settings-updates"
-      title="自动更新"
-    >
-      <CardContent className="space-y-0 p-0">
+    <CardContent className="space-y-0 p-0">
         <div className="border-b border-border/60 px-4 py-3 text-sm sm:px-5">
           当前版本：<span className="font-mono">v{version || "?"}</span>
         </div>
@@ -345,7 +341,6 @@ export function UpdateCard() {
             </AlertDescription>
           </Alert>
         )}
-      </CardContent>
-    </SettingsGroup>
+    </CardContent>
   );
 }

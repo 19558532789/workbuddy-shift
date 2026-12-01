@@ -4,10 +4,10 @@ import { CardContent } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
 import * as api from "@/lib/api";
 import { changeCompanionEnabled, reloadCompanionEnabled, useCompanionEnabled } from "@/hooks/use-companion-enabled";
-import { SettingsFieldRow, SettingsGroup } from "./rows";
+import { SettingsFieldRow } from "./rows";
 
 /** 桌面版内置会话悬浮窗：状态以宿主后端的持久化结果为准。 */
-export function CompanionCard() {
+export function CompanionContent() {
   const { enabled, busy, error } = useCompanionEnabled();
 
   async function onToggle(next: boolean) {
@@ -28,8 +28,7 @@ export function CompanionCard() {
   }
 
   return (
-    <SettingsGroup id="settings-companion" title="会话悬浮窗">
-      <CardContent className="space-y-0 p-0">
+    <CardContent className="space-y-0 p-0">
         <SettingsFieldRow
           className="border-b-0"
           label="启用会话悬浮窗"
@@ -52,7 +51,6 @@ export function CompanionCard() {
             />
           </div>
         </SettingsFieldRow>
-      </CardContent>
-    </SettingsGroup>
+    </CardContent>
   );
 }

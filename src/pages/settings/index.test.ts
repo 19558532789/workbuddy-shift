@@ -14,23 +14,72 @@ import { visibleSettingsSections } from "./sections";
  *    漏挂一张卡不会报错，只会让 `/settings#settings-xxx` 跳到一个不存在的节点。
  */
 describe("设置页", () => {
-  it("渲染全部可见节，并保留它们的锚点 id", () => {
+  it("渲染全部可见节，并保留它们的锚点 id（含合并卡里的段锚点）", () => {
     const html = renderToStaticMarkup(createElement(SettingsPage));
 
     expect(html).toContain("设置");
     for (const section of visibleSettingsSections()) {
       expect(html, `缺少锚点 ${section.id}`).toContain(`id="${section.id}"`);
       expect(html, `缺少标题 ${section.title}`).toContain(section.title);
+      // 合并卡：段锚点也要真的挂在 DOM 上，否则旧深链（#settings-error-log）跳到空处。
+      for (const segment of section.segments ?? []) {
+        expect(html, `缺少段锚点 ${segment.id}`).toContain(`id="${segment.id}"`);
+      }
     }
   });
 
-  it("四组标题按固定顺序出现在首屏", () => {
+  it("五组标题按固定顺序出现在首屏", () => {
     const html = renderToStaticMarkup(createElement(SettingsPage));
-    const order = ["通用", "账号与同步", "自动化", "桌面与维护"].map((title) =>
+    const order = ["通用", "账号与同步", "自动化", "数据与日志", "更新与关于"].map((title) =>
       html.indexOf(`>${title}<`),
     );
     for (const index of order) expect(index).toBeGreaterThan(-1);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  it("合并卡只有一个节标题，卡内不再有段小标题（层级从三层降为两层）", () => {
+    const html = renderToStaticMarkup(createElement(SettingsPage));
+    // 「日志与历史」是合并后的节标题（h2）。
+    expect(html).toContain('<h2 id="settings-logs"');
+    // 段锚点仍在 DOM 上（旧深链照常工作），但**不再渲染 h3 小标题**。
+    for (const id of ["settings-notifications", "settings-error-log"]) {
+      expect(html, `缺少段锚点 ${id}`).toContain(`id="${id}"`);
+      expect(html, `${id} 不应再有 h3 小标题`).not.toContain(`<h3 id="${id}"`);
+    }
+    // 合并前它们是各自独立的 h2 节标题；若又出现说明合并没生效。
+    expect(html).not.toContain('<h2 id="settings-error-log"');
+  });
+
+  /**
+   * 「外观」不再是独立的 h2 节，而是「外观与交互」合并卡里的第一段。
+   *
+   * 曾经两张卡并存且中间夹着「支持工具」，用户看到「第一个是外观、后面又有外观与交互」。
+   * 现在锁住：旧锚点仍在但只作为段存在；三段顺序固定。
+   */
+  it("「外观」并入「外观与交互」：旧锚点降为段锚点，三段顺序固定", () => {
+    const html = renderToStaticMarkup(createElement(SettingsPage));
+    expect(html).toContain('<h2 id="settings-desktop-behavior"');
+    expect(html).toContain('id="settings-appearance"');
+    // 合并前它是独立的 h2；若还在说明两张卡又分开了。
+    expect(html).not.toContain('<h2 id="settings-appearance"');
+    // 段落顺序：主题与显示 → 会话悬浮窗 → 启动设置（都不再有 h3 标题）。
+    const order = ["settings-appearance", "settings-companion", "settings-startup"].map((id) =>
+      html.indexOf(`id="${id}"`),
+    );
+    for (const index of order) expect(index).toBeGreaterThan(-1);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  it("合并卡内部不再出现段小标题（只有组标题与卡片标题两层）", () => {
+    const html = renderToStaticMarkup(createElement(SettingsPage));
+    // 逐个合并卡的段验证：锚点在、h3 不在。
+    // 不写成「全页无 h3」——个别卡片内容区自己会用 h3 做小节（如限额监听的诊断信息）。
+    for (const section of visibleSettingsSections()) {
+      for (const segment of section.segments ?? []) {
+        expect(html, `缺少段锚点 ${segment.id}`).toContain(`id="${segment.id}"`);
+        expect(html, `${segment.id} 不应再有段小标题`).not.toContain(`<h3 id="${segment.id}"`);
+      }
+    }
   });
 });
 
