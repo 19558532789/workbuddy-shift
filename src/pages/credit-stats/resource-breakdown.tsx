@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { CircleAlert, Loader2 } from "lucide-react";
 import { creditResourceName } from "@/lib/credit-package-names";
 import { type CreditBarTones, useCreditBarTones } from "@/lib/credit-bar-palette";
@@ -9,6 +10,7 @@ import type {
 } from "@/lib/types";
 
 import { expiryClass } from "@/components/account-card/formatters";
+import { TablePager, slicePage, useDetailPageSize } from "./table-pager";
 import { sortResourcesByExpiry } from "./detail-filters";
 
 /** `MM/DD HH:mm:ss`：获取与到期都要到秒，便于对齐「同一秒发放的包」和精确判断临期。 */
@@ -159,12 +161,17 @@ export function ResourceTable({
   updatedAt?: number;
   showAccount: boolean;
 }) {
+  const [pageSize, setPageSize] = useDetailPageSize();
+  // 页码在表格内自持：换账号 / 换 Tab 时表格会重新挂载，页码自然回到第 1 页。
+  const [page, setPage] = useState(0);
   if (rows.length === 0) {
     return <div className="px-4 py-8 text-center text-sm text-muted-foreground sm:px-5">当前没有可展示的资源包。</div>;
   }
   const totalRemaining = rows.reduce((sum, row) => sum + row.resource.remaining, 0);
   // 「24 小时内到期」是相对当下判定的；渲染时取一次，避免每行各取一次时钟。
   const now = Date.now();
+  // 合计剩余与「共 N 个」始终按**全部**资源包算，不是当前页：看的是账号的总盘子。
+  const slice = slicePage(rows, page, pageSize);
 
   return (
     <div className="min-w-0">
@@ -246,7 +253,7 @@ export function ResourceTable({
             </tr>
           </thead>
           <tbody className="divide-y divide-border/60">
-            {rows.map(({ resource, accountName: rowAccount }, index) => {
+            {slice.rows.map(({ resource, accountName: rowAccount }, index) => {
               const ratio =
                 resource.total > 0
                   ? Math.min(100, Math.max(0, (resource.remaining / resource.total) * 100))
@@ -326,6 +333,18 @@ export function ResourceTable({
           </tbody>
         </table>
       </div>
+      <TablePager
+        total={rows.length}
+        slice={slice}
+        size={pageSize}
+        onSizeChange={(size) => {
+          setPageSize(size);
+          // 换每页条数后回到第 1 页：否则从「第 5 页 / 10 条」切到「全部」会落在
+          // 一堆中段数据上，用户以为排序变了。
+          setPage(0);
+        }}
+        onPageChange={setPage}
+      />
     </div>
   );
 }
