@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { cn } from "@/lib/utils";
 import type { SettingsGrouped } from "./sections";
@@ -82,7 +82,30 @@ export function pickActiveSection(
  *    钉住本身就是正确策略，不做落点校正。
  */
 export function SettingsToc({ groups, className }: Props) {
-  const [activeId, setActiveId] = useState<string>(groups[0]?.sections[0]?.id ?? "");
+  /**
+   * 真正会进目录的分组：**空标题的节不进目录**。
+   *
+   * 目录项就是一行可点文字（`<button>{section.title}</button>`）；标题为空时它退化成
+   * 一个没有文字、没有可访问名称的空白按钮——读屏软件念不出它，视力正常的用户也只能
+   * 看到一片空白，点了却会滚动到某个位置。这种项既不可读也不可解释，所以直接不渲染。
+   *
+   * 为什么要在这里设防而不是靠数据：`sections.ts` 的合并卡刻意把 `segments[].title`
+   * 留空（段标题只靠卡内分隔线区分，见 `rows.tsx` 的 `SectionHeading`）。一旦有人把
+   * segments 铺进目录，或新增顶层节时漏填 `title`，这里就是唯一防线。整组都被过滤空时
+   * 连组标题一起不渲染——否则会留下一个只有组名、下面没有条目的空分区。
+   */
+  const listedGroups = useMemo(
+    () =>
+      groups
+        .map((entry) => ({
+          group: entry.group,
+          sections: entry.sections.filter((section) => section.title.trim() !== ""),
+        }))
+        .filter((entry) => entry.sections.length > 0),
+    [groups],
+  );
+
+  const [activeId, setActiveId] = useState<string>(listedGroups[0]?.sections[0]?.id ?? "");
   /** 跳转/深链钉住的节 id；非 null 时重算不回写 active（见上方注释 2、3）。 */
   const pinnedRef = useRef<string | null>(null);
   /** 待执行/进行中的落点校正的取消函数（见 `armLandingCorrection`）。 */
@@ -90,7 +113,8 @@ export function SettingsToc({ groups, className }: Props) {
 
   // 目录项的 id 串：用它当 effect 依赖。groups 每次渲染都是新数组，
   // 直接当依赖会让监听器每帧重建（滚动时反复 add/remove 事件）。
-  const idsKey = groups.flatMap((group) => group.sections.map((section) => section.id)).join(",");
+  // 只取**已进目录**的节：目录里没有的节不该参与高亮跟随（选中了也没有对应项可亮）。
+  const idsKey = listedGroups.flatMap((group) => group.sections.map((section) => section.id)).join(",");
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -220,7 +244,7 @@ export function SettingsToc({ groups, className }: Props) {
   return (
     <nav aria-label="设置目录" className={cn("sticky top-10 self-start", className)}>
       <div className="space-y-5">
-        {groups.map((group) => (
+        {listedGroups.map((group) => (
           <div key={group.group.id}>
             <div className="px-2 text-[11px] font-medium uppercase tracking-wide text-muted-foreground/70">
               {group.group.title}
