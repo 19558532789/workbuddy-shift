@@ -156,6 +156,7 @@ pub fn router(state: SharedState) -> Router {
             "/api/session-groups/prune-dead",
             post(api_prune_session_groups),
         )
+        .route("/api/session-links/repair", post(api_repair_session_links))
         .route(
             "/api/session-groups/copy-linked",
             post(api_copy_linked_sessions),

@@ -12,6 +12,7 @@ import type {
   SessionGroupPairPreview,
   SessionGroupActionReport,
   SessionGroupPruneReport,
+  SessionLinkRepairReport,
   WbVariant,
 } from "../types";
 import { DEMO_UNAVAILABLE_MESSAGE, demoModeEnabled } from "../demo-mode";
@@ -264,6 +265,20 @@ export function pruneSessionGroups(args: {
 }): Promise<SessionGroupPruneReport> {
   if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
   return call("prune_session_groups", args as unknown as Record<string, unknown>);
+}
+
+/**
+ * 修复同步记录：摘除引用了不存在成员的配对基线并落盘。
+ *
+ * 只清理失效的同步进度，不动任何会话内容；没有可修条目时不写盘。
+ * 结构性损坏返回明确错误（不猜、不覆盖）。
+ */
+export function repairSessionLinks(args: {
+  client: SessionGroupClient;
+  variantScope?: WbVariant;
+}): Promise<SessionLinkRepairReport> {
+  if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
+  return call("repair_session_links", args as unknown as Record<string, unknown>);
 }
 
 /**

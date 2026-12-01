@@ -121,6 +121,8 @@ const ROUTES: Record<string, Route> = {
   // R11 / issue #54：批量删除关联组（整批一次锁、一次写盘）。
   delete_session_groups: { method: "POST", path: "/api/session-groups/delete-batch" },
   prune_session_groups: { method: "POST", path: "/api/session-groups/prune-dead" },
+  // R12 / #54：修复同步记录（只摘失效基线，不动会话内容）。
+  repair_session_links: { method: "POST", path: "/api/session-links/repair" },
   get_checkin_status: { method: "GET", path: "/api/checkin/status" },
   get_credit_expiry: { method: "POST", path: "/api/credits" },
   get_credit_statistics: { method: "GET", path: "/api/credits/stats" },

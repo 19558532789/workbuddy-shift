@@ -1129,3 +1129,115 @@
         // 行只在国际版数据根：按成员档位读 → 组可见（误读国内根会把它隐藏掉）。
         assert_eq!(visible(&store, SessionClient::Workbuddy), vec!["g-ai"]);
     }
+
+    // -----------------------------------------------------------------------
+    // R12：修复同步记录（只摘悬空配对基线，不动会话内容）
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn repair_session_links_drops_dangling_pairs_and_persists() {
+        let store = TempStore::new("repair-dangling");
+        store.seed(vec![
+            group(
+                "g-1",
+                WbVariant::Cn,
+                vec![
+                    stored_member("m-a", "uid-a", MemberState::Active),
+                    stored_member("m-b", "uid-b", MemberState::Active),
+                ],
+                vec![
+                    pair_base("m-a", "m-b", "base-ok"),
+                    pair_base("m-a", "m-gone", "base-dangling"),
+                ],
+            ),
+            group(
+                "g-2",
+                WbVariant::Cn,
+                vec![
+                    stored_member("m-c", "uid-c", MemberState::Active),
+                    stored_member("m-d", "uid-d", MemberState::Active),
+                ],
+                vec![pair_base("m-c", "m-d", "base-keep")],
+            ),
+        ]);
+        let dirty = std::fs::read_to_string(store.paths.session_links_file()).unwrap();
+
+        let report = super::maintenance::repair_session_links_at(&store.paths).unwrap();
+        assert_eq!(report.fixed_pairs, 1, "只摘引用悬空成员的那一条");
+        assert_eq!(report.remaining_groups, 2, "组一个都不能删");
+        assert_ne!(
+            std::fs::read_to_string(store.paths.session_links_file()).unwrap(),
+            dirty,
+            "修复必须落盘"
+        );
+
+        let saved = store.store();
+        assert_eq!(saved.revision, 2, "修复是一次写操作");
+        assert_eq!(saved.groups[0].pair_bases.len(), 1);
+        assert_eq!(saved.groups[0].pair_bases[0].member_ids[1], "m-b");
+        assert_eq!(saved.groups[1].pair_bases.len(), 1, "其它组一概不动");
+        assert!(session_link::validate_store(&saved).is_ok());
+
+        // 修复前留了同目录时间戳备份。
+        let has_backup = std::fs::read_dir(store.paths.store_root.clone())
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().contains(".bak-"));
+        assert!(has_backup, "修复前必须备份关联主表");
+
+        // 幂等：再修一次不写盘、不改内容。
+        let after_first = std::fs::read_to_string(store.paths.session_links_file()).unwrap();
+        let again = super::maintenance::repair_session_links_at(&store.paths).unwrap();
+        assert_eq!(again.fixed_pairs, 0);
+        assert_eq!(again.remaining_groups, 2);
+        assert_eq!(
+            std::fs::read_to_string(store.paths.session_links_file()).unwrap(),
+            after_first,
+            "没有可修条目时不得写盘"
+        );
+    }
+
+    #[test]
+    fn repair_session_links_refuses_structural_damage_without_touching_file() {
+        let store = TempStore::new("repair-structural");
+        store.seed(vec![
+            group(
+                "g-dup",
+                WbVariant::Cn,
+                vec![stored_member("m-a", "uid-a", MemberState::Active)],
+                Vec::new(),
+            ),
+            group(
+                "g-dup",
+                WbVariant::Cn,
+                vec![stored_member("m-b", "uid-b", MemberState::Active)],
+                Vec::new(),
+            ),
+        ]);
+        let before = std::fs::read_to_string(store.paths.session_links_file()).unwrap();
+
+        let error = super::maintenance::repair_session_links_at(&store.paths).unwrap_err();
+        assert!(
+            error.contains("无法自动修复"),
+            "结构性损坏要给明确错误而不是猜：{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(store.paths.session_links_file()).unwrap(),
+            before,
+            "修不了时原文件必须原样保留"
+        );
+    }
+
+    #[test]
+    fn repair_session_links_missing_store_is_a_noop() {
+        let store = TempStore::new("repair-missing");
+        assert!(!store.paths.session_links_file().exists());
+
+        let report = super::maintenance::repair_session_links_at(&store.paths).unwrap();
+        assert_eq!(report.fixed_pairs, 0);
+        assert_eq!(report.remaining_groups, 0);
+        assert!(
+            !store.paths.session_links_file().exists(),
+            "首次使用不得凭空创建主表"
+        );
+    }

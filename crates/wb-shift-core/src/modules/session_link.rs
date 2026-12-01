@@ -57,9 +57,9 @@ pub(crate) use content_repair::{repair_jsonl_for_copy, repair_jsonl_for_copy_wit
 pub(crate) use link_store::{
     active_member_for, add_active_member, find_group_for_identity, find_member, find_pair_base,
     inheritable_baseline, load_baseline, load_pair_baseline, load_pair_baseline_cached, load_store,
-    member_variant, representative_member, save_baseline, set_member_state, set_pair_base,
-    with_link_store_write, BaselineMemo, BaselineState, LinkGroup, LinkMember, LinkStore,
-    MemberState, StoreState,
+    load_store_with_repairs, member_variant, representative_member, save_baseline,
+    set_member_state, set_pair_base, with_link_store_write, BaselineMemo, BaselineState, LinkGroup,
+    LinkMember, LinkStore, MemberState, StoreState,
 };
 // 旧公开路径：其它模块的单测仍按 `session_link::X` 取这些项（生产路径不直接使用）。
 // R12 分级自愈的公开面：`repair_session_links`（T1-c）与诊断包从这里取。

@@ -1,5 +1,6 @@
 //! 关联组模型、校验和主表读写。
 
+use super::sanitize::sanitize_store;
 use super::super::operation_log::{try_lock_file, FileLock, LockError, Operation};
 use crate::modules::session::SessionPaths;
 use crate::modules::session_backup;
@@ -194,126 +195,11 @@ fn has_unfinished_traces(paths: &SessionPaths) -> bool {
     false
 }
 
-/// 只摘除「配对引用了本组不存在成员」的条目，其余一概不动；返回摘除条数。
+/// `Unavailable` 文案末尾的统一指引（R12）：给用户一个可执行的自救入口。
 ///
-/// 这是 R12 **唯一**放宽的不变量（FINDINGS §1.4）：跨组重复成员、同账号多条有效成员、
-/// 重复组 id、重复配对全部保持原样。摘除的代价只是这一对的比较进度，不涉及任何会话内容；
-/// 该对下次同步会退化为「需要重新检查一次」。
-pub fn sanitize_store(store: &mut LinkStore) -> usize {
-    let mut removed = 0_usize;
-    for group in store.groups.iter_mut() {
-        let member_ids: std::collections::HashSet<String> = group
-            .members
-            .iter()
-            .map(|member| member.member_id.clone())
-            .collect();
-        let before = group.pair_bases.len();
-        group
-            .pair_bases
-            .retain(|pair| pair.member_ids.iter().all(|id| member_ids.contains(id)));
-        removed += before - group.pair_bases.len();
-    }
-    removed
-}
-
-/// 关联存储只读审计：供诊断包展示各类损坏的规模与所属组，不修改任何数据。
-///
-/// 与 [`validate_store`] 的口径差异：校验「发现第一处即失败」，审计要给出**每类问题的
-/// 计数与涉及组**。三类问题与校验一一对应，不引入新的判定口径。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LinkAudit {
-    /// `pair_bases` 中引用了本组不存在成员的条目数。
-    pub dangling_pairs: usize,
-    /// 同一 (variant, uid, sessionId) 出现在多个组的成员记录数。
-    pub cross_group_duplicate_members: usize,
-    /// 同一组内同一账号第 2 条及以后的有效成员记录数。
-    pub multi_active_per_uid: usize,
-    /// 上述三类问题涉及的组 id（去重，超长截断）。
-    pub dangling_group_ids: Vec<String>,
-    pub cross_group_duplicate_group_ids: Vec<String>,
-    pub multi_active_group_ids: Vec<String>,
-}
-
-/// 组 id 截断到 8 个字符：诊断包里够定位，又不让一行变得过长。
-fn short_group_id(id: &str) -> String {
-    if id.chars().count() <= 8 {
-        return id.to_string();
-    }
-    let mut short: String = id.chars().take(8).collect();
-    short.push('…');
-    short
-}
-
-fn push_group_id(ids: &mut Vec<String>, id: &str) {
-    let short = short_group_id(id);
-    if !ids.iter().any(|existing| existing == &short) {
-        ids.push(short);
-    }
-}
-
-/// 只读审计：统计三类可报告的不一致（不修改存储、不写盘）。
-pub fn audit_links(store: &LinkStore) -> LinkAudit {
-    use std::collections::{HashMap, HashSet};
-
-    let mut audit = LinkAudit::default();
-    // 身份 → 出现过的组 id（用于跨组重复成员）。
-    let mut identity_groups: HashMap<(String, String, String), HashSet<&str>> = HashMap::new();
-    for group in &store.groups {
-        let member_ids: HashSet<&str> = group
-            .members
-            .iter()
-            .map(|member| member.member_id.as_str())
-            .collect();
-        let dangling = group
-            .pair_bases
-            .iter()
-            .filter(|pair| {
-                pair.member_ids
-                    .iter()
-                    .any(|id| !member_ids.contains(id.as_str()))
-            })
-            .count();
-        if dangling > 0 {
-            audit.dangling_pairs += dangling;
-            push_group_id(&mut audit.dangling_group_ids, &group.id);
-        }
-
-        let mut active_by_uid: HashMap<&str, usize> = HashMap::new();
-        for member in &group.members {
-            let identity = (
-                member_variant(group, member).as_str().to_string(),
-                member.uid.clone(),
-                member.session_id.clone(),
-            );
-            identity_groups
-                .entry(identity)
-                .or_default()
-                .insert(&group.id);
-            if member.state == MemberState::Active {
-                *active_by_uid.entry(member.uid.as_str()).or_default() += 1;
-            }
-        }
-        let excess: usize = active_by_uid
-            .values()
-            .filter(|count| **count > 1)
-            .map(|count| count - 1)
-            .sum();
-        if excess > 0 {
-            audit.multi_active_per_uid += excess;
-            push_group_id(&mut audit.multi_active_group_ids, &group.id);
-        }
-    }
-    for groups in identity_groups.values() {
-        if groups.len() > 1 {
-            audit.cross_group_duplicate_members += groups.len();
-            for group_id in groups {
-                push_group_id(&mut audit.cross_group_duplicate_group_ids, group_id);
-            }
-        }
-    }
-    audit
-}
+/// 只加在「内容不一致」这一类后面：JSON 损坏 / 版本不支持无法靠修复命令解决，
+/// 加上指引只会误导用户去点一个注定失败的按钮。
+const REPAIR_HINT: &str = "；可到 设置 → 诊断与修复 → 修复同步记录 尝试修复";
 
 /// 读取关联主表；区分首次缺失与不可用。
 ///
@@ -321,45 +207,75 @@ pub fn audit_links(store: &LinkStore) -> LinkAudit {
 /// 通过则返回 `Ready`（内存已清理）。**读路径不写盘**——不推进 revision、不改 mtime，
 /// 持久化交给下一次写操作自然发生；写路径（[`with_link_store_write`]）仍然严格校验。
 pub fn load_store(paths: &SessionPaths) -> StoreState {
+    load_store_with_repairs(paths).0
+}
+
+/// [`load_store`] 的自愈计数版本：额外返回「本次读取摘除了多少条失效基线」。
+///
+/// `repair_session_links` 需要这个计数来回报「修复了 N 条」；普通读取只要状态，走
+/// `load_store`。两个入口共用同一份实现，自愈口径不会分叉。
+pub fn load_store_with_repairs(paths: &SessionPaths) -> (StoreState, usize) {
     let file = paths.session_links_file();
     let text = match std::fs::read_to_string(&file) {
         Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             if has_unfinished_traces(paths) {
-                return StoreState::Unavailable(
-                    "同步记录主文件缺失但存在未完成的痕迹（操作记录或上次同步的文件），已保留现场"
-                        .to_string(),
+                return (
+                    StoreState::Unavailable(
+                        "同步记录主文件缺失但存在未完成的痕迹（操作记录或上次同步的文件），已保留现场"
+                            .to_string(),
+                    ),
+                    0,
                 );
             }
-            return StoreState::Missing;
+            return (StoreState::Missing, 0);
         }
-        Err(error) => return StoreState::Unavailable(format!("同步记录无法读取：{error}")),
+        Err(error) => {
+            return (
+                StoreState::Unavailable(format!("同步记录无法读取：{error}")),
+                0,
+            );
+        }
     };
     let mut store = match serde_json::from_str::<LinkStore>(&text) {
         Ok(store) => store,
         Err(_) => {
-            return StoreState::Unavailable("同步记录已损坏，原文件已保留".to_string());
+            return (
+                StoreState::Unavailable("同步记录已损坏，原文件已保留".to_string()),
+                0,
+            );
         }
     };
     if store.version != LINK_STORE_VERSION {
-        return StoreState::Unavailable(format!(
-            "同步记录版本 {} 不受支持（当前支持 {}），原文件已保留",
-            store.version, LINK_STORE_VERSION
-        ));
+        return (
+            StoreState::Unavailable(format!(
+                "同步记录版本 {} 不受支持（当前支持 {}），原文件已保留",
+                store.version, LINK_STORE_VERSION
+            )),
+            0,
+        );
     }
     // 旧存储兼容：成员缺 `variant` 时用组级 `variant` 回填（跨档组成员显式保存）。
     backfill_member_variants(&mut store);
     if let Err(reason) = validate_store(&store) {
         // 只放宽「pair 引用了本组不存在的成员」这一类（FINDINGS §1.4）：摘除后重新校验，
         // 仍然失败说明是结构性损坏（重复组 id / 跨组重复成员 / 同账号多条有效成员等）。
-        if sanitize_store(&mut store) == 0 {
-            return StoreState::Unavailable(format!("同步记录内容不一致：{reason}"));
+        let removed = sanitize_store(&mut store);
+        if removed == 0 {
+            return (
+                StoreState::Unavailable(format!("同步记录内容不一致：{reason}{REPAIR_HINT}")),
+                0,
+            );
         }
         if let Err(reason) = validate_store(&store) {
-            return StoreState::Unavailable(format!("同步记录内容不一致：{reason}"));
+            return (
+                StoreState::Unavailable(format!("同步记录内容不一致：{reason}{REPAIR_HINT}")),
+                0,
+            );
         }
+        return (StoreState::Ready(store), removed);
     }
-    StoreState::Ready(store)
+    (StoreState::Ready(store), 0)
 }
 
 /// 不变量校验（写入前与读取后都执行）：

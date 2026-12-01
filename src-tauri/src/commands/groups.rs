@@ -295,6 +295,24 @@ pub async fn prune_session_groups(
     .map_err(|error| error.to_string())?
 }
 
+/// 修复同步记录：摘除引用了不存在成员的配对基线并落盘。
+///
+/// 只清理失效的同步进度，不动任何会话内容；结构性损坏返回明确错误，不猜。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn repair_session_links(
+    client: String,
+    variant_scope: Option<String>,
+) -> Result<Value, String> {
+    let client = session_groups::SessionClient::parse(&client)?;
+    let scope = session_groups::parse_variant_scope(variant_scope.as_deref())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        session_groups::repair_session_links(client, scope)
+            .and_then(|report| serde_json::to_value(report).map_err(|error| error.to_string()))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 // ---------------------------------------------------------------------------
 // 阶段 3：签到 + token 刷新
 // ---------------------------------------------------------------------------
