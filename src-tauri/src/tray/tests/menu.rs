@@ -50,7 +50,8 @@ fn flatten(rows: &[super::super::MenuRow]) -> Vec<String> {
     out
 }
 
-/// 未签到：签到项带剩余数量并可点；结构符合清单目标（含「更多」子菜单与底部版本号）。
+/// 未签到：签到项带剩余数量并可点；结构符合清单目标（含「更多」子菜单，
+/// 根部以「退出应用」收尾，版本号收在「更多 → 关于」——R10-04）。
 #[test]
 fn tray_menu_structure_when_pending() {
     let state = menu_state(
@@ -83,10 +84,82 @@ fn tray_menu_structure_when_pending() {
             "  [more-logs] 打开日志 (enabled=true)".to_string(),
             "  [more-diagnostics] 复制诊断信息 (enabled=true)".to_string(),
             "  [open-github] 打开 GitHub (enabled=true)".to_string(),
+            format!("  [more-about] 关于 WorkBuddy Shift {version} (enabled=true)"),
             "----".to_string(),
             "[quit-app] 退出应用 (enabled=true, checked=None)".to_string(),
-            format!("[tray-version] {version} (enabled=false, checked=None)"),
         ]
+    );
+}
+
+/// R10-04：版本号不再占菜单根部的收尾位置。
+///
+/// 两条硬约束（用户反馈的原文诉求是「最底下应该是退出，不是版本号」）：
+/// 1. 根部的最后一行是「退出应用」——不允许再往它后面挂任何项；
+/// 2. 「更多 → 关于 WorkBuddy Shift vX」可点且带版本号（版本号只取 crate 版本，不写死）。
+#[test]
+fn tray_menu_ends_with_quit_and_more_holds_about() {
+    let state = menu_state(
+        super::super::CheckinMenuItem {
+            checked: 2,
+            total: 4,
+            accounts: 4,
+            latest_clock: Some("09:12".to_string()),
+            busy: false,
+        },
+        super::super::TrayBusy::None,
+        idle_update(),
+    );
+    let rows = super::super::tray_menu_rows(&state);
+
+    // 1. 根部（跳过子菜单内部）的最后一行必须是退出项。
+    let last_root_item = rows
+        .iter()
+        .rev()
+        .find_map(|row| match row {
+            super::super::MenuRow::Item(item) => Some(item),
+            _ => None,
+        })
+        .expect("菜单里必须有根部普通项");
+    assert_eq!(
+        last_root_item.id, "quit-app",
+        "菜单根部必须以「退出应用」收尾"
+    );
+    assert_eq!(last_root_item.label, "退出应用");
+
+    // 2. 版本号只出现在「更多」子菜单里，且是可点项（不再有禁用灰字的 tray-version）。
+    let more = rows
+        .iter()
+        .find_map(|row| match row {
+            super::super::MenuRow::Submenu {
+                label, children, ..
+            } if *label == "更多" => Some(children),
+            _ => None,
+        })
+        .expect("菜单里必须有「更多」子菜单");
+    let about = more
+        .last()
+        .expect("「更多」子菜单不能为空（末尾应是关于项）");
+    assert_eq!(about.id, "more-about");
+    assert!(about.enabled, "关于项必须可点");
+    assert_eq!(
+        about.label,
+        format!(
+            "关于 WorkBuddy Shift v{}",
+            wb_shift_core::modules::update::APP_VERSION
+        )
+    );
+    assert!(about
+        .label
+        .contains(wb_shift_core::modules::update::APP_VERSION));
+    assert_eq!(about.checked, None, "关于项是普通项，不是勾选项");
+
+    // 根部任何位置都不该再有版本号项（R10-04 删掉了 `ID_VERSION`）。
+    assert!(
+        !rows.iter().any(|row| matches!(
+            row,
+            super::super::MenuRow::Item(item) if item.id == "tray-version"
+        )),
+        "菜单根部不得保留 tray-version"
     );
 }
 

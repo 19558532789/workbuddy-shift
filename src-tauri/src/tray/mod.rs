@@ -46,6 +46,15 @@ const MAIN_WINDOW_LABEL: &str = "main";
 
 const DEFAULT_TOOLTIP: &str = "WorkBuddy Shift";
 
+/// 托盘 → 前端「跳到设置某一节」事件名（payload 是设置节的 id）。
+///
+/// 唯一消费方是前端根部的 `useNavigateSettingsFromTray`（`src/hooks/use-navigate-settings.ts`），
+/// 两侧共用同一个字符串常量语义：改这里必须同步改那边。
+const NAVIGATE_SETTINGS_EVENT: &str = "navigate-settings";
+
+/// 「更多 → 关于」跳转的目标节 id（`src/pages/settings/sections.ts` 的 `settings-about`）。
+const ABOUT_SECTION_ID: &str = "settings-about";
+
 const CHECKIN_TOOLTIP_RESTORE_SECS: u64 = 8;
 
 /// 系统自启注册的启动参数：仅携带该精确参数的启动进入静默托盘模式。
@@ -119,8 +128,14 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
             ID_MORE_LOGS => open_logs(app),
             ID_MORE_DIAGNOSTICS => copy_diagnostics(app),
             ID_OPEN_GITHUB => open_github(app),
+            // R10-04：「更多 → 关于」= 打开主界面 + 跳到设置「关于」节。
+            // 前端在 App 根部监听这个事件（`use-navigate-settings.ts`），不依赖当前页面。
+            ID_MORE_ABOUT => {
+                show_main_window(app);
+                let _ = app.emit(NAVIGATE_SETTINGS_EVENT, ABOUT_SECTION_ID);
+            }
             ID_QUIT => quit_app(app),
-            // 版本号 / 未知 id：不响应（版本项本身就是禁用态）。
+            // 未知 id：不响应。
             _ => {}
         })
         .build(app)?;

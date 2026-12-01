@@ -28,6 +28,7 @@ import {
   webviewVersionToken,
 } from "@/lib/webview-support";
 import { useCreditAutoRefresh } from "@/hooks/use-credit-auto-refresh";
+import { useNavigateSettingsFromTray } from "@/hooks/use-navigate-settings";
 import { useRotateDeferredNotice } from "@/hooks/use-rotate-deferred-notice";
 import { useStatsWarmup } from "@/hooks/use-stats-warmup";
 import { useStorageWarmup } from "@/hooks/use-storage-warmup";
@@ -245,6 +246,18 @@ function Layout() {
   );
 }
 
+/**
+ * 托盘「跳到设置某一节」的**根部常驻挂载点**（R10-04）。
+ *
+ * 放在 `Router` 内部、`Routes` 之外：它只订阅事件，不渲染任何界面，所以任何路由下
+ * 都挂载着、也不会因换页被卸载。`useNavigate` 又必须是 `Router` 的后代，因此不能挪到
+ * `App` 的返回值外层。
+ */
+function TrayNavigationHost() {
+  useNavigateSettingsFromTray();
+  return null;
+}
+
 /** 路由分包后的占位：只占内容区，侧边栏与顶栏保持不动。 */
 function RouteFallback() {
   return (
@@ -261,6 +274,8 @@ export default function App() {
   return (
     <TooltipProvider delayDuration={250}>
       <Router>
+        {/* 托盘 → 设置节：与路由并列的常驻监听，任何页面都能收到。 */}
+        <TrayNavigationHost />
         <Suspense fallback={<RouteFallback />}>
           <Routes>
           <Route element={<Layout />}>

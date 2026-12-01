@@ -30,8 +30,8 @@ pub(crate) const ID_MORE_LOGS: &str = "more-logs";
 pub(crate) const ID_MORE_DIAGNOSTICS: &str = "more-diagnostics";
 /// 更多：打开 GitHub（R7-10 移入 more，id 不变）。
 pub(crate) const ID_OPEN_GITHUB: &str = "open-github";
-/// 底部版本号（新增，禁用态灰字）。
-pub(crate) const ID_VERSION: &str = "tray-version";
+/// 更多：关于（R10-04 从菜单根部的禁用版本号改为可点项，跳到设置「关于」节）。
+pub(crate) const ID_MORE_ABOUT: &str = "more-about";
 /// 更新入口三种阶段各自的 id（沿用 update_menu_spec 的动作映射）。
 pub(crate) const ID_UPDATE_CHECK: &str = "check-update";
 /// 更新入口：下载 / 重试下载。
