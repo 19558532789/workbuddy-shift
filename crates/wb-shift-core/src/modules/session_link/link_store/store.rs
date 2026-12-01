@@ -1,7 +1,7 @@
 //! 关联组模型、校验和主表读写。
 
-use super::sanitize::sanitize_store;
 use super::super::operation_log::{try_lock_file, FileLock, LockError, Operation};
+use super::sanitize::sanitize_store;
 use crate::modules::session::SessionPaths;
 use crate::modules::session_backup;
 use crate::modules::variant::WbVariant;
