@@ -122,7 +122,7 @@ mod sync_all;
 mod view;
 
 pub use graph::{sync_safe_batch, sync_unify_batch, GroupUnifyTarget};
-pub use maintenance::prune_dead_groups;
+pub use maintenance::{prune_dead_groups, repair_session_links, RepairReport};
 pub use members::{
     add_member, copy_linked_sessions, delete_group, delete_groups, list_account_sessions,
     remove_member, DeleteGroupsOutcome,

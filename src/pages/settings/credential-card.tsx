@@ -24,7 +24,7 @@ import {
   type CredentialPending,
 } from "./credential-switch-state";
 import { RestoreDefaultsRow, stripDefaults } from "./restore-defaults";
-import { SettingsFieldRow, SettingsGroup } from "./rows";
+import { SettingsFieldRow } from "./rows";
 
 /**
  * R6-06：用本机 WorkBuddy 客户端凭据填补「加密凭据账号」的空档。
@@ -51,7 +51,7 @@ import { SettingsFieldRow, SettingsGroup } from "./rows";
  * 变灰、两行开关同时静默。现在每个动作一个取值，行内文案由
  * `./credential-switch-state` 的纯函数派生（也便于单测）。
  */
-export function CredentialCard() {
+export function CredentialContent() {
   const [cfg, setCfg] = useState<CredentialConfig | null>(null);
   const [pending, setPending] = useState<CredentialPending>(null);
   const [loadError, setLoadError] = useState("");
@@ -179,8 +179,7 @@ export function CredentialCard() {
   const probeButton = probeButtonState({ readOnlyOn, pending, hasConfig: cfg !== null });
 
   return (
-    <SettingsGroup id="settings-credential" title="本机客户端凭据">
-      <CardContent className="space-y-0 p-0">
+    <CardContent className="space-y-0 p-0">
         {loadError ? (
           <p className="px-4 py-3 text-xs text-danger sm:px-5">凭据设置读取失败：{loadError}</p>
         ) : !cfg ? (
@@ -295,7 +294,6 @@ export function CredentialCard() {
             </div>
           </>
         )}
-      </CardContent>
-    </SettingsGroup>
+    </CardContent>
   );
 }

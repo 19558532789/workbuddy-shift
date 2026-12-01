@@ -30,7 +30,6 @@ import type {
   SettingsSyncStatus,
 } from "@/lib/types";
 
-import { SettingsGroup } from "./rows";
 import {
   accountsFoldSummary,
   previewFoldSummary,
@@ -145,7 +144,7 @@ function formatStamp(stamp: string, createdAt?: number | null): string {
  *   备份目录」；
  * - 主题两列合并为一列，未登录账号置底并给「去登录」出口。
  */
-export function SettingsSyncCard() {
+export function SettingsSyncContent() {
   const [status, setStatus] = useState<SettingsSyncStatus | null>(null);
   const [plan, setPlan] = useState<SettingsSyncPlan | null>(null);
   const [busy, setBusy] = useState(false);
@@ -374,8 +373,7 @@ export function SettingsSyncCard() {
   const backupAccounts = accounts.filter((account) => account.hasDirectory);
 
   return (
-    <SettingsGroup id="settings-sync" title="设置跨账号同步">
-      <CardContent className="space-y-0 p-0">
+    <CardContent className="space-y-0 p-0">
         <div className="border-b border-border/50 px-4 py-3 text-xs leading-5 text-muted-foreground sm:px-5">
           切换账号时把当前账号的界面 / 通用设置（主题、外观资源、权限模式、提示音、语言）同步到目标账号。
           只同步 <code className="font-mono">preferences.json</code>，不同步专家、技能与全局客户端配置；
@@ -755,7 +753,6 @@ export function SettingsSyncCard() {
             <Loader2 className="size-3.5 animate-spin" /> 正在读取设置同步状态…
           </div>
         )}
-      </CardContent>
 
       {/* 二次确认：写 10 个账号是不可撤销操作（只能事后还原备份），必须点名影响面。 */}
       <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
@@ -850,6 +847,6 @@ export function SettingsSyncCard() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </SettingsGroup>
+    </CardContent>
   );
 }

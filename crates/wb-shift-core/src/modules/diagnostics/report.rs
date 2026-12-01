@@ -482,6 +482,8 @@ fn assemble_report(input: &ReportInput, sources: &ReportSources, omit_log: bool)
             ));
             body.push(format!("  跨档组: {}", link.cross_variant_groups));
             body.push(format!("  3+ 成员组: {}", link.large_groups));
+            // R12 / #54：读取时会自动摘除这类基线（只丢比较进度，不动会话内容）。
+            body.push(format!("  已摘除失效基线: {} 条", link.dangling_pairs));
         }
         None => body.push("  无记录".to_string()),
     }

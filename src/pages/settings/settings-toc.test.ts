@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  highlightedSectionId,
   landingDelta,
   pickActiveSection,
+  sectionOwnerIndex,
   TOC_ACTIVE_OFFSET,
   TOC_LANDING_TOP,
   type TocSectionBox,
 } from "./settings-toc";
+import { groupSettingsSections, SETTINGS_GROUPS, SETTINGS_SECTIONS } from "./sections";
 
 /**
  * 目录高亮的判定规则（`pickActiveSection`）单测。
@@ -126,5 +129,58 @@ describe("landingDelta", () => {
   it("落点线必须落在判定线以内：校正后落地即命中目标节", () => {
     // 校正目标 96px < 判定线 120px，否则校正完高亮还会掉回上一节。
     expect(TOC_LANDING_TOP).toBeLessThan(TOC_ACTIVE_OFFSET);
+  });
+});
+
+/**
+ * 锚点投影（`sectionOwnerIndex` / `highlightedSectionId`）：段 id → 所属顶层节。
+ *
+ * 对应 PR #51 的回归：20 张卡合并成 13 张后，旧深链 `/settings#settings-error-log`
+ * 落在**段**锚点上，而目录只有 13 个顶层节。拿段 id 去和 `section.id` 比一项都匹配
+ * 不上——定位是对的，左侧目录却整列无高亮（看不出「现在在哪一节」）。
+ */
+describe("段锚点 → 顶层节的投影", () => {
+  const groups = groupSettingsSections(SETTINGS_SECTIONS);
+
+  it("段 id 高亮它所属的顶层节", () => {
+    // 「错误日志」与「通知历史」都在「日志与历史」这张合并卡里。
+    expect(highlightedSectionId("settings-error-log", groups)).toBe("settings-logs");
+    expect(highlightedSectionId("settings-notifications", groups)).toBe("settings-logs");
+    // 「外观」在「外观与交互」里。
+    expect(highlightedSectionId("settings-appearance", groups)).toBe("settings-desktop-behavior");
+    // 「凭据」「权限检测」在「凭据与权限」里。
+    expect(highlightedSectionId("settings-credential", groups)).toBe("settings-credential-permission");
+    expect(highlightedSectionId("settings-permission", groups)).toBe("settings-credential-permission");
+  });
+
+  it("顶层节 id 映射到自己（滚动跟随与点击跳转走的都是这条）", () => {
+    for (const section of SETTINGS_SECTIONS) {
+      expect(highlightedSectionId(section.id, groups), section.id).toBe(section.id);
+    }
+  });
+
+  it("未知 id 与空串不高亮任何项（拼错的深链不该点亮别的节）", () => {
+    expect(highlightedSectionId("", groups)).toBe("");
+    expect(highlightedSectionId("settings-does-not-exist", groups)).toBe("");
+    expect(highlightedSectionId("settings-appearance", [])).toBe("");
+  });
+
+  it("每个段都有归属，且归属一定是真实存在的顶层节", () => {
+    const index = sectionOwnerIndex(groups);
+    const topIds = new Set(groups.flatMap((entry) => entry.sections.map((section) => section.id)));
+    const segmentIds = SETTINGS_SECTIONS.flatMap((section) => (section.segments ?? []).map((s) => s.id));
+    expect(segmentIds.length).toBe(13);
+    for (const id of segmentIds) {
+      const owner = index.get(id);
+      expect(owner, `段 ${id} 没有归属`).toBeTruthy();
+      expect(topIds.has(owner as string), `段 ${id} 的归属 ${owner} 不是目录项`).toBe(true);
+    }
+    // 目录项的 id 集合 = 分组后的顶层节（不多不少）。
+    const listedIds = new Set(
+      groups.flatMap((entry) => entry.sections.filter((s) => s.title.trim() !== "").map((s) => s.id)),
+    );
+    expect([...listedIds].sort()).toEqual([...topIds].sort());
+    // 分组顺序与注册表一致，避免投影表被「只包含部分组」的调用方静默削掉。
+    expect(groups.map((entry) => entry.group.id)).toEqual(SETTINGS_GROUPS.map((group) => group.id));
   });
 });

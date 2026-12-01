@@ -86,6 +86,9 @@ pub(super) fn prune_dead_groups_at(
         let store = match session_link::load_store(paths) {
             StoreState::Ready(store) => store,
             StoreState::Missing => return Ok(prune_report(true, Vec::new())),
+            // R12：load_store 已是分级校验入口（先摘失效基线再校验），因此
+            // 「清理失效组」在悬空 pair 这类坏数据上仍然可用；仍为 Unavailable 的只剩
+            // 结构性损坏，此时删组也无法通过写前校验，如实拒绝并给修复指引。
             StoreState::Unavailable(reason) => {
                 return Err(store_unavailable_reason(&reason));
             }
@@ -103,6 +106,7 @@ pub(super) fn prune_dead_groups_at(
     // 下一次调用会处理掉（最坏是多报一次「没有可清理的组」，绝不会多删）。
     match session_link::load_store(paths) {
         StoreState::Missing => return Ok(prune_report(false, Vec::new())),
+        // 同上：读路径先自愈悬空基线；结构性损坏才拒绝。
         StoreState::Unavailable(reason) => {
             return Err(store_unavailable_reason(&reason));
         }
@@ -129,6 +133,65 @@ pub(super) fn prune_dead_groups_at(
         let mut report = prune_report(false, dead);
         report["removedMembers"] = json!(removed_members);
         Ok(report)
+    })
+}
+
+/// 「修复同步记录」的结果（#54 已对外承诺：只清理失效的同步进度，不动会话内容）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairReport {
+    /// 本次摘除的失效基线数。
+    pub fixed_pairs: usize,
+    /// 修复后剩余的关联组数。
+    pub remaining_groups: usize,
+}
+
+/// 修复关联主表：摘除引用了不存在成员的配对基线并落盘。
+///
+/// 读取走分级校验（[`session_link::load_store_with_repairs`]）：只有「配对引用悬空成员」
+/// 这一类会被自动摘掉；结构性损坏（重复组 id / 跨组重复成员 / 同账号多条有效成员）
+/// **不猜**——返回明确错误，让用户把诊断包发给作者，而不是把数据改成另一种坏形态。
+///
+/// 没有可修条目时**不写盘**（不推进 revision、不改 mtime）：修复按钮点两次与点一次等价。
+pub fn repair_session_links(
+    client: SessionClient,
+    scope: Option<WbVariant>,
+) -> Result<RepairReport, String> {
+    client.validate_scope(scope)?;
+    repair_session_links_at(&client.store_paths())
+}
+
+/// [`repair_session_links`] 的可注入版本：显式传入关联存储路径（单测用）。
+pub(super) fn repair_session_links_at(paths: &SessionPaths) -> Result<RepairReport, String> {
+    let (state, fixed) = session_link::load_store_with_repairs(paths);
+    let store = match state {
+        StoreState::Missing => {
+            return Ok(RepairReport {
+                fixed_pairs: 0,
+                remaining_groups: 0,
+            });
+        }
+        StoreState::Unavailable(reason) => {
+            return Err(format!("同步记录无法自动修复：{reason}"));
+        }
+        StoreState::Ready(store) => store,
+    };
+    if fixed == 0 {
+        return Ok(RepairReport {
+            fixed_pairs: 0,
+            remaining_groups: store.groups.len(),
+        });
+    }
+    let mut remaining_groups = store.groups.len();
+    // 锁内重读 → 备份（此刻磁盘上仍是原始内容）→ 校验 → 原子写回 → revision + 1。
+    session_link::with_link_store_write(paths, |current| {
+        backup_links_file(paths)?;
+        remaining_groups = current.groups.len();
+        Ok(())
+    })?;
+    Ok(RepairReport {
+        fixed_pairs: fixed,
+        remaining_groups,
     })
 }
 

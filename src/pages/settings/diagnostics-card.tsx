@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Copy, Download, Loader2 } from "lucide-react";
+import { Check, Copy, Download, Loader2, Wrench } from "lucide-react";
 import { toast } from "sonner";
 
 import { DemoAction } from "@/components/demo-action";
@@ -17,7 +17,6 @@ import * as api from "@/lib/api";
 import { diagnosticsFileName, previewPhase } from "@/lib/diagnostics-format";
 import { downloadTextFile } from "@/lib/export-download";
 import type { DiagnosticsReport } from "@/lib/types";
-import { SettingsGroup } from "./rows";
 
 /** 导出文件名：本地时间戳（与报告头部一致），用户连导两次不会互相覆盖。 */
 function fileNameFor(report: DiagnosticsReport): string {
@@ -38,13 +37,16 @@ function sizeLabel(bytes: number): string {
  * - 「预览」**立即打开弹层**并显示「生成中」，完成后填充，不再「点了等半天才弹」；
  * - 「重新生成」传 `force=true` 跳过缓存。
  */
-export function DiagnosticsCard() {
+export function DiagnosticsContent() {
   const [report, setReport] = useState<DiagnosticsReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState("");
+  // R12：修复同步记录（危险操作，执行前确认）。
+  const [repairOpen, setRepairOpen] = useState(false);
+  const [repairing, setRepairing] = useState(false);
   // 用 ref 防重复：预热与用户点击可能并发触发，不能各发一次。
   const inflight = useRef(false);
 
@@ -141,12 +143,37 @@ export function DiagnosticsCard() {
     }
   }
 
+  /**
+   * 修复同步记录：只摘「指向已被删除成员」的失效基线，不动会话内容。
+   * 修复后立刻强制重算诊断包，让「已摘除失效基线」数字与界面一致。
+   */
+  async function repairLinks() {
+    setRepairing(true);
+    try {
+      const outcome = await api.repairSessionLinks({ client: "workbuddy" });
+      if (outcome.fixedPairs > 0) {
+        toast.success(`修复了 ${outcome.fixedPairs} 条失效的同步进度`, {
+          description: `其余 ${outcome.remainingGroups} 个关联组保持不变，会话内容未受影响。`,
+        });
+      } else {
+        toast.success("没有发现失效的同步进度", {
+          description: "同步记录当前是干净的，未写入任何内容。",
+        });
+      }
+      setRepairOpen(false);
+      void load(true);
+    } catch (e) {
+      toast.error("修复失败", { description: api.asError(e) });
+    } finally {
+      setRepairing(false);
+    }
+  }
+
   const busy = loading || exporting;
   const phase = previewPhase(previewOpen, loading, Boolean(report?.text));
 
   return (
-    <SettingsGroup id="settings-diagnostics" title="诊断包">
-      <CardContent className="space-y-0 p-0">
+    <CardContent className="space-y-0 p-0">
         <div className="border-b border-border/50 px-4 py-3 text-xs leading-5 text-muted-foreground sm:px-5">
           反馈问题前先导出一份诊断包：含版本、宿主、客户端安装情况与最近错误日志，
           路径 / 令牌 / 邮箱等已自动脱敏，可直接粘贴到 issue。
@@ -165,6 +192,22 @@ export function DiagnosticsCard() {
             </Button>
           </DemoAction>
         </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 px-4 py-3 sm:px-5">
+          <div className="text-xs leading-5 text-muted-foreground">
+            只清理失效的同步进度（指向已被删除成员的配对基线），不动任何会话内容。
+          </div>
+          <DemoAction>
+            <Button
+              variant="destructive"
+              size="sm"
+              disabled={busy || repairing}
+              onClick={() => setRepairOpen(true)}
+            >
+              {repairing ? <Loader2 className="animate-spin" /> : <Wrench />}
+              修复同步记录
+            </Button>
+          </DemoAction>
+        </div>
         {report && (
           <div className="border-t border-border/50 px-4 py-2 text-[11px] leading-5 text-muted-foreground sm:px-5">
             上次生成：{new Date(report.generatedAt).toLocaleString()} · {sizeLabel(report.bytes)}
@@ -176,7 +219,6 @@ export function DiagnosticsCard() {
             {error}
           </div>
         )}
-      </CardContent>
 
       <Dialog open={previewOpen} onOpenChange={setPreviewOpen}>
         <DialogContent className="max-w-3xl">
@@ -214,6 +256,36 @@ export function DiagnosticsCard() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </SettingsGroup>
+      <Dialog open={repairOpen} onOpenChange={setRepairOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>修复同步记录？</DialogTitle>
+            <DialogDescription>
+              只清理失效的同步进度（指向已被删除成员的配对基线），不动任何会话内容；
+              其它关联组保持原样。修复前会自动备份关联记录。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={repairing}
+              onClick={() => setRepairOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              size="sm"
+              disabled={repairing}
+              onClick={() => void repairLinks()}
+            >
+              {repairing ? <Loader2 className="animate-spin" /> : null}
+              确认修复
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </CardContent>
   );
 }

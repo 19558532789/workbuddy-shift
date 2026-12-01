@@ -1,6 +1,7 @@
 //! 关联组模型、校验和主表读写。
 
 use super::super::operation_log::{try_lock_file, FileLock, LockError, Operation};
+use super::sanitize::sanitize_store;
 use crate::modules::session::SessionPaths;
 use crate::modules::session_backup;
 use crate::modules::variant::WbVariant;
@@ -194,40 +195,87 @@ fn has_unfinished_traces(paths: &SessionPaths) -> bool {
     false
 }
 
+/// `Unavailable` 文案末尾的统一指引（R12）：给用户一个可执行的自救入口。
+///
+/// 只加在「内容不一致」这一类后面：JSON 损坏 / 版本不支持无法靠修复命令解决，
+/// 加上指引只会误导用户去点一个注定失败的按钮。
+const REPAIR_HINT: &str = "；可到 设置 → 诊断与修复 → 修复同步记录 尝试修复";
+
 /// 读取关联主表；区分首次缺失与不可用。
+///
+/// 分级校验（R12）：严格校验失败时，先只摘「配对引用了本组不存在成员」的条目再校验一次；
+/// 通过则返回 `Ready`（内存已清理）。**读路径不写盘**——不推进 revision、不改 mtime，
+/// 持久化交给下一次写操作自然发生；写路径（[`with_link_store_write`]）仍然严格校验。
 pub fn load_store(paths: &SessionPaths) -> StoreState {
+    load_store_with_repairs(paths).0
+}
+
+/// [`load_store`] 的自愈计数版本：额外返回「本次读取摘除了多少条失效基线」。
+///
+/// `repair_session_links` 需要这个计数来回报「修复了 N 条」；普通读取只要状态，走
+/// `load_store`。两个入口共用同一份实现，自愈口径不会分叉。
+pub fn load_store_with_repairs(paths: &SessionPaths) -> (StoreState, usize) {
     let file = paths.session_links_file();
     let text = match std::fs::read_to_string(&file) {
         Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             if has_unfinished_traces(paths) {
-                return StoreState::Unavailable(
-                    "同步记录主文件缺失但存在未完成的痕迹（操作记录或上次同步的文件），已保留现场"
-                        .to_string(),
+                return (
+                    StoreState::Unavailable(
+                        "同步记录主文件缺失但存在未完成的痕迹（操作记录或上次同步的文件），已保留现场"
+                            .to_string(),
+                    ),
+                    0,
                 );
             }
-            return StoreState::Missing;
+            return (StoreState::Missing, 0);
         }
-        Err(error) => return StoreState::Unavailable(format!("同步记录无法读取：{error}")),
+        Err(error) => {
+            return (
+                StoreState::Unavailable(format!("同步记录无法读取：{error}")),
+                0,
+            );
+        }
     };
     let mut store = match serde_json::from_str::<LinkStore>(&text) {
         Ok(store) => store,
         Err(_) => {
-            return StoreState::Unavailable("同步记录已损坏，原文件已保留".to_string());
+            return (
+                StoreState::Unavailable("同步记录已损坏，原文件已保留".to_string()),
+                0,
+            );
         }
     };
     if store.version != LINK_STORE_VERSION {
-        return StoreState::Unavailable(format!(
-            "同步记录版本 {} 不受支持（当前支持 {}），原文件已保留",
-            store.version, LINK_STORE_VERSION
-        ));
+        return (
+            StoreState::Unavailable(format!(
+                "同步记录版本 {} 不受支持（当前支持 {}），原文件已保留",
+                store.version, LINK_STORE_VERSION
+            )),
+            0,
+        );
     }
     // 旧存储兼容：成员缺 `variant` 时用组级 `variant` 回填（跨档组成员显式保存）。
     backfill_member_variants(&mut store);
     if let Err(reason) = validate_store(&store) {
-        return StoreState::Unavailable(format!("同步记录内容不一致：{reason}"));
+        // 只放宽「pair 引用了本组不存在的成员」这一类（FINDINGS §1.4）：摘除后重新校验，
+        // 仍然失败说明是结构性损坏（重复组 id / 跨组重复成员 / 同账号多条有效成员等）。
+        let removed = sanitize_store(&mut store);
+        if removed == 0 {
+            return (
+                StoreState::Unavailable(format!("同步记录内容不一致：{reason}{REPAIR_HINT}")),
+                0,
+            );
+        }
+        if let Err(reason) = validate_store(&store) {
+            return (
+                StoreState::Unavailable(format!("同步记录内容不一致：{reason}{REPAIR_HINT}")),
+                0,
+            );
+        }
+        return (StoreState::Ready(store), removed);
     }
-    StoreState::Ready(store)
+    (StoreState::Ready(store), 0)
 }
 
 /// 不变量校验（写入前与读取后都执行）：

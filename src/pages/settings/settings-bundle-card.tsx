@@ -8,7 +8,7 @@ import { CardContent } from "@/components/ui/card";
 import * as api from "@/lib/api";
 import type { SettingsBundle, SettingsBundleKey } from "@/lib/types";
 
-import { SettingsFieldRow, SettingsGroup } from "./rows";
+import { SettingsFieldRow } from "./rows";
 
 /** 导入结果里的键 → 用户看得懂的配置名（顺序无关，报告本身有序）。 */
 const BUNDLE_KEY_LABELS: Record<SettingsBundleKey, string> = {
@@ -62,7 +62,7 @@ interface Props {
  * 不含账号库（带 token）与更新配置（可能带代理口令），因此这份文件可以安全地
  * 放在网盘、发给同事、跨机器搬运。导出只能读、导入写成败都由 core 的白名单校验决定。
  */
-export function SettingsBundleCard({ onImported }: Props) {
+export function SettingsBundleContent({ onImported }: Props) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -116,8 +116,7 @@ export function SettingsBundleCard({ onImported }: Props) {
   }
 
   return (
-    <SettingsGroup id="settings-bundle" title="设置包">
-      <CardContent className="space-y-0 p-0">
+    <CardContent className="space-y-0 p-0">
         <div className="border-b border-border/50 px-4 py-3 text-xs leading-5 text-muted-foreground sm:px-5">
           换机、重装或备份用：把自动签到、派猫猫旅行、自动轮换与限额监听四份配置打包成一个 JSON。
           <span className="text-foreground/80">不含账号（带登录凭据）与自动更新配置（可能带代理口令）</span>
@@ -161,7 +160,6 @@ export function SettingsBundleCard({ onImported }: Props) {
             onChange={(event) => void onFilePicked(event)}
           />
         </SettingsFieldRow>
-      </CardContent>
-    </SettingsGroup>
+    </CardContent>
   );
 }

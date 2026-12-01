@@ -509,6 +509,8 @@ pub struct LinkFacts {
     pub cross_variant_groups: usize,
     /// 3 个及以上成员的组数。
     pub large_groups: usize,
+    /// 引用了本组不存在成员的配对基线数（读取时会被自动摘除，只丢比较进度）。
+    pub dangling_pairs: usize,
 }
 
 /// 读 `<store_root>/session_links.json` 投影关联组计数；缺失 / 形状不符返回 `None`。
@@ -550,6 +552,11 @@ pub fn read_link_json(path: &Path) -> Option<LinkFacts> {
                 facts.cross_variant_groups += 1;
             }
         }
+    }
+    // 失效基线计数：与功能读路径共用同一份 audit_links，口径不会分叉。
+    // 解析不出 LinkStore（结构坏到连 serde 都过不去）时保持 0：诊断只报能证明的事。
+    if let Ok(store) = serde_json::from_str::<crate::modules::session_link::LinkStore>(&text) {
+        facts.dangling_pairs = crate::modules::session_link::audit_links(&store).dangling_pairs;
     }
     Some(facts)
 }
@@ -956,6 +963,46 @@ mod tests {
         assert_eq!(facts.lost, 1);
         assert_eq!(facts.large_groups, 1);
         assert_eq!(facts.cross_variant_groups, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// R12 / #54：诊断包必须报出「引用了不存在成员的配对基线」（读取时会被自动摘除）。
+    #[test]
+    fn link_facts_counts_dangling_pairs() {
+        let dir = std::env::temp_dir().join(format!(
+            "wb-shift-links-dangling-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("session_links.json");
+        std::fs::write(
+            &path,
+            serde_json::to_string(&json!({
+                "version": 1,
+                "revision": 3,
+                "groups": [{
+                    "id": "g-1",
+                    "variant": "cn",
+                    "createdAt": 1,
+                    "members": [
+                        {"memberId": "m-a", "uid": "uid-a", "sessionId": "s-a", "state": "active", "linkedAt": 1},
+                        {"memberId": "m-b", "uid": "uid-b", "sessionId": "s-b", "state": "active", "linkedAt": 1}
+                    ],
+                    "pairBases": [
+                        {"memberIds": ["m-a", "m-b"], "baselineRef": "base-ok", "normalizationVersion": 1},
+                        {"memberIds": ["m-a", "m-gone"], "baselineRef": "base-dangling", "normalizationVersion": 1}
+                    ]
+                }]
+            }))
+            .unwrap(),
+        )
+        .expect("write");
+
+        let facts = read_link_json(&path).expect("some");
+        assert_eq!(facts.groups, 1);
+        assert_eq!(facts.members, 2);
+        assert_eq!(facts.dangling_pairs, 1, "只数引用悬空成员的那一条");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

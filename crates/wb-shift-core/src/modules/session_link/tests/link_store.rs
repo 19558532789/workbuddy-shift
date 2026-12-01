@@ -402,4 +402,3 @@ fn baseline_inheritance_requires_verified_prefix() {
     std::fs::write(paths.baselines_dir().join("base-ab.json"), "not-json").unwrap();
     assert!(inheritable_baseline(&paths, &pair, &full.line_digests).is_none());
 }
-

@@ -24,6 +24,26 @@ interface SettingsGroupProps {
 const ACCORDION_DIVIDER =
   "after:absolute after:inset-x-4 after:bottom-0 after:h-px after:bg-border/50 sm:after:inset-x-5";
 
+/**
+ * 合并卡里的一段：小标题 + 该段的内容。
+ *
+ * 合并多个小卡片时，段标题必须留在卡**内部**（不能提成新的 `SettingsGroup`），
+ * 否则卡片数没减少、只是换了个位置。`id` 承接被合并前的节锚点：旧深链
+ * （`/settings#settings-error-log`）跳到这个 id 上，仍然落在同一张卡里对应的那一段。
+ */
+/**
+ * 合并卡里的段：`title` 为空表示**不渲染段标题**，只靠分隔线区分。
+ *
+ * 只有一行内容的段不需要小标题——标题会和那一行的行标题几乎重复
+ * （「切换账号时的归档」+「切换账号时默认勾选归档同步」），读起来像同一句话说两遍。
+ */
+export interface SettingsCardSection {
+  id: string;
+  /** 段标题；空字符串 = 不显示标题，只留锚点与分隔线。 */
+  title: string;
+  children: ReactNode;
+}
+
 export function SettingsGroup({ id, title, children }: SettingsGroupProps) {
   return (
     <section className="min-w-0 space-y-2.5" aria-labelledby={id}>
@@ -38,6 +58,54 @@ export function SettingsGroup({ id, title, children }: SettingsGroupProps) {
       </div>
       <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">{children}</Card>
     </section>
+  );
+}
+
+/**
+ * 段标题：卡片内的小标题，比节标题轻一档。
+ *
+ * 视觉上是**分隔标签**而不是第二个标题：灰底、小一号、不加粗，读者把它当「这一块讲什么」
+ * 的提示，不会和下面的行标题抢层级。标题为空时只留一个锚点占位（深链要能落上来）。
+ */
+function SectionHeading({ id, title }: { id: string; title: string }) {
+  if (!title) {
+    // 无标题段：锚点仍要挂在 DOM 上，旧深链才能定位到这一段。
+    return <span id={id} className="block scroll-mt-24" aria-hidden="true" />;
+  }
+  return (
+    <div className="bg-muted/20 px-4 py-1.5 sm:px-5">
+      <h3 id={id} className="scroll-mt-24 text-[11px] font-normal leading-4 text-muted-foreground">
+        {title}
+      </h3>
+    </div>
+  );
+}
+
+/**
+ * 合并后的卡片：一张 `Card` 里放多段，每段带小标题。
+ *
+ * 与 `SettingsGroup` 的区别只在「节标题是否在卡外」——这里只有一个节标题，
+ * 段标题在卡内，所以卡片总数真的减少了，而不是把小卡片堆成一列。
+ * `legacyIds` 里的每个旧 id 都挂到对应段上，旧深链继续可用。
+ */
+export function SettingsMergedCard({
+  id,
+  title,
+  sections,
+}: {
+  id: string;
+  title: string;
+  sections: SettingsCardSection[];
+}) {
+  return (
+    <SettingsGroup id={id} title={title}>
+      {sections.map((section, index) => (
+        <div key={section.id} className={cn("min-w-0", index > 0 && "border-t border-border/50")}>
+          <SectionHeading id={section.id} title={section.title} />
+          {section.children}
+        </div>
+      ))}
+    </SettingsGroup>
   );
 }
 

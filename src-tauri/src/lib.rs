@@ -317,6 +317,7 @@ pub fn run() {
             commands::delete_session_group,
             commands::delete_session_groups,
             commands::prune_session_groups,
+            commands::repair_session_links,
             commands::open_permission_settings,
             commands::check_auth_permission,
             commands::reveal_app_in_finder,
