@@ -118,6 +118,9 @@ fn copy_db_sessions(
 /// [`copy_db_sessions`] 的可测实现：显式传入会话库、正文根与备份 kind 根。
 ///
 /// 备份是**整批前置条件**：备份不成 → 直接 `Err`，一条正文都不写、库里一行都不加。
+///
+/// 每条真复制成功后写一条归属边界（R10-02b）：副本继承了来源的整份历史，没有这条边界，
+/// 复制前的历史会跟着副本翻到目标账号名下。
 pub(crate) fn copy_db_sessions_in(
     db: &std::path::Path,
     projects: &std::path::Path,
@@ -126,6 +129,17 @@ pub(crate) fn copy_db_sessions_in(
     target_uid: &str,
     items: &[&CopyItem],
 ) -> Result<Value, String> {
+    // 归属边界的时刻：在**整批操作开始前**取一次，整批共用。
+    //
+    // 语义上它划的是「复制开始之前的历史归来源账号，之后新增的归目标账号」；用写盘后的
+    // 时间（甚至每条各取一次）会把「复制期间写进副本的行」也算成来源历史，而且让同一批
+    // 条目之间出现没有意义的边界差异。整批共用一个时刻，段的边界才与用户看到的一次
+    // 「复制」动作对齐。
+    let boundary_ms = crate::modules::config::now_ms();
+    // 归属索引落在工具存储根下：由备份根（`<store>/backups/<kind>`）反推。
+    // 反推不出来（单测注入的临时备份目录）就整块跳过——宁可不写，也不把索引写到不相干的
+    // 目录里污染用户的真实存储。
+    let origin_store_root = crate::modules::usage_origin::store_root_from_backup_root(backup_root);
     let backup = backup::backup_database_in(db, backup_root)
         .map_err(|error| format!("{error}，已停止复制（未写入任何会话）"))?;
     let mut copied: Vec<Value> = Vec::new();
@@ -158,6 +172,20 @@ pub(crate) fn copy_db_sessions_in(
             NORMALIZE_REASON_COPY,
         ) {
             Ok(done) => {
+                // 行与正文都已经落盘、写后自检也过了：这时才写归属边界。写不进去只影响
+                // 归属（退回「文件自身 uid」），**不得**把一次成功的复制报成失败——
+                // `record_copy_quiet` 的签名里没有 `Result`，从类型上就不可能冒泡。
+                if let Some(store_root) = &origin_store_root {
+                    crate::modules::usage_origin::record_copy_quiet(
+                        store_root,
+                        crate::modules::usage_origin::NS_CODEBUDDY_LIB,
+                        &done.new_id,
+                        crate::modules::usage_origin::NS_CODEBUDDY_LIB,
+                        source_id,
+                        boundary_ms,
+                        source_uid,
+                    );
+                }
                 copied.push(content::copy_report_item(
                     &item.workspace_hash,
                     source_id,

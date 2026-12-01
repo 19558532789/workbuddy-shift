@@ -6,6 +6,7 @@ use super::preview::*;
 use super::sync_decision::*;
 use crate::modules::session::SessionPaths;
 use crate::modules::session_backup;
+use crate::modules::session_link::GroupMask;
 use crate::modules::variant::WbVariant;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -123,7 +124,12 @@ include!("content_repair_qa2.rs");
 
 include!("content_repair_qa3.rs");
 
+include!("comparable_mask.rs");
+
 include!("link_store.rs");
+
+// R11-B：基线读取备忘（同一份基线一次装配只读一次 + 失效口径）。
+include!("baseline_memo.rs");
 
 include!("operation_log.rs");
 

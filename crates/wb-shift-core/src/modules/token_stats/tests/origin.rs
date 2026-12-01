@@ -506,3 +506,73 @@ fn one_index_serves_every_source_in_a_round() {
 
     fs::remove_dir_all(root).expect("remove fixture");
 }
+
+// ---------------------------------------------------------------------
+// R10-02b 前置修复：一轮统计末尾的 GC 只回收「来源根真的存在」的命名空间
+//
+// `alive_keys` 只能证明「读到了哪些会话」，证明不了「没读到的会话已经不存在」：
+// 来源根整体缺失时（本机没有 `~/.codebuddy`、只装了 IDE 没装 CLI），该命名空间一个
+// 存活键都登记不上。照旧全体回收，就会把复制 / 迁移刚写进去的边界清掉。
+// ---------------------------------------------------------------------
+
+/// 场景 1（本机实况）：来源根缺失 → 该命名空间的条目**留在内存里、也留在磁盘上**。
+#[test]
+fn finish_keeps_entries_of_namespaces_whose_root_is_missing() {
+    let namespace = usage_origin::NS_CODEBUDDY_LIB;
+    let root = account_root("gc-root-missing");
+    let mut index = OriginIndex::empty();
+    index.inherit(namespace, "copy-boundary", namespace, "src", 100, "uid-a");
+    index.save_at(&root).expect("seed index file");
+
+    let mut attribution = Attribution::new(OriginIndex::load_at(&root));
+    // 本轮读到了 wb:cn 的一条会话：存活键非空 → `finish` 会真的走 GC 分支。
+    attribution
+        .alive_keys
+        .insert(usage_origin::key_of(usage_origin::NS_WORKBUDDY_CN, "alive"));
+    attribution.note_scanned(usage_origin::NS_WORKBUDDY_CN);
+
+    attribution.finish(&root);
+
+    assert!(
+        attribution.origin.entry(namespace, "copy-boundary").is_some(),
+        "来源根缺失的命名空间不得回收"
+    );
+    assert!(
+        OriginIndex::load_at(&root)
+            .entry(namespace, "copy-boundary")
+            .is_some(),
+        "磁盘上原有的条目也必须保留"
+    );
+
+    fs::remove_dir_all(root).expect("remove fixture");
+}
+
+/// 场景 2：来源根存在、但会话不在本轮存活键里 → 条目**被清**并落盘（否则永久沉淀）。
+#[test]
+fn finish_drops_dead_entries_when_the_root_exists() {
+    let namespace = usage_origin::NS_CODEBUDDY_LIB;
+    let root = account_root("gc-root-present");
+    let mut index = OriginIndex::empty();
+    index.inherit(namespace, "gone", namespace, "src", 100, "uid-a");
+    index.save_at(&root).expect("seed index file");
+
+    let mut attribution = Attribution::new(OriginIndex::load_at(&root));
+    // 存活键来自别的命名空间：它不能让本命名空间的条目「被找到」。
+    attribution
+        .alive_keys
+        .insert(usage_origin::key_of(usage_origin::NS_WORKBUDDY_CN, "alive"));
+    attribution.note_scanned(namespace);
+
+    attribution.finish(&root);
+
+    assert!(
+        attribution.origin.entry(namespace, "gone").is_none(),
+        "根在而会话不在 → 必须回收"
+    );
+    assert!(
+        OriginIndex::load_at(&root).entry(namespace, "gone").is_none(),
+        "回收结果必须落盘"
+    );
+
+    fs::remove_dir_all(root).expect("remove fixture");
+}

@@ -1893,7 +1893,10 @@ fn copy_writes_zero_pinned_when_source_space_has_no_pin() {
         device_id: Some("dev-1".to_string()),
         source_kind: Some("seed".to_string()),
         create_folder_path: None,
-        folder_paths: Vec::new(),
+        primary_folder_path: None,
+        sort_order: None,
+        last_activity_at: None,
+        folders: Vec::new(),
         pinned: None,
     };
     let conn = Connection::open(env.paths.workbuddy_db()).unwrap();
@@ -2823,6 +2826,8 @@ fn create_space_schema(db: &Path) {
             status TEXT,
             transport TEXT,
             pinned INTEGER,
+            sort_order INTEGER,
+            last_activity_at INTEGER,
             deleted_at INTEGER,
             created_at INTEGER,
             updated_at INTEGER
@@ -2913,6 +2918,13 @@ fn space_env(name: &str, cwd: &str, folder: &str) -> Env {
     env
 }
 
+/// 在临时根下真实建一个目录，返回其路径字符串（用于「本机存在」判定）。
+fn make_dir(env: &Env, name: &str) -> String {
+    let path = env.root.join("projects").join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    path.to_string_lossy().to_string()
+}
+
 /// 路径键：分隔符、大小写、尾分隔符都不参与比较；不做 canonicalize。
 #[test]
 fn space_path_key_normalizes_separators_case_and_trailing_slash() {
@@ -2991,6 +3003,19 @@ fn copy_treats_shared_cwd_as_ambiguous_and_creates_new_space() {
 #[test]
 fn copy_creates_space_with_device_id_file_and_binds_folder() {
     let env = space_env("space-device", "D:\\Proj\\A", "D:\\Proj");
+    let db = env.paths.workbuddy_db();
+    // cwd 与源 create_folder_path 都指向**本机真实存在**的目录：源目录只搬存在的
+    // （见 `copy_binds_only_existing_source_folders`），幽灵路径会被跳过。
+    let cwd = make_dir(&env, "device-cwd");
+    let folder = make_dir(&env, "device-folder");
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch(&format!(
+            "UPDATE sessions SET cwd = '{cwd}' WHERE id = 'sess-1';
+             UPDATE spaces SET create_folder_path = '{folder}' WHERE id = 'src-space';
+             UPDATE space_folders SET path = '{folder}' WHERE space_id = 'src-space';"
+        ))
+        .unwrap();
     // 源空间没有 device_id 时才轮到设备文件兜底。
     Connection::open(env.paths.workbuddy_db())
         .unwrap()
@@ -3006,7 +3031,6 @@ fn copy_creates_space_with_device_id_file_and_binds_folder() {
 
     let report = copy(&env, "uid-b", &["sess-1"]);
     let new_id = env.first_copy_id(&report);
-    let db = env.paths.workbuddy_db();
     let created = session_space(&db, &new_id).expect("target must get a space");
     let conn = Connection::open(&db).unwrap();
     let (uid, device): (String, String) = conn
@@ -3021,8 +3045,8 @@ fn copy_creates_space_with_device_id_file_and_binds_folder() {
     // 会话 cwd 与源 create_folder_path 不同 → 两条目录行（0 与 1）。
     let folders = folder_rows(&db, &created);
     assert_eq!(folders.len(), 2, "{folders:?}");
-    assert_eq!(folders[0], ("D:\\Proj\\A".to_string(), 0));
-    assert_eq!(folders[1], ("D:\\Proj".to_string(), 1));
+    assert_eq!(folders[0], (cwd, 0));
+    assert_eq!(folders[1], (folder, 1));
 }
 
 /// 同一批三条同 cwd 会话 → 只建 1 个空间、`space_folders` 不重复。
@@ -3059,7 +3083,267 @@ fn copy_skips_space_folders_when_table_missing() {
     assert!(session_space(&db, &new_id).is_some(), "空间本身仍要建");
 }
 
-/// 空间写入失败 → 整条复制回滚：不残留空分组。
+/// 老库没有 `spaces` / `space_folders` 表（旧客户端）→ 整段跳过，复制照常成功。
+///
+/// 与「只缺 `space_folders`」不同：`spaces` 也没了，连匹配都无从谈起——不能报错，
+/// 更不能凭空造表；归属如实写 NULL 并说明原因。
+#[test]
+fn copy_survives_legacy_db_without_spaces_tables() {
+    let env = space_env("space-no-tables", "D:\\Proj\\A", "D:\\Proj");
+    let db = env.paths.workbuddy_db();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch("DROP TABLE space_folders; DROP TABLE spaces;")
+        .unwrap();
+    drop(conn);
+
+    let report = copy(&env, "uid-b", &["sess-1"]);
+    assert_eq!(report["copied"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(session_space(&db, &env.first_copy_id(&report)), None);
+    assert_eq!(
+        report["copied"][0]["spaceNote"], SPACE_UNASSIGNED_NOTE,
+        "源 space 随表一起没了，必须说明副本未归入项目"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// issue #54 / 上游 #235：复制会话时把「分组（space）」写完整
+//
+// 用户报告：复制到另一个账号后，目标账号里那个分组**无法新建任务**，原账号的可以。
+// 「无法新建任务」的客户端判据至今没拿到（见交付说明的遗留风险），这里只保证复制
+// 出来的 space 行在**数据层面**与客户端自建的行同构：主目录、排序、活跃时间、目录行
+// 齐全，且不产生同目录重复分组（重复分组会让客户端 `resolveUniqueSpaceByCwd` 判歧义）。
+// ---------------------------------------------------------------------------
+
+/// 新建 space 补齐三列：`primary_folder_path`（存在才写）、`sort_order`（透传）、
+/// `last_activity_at`（写本次时刻）。
+#[test]
+fn copy_new_space_fills_primary_folder_sort_order_and_fresh_activity() {
+    let env = space_env("space-columns", "D:\\Proj\\A", "D:\\Proj");
+    let db = env.paths.workbuddy_db();
+    let primary = make_dir(&env, "primary");
+    // 源空间的活跃时间是很久以前（真实库里的常态：这一列没人维护）。
+    let stale_activity: i64 = 1_500_000_000_000;
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE spaces SET primary_folder_path = ?1, sort_order = 7, last_activity_at = ?2 \
+             WHERE id = 'src-space'",
+            rusqlite::params![primary, stale_activity],
+        )
+        .unwrap();
+
+    let report = copy(&env, "uid-b", &["sess-1"]);
+    let created = session_space(&db, &env.first_copy_id(&report)).expect("目标账号应新建分组");
+    let conn = Connection::open(&db).unwrap();
+    let (primary_path, sort_order, activity): (Option<String>, Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT primary_folder_path, sort_order, last_activity_at FROM spaces WHERE id = ?1",
+            [&created],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        primary_path.as_deref(),
+        Some(primary.as_str()),
+        "源主目录本机存在，必须带到目标行"
+    );
+    assert_eq!(sort_order, Some(7), "源排序值透传");
+    let activity = activity.expect("last_activity_at 必须写值（不能留 NULL）");
+    assert!(
+        activity > stale_activity,
+        "活跃时间必须写本次时刻，不能沿用源旧值：{activity} vs {stale_activity}"
+    );
+}
+
+/// 源主目录在本机**不存在**（换机复制 / 盘符变了）→ 目标写 NULL，不留幽灵项目。
+#[test]
+fn copy_skips_primary_folder_when_path_missing_locally() {
+    let env = space_env("space-ghost-primary", "D:\\Proj\\A", "D:\\Proj");
+    let db = env.paths.workbuddy_db();
+    // 只拼路径、不建目录：模拟「源机器上的 D:\ResumeForge 在本机不存在」。
+    let ghost = env
+        .root
+        .join("projects")
+        .join("ghost-primary")
+        .to_string_lossy()
+        .to_string();
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE spaces SET primary_folder_path = ?1 WHERE id = 'src-space'",
+            [&ghost],
+        )
+        .unwrap();
+
+    let report = copy(&env, "uid-b", &["sess-1"]);
+    let created = session_space(&db, &env.first_copy_id(&report)).expect("目标账号应新建分组");
+    let conn = Connection::open(&db).unwrap();
+    let primary_path: Option<String> = conn
+        .query_row(
+            "SELECT primary_folder_path FROM spaces WHERE id = ?1",
+            [&created],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        primary_path, None,
+        "本机不存在的路径不得写进目标行（否则客户端打开项目必然失败）"
+    );
+}
+
+/// 三列的读取必须能优雅退化：老库缺列、或值为 NULL，都读成 None 而不是整行读不出来。
+#[test]
+fn space_meta_degrades_when_new_columns_missing() {
+    let minimal = vec![(
+        "name".to_string(),
+        rusqlite::types::Value::Text("ResumeForge".to_string()),
+    )];
+    let meta = space_meta_from_row(&minimal).unwrap();
+    assert_eq!(meta.primary_folder_path, None, "缺列 → None");
+    assert_eq!(meta.sort_order, None, "缺列 → None");
+    assert_eq!(meta.last_activity_at, None, "缺列 → None");
+
+    let mut nulls = minimal.clone();
+    for column in ["primary_folder_path", "sort_order", "last_activity_at"] {
+        nulls.push((column.to_string(), rusqlite::types::Value::Null));
+    }
+    let meta = space_meta_from_row(&nulls).unwrap();
+    assert_eq!(meta.primary_folder_path, None, "NULL → None");
+    assert_eq!(meta.sort_order, None, "NULL → None");
+    assert_eq!(meta.last_activity_at, None, "NULL → None");
+
+    let mut values = minimal;
+    values.push((
+        "primary_folder_path".to_string(),
+        rusqlite::types::Value::Text("D:/Proj".to_string()),
+    ));
+    values.push(("sort_order".to_string(), rusqlite::types::Value::Integer(3)));
+    values.push((
+        "last_activity_at".to_string(),
+        rusqlite::types::Value::Integer(99),
+    ));
+    let meta = space_meta_from_row(&values).unwrap();
+    assert_eq!(meta.primary_folder_path.as_deref(), Some("D:/Proj"));
+    assert_eq!(meta.sort_order, Some(3));
+    assert_eq!(meta.last_activity_at, Some(99));
+}
+
+/// 源 space 的目录行只搬**本机存在**的：3 条里 1 条不存在 → 目标那条不出现，
+/// 存在的两条保留源 `sort_order`（客户端靠它排目录顺序）。
+#[test]
+fn copy_binds_only_existing_source_folders() {
+    let env = space_env("space-folders-existing", "D:\\Proj\\A", "D:\\Proj");
+    let db = env.paths.workbuddy_db();
+    let cwd = make_dir(&env, "fold-cwd");
+    let fold_a = make_dir(&env, "fold-a");
+    let fold_b = make_dir(&env, "fold-b");
+    let ghost = env
+        .root
+        .join("projects")
+        .join("fold-ghost")
+        .to_string_lossy()
+        .to_string();
+    let conn = Connection::open(&db).unwrap();
+    // 让源空间的目录信息完全由这 3 条 `space_folders` 行决定，两个路径列置空。
+    conn.execute_batch("DELETE FROM space_folders WHERE space_id = 'src-space';")
+        .unwrap();
+    conn.execute(
+        "UPDATE spaces SET create_folder_path = NULL, primary_folder_path = NULL WHERE id = 'src-space'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE sessions SET cwd = ?1 WHERE id = 'sess-1'",
+        [&cwd],
+    )
+    .unwrap();
+    for (path, order) in [(&fold_a, 2), (&fold_b, 5), (&ghost, 9)] {
+        conn.execute(
+            "INSERT INTO space_folders (space_id, path, sort_order) VALUES ('src-space', ?1, ?2)",
+            rusqlite::params![path, order],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let report = copy(&env, "uid-b", &["sess-1"]);
+    let created = session_space(&db, &env.first_copy_id(&report)).expect("目标账号应新建分组");
+    let folders = folder_rows(&db, &created);
+    assert_eq!(
+        folders,
+        vec![(cwd, 0), (fold_a, 2), (fold_b, 5)],
+        "只搬存在的目录、cwd 排 0、其余保留源 sort_order（幽灵目录跳过）"
+    );
+}
+
+/// 目标账号已有绑定同一 cwd 的空间 → 复用，**不**再建第二个，也不重复插目录行。
+///
+/// 同一目录挂两个分组会让客户端判歧义（`resolveUniqueSpaceByCwd`），反而更不可用。
+#[test]
+fn copy_reuses_existing_target_space_with_same_cwd() {
+    let env = space_env("space-dedupe", "D:\\Proj\\A", "D:\\Proj");
+    let db = env.paths.workbuddy_db();
+    // 名字完全不同，只有目录相同（大小写/分隔符还做了差异）→ 只能靠路径命中。
+    insert_space(
+        &db,
+        "tgt-same",
+        "uid-b",
+        "已存在的项目",
+        "d:/proj/a/",
+        "dev-tgt",
+    );
+
+    let report = copy(&env, "uid-b", &["sess-1"]);
+    let new_id = env.first_copy_id(&report);
+    assert_eq!(
+        session_space(&db, &new_id).as_deref(),
+        Some("tgt-same"),
+        "必须复用同目录分组"
+    );
+    assert_eq!(
+        space_row_ids(&db, "uid-b"),
+        vec!["tgt-same"],
+        "不得再建第二个同目录分组"
+    );
+    assert_eq!(
+        folder_rows(&db, "tgt-same").len(),
+        1,
+        "复用路径不得往目标分组里重复插目录"
+    );
+    assert!(
+        report["copied"][0].get("spaceNote").is_none(),
+        "复用属于正常情况，不该报警：{report}"
+    );
+}
+
+/// 源 `space_id = '-1'`（客户端「已脱离项目」哨兵）→ 目标 NULL，且**不**报诊断。
+#[test]
+fn copy_treats_minus_one_space_id_as_no_project() {
+    let env = space_env("space-sentinel", "D:\\Proj\\A", "D:\\Proj");
+    let db = env.paths.workbuddy_db();
+    Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE sessions SET space_id = '-1' WHERE id = 'sess-1'", [])
+        .unwrap();
+
+    let report = copy(&env, "uid-b", &["sess-1"]);
+    assert_eq!(report["copied"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(
+        session_space(&db, &env.first_copy_id(&report)),
+        None,
+        "哨兵不是真实 space，目标必须写 NULL"
+    );
+    assert!(
+        report["copied"][0].get("spaceNote").is_none(),
+        "「已脱离项目」是用户主动的结果，不该报「未能定位项目」：{report}"
+    );
+    assert!(
+        space_row_ids(&db, "uid-b").is_empty(),
+        "不得为哨兵建组"
+    );
+}
+
+
 #[test]
 fn space_insert_failure_rolls_back_without_orphan_space() {
     let env = space_env("space-rollback", "D:\\Proj\\A", "D:\\Proj");

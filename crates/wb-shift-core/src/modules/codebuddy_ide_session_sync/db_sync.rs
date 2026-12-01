@@ -1,6 +1,7 @@
 //! 新版会话库：增量同步（快进追加 / 覆盖替换）与写后自检。
 
 use super::db_common::*;
+use super::db_preview::content_of_masked;
 use crate::modules::codebuddy_ide_session;
 use crate::modules::config::now_ms;
 use crate::modules::rewrite::{rewrite_ids_in_line, rewrite_ids_in_text};
@@ -30,7 +31,7 @@ pub(crate) fn sync_selected_db(
     let mut errors = Vec::new();
     for selection in selections {
         match plan_one(paths, &store, source_uid, &target_uid, selection) {
-            Ok(plan) => match execute(paths, &plan) {
+            Ok(plan) => match execute(paths, &plan, source_uid) {
                 Ok(item) => synced.push(item),
                 Err(error) => errors.push(json!({ "groupId": selection.group_id, "error": error })),
             },
@@ -65,6 +66,8 @@ struct WritePlan {
     group_id: String,
     mode: SyncMode,
     verdict: SyncVerdict,
+    /// 来源侧成员（写归属边界时取它的会话 id：段要从**来源会话**继承过来）。
+    source_member: LinkMember,
     target_member: LinkMember,
     /// 待写入目标的新正文（覆盖模式用）。
     incoming_text: String,
@@ -111,8 +114,13 @@ fn plan_one(
     ) else {
         return Err(skip("对应的会话已失效，检查结果已失效".to_string()));
     };
-    let source_content = content_of(&source_member.session_id);
-    let target_content = content_of(&target_member.session_id);
+    // 比较口径必须与预览一致（同组 id 全遮蔽，#46 / #49）：只用单侧口径时，副本
+    // `$._meta.baggage` 里残留的源 id 会让这里的复核重新判成分歧，用户看到的是
+    // 「预览说可同步、点下去被跳过」。`content_of` 本身保持单侧口径——`db_register`
+    // 登记新关联用的就是它，改了会把两条本来不同的会话登记成「一致」。
+    let mask = session_link::GroupMask::of(group);
+    let source_content = content_of_masked(&source_member.session_id, &mask);
+    let target_content = content_of_masked(&target_member.session_id, &mask);
     let baseline = session_link::load_pair_baseline(
         paths,
         group,
@@ -176,6 +184,7 @@ fn plan_one(
         group_id: selection.group_id.clone(),
         mode: selection.mode,
         verdict: decision.verdict,
+        source_member: source_member.clone(),
         target_member: target_member.clone(),
         incoming_text,
         appended,
@@ -242,7 +251,14 @@ fn lines_of(text: &str) -> Vec<&str> {
 /// 覆盖是破坏性写入：`replace_body` 会先把**目标现有正文**备份到
 /// `paths.backup_root()/codebuddy-ide-body/<唯一时间戳>/<目标 id>.jsonl`。备份失败即
 /// 中止且目标一个字节不改——这条错误会原样进 `errors[]`，用户能看到备份为什么没做成。
-fn execute(paths: &SessionPaths, plan: &WritePlan) -> Result<Value, String> {
+///
+/// 写入成功后补一条归属边界（R10-02b）：覆盖把来源的整份历史搬进目标正文、快进把来源
+/// 基线之后的新增追加上去，两者都让目标正文里出现「来源账号产生的行」。没有这条边界，
+/// 那些行会按目标文件 uid 记账，历史直接改判给目标账号。
+fn execute(paths: &SessionPaths, plan: &WritePlan, source_uid: &str) -> Result<Value, String> {
+    // 归属边界的时刻：取在**写盘之前**（这就是「操作开始时刻」）。用写入完成后的时间会让
+    // 本次写入的每一行都落在边界之后，等于没写边界。
+    let boundary_ms = crate::modules::config::now_ms();
     let target_id = &plan.target_member.session_id;
     let written = match plan.mode {
         SyncMode::FastForward => codebuddy_ide_session::append_body(target_id, &plan.appended)?,
@@ -254,6 +270,22 @@ fn execute(paths: &SessionPaths, plan: &WritePlan) -> Result<Value, String> {
     // 正文变了，客户端列表按行的 `last_message_at` 排序：不同步会把副本沉到列表底部。
     let updated_at = now_ms();
     let _ = codebuddy_ide_session::touch_conversation(target_id, updated_at);
+    // 正文写成功、自检也过了，这时才写归属边界。写不进去只影响归属（退回「文件自身 uid」），
+    // **不得**把一次成功的同步报成失败——`record_sync_quiet` 没有 `Result`。
+    // 索引落在工具存储根下：由备份根（`<store>/backups`）反推，与其它三个写入点同一份实现。
+    if let Some(store_root) =
+        crate::modules::usage_origin::store_root_from_backup_root(&paths.backup_root())
+    {
+        crate::modules::usage_origin::record_sync_quiet(
+            &store_root,
+            crate::modules::usage_origin::NS_CODEBUDDY_LIB,
+            target_id,
+            crate::modules::usage_origin::NS_CODEBUDDY_LIB,
+            &plan.source_member.session_id,
+            boundary_ms,
+            source_uid,
+        );
+    }
     Ok(json!({
         "groupId": plan.group_id,
         "status": "synced",

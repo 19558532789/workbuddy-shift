@@ -46,6 +46,15 @@ fn existing_roots(candidates: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// CodeBuddy 的用户目录：`<home>/.codebuddy`。
+///
+/// 新版 IDE（内置 CLI 内核）与 CLI **共用**这一个目录：正文在 `projects/`，账号归属在
+/// `codebuddy.db`。两处（[`stats_roots_at`] 的扫描根与 `codebuddy.db` 的读取）都从这里
+/// 拼路径，免得一处改了目录名另一处读空表。
+fn codebuddy_home_at(home: &Path) -> PathBuf {
+    home.join(".codebuddy")
+}
+
 /// 统计各来源的候选根（**纯函数**：只做路径拼接，不读环境变量、不碰真实家目录，
 /// 也不过滤存在性）。
 ///
@@ -61,7 +70,7 @@ fn stats_roots_at(home: &Path) -> StatsRoots {
         workbuddy: jsonl_root_candidates(WbVariant::Cn, &WbVariant::Cn.data_root_at(home)),
         // 国际版独立 source：不与国内版混算（不同账号体系）。
         workbuddy_ai: jsonl_root_candidates(WbVariant::Ai, &WbVariant::Ai.data_root_at(home)),
-        codebuddy_cli: home.join(".codebuddy").join("projects"),
+        codebuddy_home: codebuddy_home_at(home),
         codebuddy_ide: codebuddy_extension_data_dir_at(home),
     }
 }
@@ -73,19 +82,25 @@ struct StatsRoots {
     workbuddy: Vec<PathBuf>,
     /// 国际版（实测只有 `sessions/`，`projects/` 也一并探测）。
     workbuddy_ai: Vec<PathBuf>,
-    /// CodeBuddy CLI（`<home>/.codebuddy/projects`）。
-    codebuddy_cli: PathBuf,
+    /// CodeBuddy 用户目录（`<home>/.codebuddy`）：CLI 的 JSONL 根与账号表都在它下面。
+    codebuddy_home: PathBuf,
     /// CodeBuddy IDE（`<home>/…/CodeBuddyExtension/Data`，与登录态同源）。
     codebuddy_ide: PathBuf,
 }
 
 impl StatsRoots {
+    /// CodeBuddy CLI 的 JSONL 根（`<home>/.codebuddy/projects`）。
+    fn codebuddy_cli(&self) -> PathBuf {
+        self.codebuddy_home.join("projects")
+    }
+
     /// 摊平后的全部候选根：断言「全部落在注入的家目录下」时用。
     #[cfg(test)]
     fn all(&self) -> Vec<PathBuf> {
         let mut roots = self.workbuddy.clone();
         roots.extend(self.workbuddy_ai.iter().cloned());
-        roots.push(self.codebuddy_cli.clone());
+        roots.push(self.codebuddy_cli());
+        roots.push(self.codebuddy_home.clone());
         roots.push(self.codebuddy_ide.clone());
         roots
     }
@@ -220,6 +235,10 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
 
     let cn_roots = existing_roots(&roots.workbuddy);
     let cn_complete = !cn_roots.is_empty();
+    // 来源根存在才允许按存活键回收该命名空间（根缺失时不能判定会话已消失）。
+    if cn_complete {
+        attribution.note_scanned(namespace_for_variant(WbVariant::Cn));
+    }
     let (mut workbuddy, cn_sessions) = source_from_roots_with_sessions(
         &cn_roots,
         "workbuddy",
@@ -240,6 +259,9 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
     // 同一段历史只计一次，归属取首次命中的段（否则跨档位合计会翻倍）。
     let ai_roots = existing_roots(&roots.workbuddy_ai);
     let ai_complete = !ai_roots.is_empty();
+    if ai_complete {
+        attribution.note_scanned(namespace_for_variant(WbVariant::Ai));
+    }
     let (mut workbuddy_ai, ai_sessions) = source_from_roots_with_sessions(
         &ai_roots,
         "workbuddy-ai",
@@ -257,11 +279,28 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
         &mut workbuddy_ai,
     );
     // 请求明细目前只对 CodeBuddy CLI 开放（见 spec 的 requests 契约）。
-    // CLI 日志不按账号分目录、也没有账号字段 → 全部归「未归属」，指纹集合独立
-    // （不记录账号，和 WorkBuddy 共用只会少计）。
-    let cli_complete = roots.codebuddy_cli.is_dir();
-    let (mut cli, cli_sessions) =
-        source_with_sessions(roots.codebuddy_cli, "codebuddy-cli", cutoff, true);
+    // R10-02a：新库（`~/.codebuddy`）是 IDE 与 CLI 共用的同一批会话文件，账号归属只在
+    // `codebuddy.db` 的 `conversations.user_id` 里。把它接进归因管道后，这段用量才不再
+    // 整段落「未归属」；库读不到（被锁 / 缺表 / 未回放）时索引为空 → 退回未归属，统计照常。
+    // 命名空间用 `cb:library`，与旧 `codebuddy-ide` 索引的会话 id 互不干扰。
+    // 指纹集合仍与本来源独立（见 `codebuddy_lib::source_with_sessions_attributed`）。
+    let codebuddy_uids = session_uid_index_at_codebuddy(&roots.codebuddy_home);
+    let codebuddy_cli_root = roots.codebuddy_cli();
+    let cli_complete = codebuddy_cli_root.is_dir();
+    // `~/.codebuddy/projects` 不存在时（没装 CLI / 只有 IDE，本机就是这种）**不能**回收
+    // `cb:library`：那会把复制/迁移刚写进去的边界当成死条目清掉（R10-02b）。
+    if cli_complete {
+        attribution.note_scanned(usage_origin::NS_CODEBUDDY_LIB);
+    }
+    let (mut cli, cli_sessions) = source_with_sessions_attributed(
+        codebuddy_cli_root,
+        "codebuddy-cli",
+        cutoff,
+        true,
+        &codebuddy_uids,
+        &mut attribution,
+        Some(usage_origin::NS_CODEBUDDY_LIB),
+    );
     history::record_and_merge(
         &mut history,
         "codebuddy-cli",
@@ -273,6 +312,8 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
     // `WorkBuddy/` 是 WorkBuddy 客户端内置扩展写的空壳，**不扫**：日常用量已经在
     // 国内版 JSONL 里，扫它会把同一份用量重复计一次。
     // R6-07：三个 IDE 来源共用一份 ide 指纹集合（同名 ids 不会跨客户端撞车）。
+    let vscode_complete = ide_client_root_present(&roots.codebuddy_ide, "VSCode");
+    note_ide_scanned(&mut attribution, "VSCode", vscode_complete);
     let (mut vscode_ext, vscode_sessions) = ide_client_source_with_sessions(
         roots.codebuddy_ide.clone(),
         "VSCode",
@@ -281,7 +322,6 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
         &ide_projects,
         &mut attribution,
     );
-    let vscode_complete = ide_client_root_present(&roots.codebuddy_ide, "VSCode");
     history::record_and_merge(
         &mut history,
         "vscode-ext",
@@ -289,6 +329,8 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
         &vscode_sessions,
         &mut vscode_ext,
     );
+    let jetbrains_complete = ide_client_root_present(&roots.codebuddy_ide, "JetBrains");
+    note_ide_scanned(&mut attribution, "JetBrains", jetbrains_complete);
     let (mut jetbrains, jetbrains_sessions) = ide_client_source_with_sessions(
         roots.codebuddy_ide.clone(),
         "JetBrains",
@@ -297,7 +339,6 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
         &ide_projects,
         &mut attribution,
     );
-    let jetbrains_complete = ide_client_root_present(&roots.codebuddy_ide, "JetBrains");
     history::record_and_merge(
         &mut history,
         "jetbrains",
@@ -306,6 +347,7 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
         &mut jetbrains,
     );
     let ide_complete = ide_client_root_present(&roots.codebuddy_ide, "CodeBuddyIDE");
+    note_ide_scanned(&mut attribution, "CodeBuddyIDE", ide_complete);
     let (mut codebuddy_ide, ide_sessions) = ide_client_source_with_sessions(
         roots.codebuddy_ide,
         "CodeBuddyIDE",
@@ -334,6 +376,17 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
 /// 一次性回填的包一层：失败/已回填都不影响统计（`backfill_at` 内部只记日志）。
 fn backfill_once_at(store_root: &Path) {
     let _ = usage_origin::backfill_at(store_root);
+}
+
+/// 登记「该 IDE 客户端的来源根存在」：GC 只回收登记过的命名空间（见
+/// [`Attribution::note_scanned`]）。
+///
+/// 命名空间由 `client_dir` 反查（与扫描侧同一份映射），不在调用点手拼字符串：客户端名
+/// 一旦改名，两处会同时变。
+fn note_ide_scanned(attribution: &mut Attribution, client: &str, present: bool) {
+    if let (true, Some(namespace)) = (present, Attribution::ide_namespace(client)) {
+        attribution.note_scanned(namespace);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -383,12 +436,15 @@ fn memo_test_guard() -> MutexGuard<'static, ()> {
 
 use attribution::*;
 use cache::*;
+use codebuddy_lib::*;
 use ide::*;
 use jsonl::*;
 use projection::*;
 
 mod attribution;
 mod cache;
+/// CodeBuddy 新库（IDE 与 CLI 共用）的归因管道：`conversations` uid 索引 + 单根扫描入口。
+mod codebuddy_lib;
 mod history;
 mod history_merge;
 mod history_settings;
@@ -421,6 +477,7 @@ mod tests {
     include!("tests/decode.rs");
     include!("tests/detail.rs");
     include!("tests/accounts.rs");
+    include!("tests/codebuddy_lib.rs");
     include!("tests/ide_roots.rs");
     include!("tests/origin.rs");
     include!("tests/cache.rs");

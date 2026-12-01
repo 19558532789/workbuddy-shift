@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ChevronDown, Ellipsis, Folder, MessageCircle, Trash2 } from "lucide-react";
+import { Check, ChevronDown, Ellipsis, Folder, MessageCircle, Trash2 } from "lucide-react";
 import { CodeBuddyCnIdeMark, JetbrainsMark, VscodeExtMark, WorkBuddyAiMark, WorkBuddyMark } from "@/components/product-marks";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -30,15 +30,33 @@ export function GroupSkeleton() {
   </div>;
 }
 
-export function SessionGroupCard({ group, selected, onSelect, onRequestDelete }: { group: SessionGroupSummary; selected: boolean; onSelect: () => void; onRequestDelete: () => void }) {
+/**
+ * 批量选择态（页面级唯一状态，卡片与分组节只负责渲染）。
+ *
+ * `enabled = false` 时卡片完全保持原有行为（整卡点开详情）；进入选择模式后整卡点击变成
+ * 「勾选 / 取消」，避免误触打开详情弹窗——但复选框仍然是一个独立的、可聚焦的按钮，
+ * 键盘用户不必先点卡片。
+ */
+export interface GroupSelection {
+  enabled: boolean;
+  checkedIds: ReadonlySet<string>;
+  onToggle: (groupId: string) => void;
+}
+
+export function SessionGroupCard({ group, selected, onSelect, onRequestDelete, selection }: { group: SessionGroupSummary; selected: boolean; onSelect: () => void; onRequestDelete: () => void; selection: GroupSelection }) {
   // JetBrains 的「工作区」不是 md5(工作目录) 而是安装级会话桶（全机同一个值），只有项目名能
   // 区分同一标题的两条会话（「无项目」桶 vs 某个项目桶）——所以第 4 张卡把项目放到**行尾**。
   // 其余三个客户端维持既有版式：位置标签在行首、相对时间在行尾。
   const projectAtTail = group.client === "jetbrains";
   const projectLabel = group.projectLabel || "未归属项目";
+  /** 选择模式下选中态由复选框表达；否则仍是「当前打开的详情」。两者互斥，不叠加两套高亮。 */
+  const checkable = selection.enabled;
+  const checked = checkable && selection.checkedIds.has(group.groupId);
+  const highlighted = checkable ? checked : selected;
   // 「…」不能嵌在整卡按钮里（button 不能嵌套 button），所以绝对定位到卡片右上角。
   return <div className="relative min-w-0">
-    <button type="button" onClick={onSelect} aria-pressed={selected} className={`w-full min-w-0 cursor-pointer rounded-lg border bg-card px-4 py-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${selected ? "border-brand shadow-sm" : "border-border hover:border-brand/50"}`}>
+    {checkable && <button type="button" role="checkbox" aria-checked={checked} aria-label={`选择「${group.title}」`} title={checked ? "取消选择" : "选择该组"} onClick={() => selection.onToggle(group.groupId)} className={`absolute left-2 top-2.5 z-10 flex size-5 items-center justify-center rounded border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${checked ? "border-brand bg-brand text-brand-foreground" : "border-border bg-background text-transparent hover:border-brand/60"}`}><Check className="size-3.5" aria-hidden="true" /></button>}
+    <button type="button" onClick={checkable ? () => selection.onToggle(group.groupId) : onSelect} aria-pressed={highlighted} className={`w-full min-w-0 cursor-pointer rounded-lg border bg-card ${checkable ? "pl-11 pr-4" : "px-4"} py-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${highlighted ? "border-brand shadow-sm" : "border-border hover:border-brand/50"}`}>
       <div className="flex min-w-0 items-center justify-between gap-2 pr-7 text-xs text-muted-foreground">
         <span className="flex min-w-0 items-center gap-2">
           <Folder className="size-4 shrink-0" />
@@ -92,13 +110,14 @@ function relativeDate(timestamp: number): string {
  * 默认展开（`useState(true)`）：分组的意义是「先看到项目」，默认全收起会变成多一次点击。
  * 折叠状态是**本节局部**的：换页、搜索、刷新都不该把它记到别处（不保存可推导状态）。
  */
-export function ProjectSection({ section, columns, selectedGroupId, onSelectGroup, onRequestDelete }: {
+export function ProjectSection({ section, columns, selectedGroupId, onSelectGroup, onRequestDelete, selection }: {
   section: SessionGroupSection;
   /** 节内卡片网格的列数类名，与平铺模式共用同一套断点。 */
   columns: string;
   selectedGroupId: string | null;
   onSelectGroup: (groupId: string) => void;
   onRequestDelete: (group: SessionGroupSummary) => void;
+  selection: GroupSelection;
 }) {
   const [open, setOpen] = useState(true);
   const projectLabel = section.project || "未归属项目";
@@ -117,7 +136,7 @@ export function ProjectSection({ section, columns, selectedGroupId, onSelectGrou
       </CollapsibleTrigger>
       <CollapsibleContent className="min-w-0">
         <div className={`mt-2 grid min-w-0 gap-3 ${columns}`}>
-          {section.groups.map((group) => <SessionGroupCard key={group.key} group={group} selected={group.groupId === selectedGroupId} onSelect={() => onSelectGroup(group.groupId)} onRequestDelete={() => onRequestDelete(group)} />)}
+          {section.groups.map((group) => <SessionGroupCard key={group.key} group={group} selected={group.groupId === selectedGroupId} onSelect={() => onSelectGroup(group.groupId)} onRequestDelete={() => onRequestDelete(group)} selection={selection} />)}
         </div>
       </CollapsibleContent>
     </section>

@@ -7,10 +7,24 @@
 //!   assistant 消息做的归一留痕」改写成确定性形式后再取摘要（见
 //!   [`comparable_line_digest`]）。归一本身是写入的既定行为，副本不该因此被判定成
 //!   「用户改动」；但存储口径不能跟着变，否则基线文件与写后校验会一起失真。
+//!
+//! 比较口径在**同一个函数里**再做两件事（issue #46 / #49，见 [`ComparableMask`]）：
+//!
+//! 1. 把**同组所有成员的会话 id**（含 `stale` / `superseded` 历史成员）与自己的 id 一起
+//!    遮蔽成 [`SESSION_ID_MARKER`]。0.7.1 起写侧只改写「值恰好等于旧 id」的字段，副本
+//!    `$._meta.baggage` 里的 `codebuddy.session_id=<源 id>` 是**子串**、改不到，读侧只遮蔽
+//!    自己就把这份残留当成「用户改动」，于是复制一次就永久分歧；
+//! 2. 兜底：`$._meta.baggage` 里 `codebuddy.session_id=` 的**值**归一成同一标记。它只覆盖
+//!    「残留 id 已经不属于本组任何成员」的情况（源账号被移出组、跨组复制、手抄副本），
+//!    作用域严格限定在 `_meta` 的 baggage 字符串内——`$.content[].text` / `$.text` /
+//!    `$.message` 一个字节都不碰（#41 的成果由负向用例守）。
+//!
+//! 两条归一**只在比较口径生效**：`line_digests` / `total_digest` 仍是磁盘字节的逐字摘要，
+//! 基线、写后核验、恢复都不受影响。
 
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -23,6 +37,408 @@ pub const SESSION_ID_MARKER: &str = "__wb_shift_session_id__";
 ///
 /// 配对基线依赖此值判断是否可继续比较：版本不同一律视为不可验证，不得跨版本比较摘要。
 pub const NORMALIZATION_VERSION: u32 = 1;
+
+// ---------------------------------------------------------------------------
+// 比较口径的遮蔽上下文（issue #46 / #49）
+// ---------------------------------------------------------------------------
+
+/// 比较口径的遮蔽上下文：本副本自己的 id + **同组全部成员**的 id。
+///
+/// 构造时**不过滤成员状态**（`active` / `stale` / `superseded` 一律进集合）：成员被替换或
+/// 判定失效后，它的 id 仍然留在副本的 `$._meta.baggage` 里，过滤掉就遮不到，「换过一次
+/// 账号」的组会立刻重新报分歧（#46 的真实形态）。
+///
+/// 只有本副本 id 时（调用方拿不到组上下文，例如写路径与复制同内容判定）`is_own_only()`
+/// 为真：比较口径与改造前**逐字相同**，不做 `_meta` 键值归一——兜底规则的前提是「知道本组
+/// 有哪些 id」，没有上下文时无从判断什么叫「残留」。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComparableMask {
+    /// 去重后的 id 列表（第 0 个是本副本自己的 id；顺序不影响结果）。
+    ids: Vec<String>,
+}
+
+impl ComparableMask {
+    /// 由本副本 id 与同组其它成员的 id 构造；空串与重复项被丢弃。
+    pub fn of(own_session_id: &str, sibling_ids: &[String]) -> Self {
+        let mut ids: Vec<String> = Vec::with_capacity(sibling_ids.len() + 1);
+        let own = own_session_id.trim();
+        if !own.is_empty() {
+            ids.push(own.to_string());
+        }
+        for id in sibling_ids {
+            let id = id.trim();
+            if id.is_empty() || ids.iter().any(|existing| existing == id) {
+                continue;
+            }
+            ids.push(id.to_string());
+        }
+        Self { ids }
+    }
+}
+
+/// 逐行遮蔽的实际执行者：把 id 集合编译成一次性的索引，避免每行重扫 id 列表。
+///
+/// 为什么需要它：真实组可以有一千多个成员（#49 是 1170），逐行对每个 id 做
+/// `contains` 是一万七千行 × 一千多个 id 的乘积。这里改成**单趟扫描候选 id 形状**再查哈希表，
+/// 单行成本只与行长度线性相关。
+struct MaskRuntime<'a> {
+    lookup: HashSet<&'a str>,
+    /// 本副本自己的 id（存储口径唯一要遮蔽的那个）。
+    own: &'a str,
+    /// 集合里的 id 全是 36 位 UUID 形状：可以走「扫连字符」的快路径。
+    ///
+    /// 否时不猜形状（用例里的 `sess-1` 这类 id 也存在），退回逐个 `contains` + 替换。
+    uuid_only: bool,
+    /// 是否启用 `_meta` 键值兜底（有同级 id 时才是「已知本组 id 集合」）。
+    fallback: bool,
+}
+
+/// 集合里的 id 是否都是 UUID 形状（36 位、4 个连字符、其余十六进制）。
+fn is_uuid_shaped(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.len() != UUID_LEN {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(index, byte)| {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            *byte == b'-'
+        } else {
+            byte.is_ascii_hexdigit()
+        }
+    })
+}
+
+const UUID_LEN: usize = 36;
+
+/// 该字节是否属于 id 的字符集（十六进制或连字符）：用于确认候选两侧不在更长的 id 里。
+fn is_id_byte(byte: u8) -> bool {
+    byte.is_ascii_hexdigit() || byte == b'-'
+}
+
+impl<'a> MaskRuntime<'a> {
+    fn new(mask: &'a ComparableMask) -> Self {
+        let lookup: HashSet<&'a str> = mask.ids.iter().map(String::as_str).collect();
+        let uuid_only = !lookup.is_empty() && lookup.iter().all(|id| is_uuid_shaped(id));
+        // 集合第 0 个恒为本副本自己的 id（见 `ComparableMask::of`）。
+        let own = mask.ids.first().map_or("", String::as_str);
+        Self {
+            lookup,
+            own,
+            uuid_only,
+            fallback: mask.ids.len() > 1,
+        }
+    }
+
+    /// 一行正文在**两种口径**下的形态：同一趟扫描同时得到，避免为两套摘要扫两遍正文。
+    ///
+    /// 这是列表冷启动的关键路径（#49 的 1170 成员，见 `evidence/R10-01b/perf.md`）：
+    /// 原先「存储口径扫一遍（`contains` + `replace`）+ 比较口径再扫一遍」是两次全文扫描，
+    /// 合起来让冷启动涨到基线的两倍多；合成一趟后，比较口径的额外成本只剩「真的变了才多算
+    /// 一次哈希」。
+    fn forms<'b>(&self, line: &'b str) -> LineForms<'b> {
+        if self.own.is_empty() || self.lookup.is_empty() {
+            return self.finish(Cow::Borrowed(line), None);
+        }
+        if self.uuid_only {
+            self.forms_uuid(line)
+        } else {
+            self.forms_plain(line)
+        }
+    }
+
+    /// UUID 形状集合的主路径：按**连字符位置**派生候选，一趟扫描写出两份产物。
+    ///
+    /// 为什么不用「逐字节推进」：UUID 的第 9 个字符**必须**是 `-`，因此任何一个 36 字节窗口
+    /// 都唯一对应一个「位置 p 的连字符」，候选起点就是 `p - 8`。于是把扫描换成「用 `memchr`
+    /// 找所有 `-`，再在 `p - 8` 上做完整校验」——`str::find` 走的是 SIMD 化的单字节搜索，
+    /// 而逐字节循环只有几百 MB/s（三种实现的对比如 `evidence/R10-01b/perf.md`）。
+    ///
+    /// 语义与逐字节版本逐字相同：
+    /// - 命中自己的 id 时，两份产物都替换（存储口径就是「自己的 id 一律遮蔽」）；
+    /// - 命中同级 id 时，只有比较口径替换，且要求两侧不紧邻 id 字符（[`is_uuid_at`]）；
+    /// - 一个窗口有 4 个连字符，只有 offset 8 的那个能推出正确起点，其余起点会被
+    ///   `is_uuid_at` 的「offset 8 必须是 `-`」挡掉，因此不会重复替换。
+    fn forms_uuid<'b>(&self, line: &'b str) -> LineForms<'b> {
+        let bytes = line.as_bytes();
+        let mut storage: Option<String> = None;
+        let mut comparable: Option<String> = None;
+        // 两份产物各自的「已写入偏移」：存储口径跳过同级 id（原样保留），比较口径不跳。
+        let mut own_copied = 0usize;
+        let mut all_copied = 0usize;
+        let mut search_from = 0usize;
+        // 有没有命中过**同级** id：没有命中时比较口径与存储口径逐字相同，可以直接丢掉
+        // 那份缓冲（干净副本 / 来源自己的正文都属于这种情况 → 不多付一次哈希）。
+        let mut sibling_hit = false;
+        while let Some(offset) = line[search_from..].find('-') {
+            let dash = search_from + offset;
+            search_from = dash + 1;
+            // 连字符只能是 UUID 的第 9 个字符（下标 8）。
+            let Some(start) = dash.checked_sub(8) else {
+                continue;
+            };
+            // 落在上一次替换范围内的连字符不必再看（那段已经是占位符）。
+            // 边界判定是必须的：`start = dash - 8` 可能落在多字节字符内部（中文正文里
+            // 任何位置都可能出现看起来像 id 的字节），只有在字符边界上才能切片。
+            if start < all_copied
+                || start + UUID_LEN > bytes.len()
+                || !line.is_char_boundary(start)
+                || !line.is_char_boundary(start + UUID_LEN)
+            {
+                continue;
+            }
+            let candidate = &line[start..start + UUID_LEN];
+            if candidate != self.own {
+                if !self.lookup.contains(candidate) || !is_uuid_at(bytes, start) {
+                    continue;
+                }
+                sibling_hit = true;
+            } else {
+                let buffer = storage.get_or_insert_with(|| String::with_capacity(line.len() + 32));
+                buffer.push_str(&line[own_copied..start]);
+                buffer.push_str(SESSION_ID_MARKER);
+                own_copied = start + UUID_LEN;
+            }
+            // 自己的 id 与同级 id 在比较口径里一律遮蔽，因此这一支两条路径共用。
+            let buffer = comparable.get_or_insert_with(|| String::with_capacity(line.len() + 32));
+            buffer.push_str(&line[all_copied..start]);
+            buffer.push_str(SESSION_ID_MARKER);
+            all_copied = start + UUID_LEN;
+            search_from = all_copied;
+        }
+        let storage = match storage {
+            Some(mut buffer) => {
+                buffer.push_str(&line[own_copied..]);
+                Cow::Owned(buffer)
+            }
+            None => Cow::Borrowed(line),
+        };
+        // 没有命中同级 id → 比较口径 = 存储口径，丢掉缓冲即可（调用方复用存储摘要）。
+        let comparable = if sibling_hit { comparable } else { None };
+        let comparable = comparable.map(|mut buffer| {
+            buffer.push_str(&line[all_copied..]);
+            buffer
+        });
+        self.finish(storage, comparable)
+    }
+
+    /// 非 UUID 形状的 id（用例与旧库）：退回「逐个替换」，语义与改造前逐字相同。
+    ///
+    /// 这条路径本来就是 O(集合大小 × 行数) 次子串搜索，只在 id 不是标准 UUID 时才会走到，
+    /// 真实库（36 位 UUID）永远走 [`Self::forms_uuid`]。
+    fn forms_plain<'b>(&self, line: &'b str) -> LineForms<'b> {
+        let storage = if line.contains(self.own) {
+            Cow::Owned(line.replace(self.own, SESSION_ID_MARKER))
+        } else {
+            Cow::Borrowed(line)
+        };
+        let mut comparable: Option<String> = None;
+        for id in &self.lookup {
+            if *id == self.own {
+                continue;
+            }
+            let current = comparable.as_deref().unwrap_or(storage.as_ref());
+            if current.contains(id) {
+                comparable = Some(current.replace(id, SESSION_ID_MARKER));
+            }
+        }
+        self.finish(storage, comparable)
+    }
+
+    /// 兜底收尾：`_meta` 键值归一**只**作用在比较口径上（存储口径一个字节都不动）。
+    ///
+    /// `comparable` 为 `None` 表示「与存储口径逐字相同」，调用方直接复用存储摘要。
+    fn finish<'b>(&self, storage: Cow<'b, str>, comparable: Option<String>) -> LineForms<'b> {
+        if !self.fallback {
+            return LineForms {
+                storage,
+                comparable,
+            };
+        }
+        // 有同级命中时兜底作用在比较口径那一行上；没有时退回存储口径那一行。
+        let normalized = match comparable {
+            Some(text) => Some(match mask_meta_session_key(Cow::Owned(text)) {
+                Cow::Owned(text) => text,
+                // 传入 Owned 时只在「无事可做」的情况下返回 Borrowed，这一支不可达；
+                // 为防御起见仍按原文处理，绝不丢内容。
+                Cow::Borrowed(text) => text.to_string(),
+            }),
+            None => match mask_meta_session_key(Cow::Borrowed(storage.as_ref())) {
+                Cow::Owned(text) => Some(text),
+                Cow::Borrowed(_) => None,
+            },
+        };
+        LineForms {
+            storage,
+            comparable: normalized,
+        }
+    }
+
+    /// 比较口径的单行归一。只用于带「末条归一签名」的少数行：那条路径要先把行改写成确定性
+    /// 形式再遮蔽（见 [`comparable_normalized_line`]）。
+    fn apply<'b>(&self, line: &'b str) -> Cow<'b, str> {
+        let forms = self.forms(line);
+        match forms.comparable {
+            Some(text) => Cow::Owned(text),
+            None => forms.storage,
+        }
+    }
+}
+
+/// 一行正文在两种口径下的形态（见 [`MaskRuntime::forms`]）。
+struct LineForms<'b> {
+    /// 存储口径：只有自己的 id 变成占位符；`Cow::Borrowed` = 一个字节没改。
+    storage: Cow<'b, str>,
+    /// 比较口径：自己的 id + 同组 id 全遮蔽，再做 `_meta` 键值兜底。
+    /// `None` = 与 `storage` 逐字相同。
+    comparable: Option<String>,
+}
+
+/// `start` 处是否是一个完整的 UUID（36 位形状，且两侧不紧邻 id 字符）。
+fn is_uuid_at(bytes: &[u8], start: usize) -> bool {
+    if start + UUID_LEN > bytes.len() {
+        return false;
+    }
+    if start > 0 && is_id_byte(bytes[start - 1]) {
+        return false;
+    }
+    if bytes
+        .get(start + UUID_LEN)
+        .is_some_and(|byte| is_id_byte(*byte))
+    {
+        return false;
+    }
+    let candidate = &bytes[start..start + UUID_LEN];
+    candidate.iter().enumerate().all(|(index, byte)| {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            *byte == b'-'
+        } else {
+            byte.is_ascii_hexdigit()
+        }
+    })
+}
+
+/// `$._meta.baggage` 里 `codebuddy.session_id=` 这个键的值的占位前缀。
+const BAGGAGE_SESSION_KEY: &str = "codebuddy.session_id=";
+
+/// 行里是否还有「值不是占位符」的 `codebuddy.session_id=`（键值归一的便宜前置判断）。
+///
+/// 为什么值得单独先扫一遍：真实正文 97% 的行都带这个键，而同一行的**自己的** id 已经被
+/// [`MaskRuntime::mask_ids`] 换成占位符了 —— 那种情况下兜底无事可做。用 `find`（memchr）
+/// 扫一遍前缀比"定位 `_meta` → 定位 `baggage` → 取出值"便宜一个量级，正常行因此完全跳过
+/// 兜底路径（实测见 `evidence/R10-01b/perf.md`）。
+fn has_residual_session_key(line: &str) -> bool {
+    let mut cursor = 0usize;
+    while let Some(found) = line[cursor..].find(BAGGAGE_SESSION_KEY) {
+        let value_at = cursor + found + BAGGAGE_SESSION_KEY.len();
+        if !line[value_at..].starts_with(SESSION_ID_MARKER) {
+            return true;
+        }
+        cursor = value_at;
+    }
+    false
+}
+
+/// 兜底：把 `$._meta.baggage` 里 `codebuddy.session_id=` 的**值**归一成 [`SESSION_ID_MARKER`]。
+///
+/// 作用域是刻意收窄的（#41 的成果不能退回）：
+/// - 只在顶层 `_meta` 对象里找 `baggage`，且只在它的**字符串值**内替换；
+/// - 键名、baggage 里的其它字段、行内其余字节一个都不动；
+/// - `$.content[].text` / `$.text` / `$.message` 里出现同样的前缀**不会**被改写（负向用例）。
+///
+/// 只覆盖「残留 id 不属于本组任何成员」的情况；属于成员的那些已经被 [`MaskRuntime::mask_ids`]
+/// 遮掉了，这里对同一段再跑一次是幂等的（值已经是标记就跳过）。
+fn mask_meta_session_key(line: Cow<'_, str>) -> Cow<'_, str> {
+    // 便宜预筛：绝大多数行（以及所有不带客户端元数据的行）就此返回。
+    if !line.contains("\"_meta\"") || !has_residual_session_key(&line) {
+        return line;
+    }
+    let Some((meta_start, meta_end)) = top_level_value_span(&line, "_meta") else {
+        return line;
+    };
+    if !line[meta_start..meta_end].starts_with('{') {
+        return line;
+    }
+    let bytes = line.as_bytes();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = meta_start;
+    while let Some(found) = line[cursor..meta_end].find("\"baggage\"") {
+        let key_at = cursor + found;
+        let mut index = skip_json_ws(bytes, key_at + "\"baggage\"".len());
+        if bytes.get(index) != Some(&b':') {
+            cursor = key_at + 1;
+            continue;
+        }
+        index = skip_json_ws(bytes, index + 1);
+        let Some(string_end) = scan_json_string_end(bytes, index) else {
+            cursor = key_at + 1;
+            continue;
+        };
+        // 只有字符串形态的 baggage 才有「键=值」可言；其它形态一律不动。
+        let (inner_start, inner_end) = (index + 1, string_end.saturating_sub(1));
+        let mut position = inner_start;
+        while position < inner_end {
+            let Some(offset) = line[position..inner_end].find(BAGGAGE_SESSION_KEY) else {
+                break;
+            };
+            let value_start = position + offset + BAGGAGE_SESSION_KEY.len();
+            // 值到下一个 `,` 或 baggage 字符串结尾（session id 不含逗号）。
+            let mut value_end = value_start;
+            while value_end < inner_end && bytes[value_end] != b',' {
+                value_end += 1;
+            }
+            if value_start < value_end && &line[value_start..value_end] != SESSION_ID_MARKER {
+                ranges.push((value_start, value_end));
+            }
+            if value_end <= value_start {
+                break;
+            }
+            position = value_end;
+        }
+        cursor = string_end;
+    }
+    if ranges.is_empty() {
+        return line;
+    }
+    let mut out = String::with_capacity(line.len() + ranges.len() * 8);
+    let mut copied = 0usize;
+    for (start, end) in ranges {
+        out.push_str(&line[copied..start]);
+        out.push_str(SESSION_ID_MARKER);
+        copied = end;
+    }
+    out.push_str(&line[copied..]);
+    Cow::Owned(out)
+}
+
+/// 同组 id 集合 + 成员状态的指纹：列表快照缓存与预览判定缓存的键要素。
+///
+/// 为什么把成员状态也算进来：id 集合（遮蔽口径）与状态无关，但**组的判定结果**与状态有关
+/// ——成员从 `active` 变 `stale` / `superseded` 之后，组矩阵与组摘要必须重算。把状态一起
+/// 纳入指纹，缓存就不可能在「只有成员状态变了」时命中旧结果（验收 6）。
+///
+/// 排序后哈希：成员在 `LinkGroup.members` 里的顺序不代表语义（写入顺序会变），不排序会让
+/// 同一份集合算出不同指纹、缓存永不命中。
+pub fn sibling_fingerprint(members: &[(&str, &str)]) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut rows: Vec<(&str, &str)> = members
+        .iter()
+        .map(|(id, state)| (id.trim(), state.trim()))
+        .filter(|(id, _)| !id.is_empty())
+        .collect();
+    rows.sort_unstable();
+    rows.dedup();
+    let mut hasher = DefaultHasher::new();
+    // 加版本盐：日后口径变化时旧指纹自然不命中，不必等进程重启。
+    hasher.write(b"wb-shift-sibling-mask-v1\0");
+    for (id, state) in rows {
+        id.hash(&mut hasher);
+        b'\0'.hash(&mut hasher);
+        state.hash(&mut hasher);
+    }
+    hasher.finish()
+}
 
 // ---------------------------------------------------------------------------
 // 内容版本（design §3.1）
@@ -334,6 +750,22 @@ pub fn normalize_jsonl_with_latest(
     text: &str,
     own_session_id: &str,
 ) -> Result<(NormalizedContent, Option<i64>), String> {
+    normalize_jsonl_masking_with_latest(text, own_session_id, &[])
+}
+
+/// [`normalize_jsonl_with_latest`] + **同组 id 集合遮蔽**（比较口径，issue #46 / #49）。
+///
+/// `sibling_ids` 是同一个关联组里**其它成员**的会话 id（调用方自带本副本自己的 id 时重复无害，
+/// 内部会去重）。它只影响 `comparable_line_digests`；`line_digests` / `total_digest` 与
+/// [`normalize_jsonl_with_latest`] 逐字相同（= 磁盘字节的摘要），写入方、基线、写后核验都不受影响。
+///
+/// 传空切片等于「没有组上下文」：比较口径退化为改造前的行为（只遮蔽自己的 id），
+/// 因此所有既有调用点与既有用例的结果不变。
+pub fn normalize_jsonl_masking_with_latest(
+    text: &str,
+    own_session_id: &str,
+    sibling_ids: &[String],
+) -> Result<(NormalizedContent, Option<i64>), String> {
     let own_session_id = own_session_id.trim();
     if own_session_id.is_empty() {
         return Err("缺少会话 id，无法读取内容".to_string());
@@ -341,6 +773,8 @@ pub fn normalize_jsonl_with_latest(
     if text.trim().is_empty() {
         return Err("内容为空".to_string());
     }
+    let mask = ComparableMask::of(own_session_id, sibling_ids);
+    let runtime = MaskRuntime::new(&mask);
 
     let mut lines: Vec<&str> = text.split('\n').collect();
     // 末尾换行（含多个）不算记录；中间空行仍视为异常。
@@ -362,15 +796,19 @@ pub fn normalize_jsonl_with_latest(
         if let Some(timestamp) = probe_line_timestamp(line, index + 1, index + 1 == lines.len())? {
             latest_at = Some(latest_at.map_or(timestamp, |previous| previous.max(timestamp)));
         }
-        // 绝大多数行不含自己的会话 id：只在真的出现时才分配替换副本。
-        let marked = if line.contains(own_session_id) {
-            Cow::Owned(line.replace(own_session_id, SESSION_ID_MARKER))
-        } else {
-            Cow::Borrowed(line)
+        // 一趟扫描同时得到两种口径（见 [`MaskRuntime::forms`]）。
+        // 存储口径的摘要照旧；比较口径只在**真的变了**的时候多算一次哈希，没变的行直接
+        // 复用存储摘要——列表冷启动的额外开销因此只剩「一次连字符扫描」。
+        let forms = runtime.forms(line);
+        let digest = line_digest_of(&forms.storage);
+        let comparable = match comparable_normalized_line(line, own_session_id) {
+            Some(rewritten) => line_digest_of(&runtime.apply(&rewritten)),
+            None => match forms.comparable.as_deref() {
+                Some(masked) => line_digest_of(masked),
+                None => digest.clone(),
+            },
         };
-        let digest = line_digest_of(&marked);
-        // 比较口径：只有带「末条归一签名」的行才重算，其余行直接复用存储口径的摘要。
-        comparable_line_digests.push(comparable_line_digest(line, own_session_id, &digest));
+        comparable_line_digests.push(comparable);
         line_digests.push(digest);
     }
     let total_digest = total_digest_of(&line_digests);
@@ -417,26 +855,17 @@ fn probe_line_timestamp(
     }
 }
 
+/// 归一痕迹的便宜预筛关键字（`INCOMPLETE_META_KEY` 也含它，两个都查只是为了显式）。
+const INCOMPLETE_KEYWORD: &str = "incomplete";
+
 /// 判定用的行摘要：把「末条归一签名」改写成确定性形式后再取摘要。
 ///
 /// 命中改写时**只**做三件事：`status` 统一成 `completed`、删掉 `_meta.incompleteNormalized`
 /// 留痕、`_meta` 因此变空时整条删掉——时间戳不参与比较，因此不同时间做的归一得到同一个
-/// 摘要。不合条件（不是 assistant 消息、没有归一痕迹、解析失败）一律回退到 `raw_digest`：
+/// 摘要。不合条件（不是 assistant 消息、没有归一痕迹、解析失败）一律回退到原文：
 /// 新的比较口径绝不能把原本可读的内容变成不可读，也不能放宽其它任何差异。
-fn comparable_line_digest(line: &str, own_session_id: &str, raw_digest: &str) -> String {
-    match comparable_normalized_line(line, own_session_id) {
-        Some(rewritten) => line_digest_of(&rewritten),
-        None => raw_digest.to_string(),
-    }
-}
-
-/// 归一痕迹的便宜预筛关键字（`INCOMPLETE_META_KEY` 也含它，两个都查只是为了显式）。
-const INCOMPLETE_KEYWORD: &str = "incomplete";
-
-/// 把带「末条归一签名」的 assistant 消息行改写成确定性形式；不必要的行返回 `None`。
 ///
-/// 条件（全部满足才改写）：`type == "message"`、`role == "assistant"`，且 `status` 是
-/// `"incomplete"` 或对象里存在 `_meta.incompleteNormalized`。
+/// 遮蔽由 [`MaskRuntime::forms`] 在同一趟扫描里给出（见那里的说明）。
 fn comparable_normalized_line(line: &str, own_session_id: &str) -> Option<String> {
     // 先做子串预筛：正文动辄上千行，只有可能带痕迹的行才值得付解析与建树的代价。
     if !line.contains(INCOMPLETE_KEYWORD) && !line.contains(INCOMPLETE_META_KEY) {
@@ -544,6 +973,21 @@ pub fn read_content_snapshot(path: &Path, own_session_id: &str) -> ContentState 
     read_content_snapshot_diag(path, own_session_id, ReadPolicy::Strict).0
 }
 
+/// 读取正文快照并做完整性校验，**比较口径带上同组 id 集合**（issue #46 / #49）。
+///
+/// 与 [`read_content_snapshot`] 的唯一差别是 `comparable_line_digests` 用「自己的 id + 同组
+/// 全部成员 id」遮蔽，并对 `$._meta.baggage` 做键值兜底；`line_digests` / `full_digest` 与
+/// 不带集合时逐字相同（写路径、基线、写后核验继续用不带集合的入口）。
+///
+/// `sibling_ids` 为空时行为与 [`read_content_snapshot`] 完全一致。
+pub fn read_content_snapshot_masking(
+    path: &Path,
+    own_session_id: &str,
+    sibling_ids: &[String],
+) -> ContentState {
+    read_content_snapshot_masking_diag(path, own_session_id, sibling_ids, ReadPolicy::Strict).0
+}
+
 /// 按策略读取正文快照，并在失败时同时给出可操作诊断。
 ///
 /// 诊断是**旁路**信息：`ContentState` 的取值与文案不因它改变（`Unavailable` 里仍是原来
@@ -556,6 +1000,19 @@ pub fn read_content_snapshot(path: &Path, own_session_id: &str) -> ContentState 
 pub fn read_content_snapshot_diag(
     path: &Path,
     own_session_id: &str,
+    policy: ReadPolicy,
+) -> (ContentState, Option<ContentDiagnostic>) {
+    read_content_snapshot_masking_diag(path, own_session_id, &[], policy)
+}
+
+/// [`read_content_snapshot_diag`] + 同组 id 集合（比较口径，见 [`read_content_snapshot_masking`]）。
+///
+/// 一次读取同时产出「存储口径」与「比较口径」两套摘要，不额外读文件、不额外解析正文：
+/// 组矩阵与预览要对上千份正文各算两套口径，多读一遍就会把首屏耗时翻倍。
+pub fn read_content_snapshot_masking_diag(
+    path: &Path,
+    own_session_id: &str,
+    sibling_ids: &[String],
     policy: ReadPolicy,
 ) -> (ContentState, Option<ContentDiagnostic>) {
     note_real_read();
@@ -599,7 +1056,7 @@ pub fn read_content_snapshot_diag(
             )
         }
     };
-    match snapshot_with_policy(&text, own_session_id, policy) {
+    match snapshot_with_policy(&text, own_session_id, sibling_ids, policy) {
         Ok(snapshot) => (ContentState::Ready(snapshot), None),
         Err(failure) => {
             // 行号映射：合并会减少行数，诊断必须报**磁盘上**的行号（见
@@ -632,17 +1089,18 @@ struct SnapshotFailure {
 fn snapshot_with_policy(
     text: &str,
     own_session_id: &str,
+    sibling_ids: &[String],
     policy: ReadPolicy,
 ) -> Result<ContentSnapshot, SnapshotFailure> {
     // 三档策略共用同一份「严格校验」判定：即使 Lossless / AllowDrop 生效，也只有严格校验
     // 失败时才进入各自的补救路径，正常会话一次都不会多付代价。
     match policy {
         // 严格口径：所有写路径（复制 / 同步）与建立关联都用它。
-        ReadPolicy::Strict => snapshot_strict(text, own_session_id),
+        ReadPolicy::Strict => snapshot_strict(text, own_session_id, sibling_ids),
         // 无损合并：只用于列表 / 详情展示（见 `content_repair::rejoin_wrapped_lines`）。
-        ReadPolicy::Lossless => snapshot_lossless(text, own_session_id),
+        ReadPolicy::Lossless => snapshot_lossless(text, own_session_id, sibling_ids),
         // 有损跳过：只有用户在二次确认里**显式同意**后才传它（见 `snapshot_allow_drop`）。
-        ReadPolicy::AllowDrop => snapshot_allow_drop(text, own_session_id),
+        ReadPolicy::AllowDrop => snapshot_allow_drop(text, own_session_id, sibling_ids),
     }
 }
 
@@ -657,10 +1115,11 @@ fn snapshot_with_policy(
 fn snapshot_allow_drop(
     text: &str,
     own_session_id: &str,
+    sibling_ids: &[String],
 ) -> Result<ContentSnapshot, SnapshotFailure> {
     let (rejoined, merged) = super::content_repair::rejoin_wrapped_lines(text, own_session_id);
     // 合并就够了的正文不必丢任何行。
-    if let Ok(mut snapshot) = snapshot_strict(&rejoined, own_session_id) {
+    if let Ok(mut snapshot) = snapshot_strict(&rejoined, own_session_id, sibling_ids) {
         snapshot.repairs.merged = merged;
         return Ok(snapshot);
     }
@@ -678,7 +1137,7 @@ fn snapshot_allow_drop(
             merged,
         });
     };
-    match snapshot_strict(&repair.text, own_session_id) {
+    match snapshot_strict(&repair.text, own_session_id, sibling_ids) {
         Ok(mut snapshot) => {
             snapshot.repairs.merged = merged;
             snapshot.repairs.dropped = repair.dropped_lines;
@@ -695,13 +1154,17 @@ fn snapshot_allow_drop(
 ///
 /// 合并是**无损**的：被折叠的几行只把行间换行换成空格，记录内容一个字节不丢；因此
 /// 合并成功后产出的快照只多一点「哪里合并过」的记账，内容身份与严格口径完全一致。
-fn snapshot_lossless(text: &str, own_session_id: &str) -> Result<ContentSnapshot, SnapshotFailure> {
+fn snapshot_lossless(
+    text: &str,
+    own_session_id: &str,
+    sibling_ids: &[String],
+) -> Result<ContentSnapshot, SnapshotFailure> {
     let (rejoined, merged) = super::content_repair::rejoin_wrapped_lines(text, own_session_id);
     if merged.is_empty() {
         // 没有可合并的段：一次多余的字符串拷贝都不做（正常会话必然走这里）。
-        return snapshot_strict(text, own_session_id);
+        return snapshot_strict(text, own_session_id, sibling_ids);
     }
-    match snapshot_strict(&rejoined, own_session_id) {
+    match snapshot_strict(&rejoined, own_session_id, sibling_ids) {
         Ok(mut snapshot) => {
             snapshot.repairs.merged = merged;
             Ok(snapshot)
@@ -717,11 +1180,15 @@ fn snapshot_lossless(text: &str, own_session_id: &str) -> Result<ContentSnapshot
 }
 
 /// 严格口径：逐行合法才产出快照（`Strict` 策略的唯一实现，也是所有写路径的口径）。
-fn snapshot_strict(text: &str, own_session_id: &str) -> Result<ContentSnapshot, SnapshotFailure> {
+fn snapshot_strict(
+    text: &str,
+    own_session_id: &str,
+    sibling_ids: &[String],
+) -> Result<ContentSnapshot, SnapshotFailure> {
     let full_digest = full_digest_of(text.as_bytes());
     // 归一化与「正文最新时间戳」共用同一趟逐行解析：不为后者再扫一遍正文（见
-    // `normalize_jsonl_with_latest` 的文件头说明）。
-    match normalize_jsonl_with_latest(text, own_session_id) {
+    // `normalize_jsonl_masking_with_latest` 的文件头说明）。
+    match normalize_jsonl_masking_with_latest(text, own_session_id, sibling_ids) {
         Ok((normalized, latest_at)) => Ok(ContentSnapshot {
             text: text.to_string(),
             full_digest,

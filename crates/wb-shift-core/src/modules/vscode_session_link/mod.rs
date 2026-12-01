@@ -41,8 +41,9 @@ mod link;
 
 pub use identity::{derive_message_id, derive_request_id, request_digest, request_digests};
 pub use link::{
-    message_ids_of, positional_translation, read_session_content, read_session_index,
-    translate_message, translate_message_entry, translate_request_entry, translate_session_index,
+    message_ids_of, positional_translation, read_session_content, read_session_content_masking,
+    read_session_index, translate_message, translate_message_entry, translate_request_entry,
+    translate_session_index,
 };
 
 #[cfg(test)]

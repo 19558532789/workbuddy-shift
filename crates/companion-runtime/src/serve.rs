@@ -1,7 +1,11 @@
 //! 常驻运行时：RPC 与通知轮询的 serve 循环。
+//!
+//! 采集器 worker（分片 poll、命令优先、忙时降级）在 [`worker`] 子模块；这里只负责
+//! HTTP 侧的鉴权、命令路由与快照分发。
 
-use super::integrations::{self, install_hooks};
-use super::{collector_request_command, ensure_hook_binary, ingest_hook_durably, Notifications};
+use super::integrations::install_hooks;
+use super::{collector_request_command, ensure_hook_binary, Notifications};
+use companion_core::adapters::stage::STEP_BUDGET;
 use companion_core::{adapters::Collector, atomic_json, now, text};
 use companion_runtime::{endpoint, home, HookSpool, PROTOCOL};
 use fs2::FileExt;
@@ -9,6 +13,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Read;
 use std::time::{Duration, Instant};
+
+mod worker;
 
 pub(super) fn serve() -> Result<(), String> {
     let home = home();
@@ -28,68 +34,33 @@ pub(super) fn serve() -> Result<(), String> {
     // directory already exists. Custom commands point at the same path, so
     // publish it on every start or a custom-only setup has nothing to run.
     let _ = ensure_hook_binary(&home);
-    let mut collector = Collector::new(home.clone())?;
+    let collector = Collector::new(home.clone())?;
     let warning = install_hooks(&collector).err();
     let server = tiny_http::Server::http("127.0.0.1:0").map_err(|e| e.to_string())?;
     let port = server.server_addr().to_ip().ok_or("无效监听地址")?.port();
     let token = uuid::Uuid::new_v4().to_string();
-    type Job = (
-        String,
-        Value,
-        Option<std::sync::mpsc::Sender<Result<Value, String>>>,
-    );
-    let (jobs, receiver) = std::sync::mpsc::channel::<Job>();
+    let (jobs, receiver) = std::sync::mpsc::channel::<worker::Job>();
     let (updates, changes) = std::sync::mpsc::channel::<Value>();
+    // 接入状态的最新一份留在主循环里，供「采集器忙」时降级使用（`worker::dispatch`）。
+    // 走 channel 而不是锁：worker 是唯一写者，HTTP 线程只在自己这一侧读局部变量，
+    // 不需要共享可变状态。
+    let (integrations_out, integrations_changes) = std::sync::mpsc::channel::<Value>();
     let initial_settings = collector.settings.clone();
+    // 阶段进度只有一个原子量：worker 写、HTTP 线程读（见 `adapters::stage`）。
+    let stage = collector.stage.clone();
     // WorkBuddy / CodeBuddy IDE hooks write to this spool instead of blocking on
     // RPC. The worker drains it every iteration (~100ms), including events that
     // accumulated while the daemon was not running.
-    let mut hook_spool = HookSpool::new(&home);
-    let worker = std::thread::spawn(move || {
-        let mut poll_at = Instant::now() - Duration::from_secs(5);
-        loop {
-            let _ = hook_spool.drain(|payload| {
-                if ingest_hook_durably(&mut collector, &payload)
-                    .is_ok_and(|value| value == json!(true))
-                {
-                    let _ = updates.send(collector.hub.snapshot());
-                }
-            });
-            if poll_at.elapsed() >= Duration::from_secs(2) {
-                collector.poll();
-                poll_at = Instant::now();
-                let snapshot = collector.hub.snapshot();
-                let _ = updates.send(snapshot);
-            }
-            match receiver.recv_timeout(Duration::from_millis(100)) {
-                Ok((command, payload, reply)) => {
-                    if command == "shutdown" {
-                        break;
-                    }
-                    let result = if command == "hook" {
-                        ingest_hook_durably(&mut collector, &payload)
-                    } else if command == "integrations_get" {
-                        Ok(integrations::get(&collector))
-                    } else if command == "integrations_set" {
-                        integrations::set(&mut collector, &payload)
-                    } else {
-                        collector.request(&command, &payload)
-                    };
-                    if command == "settings_set" && result.is_ok() {
-                        let _ = install_hooks(&collector);
-                        poll_at = Instant::now() - Duration::from_secs(5);
-                    }
-                    let _ = updates.send(collector.hub.snapshot());
-                    if let Some(reply) = reply {
-                        let _ = reply.send(result);
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(_) => {
-                    break;
-                }
-            }
-        }
+    let hook_spool = HookSpool::new(&home);
+    let worker_thread = std::thread::spawn(move || {
+        worker::run(
+            collector,
+            hook_spool,
+            receiver,
+            updates,
+            integrations_out,
+            STEP_BUDGET,
+        )
     });
     atomic_json(
         &endpoint(&home),
@@ -116,6 +87,7 @@ pub(super) fn serve() -> Result<(), String> {
         json!({"version":1,"ready":false,"sessions":[],"events":[],"sources":{},"ts":now()});
     let mut settings = initial_settings;
     let mut last_seen = String::new();
+    let mut last_integrations: Option<Value> = None;
     loop {
         while let Ok(next) = changes.try_recv() {
             snapshot = next;
@@ -133,6 +105,9 @@ pub(super) fn serve() -> Result<(), String> {
             {
                 last_seen = seen;
             }
+        }
+        while let Ok(next) = integrations_changes.try_recv() {
+            last_integrations = Some(next);
         }
         clients.retain(|_, t| t.elapsed() < Duration::from_secs(15));
         if !clients.contains_key(&owner) {
@@ -231,12 +206,17 @@ pub(super) fn serve() -> Result<(), String> {
                 }
                 "settings_get" => Ok(settings.clone()),
                 command if collector_request_command(command) => {
-                    let (send, receive) = std::sync::mpsc::channel();
-                    jobs.send((command.into(), p.clone(), Some(send)))
-                        .map_err(|_| "采集器已退出")?;
-                    let value = receive
-                        .recv_timeout(Duration::from_secs(10))
-                        .map_err(|_| "采集器忙，请重试")??;
+                    // 只读命令在 worker 忙时降级成「上次已知状态 + 稍后重试」，
+                    // 写下盘的命令仍然等满预算、超时给带阶段名与耗时的文案。
+                    let fallback = worker::fallback_for(command, last_integrations.as_ref());
+                    let value = worker::dispatch(
+                        &jobs,
+                        command,
+                        p,
+                        worker::budget_for(fallback.as_ref()),
+                        fallback.as_ref(),
+                        &stage,
+                    )?;
                     if command == "settings_set" {
                         settings = value.clone();
                     }
@@ -257,7 +237,7 @@ pub(super) fn serve() -> Result<(), String> {
     }
     let _ = jobs.send(("shutdown".into(), Value::Null, None));
     drop(jobs);
-    let _ = worker.join();
+    let _ = worker_thread.join();
     let _ = std::fs::remove_file(endpoint(&home));
     drop(lock);
     Ok(())

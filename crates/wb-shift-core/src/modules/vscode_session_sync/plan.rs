@@ -233,10 +233,19 @@ pub(super) fn plan_sync_item(
         return skip("找不到会话所在的工作区，检查结果已失效".to_string());
     };
     // 重新加载正文、基线与判定，再与凭据逐项核对；任一变化都跳过（含显式覆盖）。
-    let source_content =
-        vscode_session_link::read_session_content(&source_dir, &source_member.session_id);
-    let target_content =
-        vscode_session_link::read_session_content(&target_dir, &target_member.session_id);
+    // 比较口径与预览一致（同组 id 全遮蔽，issue #46 / #49）：否则执行复核会重新判成分歧，
+    // 用户看到的是「预览说可同步、点下去被跳过」。
+    let mask = session_link::GroupMask::of(group);
+    let source_content = vscode_session_link::read_session_content_masking(
+        &source_dir,
+        &source_member.session_id,
+        mask.ids(),
+    );
+    let target_content = vscode_session_link::read_session_content_masking(
+        &target_dir,
+        &target_member.session_id,
+        mask.ids(),
+    );
     let baseline = session_link::load_pair_baseline(
         context.paths,
         group,

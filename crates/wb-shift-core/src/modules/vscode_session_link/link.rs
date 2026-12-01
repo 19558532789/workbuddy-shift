@@ -14,6 +14,20 @@ use super::*;
 /// `text` 存放会话索引原文：VS Code 侧没有单一正文字段，写入以文件为单位（见
 /// [`translate_session_index`] / [`translate_message`]），该字段不参与写入。
 pub fn read_session_content(conv_dir: &Path, conversation_id: &str) -> ContentState {
+    read_session_content_masking(conv_dir, conversation_id, &[])
+}
+
+/// [`read_session_content`] + **同组其它成员的会话 id 遮蔽**（issue #46 / #49）。
+///
+/// 差别只在占位符表多几条 `id → 标记`（见 [`placeholder_map_with_ids`]）：`extra` 里对
+/// 同组其它成员的引用因此与「引用自己」等价，副本不因残留而判成分歧。
+/// `full_digest` 仍覆盖原始字节（预览凭据的版本绑定不受影响），`sibling_ids` 为空时行为与
+/// [`read_session_content`] 逐字相同。
+pub fn read_session_content_masking(
+    conv_dir: &Path,
+    conversation_id: &str,
+    sibling_ids: &[String],
+) -> ContentState {
     let index_path = conv_dir.join("index.json");
     let index_bytes = match std::fs::read(&index_path) {
         Ok(bytes) => bytes,
@@ -31,7 +45,7 @@ pub fn read_session_content(conv_dir: &Path, conversation_id: &str) -> ContentSt
         return ContentState::Unavailable("会话内容为空，无法确认".to_string());
     }
 
-    let placeholders = placeholder_map(&index, conversation_id);
+    let placeholders = placeholder_map_with_ids(&index, conversation_id, sibling_ids);
     let mut line_digests: Vec<String> = Vec::with_capacity(messages.len());
     let mut raw = Vec::new();
     push_len_prefixed(&mut raw, &index_bytes);

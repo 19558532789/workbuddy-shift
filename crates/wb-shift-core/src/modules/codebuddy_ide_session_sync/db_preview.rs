@@ -103,8 +103,9 @@ fn preview_group_item(
         &source_member.member_id,
         &target_member.member_id,
     );
-    let source_content = content_of(&source_member.session_id);
-    let target_content = content_of(&target_member.session_id);
+    let mask = session_link::GroupMask::of(group);
+    let source_content = content_of_masked(&source_member.session_id, &mask);
+    let target_content = content_of_masked(&target_member.session_id, &mask);
     let decision = session_link::decide_sync(&source_content, &target_content, &baseline);
     let reason = decision.reason.clone();
     let modes = modes_of(decision.verdict);
@@ -156,4 +157,35 @@ fn preview_group_item(
 /// 该会话的正文是否可读（供调用方判断「这组该走新库还是插件通道」）。
 pub(crate) fn member_content_ready(session_id: &str) -> bool {
     matches!(content_of(session_id), ContentState::Ready(_))
+}
+
+/// 组遮蔽口径的正文状态（issue #46 / #49）。
+///
+/// 新版会话库的正文形态与 WorkBuddy 的 JSONL 相同，因此比较口径可以照搬：把同组全部成员的
+/// id（含历史成员）一起遮蔽，副本 `$._meta.baggage` 里残留的源 id 不再被当成用户改动。
+///
+/// 实现上由「已读到的正文 + 集合」重算两套摘要中**比较口径那一套**（`text` 就在这里，
+/// 不必再读文件）：存储口径（`line_digests` / `full_digest`）逐字不变，凭据绑定与写后核验
+/// 都不受影响。重算只在有同级 id 时发生（`mask.len() > 1`），单成员场景零额外开销。
+///
+/// `pub(super)`：执行前复核（`db_sync::plan_one`）必须用**同一个**口径重算，否则会出现
+/// 「预览说可同步、执行时被跳过」——#49 的另一半症状。
+pub(super) fn content_of_masked(session_id: &str, mask: &session_link::GroupMask) -> ContentState {
+    let state = content_of(session_id);
+    let ContentState::Ready(mut snapshot) = state else {
+        return state;
+    };
+    if mask.ids().len() <= 1 {
+        return ContentState::Ready(snapshot);
+    }
+    match session_link::normalize_jsonl_masking_with_latest(&snapshot.text, session_id, mask.ids())
+    {
+        Ok((normalized, latest_at)) => {
+            snapshot.normalized = normalized;
+            snapshot.latest_at = latest_at.or(snapshot.latest_at);
+            ContentState::Ready(snapshot)
+        }
+        // 存储口径已可读、比较口径却解析失败：只可能是实现分叉，按不可验证处理（不猜）。
+        Err(reason) => ContentState::Unavailable(reason),
+    }
 }

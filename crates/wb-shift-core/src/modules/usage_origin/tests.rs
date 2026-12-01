@@ -245,6 +245,111 @@ fn gc_drops_only_dead_entries() {
     assert!(index.entry(NS_IDE_VSCODE, "dead").is_none());
 }
 
+/// 分域 GC：**来源根缺失**的命名空间整块保留，来源根存在才按存活键回收。
+///
+/// 这是 R10-02b 的前置修复：本机没有 `~/.codebuddy` 时，`cb:library` 一个存活键都登记
+/// 不上；若照旧全体回收，复制/迁移刚写进去的边界在下一轮统计里就被清掉，归属整体翻回
+/// 「文件自身 uid」。
+#[test]
+fn gc_scoped_keeps_namespaces_whose_source_root_is_missing() {
+    let mut index = OriginIndex::empty();
+    index.inherit(NS_WORKBUDDY_CN, "alive", NS_WORKBUDDY_CN, "src", 100, "A");
+    index.inherit(NS_WORKBUDDY_CN, "gone", NS_WORKBUDDY_CN, "src", 100, "A");
+    index.inherit(
+        NS_CODEBUDDY_LIB,
+        "copy-boundary",
+        NS_CODEBUDDY_LIB,
+        "src",
+        100,
+        "A",
+    );
+
+    // 本轮只读到了 cn 的一条会话；`cb:library` 的来源根不存在 → 未登记。
+    let alive: HashSet<String> = [key_of(NS_WORKBUDDY_CN, "alive")].into_iter().collect();
+    let scanned: HashSet<&'static str> = [NS_WORKBUDDY_CN].into_iter().collect();
+
+    assert_eq!(index.gc_scoped(&alive, &scanned), 1);
+    assert!(index.entry(NS_WORKBUDDY_CN, "alive").is_some());
+    assert!(
+        index.entry(NS_WORKBUDDY_CN, "gone").is_none(),
+        "根在而会话不在 → 回收"
+    );
+    assert!(
+        index.entry(NS_CODEBUDDY_LIB, "copy-boundary").is_some(),
+        "来源根缺失的命名空间不得回收（边界会被清掉）"
+    );
+}
+
+/// 分域 GC：来源根存在、但会话已不在存活键里 → 条目**必须**被清（否则永久沉淀）。
+#[test]
+fn gc_scoped_drops_dead_entries_of_scanned_namespaces() {
+    let mut index = OriginIndex::empty();
+    index.inherit(NS_CODEBUDDY_LIB, "alive", NS_CODEBUDDY_LIB, "src", 100, "A");
+    index.inherit(NS_CODEBUDDY_LIB, "gone", NS_CODEBUDDY_LIB, "src", 100, "A");
+    index.inherit(
+        NS_IDE_VSCODE,
+        "other-root-missing",
+        NS_IDE_VSCODE,
+        "src",
+        100,
+        "A",
+    );
+
+    let alive: HashSet<String> = [key_of(NS_CODEBUDDY_LIB, "alive")].into_iter().collect();
+    let scanned: HashSet<&'static str> = [NS_CODEBUDDY_LIB].into_iter().collect();
+
+    assert_eq!(index.gc_scoped(&alive, &scanned), 1);
+    assert!(index.entry(NS_CODEBUDDY_LIB, "alive").is_some());
+    assert!(index.entry(NS_CODEBUDDY_LIB, "gone").is_none());
+    assert!(index.entry(NS_IDE_VSCODE, "other-root-missing").is_some());
+}
+
+/// 未知命名空间（没登记进 [`NAMESPACES`]）保持旧行为：不在存活键里就删。
+///
+/// 宁可让将来新增的命名空间先显式登记，也不让它绕过存活判定永久沉淀。
+#[test]
+fn gc_scoped_keeps_unknown_namespaces_on_the_old_rule() {
+    let mut index = OriginIndex::empty();
+    index.inherit("future:ns", "sid", "future:ns", "src", 100, "A");
+    let alive: HashSet<String> = HashSet::new();
+    let scanned: HashSet<&'static str> = HashSet::new();
+    assert_eq!(index.gc_scoped(&alive, &scanned), 1);
+    assert!(index.entry("future:ns", "sid").is_none());
+}
+
+/// 索引键 → 命名空间：前缀之后必须紧跟 `:`，否则 `ide:vscode-extra` 会被误判成 `ide:vscode`。
+#[test]
+fn namespace_of_key_matches_whole_prefix_segments() {
+    for namespace in NAMESPACES {
+        assert_eq!(
+            namespace_of_key(&key_of(namespace, "sid")),
+            Some(namespace),
+            "{namespace} 必须能反解回自己"
+        );
+    }
+    // 更长的 id 段不会被短命名空间吃掉。
+    assert_eq!(
+        namespace_of_key("ide:codebuddy-ide:sid"),
+        Some(NS_IDE_CODEBUDDY)
+    );
+    assert_eq!(namespace_of_key("ide:codebuddy-idex:sid"), None);
+    assert_eq!(namespace_of_key("ide:vscode-extra:sid"), None);
+    assert_eq!(namespace_of_key("wb:cnx:sid"), None);
+    assert_eq!(namespace_of_key("future:ns:sid"), None);
+    assert_eq!(namespace_of_key(""), None);
+    // 每个常量都必须登记在 `NAMESPACES` 里（漏登记 → GC 退回老规则）。
+    for namespace in [
+        NS_WORKBUDDY_CN,
+        NS_WORKBUDDY_AI,
+        NS_IDE_VSCODE,
+        NS_IDE_JETBRAINS,
+        NS_IDE_CODEBUDDY,
+        NS_CODEBUDDY_LIB,
+    ] {
+        assert!(NAMESPACES.contains(&namespace), "{namespace} 未登记");
+    }
+}
+
 /// 命名空间映射只有一份实现：客户端目录名 / 备份根名都指向同一命名空间。
 #[test]
 fn namespace_mapping_is_single_sourced() {

@@ -90,10 +90,31 @@ pub fn parse_sync_selections(value: Option<&Value>) -> Result<Vec<SyncSelection>
     items.iter().map(SyncSelection::parse).collect()
 }
 
-/// 成员当前正文状态；`projects/` 下找不到正文一律按 Missing（不当作空正文）。
+/// 成员当前正文状态（单侧口径）；`projects/` 下找不到正文一律按 Missing（不当作空正文）。
+///
+/// 生产判定一律走 [`member_content_state_masking`]：组矩阵与预览/复核都必须遮蔽同组 id，
+/// 否则副本 `_meta` 里的残留源 id 会被当成用户改动（issue #46 / #49）。单侧入口只留给用例
+/// 断言「原始口径不受影响」。
+#[cfg(test)]
 pub(crate) fn member_content_state(paths: &SessionPaths, session_id: &str) -> ContentState {
+    member_content_state_masking(paths, session_id, &[])
+}
+
+/// 成员当前正文状态，**比较口径带上同组 id 集合**（issue #46 / #49）。
+///
+/// 与 [`member_content_state`] 的差别只在 `comparable_line_digests`：同组所有成员的 id（含
+/// 历史成员）一起遮蔽，副本 `_meta` 里残留的源 id 因此不再被当成用户改动。`line_digests`
+/// 与 `full_digest` 逐字不变，写后核验与凭据绑定继续用原口径。
+///
+/// 预览与执行前复核必须共用它：预览判 `fastForward`、执行复核退回单侧口径判 `diverge`，
+/// 用户就会遇到「点同步被跳过」（#49 的另一半症状）。
+pub(crate) fn member_content_state_masking(
+    paths: &SessionPaths,
+    session_id: &str,
+    sibling_ids: &[String],
+) -> ContentState {
     match find_project_jsonl(paths, session_id) {
-        Some(path) => session_link::read_content_snapshot(&path, session_id),
+        Some(path) => session_link::read_content_snapshot_masking(&path, session_id, sibling_ids),
         None => ContentState::Missing,
     }
 }

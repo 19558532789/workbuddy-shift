@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { creditBarTone, creditBarTones } from "@/lib/credit-bar-palette";
+import type { CreditResource } from "@/lib/types";
+
 import {
   activeMark,
+  expiryClass,
+  expiryTextClass,
   formatLastUsedAgo,
   formatMarkClock,
   formatMarkExpiryLine,
@@ -186,5 +191,103 @@ describe("最近切换格式化", () => {
     const at = now - 3 * 3_600_000;
     expect(lastUsedAriaLabel(at, now, "vscode")).toBe("最近切换：3 小时前，来自 VS Code 插件");
     expect(lastUsedAriaLabel(at, now, null)).toBe("最近切换：3 小时前");
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* 到期文字档位（R10-06 / #50）                                                */
+/* -------------------------------------------------------------------------- */
+
+const EXPIRY_NOW = new Date(2026, 11, 1, 12, 0, 0).getTime();
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+/** 卡片默认配色；文字档位与配色偏好无关，用哪一套取档位结果都一样。 */
+const EXPIRY_TONES = creditBarTones("theme");
+
+function expiryResource(expireAt: number | null, expiringSoon = false, expired = false): CreditResource {
+  return {
+    packageCode: "pkg",
+    packageName: "积分包",
+    total: 100,
+    remaining: expireAt === null ? 100 : 40,
+    used: expireAt === null ? 0 : 60,
+    status: 0,
+    startAt: EXPIRY_NOW - 24 * HOUR_MS,
+    expireAt,
+    expired,
+    expiringSoon,
+  };
+}
+
+/**
+ * 条色档位 → 文字档位。
+ *
+ * 这张表就是本卡要守住的契约：账号卡片的到期文字必须与同一时刻、同一个 resource
+ * 的积分条**落在同一档**。条与文字此前是两套判定（条认 `isUrgentExpiry`，
+ * 文字只认后端 `expired`/`expiringSoon`），24 小时内到期的包于是「条红字橙」。
+ */
+function textTierOfBarTone(tone: string): string {
+  if (tone === EXPIRY_TONES.expired) return "text-danger";
+  if (tone === EXPIRY_TONES.expiringSoon) return "text-warning";
+  return "text-muted-foreground";
+}
+
+describe("到期文字档位与积分条同档（#50）", () => {
+  /** 五档 + 两个边界变体；每档同时钉住「文字档位」与「文字档位 == 条色档位」。 */
+  const cases: ReadonlyArray<{
+    label: string;
+    resource: CreditResource;
+    expected: string;
+  }> = [
+    { label: "24h 内到期（now + 2h）", resource: expiryResource(EXPIRY_NOW + 2 * HOUR_MS), expected: "text-danger" },
+    { label: "恰好 24h（含边界，仍算紧急）", resource: expiryResource(EXPIRY_NOW + DAY_MS), expected: "text-danger" },
+    {
+      label: "24h + 1s，后端没标临期",
+      resource: expiryResource(EXPIRY_NOW + DAY_MS + 1000),
+      expected: "text-muted-foreground",
+    },
+    {
+      label: "24h + 1s，后端标了临期",
+      resource: expiryResource(EXPIRY_NOW + DAY_MS + 1000, true),
+      expected: "text-warning",
+    },
+    { label: "7 天内到期（后端 expiringSoon）", resource: expiryResource(EXPIRY_NOW + 3 * DAY_MS, true), expected: "text-warning" },
+    { label: "长期包（expireAt = null）", resource: expiryResource(null), expected: "text-muted-foreground" },
+    {
+      label: "已到期（expireAt 在过去）",
+      resource: expiryResource(EXPIRY_NOW - HOUR_MS, false, true),
+      expected: "text-danger",
+    },
+  ];
+
+  it.each(cases)("$label → $expected，且与 creditBarTone 同档", ({ resource, expected }) => {
+    const textClass = expiryTextClass(resource, EXPIRY_NOW);
+    const barTone = creditBarTone(resource, EXPIRY_TONES, EXPIRY_NOW);
+    expect(textClass).toBe(expected);
+    // 核心断言：同一时刻、同一 resource，文字与条色必须是同一档（防两处再次分叉）。
+    expect(textClass).toBe(textTierOfBarTone(barTone));
+  });
+
+  it("非法到期时间按长期包处理（不判紧急、不误红）", () => {
+    const broken = expiryResource(Number.NaN);
+    expect(expiryTextClass(broken, EXPIRY_NOW)).toBe("text-muted-foreground");
+    expect(expiryTextClass(broken, EXPIRY_NOW)).toBe(textTierOfBarTone(creditBarTone(broken, EXPIRY_TONES, EXPIRY_NOW)));
+  });
+
+  it("与旧 expiryClass 的差异只在「24h 内但后端未标临期」这一档（回归点）", () => {
+    const urgentOnly = expiryResource(EXPIRY_NOW + 2 * HOUR_MS);
+    // 旧口径：条已经红了，文字还是正常色（用户看到的「条红字灰/橙」）。
+    expect(expiryClass(urgentOnly.expired, urgentOnly.expiringSoon)).toBe("text-muted-foreground");
+    // 新口径：跟条同档。
+    expect(expiryTextClass(urgentOnly, EXPIRY_NOW)).toBe("text-danger");
+    // 其余档位与旧口径逐字一致，说明本卡只修了 24h 这一档。
+    for (const resource of [
+      expiryResource(EXPIRY_NOW + 3 * DAY_MS, true),
+      expiryResource(EXPIRY_NOW + 10 * DAY_MS),
+      expiryResource(null),
+      expiryResource(EXPIRY_NOW - HOUR_MS, false, true),
+    ]) {
+      expect(expiryTextClass(resource, EXPIRY_NOW)).toBe(expiryClass(resource.expired, resource.expiringSoon));
+    }
   });
 });

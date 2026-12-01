@@ -375,3 +375,275 @@ fn copy_keeps_user_content_that_merely_mentions_the_id() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ---------------------------------------------------------------------------
+// R10-01a：`_meta` 定向子串改写（issue #46）
+//
+// 客户端每条记录都带 `$._meta.baggage`，里面以**子串**形式写着
+// `codebuddy.session_id=<本会话 id>`。只做精确等值改写时它被漏掉，副本残留来源 id；
+// 读侧归一化只遮蔽「本副本自己的 id」，于是摘要在两侧永久不同——所有关联会话都被判
+// 「双方都有更新」。下面四组用例分别守住：链路收敛、用户内容不被越界改写、校验失败
+// 的退路、以及真实样本上的差异率。
+// ---------------------------------------------------------------------------
+
+/// 遥测串里的另一个 32 位请求 id：不该被改写（把它当成会话 id 的会写错）。
+const META_REQUEST_ID: &str = "0123456789abcdef0123456789abcdef";
+
+/// 一条带 `_meta.baggage` 的正文：与客户端真实形态一致（顶层 `_meta`，baggage 内是子串）。
+fn body_with_meta(session_id: &str, user_text: &str) -> String {
+    let baggage = format!(
+        "buddyId=,buddyName=,codebuddy.session_id={session_id},\
+codebuddy.conversation_request_id={META_REQUEST_ID}"
+    );
+    format!(
+        "{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"{user_text}\"}}],\"sessionId\":\"{session_id}\",\"timestamp\":1000,\"_meta\":{{\"traceparent\":\"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\",\"baggage\":\"{baggage}\"}}}}\n\
+{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"在\"}}],\"sessionId\":\"{session_id}\",\"timestamp\":2000,\"status\":\"completed\",\"_meta\":{{\"baggage\":\"{baggage}\"}}}}\n"
+    )
+}
+
+/// **接线级用例（R10-01a 最关键的一条）**：走完整复制路径 → 两侧判定必须 `Identical`。
+///
+/// 现有用例只测 `rewrite_ids_in_line` 纯函数，测不到「复制 → 归一化读取 → 判定」这条链路，
+/// 这正是 #41 的 `_meta` 缺陷能带 bug 发版的直接原因。
+#[test]
+fn copy_rewrites_meta_baggage_so_sync_decision_is_identical() {
+    let root = content_temp_root("r10-meta-identical");
+    let db = root.join("codebuddy.db");
+    let projects = root.join("projects");
+    seed(&db, &projects);
+    let source_body = projects.join("f-proj").join(format!("{SRC_ID}.jsonl"));
+    std::fs::write(&source_body, body_with_meta(SRC_ID, "你好")).unwrap();
+
+    copy_conversation_in(&db, &projects, SRC_ID, CONTENT_DST_UID, NEW_ID, "copy")
+        .expect("复制应当成功");
+
+    let copied = std::fs::read_to_string(projects.join("f-proj").join(format!("{NEW_ID}.jsonl")))
+        .expect("副本正文必须存在");
+    assert!(
+        !copied.contains(SRC_ID),
+        "副本正文不该残留来源 id（含 `_meta.baggage`）：{copied}"
+    );
+    assert!(
+        copied.contains(&format!("codebuddy.session_id={NEW_ID}")),
+        "`_meta.baggage` 里的子串必须改写成新 id：{copied}"
+    );
+    assert!(
+        copied.contains(&format!("codebuddy.conversation_request_id={META_REQUEST_ID}")),
+        "遥测串里的其它 id 不得被改写：{copied}"
+    );
+
+    // 链路：两侧内容按各自的 id 归一化后比较，必须判「一致」。
+    let source = read_content_in(&projects, SRC_ID);
+    let target = read_content_in(&projects, NEW_ID);
+    let decision = crate::modules::session_link::decide_sync(
+        &source,
+        &target,
+        &crate::modules::session_link::BaselineState::Missing,
+    );
+    assert_eq!(
+        decision.verdict,
+        crate::modules::session_link::SyncVerdict::Identical,
+        "复制后两侧内容必须一致：{}",
+        decision.reason
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 负向用例（守住 #41）：`$.content[].text` 里的会话 id 字面量复制后**逐字保留**。
+///
+/// 同一条记录既有 `_meta.baggage`（要改写）又有用户贴的 id 字面量（不能碰）：
+/// `_meta` 放宽不得越界到正文。
+#[test]
+fn copy_keeps_id_literal_in_message_text_while_rewriting_meta_baggage() {
+    let root = content_temp_root("r10-meta-user-text");
+    let db = root.join("codebuddy.db");
+    let projects = root.join("projects");
+    seed(&db, &projects);
+
+    let user_text = format!("见会话 {SRC_ID}-backup 与 {SRC_ID}x");
+    let source_body = projects.join("f-proj").join(format!("{SRC_ID}.jsonl"));
+    std::fs::write(&source_body, body_with_meta(SRC_ID, &user_text)).unwrap();
+
+    copy_conversation_in(&db, &projects, SRC_ID, CONTENT_DST_UID, NEW_ID, "copy")
+        .expect("复制应当成功");
+
+    let copied = std::fs::read_to_string(projects.join("f-proj").join(format!("{NEW_ID}.jsonl")))
+        .expect("副本正文必须存在");
+    assert!(
+        copied.contains(&user_text),
+        "用户消息里的会话 id 字面量必须逐字保留：{copied}"
+    );
+    assert!(
+        !copied.contains(&format!("{NEW_ID}-backup")),
+        "整串替换的痕迹（把用户内容改成了新 id）：{copied}"
+    );
+    assert!(
+        copied.contains(&format!("codebuddy.session_id={NEW_ID}")),
+        "`_meta.baggage` 仍必须改写：{copied}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 校验退路：同一字面量在**用户正文里整段出现**时，定点替换会连正文一起改 → 整行不改。
+///
+/// 用户把整条 `_meta.baggage` 粘进消息，于是「要替换的字面量」在行里出现两次：一次在
+/// `_meta`（该改），一次在 `content[].text`（不许动）。按字面量替换分不清这两处，所以
+/// 只能整行放弃。宁可留下 `_meta` 残留让用户在预览里看到，也绝不误改用户正文；且必须
+/// 返回合法原文（不是半截替换结果）。
+#[test]
+fn meta_rewrite_leaves_the_line_untouched_when_verification_fails() {
+    // 用户消息的正文**就是**那条遥测串本身：与 `_meta.baggage` 字面量完全相同。
+    let baggage = format!("buddyId=,codebuddy.session_id={SRC_ID}");
+    let line = format!(
+        r#"{{"sessionId":"{SRC_ID}","content":[{{"type":"text","text":"{baggage}"}}],"_meta":{{"baggage":"{baggage}"}}}}"#
+    );
+    assert_eq!(
+        rewrite_ids_in_line(&line, SRC_ID, NEW_ID),
+        line,
+        "定点替换会同时改到用户正文，校验必须拦下并整行不改"
+    );
+    // 返回的仍是可解析的一行（不是半截替换结果）。
+    serde_json::from_str::<serde_json::Value>(&rewrite_ids_in_line(&line, SRC_ID, NEW_ID))
+        .expect("退路必须返回合法原文");
+}
+
+/// 键名不参与改写：id 恰好被当成对象的键时，只改右边的值（键名逐字保留）。
+///
+/// 键名与值用的是同一个字面量，按字面量替换会两边一起改；靠「后面紧跟 `:` 即为键」把它
+/// 区分开——JSON 文法里值后面不可能出现冒号，所以这是判定而不是猜测。
+#[test]
+fn id_used_as_object_key_is_kept_while_its_value_is_rewritten() {
+    let line = format!(r#"{{"{SRC_ID}":{{"sessionId":"{SRC_ID}"}}}}"#);
+
+    assert_eq!(
+        rewrite_ids_in_line(&line, SRC_ID, NEW_ID),
+        format!(r#"{{"{SRC_ID}":{{"sessionId":"{NEW_ID}"}}}}"#),
+        "键名必须保留、值必须改写"
+    );
+}
+
+/// `_meta` 的置位沿嵌套对象与数组传递：客户端把元数据套在数组里也不能漏。
+#[test]
+fn meta_scope_propagates_through_arrays_and_nested_objects() {
+    let line = format!(
+        r#"{{"sessionId":"{SRC_ID}","_meta":{{"incompleteNormalized":["{SRC_ID}-tail",{{"baggage":"sid={SRC_ID}"}}]}},"body":["{SRC_ID}-in-body"]}}"#
+    );
+
+    assert_eq!(
+        rewrite_ids_in_line(&line, SRC_ID, NEW_ID),
+        format!(
+            r#"{{"sessionId":"{NEW_ID}","_meta":{{"incompleteNormalized":["{NEW_ID}-tail",{{"baggage":"sid={NEW_ID}"}}]}},"body":["{SRC_ID}-in-body"]}}"#
+        ),
+        "`_meta` 子树内（含数组、嵌套对象）改写；子树外的同形子串必须逐字保留"
+    );
+}
+
+/// 新 id 里含旧 id（`abc` → `abc-def`）时不得改两次。
+///
+/// 这条守着「一趟递归判定两条规则」的选择：先跑整值、再在结果上跑子串，会把第一遍写进去
+/// 的 `abc-def` 再匹配一次变成 `abc-def-def`，而期望值也跟着算错，校验救不回来。
+#[test]
+fn new_id_containing_the_old_id_is_not_rewritten_twice() {
+    let line = r#"{"sessionId":"abc","_meta":{"baggage":"codebuddy.session_id=abc"}}"#;
+
+    assert_eq!(
+        rewrite_ids_in_line(line, "abc", "abc-def"),
+        r#"{"sessionId":"abc-def","_meta":{"baggage":"codebuddy.session_id=abc-def"}}"#
+    );
+}
+
+/// 0.7.1 的写侧谓词原样复刻（只重写「值恰好等于旧 id」的字段）：用来复现 before 差异率。
+fn legacy_rewrite_ids_in_line(line: &str, old_id: &str, new_id: &str) -> String {
+    if old_id.is_empty() || old_id == new_id || !line.contains(old_id) {
+        return line.to_string();
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return line.to_string();
+    };
+    let mut rewritten = value.clone();
+    let map = std::collections::BTreeMap::from([(old_id.to_string(), new_id.to_string())]);
+    crate::modules::vscode_session::replace_exact_ids(&mut rewritten, &map);
+    if rewritten == value {
+        return line.to_string();
+    }
+    let needle = serde_json::to_string(old_id).unwrap();
+    let replacement = serde_json::to_string(new_id).unwrap();
+    let candidate = line.replace(&needle, &replacement);
+    if candidate != line {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&candidate) {
+            if parsed == rewritten {
+                return candidate;
+            }
+        }
+    }
+    rewritten.to_string()
+}
+
+/// 单行归一化摘要（读侧口径）：按 `own` 遮蔽本副本 id 后取行摘要。
+fn single_line_digest(line: &str, own_session_id: &str) -> Option<String> {
+    crate::modules::session_link::normalize_jsonl(line, own_session_id)
+        .ok()
+        .and_then(|normalized| normalized.line_digests.into_iter().next())
+}
+
+/// 真实样本差异率（R10-01a 验收第 3 条）。
+///
+/// 对每行模拟「复制（改写）→ 两侧各自归一化取摘要」：
+/// before = 0.7.1 的精确等值谓词，after = 加上 `_meta` 子树子串；
+/// 期望 before ≈ 97.5%、after ≤ 1%。样本路径取环境变量 `WB_SAMPLE_PATH`。
+#[test]
+#[ignore = "需要 WB_SAMPLE_PATH 指向真实正文样本（41MB），验收时手动跑"]
+fn r10_sample_meta_rewrite_diff_rate() {
+    let path = std::env::var("WB_SAMPLE_PATH").expect("缺少 WB_SAMPLE_PATH 环境变量");
+    let text = std::fs::read_to_string(&path).expect("样本正文不可读");
+    let own_id = std::path::Path::new(&path)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .expect("样本文件名必须是会话 id");
+    let new_id = "11111111-2222-3333-4444-555555555555";
+    assert_ne!(own_id, new_id, "新 id 不能与样本 id 相同");
+
+    let mut total = 0usize;
+    let mut skipped = 0usize;
+    let mut before_diff = 0usize;
+    let mut after_diff = 0usize;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            skipped += 1;
+            continue;
+        }
+        let Some(source_digest) = single_line_digest(line, &own_id) else {
+            skipped += 1;
+            continue;
+        };
+        total += 1;
+        let legacy = legacy_rewrite_ids_in_line(line, &own_id, new_id);
+        let current = rewrite_ids_in_line(line, &own_id, new_id);
+        match single_line_digest(&legacy, new_id) {
+            Some(digest) if digest == source_digest => {}
+            _ => before_diff += 1,
+        }
+        match single_line_digest(&current, new_id) {
+            Some(digest) if digest == source_digest => {}
+            _ => after_diff += 1,
+        }
+    }
+
+    let before_rate = before_diff as f64 * 100.0 / total.max(1) as f64;
+    let after_rate = after_diff as f64 * 100.0 / total.max(1) as f64;
+    println!("样本: {path}");
+    println!("参与比较的行: {total}（跳过 {skipped} 行）");
+    println!("before（仅精确等值）差异: {before_diff} 行 / {before_rate:.2}%");
+    println!("after（含 `_meta` 子串）差异: {after_diff} 行 / {after_rate:.2}%");
+
+    assert!(
+        before_rate > 90.0,
+        "before 必须复现「几乎每行都不同」的现场，实测 {before_rate:.2}%"
+    );
+    assert!(
+        after_rate <= 1.0,
+        "after 必须把差异率压到 1% 以内，实测 {after_rate:.2}%"
+    );
+}

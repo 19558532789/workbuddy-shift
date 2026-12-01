@@ -315,6 +315,7 @@ pub fn run() {
             commands::jetbrains_restart_precheck,
             commands::unlink_session_group_member,
             commands::delete_session_group,
+            commands::delete_session_groups,
             commands::prune_session_groups,
             commands::open_permission_settings,
             commands::check_auth_permission,

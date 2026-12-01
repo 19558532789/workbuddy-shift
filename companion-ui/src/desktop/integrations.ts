@@ -24,6 +24,10 @@ export async function requestIntegrations(action?: IntegrationAction): Promise<I
   if (!value || typeof value !== 'object' || !Array.isArray((value as Integrations).sources)) throw Error('接入状态响应无效');
   const result = value as Integrations;
   if (!result.sources.every(isStatus) || new Set(result.sources.map(item => item.source)).size !== result.sources.length) throw Error('接入状态响应无效');
+  // 采集器忙时后端会下发「上次已知状态 + 稍后重试」：标记的形状不对就当成坏响应，
+  // 免得页面把「可能过期的状态」当成最新状态渲染。
+  if (result.stale !== undefined && typeof result.stale !== 'boolean') throw Error('接入状态响应无效');
+  if (result.retryAfterMs !== undefined && (typeof result.retryAfterMs !== 'number' || !Number.isFinite(result.retryAfterMs))) throw Error('接入状态响应无效');
   return result;
 }
 
