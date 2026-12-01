@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowUpDown, ChevronLeft, ChevronRight, CircleAlert } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { ArrowUpDown, CircleAlert } from "lucide-react";
 import { formatAmount } from "@/lib/format";
 import type {
   CreditOfficialUsage,
@@ -10,6 +9,7 @@ import type { StatsRangeKey } from "@/lib/stats-range";
 
 import { RequestSortKey, SortDirection, compareRequests, isOfficialUsageAvailable, officialAccountFor } from "./data";
 import { filterRequestsByAccountAndRange, isRequestInRange } from "./detail-filters";
+import { TablePager, slicePage, useDetailPageSize } from "./table-pager";
 
 function OfficialRequestRow({
   request,
@@ -42,8 +42,7 @@ function OfficialRequestRow({
   );
 }
 
-/** 请求用量明细每页条数；明细由后端一次性返回，分页只控制单页渲染量 */
-const REQUEST_PAGE_SIZE = 100;
+/** 请求用量明细的分页交给共用分页条（默认 50 条，可选 10/20/50/100/200/全部）。 */
 
 function SortableHeader({
   label,
@@ -94,6 +93,8 @@ export function OfficialUsageBreakdown({
   const [sortKey, setSortKey] = useState<RequestSortKey>("time");
   const [sortDirection, setSortDirection] = useState<SortDirection>("desc");
   const [page, setPage] = useState(0);
+  // 每页条数与「积分明细」共用同一个偏好键：同一张卡片的两个 Tab，一次看多少是同一个意图。
+  const [pageSize, setPageSize] = useDetailPageSize();
   const officialAvailable = isOfficialUsageAvailable(officialUsage);
 
   // 换账号、日期范围或排序都回到第一页；重新采集后数据整体更换，同样重置
@@ -149,10 +150,7 @@ export function OfficialUsageBreakdown({
   const sortedRequests = [...requests].sort((left, right) =>
     compareRequests(left, right, sortKey, sortDirection),
   );
-  const pageCount = Math.max(1, Math.ceil(sortedRequests.length / REQUEST_PAGE_SIZE));
-  const safePage = Math.min(Math.max(page, 0), pageCount - 1);
-  const pageStart = safePage * REQUEST_PAGE_SIZE;
-  const pageRows = sortedRequests.slice(pageStart, pageStart + REQUEST_PAGE_SIZE);
+  const slice = slicePage(sortedRequests, page, pageSize);
 
   return (
     <div className="min-w-0">
@@ -199,7 +197,7 @@ export function OfficialUsageBreakdown({
               </tr>
             </thead>
             <tbody>
-              {pageRows.map((request) => (
+              {slice.rows.map((request) => (
                 <OfficialRequestRow
                   key={`${request.requestId}-${request.requestTime}`}
                   request={request}
@@ -208,39 +206,17 @@ export function OfficialUsageBreakdown({
               ))}
             </tbody>
           </table>
-          {sortedRequests.length > REQUEST_PAGE_SIZE && (
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t px-3 py-2.5 text-xs text-muted-foreground sm:px-4">
-              <span>
-                第 {pageStart + 1}–{Math.min(pageStart + REQUEST_PAGE_SIZE, sortedRequests.length)} 条，共{" "}
-                {sortedRequests.length} 条
-              </span>
-              <div className="flex items-center gap-1.5">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 px-2 text-xs"
-                  disabled={safePage === 0}
-                  onClick={() => setPage(safePage - 1)}
-                >
-                  <ChevronLeft className="size-3.5" />
-                  上一页
-                </Button>
-                <span className="tabular-nums">
-                  {safePage + 1} / {pageCount}
-                </span>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 px-2 text-xs"
-                  disabled={safePage >= pageCount - 1}
-                  onClick={() => setPage(safePage + 1)}
-                >
-                  下一页
-                  <ChevronRight className="size-3.5" />
-                </Button>
-              </div>
-            </div>
-          )}
+          <TablePager
+            total={sortedRequests.length}
+            slice={slice}
+            size={pageSize}
+            onSizeChange={(size) => {
+              setPageSize(size);
+              // 与积分明细一致：换条数后回到第 1 页。
+              setPage(0);
+            }}
+            onPageChange={setPage}
+          />
         </div>
       )}
     </div>

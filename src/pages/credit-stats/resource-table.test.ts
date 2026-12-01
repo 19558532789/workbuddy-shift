@@ -80,4 +80,36 @@ describe("资源包表格结构", () => {
     const multi = render(true);
     expect((multi.match(/<col[ >/]/g) ?? []).length).toBe(7);
   });
+
+  /**
+   * 必须 `table-fixed`（2026-12-01 用户实证）。
+   *
+   * `table-auto` 会把 `colgroup` 的 width 当成建议值、按内容重新分配：实测「资源包」
+   * 「账号」两列被撑到 240~270px，而「获取」「到期」「已用」「剩余」「占比」全被压回
+   * 内容最小宽，数值与进度条挤成一串。连续两次调列宽都没效果，原因就是布局还在 auto。
+   */
+  it("用固定表格布局，colgroup 的定宽才生效", () => {
+    for (const showAccount of [false, true]) {
+      const markup = render(showAccount);
+      expect(markup, "table-auto 会让调列宽失效").toContain("table-fixed");
+      expect(markup).not.toContain("table-auto");
+    }
+  });
+
+  it("名称列与账号列都有固定宽，不吃剩余宽度（否则右侧数字被挤到角落）", () => {
+    const markup = render(true);
+    // 只匹配自闭合的 <col .../>，跳过 <colgroup>。
+    const cols = markup.match(/<col\s[^>]*\/>/g) ?? [];
+    expect(cols).toHaveLength(7);
+    // 每一列都必须带 width，漏一个就会退回 auto 行为、把宽度让给长内容列。
+    for (const col of cols) expect(col).toContain("w-[");
+    expect(cols[0]).toContain("w-[176px]"); // 资源包
+    expect(cols[1]).toContain("w-[104px]"); // 账号
+  });
+
+  it("「占比」列与数值之间留出空隙（条形不再贴着「剩余 / 总量」）", () => {
+    const markup = render(true);
+    // 表头与数据行的「占比」单元格都要有左侧内边距。
+    expect((markup.match(/pl-4/g) ?? []).length).toBeGreaterThanOrEqual(2);
+  });
 });
