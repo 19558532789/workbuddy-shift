@@ -1,12 +1,17 @@
 mod codex;
 pub mod custom;
 mod ide;
+mod poll;
+pub mod stage;
 pub use ide::{
     codebuddy_edition, codebuddy_settings_files, merge_codebuddy_ide_hooks,
     CODEBUDDY_IDE_HOOK_EVENTS,
 };
 mod dsh;
 mod workbuddy;
+// `now` / `settings` / `text` 这里看似「本文件没用」，其实由各子模块的
+// `use super::*` 继承（见 `adapters::ide` / `dsh` / `custom`）。删掉它们会把
+// 二十多个调用点变成 `cannot find function`，所以保留。
 use crate::{atomic_json, hub::Hub, now, settings, text};
 pub use dsh::{collect_session_logs, is_session_log};
 use rusqlite::{types::ValueRef, Connection, OpenFlags};
@@ -101,6 +106,12 @@ pub struct Collector {
     pub custom_engine: crate::custom::Engine,
     pub custom_diagnostics: std::collections::VecDeque<Value>,
     pub custom_stats: HashMap<String, (Option<i64>, Option<i64>)>,
+    /// 分片 poll 的进度（阶段 + 起始时刻）。worker 写、HTTP 线程读，只共享这一个
+    /// 原子量——采集器本身仍是 `&mut` 单所有者（见 `adapters::poll` 的文件头）。
+    pub stage: std::sync::Arc<stage::StageState>,
+    /// 分片 poll 的游标：下一次 `poll_step` 要跑的步号。跑满一轮后停在
+    /// `settings::SOURCES.len() + 2`，下一次调用自动从头开始。
+    poll_cursor: usize,
 }
 impl Collector {
     pub fn new(home: PathBuf) -> Result<Self, String> {
@@ -145,6 +156,8 @@ impl Collector {
             custom_engine: Default::default(),
             custom_diagnostics: Default::default(),
             custom_stats: HashMap::new(),
+            stage: std::sync::Arc::new(stage::StageState::new()),
+            poll_cursor: 0,
             settings,
             home,
             live: HashMap::new(),
@@ -167,52 +180,6 @@ impl Collector {
         };
         c.restore_codex_recovery();
         Ok(c)
-    }
-    pub fn poll(&mut self) {
-        for id in settings::SOURCES {
-            if self.settings["sources"][id]["enabled"] != true {
-                self.hub.health(id, "disabled", "已关闭监听");
-                continue;
-            }
-            let result = match id {
-                "codex" => self.poll_codex(),
-                "workbuddy" => self.poll_workbuddy(),
-                "dsh" => self.poll_dsh(),
-                _ => self.poll_ide(),
-            };
-            if let Err(e) = result {
-                self.hub.health(id, "error", &e);
-            }
-        }
-        self.hub.ready = true;
-        self.poll_custom();
-        if self.settings["sources"]["codex"]["enabled"] == true {
-            let previous_viewed: HashMap<String, Value> = self
-                .hub
-                .sessions
-                .iter()
-                .filter(|(_, s)| s["source"] == "codex")
-                .map(|(id, s)| (id.clone(), s["viewedRoundId"].clone()))
-                .collect();
-            let file = self.paths("codex")[0].join(".codex-global-state.json");
-            self.codex_read_state.poll(&file, &mut self.hub, now());
-            let changed: Vec<String> = self
-                .hub
-                .sessions
-                .iter()
-                .filter(|(id, s)| {
-                    s["source"] == "codex"
-                        && !s["viewedRoundId"].is_null()
-                        && previous_viewed.get(*id) != Some(&s["viewedRoundId"])
-                })
-                .map(|(_, s)| text(&s["sessionId"]))
-                .collect();
-            for sid in changed {
-                self.save_codex_recovery(&sid);
-            }
-        } else {
-            self.codex_read_state = Default::default();
-        }
     }
     pub fn request(&mut self, command: &str, payload: &Value) -> Result<Value, String> {
         match command {

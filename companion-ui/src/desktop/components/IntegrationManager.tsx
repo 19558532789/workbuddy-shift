@@ -7,7 +7,22 @@ import { Button } from '@/components/ui/button';
 import { openIntegrationFolder, requestIntegrations } from '../integrations.js';
 import { agents } from '../listening.js';
 import { errorMessage } from '@/types/commands.js';
-import type { IntegrationAction, IntegrationStatus } from '@/types/integrations.js';
+import type { IntegrationAction, IntegrationStatus, Integrations } from '@/types/integrations.js';
+
+/**
+ * 采集器正忙时的提示：这不是「读取失败」。
+ *
+ * 过去一次超时会把四个来源全标成红叉，用户只会觉得「悬浮窗坏了」。现在后端在忙时
+ * 返回上次已知状态，这里把它说成「正在更新、稍后再点刷新」，并把 worker 此刻在做
+ * 什么（阶段名 + 耗时）一起写出来——复现时这张截图本身就是证据。
+ */
+function staleNotice(value: Integrations): string {
+  const stage = value.worker;
+  const busy = stage ? `（正在${stage.stage} ${Math.max(1, Math.round(stage.elapsedMs / 1000))}s）` : '';
+  return value.sources.length
+    ? `采集器正忙${busy}，已显示上次的状态；稍后再点「刷新」即可。`
+    : `采集器正忙${busy}，正在重新采集；稍后再点「刷新」即可。`;
+}
 
 const labels: Record<IntegrationStatus['status'], string> = {
   installed: '已接入', not_installed: '未接入', partial: '需要修复',
@@ -36,7 +51,7 @@ export function IntegrationManager({disabled, acquire, release, enabled, onEnabl
     let current = true;
     const id = ++requestId.current;
     setLoading(true);
-    requestIntegrations().then(value => { if (current && id === requestId.current) { setSources(value.sources); setReadFailed(false); setMessage(''); } })
+    requestIntegrations().then(value => { if (current && id === requestId.current) { setSources(value.sources); setReadFailed(false); setMessage(value.stale ? staleNotice(value) : ''); } })
       .catch(error => { if (current && id === requestId.current) { setReadFailed(true); setMessage(`读取失败：${errorMessage(error)}`); } })
       .finally(() => { if (current && id === requestId.current) setLoading(false); });
     return () => { current = false; mounted.current = false; };
@@ -55,7 +70,8 @@ export function IntegrationManager({disabled, acquire, release, enabled, onEnabl
         setSources(value.sources);
         setReadFailed(false);
         const item = action && value.sources.find(item => item.source === action.source);
-        setMessage(item ? item.message : '状态已刷新');
+        // 忙时拿到的是「上次已知状态」：既不能说「已刷新」，也不能报失败。
+        setMessage(value.stale ? staleNotice(value) : item ? item.message : '状态已刷新');
       }
     } catch (error) {
       // A partial mutation may already be durable. Re-read without claiming success.
