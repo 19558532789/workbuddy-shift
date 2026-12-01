@@ -1,3 +1,4 @@
+import { isUrgentExpiry } from "@/lib/credit-bar-palette";
 import type {
   AccountMark,
   CreditExpiry,
@@ -26,6 +27,32 @@ export function expiryClass(expired: boolean, expiringSoon: boolean): string {
   if (expired) return "text-danger";
   if (expiringSoon) return "text-warning";
   return "text-muted-foreground";
+}
+
+/**
+ * 账号卡片「到期 MM/DD HH:mm」这行文字的档位（issue #50）。
+ *
+ * 卡片上的积分条走 [`creditBarTone`](../../lib/credit-bar-palette.ts)，是**三档**
+ * （24 小时内到期红 / 后端临期橙 / 正常色）；文字此前只看后端下发的
+ * `expired` / `expiringSoon`，于是「24 小时内到期」的包出现「条红字橙」——
+ * 与积分明细页（`urgent ? "text-danger" : …`）也对不上。
+ *
+ * 判定口径**复用** `isUrgentExpiry`，不在这里新写一份时间窗口：两处各写一份必然
+ * 再次漂移，而这次的回归正是这么来的。文字与条色的档位映射：
+ *
+ * | 条色档位 | 文字档位 |
+ * | --- | --- |
+ * | `tones.expired`（含已到期） | `text-danger` |
+ * | `tones.expiringSoon` | `text-warning` |
+ * | `tones.normal` | `text-muted-foreground` |
+ *
+ * 注意 `isUrgentExpiry` 对**已到期**（`expireAt - now < 0`）同样返回 `true`，
+ * 因此已过期的包在这里落到 `text-danger`，与 `expiryClass(expired=true)` 的结论一致。
+ * 长期包（`expireAt` 缺失 / 非法）永远不会被算成紧急。
+ */
+export function expiryTextClass(resource: CreditResource, now: number): string {
+  if (isUrgentExpiry(resource, now)) return "text-danger";
+  return expiryClass(resource.expired, resource.expiringSoon);
 }
 
 export function creditResources(credit?: CreditExpiry): CreditResource[] {
