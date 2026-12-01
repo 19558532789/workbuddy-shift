@@ -62,8 +62,10 @@ pub(crate) use link_store::{
     MemberState, StoreState,
 };
 // 旧公开路径：其它模块的单测仍按 `session_link::X` 取这些项（生产路径不直接使用）。
+// R12 分级自愈的公开面：`repair_session_links`（T1-c）与诊断包从这里取。
 pub use link_store::{
-    pair_key, validate_store, BaselineRecord, PairBase, BASELINE_VERSION, LINK_STORE_VERSION,
+    audit_links, pair_key, sanitize_store, validate_store, BaselineRecord, LinkAudit, PairBase,
+    BASELINE_VERSION, LINK_STORE_VERSION,
 };
 pub(crate) use operation_log::{
     find_pending_operation, pending_operations, prune_operations, save_operation, scan_operations,
