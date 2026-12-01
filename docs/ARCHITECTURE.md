@@ -321,6 +321,28 @@ WorkBuddy 的会话复制需要「正文 + `workbuddy.db` sessions 表」同时�
   替换：用户消息里贴过的会话 id 字面量（「见会话 `<id>`-backup」这类包含但不等于的串）
   会被静默改写，而 `session_link` 的摘要把 id 归一成占位符，写后自检抓不到这类破坏。
   `codebuddy_ide_session` 与 `session` 都只是调用方，不得各自留一份实现。
+  - **例外：`_meta` 子树内的子串改写**（issue #46 / R10-01a，按 `AGENTS.md` 第 9 节登记）。
+    1. **理由**：客户端每条记录都带 `$._meta.baggage`（W3C 遥测串），里面以**子串**形式写着
+       `codebuddy.session_id=<本会话 id>`（41.2 MB / 17,393 行真实样本里占 97.4% 的行）。只做
+       精确等值改写时它被漏掉，副本残留来源 id；而读侧 `session_link` 只遮蔽**本副本自己**的
+       id 的所有子串，于是副本与来源的逐行摘要永久不同——所有关联会话都被判「双方都有更新」，
+       覆盖同步也不收敛。`_meta` 装的是 traceparent / baggage / incompleteNormalized 这类工具
+       与客户端元数据，样本已核实不含用户内容，改写它不动用户可见的正文。实测把「复制后与
+       来源同摘要的行占比」从 **2.52%** 提到 **99.17%**（残留 0.83% 全是用户正文里提到了该
+       id，归比较口径处理，见 R10-01b）。
+    2. **影响**：仅 `_meta` 子树（任意层级，含其中的数组与嵌套对象）；`$.content[].text`、
+       `$.providerData.*` 等正文与工具输出仍走精确等值判据。两条规则在**同一趟递归**里判定，
+       不叠加两次（先整值再拿结果跑子串，会把新 id 里含旧 id 的情况改第二次）。定点替换只改
+       「作为 JSON 值」出现的字面量（紧跟 `:` 的键名不动），长字面量优先；替换后重新解析核对，
+       结果必须恰好等于「`_meta` 路径 = 原值.replace、非 `_meta` 路径逐字不变」，核对不过
+       **整行不改**且**不**退回整行重排。最坏情况：`_meta` 里出现用户内容会被一并改写；或某行
+       因为同一字面量也出现在用户正文里而放弃改写（残留会在同步预览里显示出来）。
+    3. **后续计划**：若客户端开始把用户内容塞进 `_meta`，收窄到具体键名（`baggage` 里
+       `codebuddy.session_id=` 的值）。**存量老副本**（0.7.1 / 0.7.2 复制、`_meta` 仍带源 id）
+       不由本规则自愈——写侧只影响新副本，存量靠 R10-01b 的比较口径（同级 id 全遮蔽）收敛。
+    4. **登记位置**：`crates/wb-shift-core/src/modules/rewrite.rs` 的文件头 +
+       `rewrite_ids_in_line` / `plan_line_rewrite` / `remap_strings` / `replace_value_literal`
+       的注释 + 本节。
 - **VS Code / CodeBuddy IDE 会话**：复制 / 同步前把索引与正文备份到
   `backups/{vscode-sessions,jetbrains-sessions,codebuddy-ide-sessions,codebuddy-ide-db,codebuddy-ide-body}/<YYYY-MM-DDTHH-MM-SSZ>-<纳秒>-<序号>/`。
   末级目录**每次操作唯一**（`modules/backup.rs` 的 `new_backup_dir`）：秒级时间戳只做
