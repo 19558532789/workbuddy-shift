@@ -1,6 +1,6 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { SettingsToc } from "./settings-toc";
 import {
@@ -145,6 +145,62 @@ describe("SettingsToc 目录项渲染", () => {
     // 搜索把某组全过滤掉时，`groupSettingsSections` 已经不返回该组。
     expect(navOf(renderToc(groupSettingsSections([visibleSettingsSections()[0]])))).not.toContain(
       "更新与关于",
+    );
+  });
+});
+
+/**
+ * 深链落在**段**锚点上时的目录高亮（PR #51 的回归）。
+ *
+ * `/settings#settings-error-log` 是合并前就发布过的深链，合并后它的落点变成「日志与历史」
+ * 卡内的一段（目录里没有这一项）。修复前：定位正确、但 `activeId` 是段 id，13 个目录项
+ * 一个都匹配不上 → 整列无高亮，用户看不出「现在在哪一节」。修复后：段 id 投影到所属
+ * 顶层节，被投影的那一项带 `aria-current`。
+ *
+ * 这里给 `window` 打桩（只提供 `location.hash`）来驱动 `useState` 的首帧投影：
+ * 组件在渲染期只读 `window.location.hash`，DOM/滚动/定时器都在 effects 里，SSR 不会触碰。
+ */
+describe("SettingsToc 深链高亮（段锚点投影到顶层节）", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function renderWithHash(hash: string): string {
+    // 打桩要带 `__TAURI_INTERNALS__`：`api.isWebui()` 靠它判定宿主，否则会被判成网页版，
+    // 「外观与交互」等桌面专属节集体消失，用例测的就不是目录高亮而是环境过滤了。
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: {}, location: { hash } });
+    return navOf(renderToc(groupSettingsSections(visibleSettingsSections())));
+  }
+
+  /** 当前高亮项的文字（没有高亮项时为空串）。 */
+  function highlightedLabel(nav: string): string {
+    const button = buttonsOf(nav).find((item) => item.includes('aria-current="true"'));
+    return button ? textOf(button) : "";
+  }
+
+  it("段锚点 #settings-error-log 高亮所属顶层节「日志与历史」，且只有一项高亮", () => {
+    const nav = renderWithHash("#settings-error-log");
+    expect(highlightedLabel(nav)).toBe("日志与历史");
+    expect(nav.match(/aria-current="true"/g) ?? []).toHaveLength(1);
+  });
+
+  it("段锚点 #settings-credential 高亮「凭据与权限」", () => {
+    expect(highlightedLabel(renderWithHash("#settings-credential"))).toBe("凭据与权限");
+  });
+
+  it("顶层节锚点仍高亮它自己", () => {
+    expect(highlightedLabel(renderWithHash("#settings-update-bundle"))).toBe("更新与设置包");
+  });
+
+  it("未知锚点与 HashRouter 路由 hash 都回落到第一节", () => {
+    expect(highlightedLabel(renderWithHash("#settings-does-not-exist"))).toBe("外观与交互");
+    // 演示站点用 HashRouter：`#/settings` 是路由本身，不是锚点。
+    expect(highlightedLabel(renderWithHash("#/settings"))).toBe("外观与交互");
+  });
+
+  it("没有 window（SSR / 无 hash）时回落到第一节", () => {
+    expect(highlightedLabel(navOf(renderToc(groupSettingsSections(visibleSettingsSections()))))).toBe(
+      "外观与交互",
     );
   });
 });
