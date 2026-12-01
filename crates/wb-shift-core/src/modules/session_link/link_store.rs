@@ -8,8 +8,8 @@ pub use baseline::{
     save_baseline, BaselineMemo, BaselineRecord, BaselineState, BASELINE_VERSION,
 };
 pub use store::{
-    active_member_for, add_active_member, find_group_for_identity, find_member, find_pair_base,
-    load_store, member_variant, pair_key, representative_member, set_member_state, set_pair_base,
-    validate_store, with_link_store_write, LinkGroup, LinkMember, LinkStore, MemberState, PairBase,
-    StoreState, LINK_STORE_VERSION,
+    active_member_for, add_active_member, audit_links, find_group_for_identity, find_member,
+    find_pair_base, load_store, member_variant, pair_key, representative_member, sanitize_store,
+    set_member_state, set_pair_base, validate_store, with_link_store_write, LinkAudit, LinkGroup,
+    LinkMember, LinkStore, MemberState, PairBase, StoreState, LINK_STORE_VERSION,
 };
