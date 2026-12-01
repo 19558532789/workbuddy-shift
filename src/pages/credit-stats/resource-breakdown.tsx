@@ -61,17 +61,17 @@ function barTone(resource: CreditResource, tones: CreditBarTones, now: number): 
 /**
  * `<table>` 的最小宽度：放不进卡片时横向滚动，而不是让 `colgroup` 的定宽列被压缩或裁掉。
  *
- * `colgroup` 给账号/获取/到期/已用/剩余/占比 定了 px（110+112+112+56+104+64 = 558），
+ * `colgroup` 给账号/获取/到期/已用/剩余/占比 定了 px（110+112+112+56+104+80 = 574），
  * 名称列吃剩余宽度，但它自己的左右 padding 与表头「资源包」仍是硬下限：单账号合计
- * 约 480px、跨账号约 590px。外层 `Card` 是 `overflow-hidden`（`account-details.tsx`），
+ * 约 496px、跨账号约 606px。外层 `Card` 是 `overflow-hidden`（`account-details.tsx`），
  * `<table>` 一旦比卡片宽，右侧「剩余 / 总量」「占比」会被直接裁掉（375px 宽下实证）。
  *
- * 取 620 / 720 是留余量（金额可能到千万级）：宁可早一点出现滚动条，也不要把半列内容
+ * 取 640 / 740 是留余量（金额可能到千万级）：宁可早一点出现滚动条，也不要把半列内容
  * 裁掉——时分秒精度是本次改动的目的（同一天多个包要能按时分秒区分），不能为了塞进
  * 375px 退回到只显示 `MM/DD`。
  */
-const MIN_TABLE_WIDTH = "min-w-[620px]";
-const MIN_TABLE_WIDTH_WITH_ACCOUNT = "min-w-[720px]";
+const MIN_TABLE_WIDTH = "min-w-[640px]";
+const MIN_TABLE_WIDTH_WITH_ACCOUNT = "min-w-[740px]";
 
 /** 一行待展示的资源包：`accountName` 只在跨账号混排时出现。 */
 interface ResourceRow {
@@ -200,7 +200,14 @@ export function ResourceTable({
             <col className="w-[112px]" />
             <col className="w-[56px]" />
             <col className="w-[104px]" />
-            <col className="w-[64px]" />
+            {/*
+              「占比」必须比条形本身（`w-16` = 64px）更宽。
+              两者曾都是 64px：条形靠右顶到列边，与左边「剩余 / 总量」的数字之间
+              一个像素的缝都没有，读起来像「100/100▬▬」粘成一串（2026-12-01 实证截图）。
+              加宽到 80px 后多出的 16px 就是这一段留白——列定宽不变时，
+              多出的宽度会把左边的数值列整体往左推，正好是「分开一点」的效果。
+            */}
+            <col className="w-[80px]" />
           </colgroup>
           <thead>
             <tr className="border-b border-border/40 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
