@@ -115,6 +115,45 @@ describe("设置页节注册表", () => {
     expect(ids("这个词不该命中任何设置")).toEqual([]);
   });
 
+  /**
+   * 合并前每个节的 `title` → 合并后承接它的节 id。
+   *
+   * 这些名字是用户在旧界面上看到、会照着输入的名字。合并（2026-12-01）把它们从
+   * `title` 上摘掉了，但**搜索必须仍能命中**：否则用户输入自己刚见过的词，页面回
+   * 「没有匹配的设置项」，看起来就像那一项被删了（实测有 8 个旧名字完全搜不到）。
+   * 因此旧名字一律补进合并卡的 `keywords`，由这条用例锁死。
+   */
+  const OLD_TITLES: Array<[string, string]> = [
+    ["外观", "settings-desktop-behavior"],
+    ["支持工具", "settings-tools"],
+    ["切号时同步归档", "settings-account-sync"],
+    ["设置跨账号同步", "settings-account-sync"],
+    ["定时任务", "settings-automation-sync"],
+    ["权限检测", "settings-credential-permission"],
+    ["凭据", "settings-credential-permission"],
+    ["自动签到", "settings-auto-checkin"],
+    ["CodeBuddy CLI 自动轮换", "settings-auto-rotate"],
+    ["限额监听", "settings-rate-limit"],
+    ["会话悬浮窗", "settings-desktop-behavior"],
+    ["启动设置", "settings-desktop-behavior"],
+    ["通知历史", "settings-logs"],
+    ["错误日志", "settings-logs"],
+    ["已删除会话的统计", "settings-token-history"],
+    ["诊断包", "settings-repair"],
+    ["未完成的写入", "settings-repair"],
+    ["自动更新", "settings-update-bundle"],
+    ["设置包", "settings-update-bundle"],
+    ["关于", "settings-about"],
+  ];
+
+  it("合并前的旧卡名仍能搜到承接它的合并卡（不是空结果）", () => {
+    for (const [oldTitle, expectedId] of OLD_TITLES) {
+      const hits = filterSections(SETTINGS_SECTIONS, oldTitle).map((section) => section.id);
+      expect(hits, `搜索旧卡名「${oldTitle}」得到空结果`).not.toEqual([]);
+      expect(hits, `搜索旧卡名「${oldTitle}」未命中 ${expectedId}`).toContain(expectedId);
+    }
+  });
+
   it("按环境过滤后仍然包含目录会用到的全部卡片（node 环境视作桌面端）", () => {
     const visible = visibleSettingsSections().map((section) => section.id);
     // node 环境 isDesktop() 为 true、isDemoMode() 为 false → 除「桌面专属」外全部可见。

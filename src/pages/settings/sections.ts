@@ -125,6 +125,9 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
       "备份与还原",
     ],
     keywords: [
+      // 前四个是全称（旧卡名）：合并后它们不再是 `title`，用户按记忆里的名字搜
+      // （「设置跨账号同步」「切号时同步归档」）必须仍能命中这张合并卡。
+      "切号时同步归档", "设置跨账号同步",
       "切号", "同步", "归档", "会话", "默认勾选", "设置", "跨账号", "主题",
       "工作区", "scoped", "备份", "还原",
     ],
@@ -161,6 +164,8 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
     group: "account",
     rows: ["只读解密", "写操作解密", "平台探测状态", "检测权限", "打开完全磁盘访问", "认证文件路径"],
     keywords: [
+      // 旧卡名（合并前是独立节的 `title`）：按名字搜仍要命中这张合并卡。
+      "权限检测",
       "凭据",
       "解密",
       "加密",
@@ -248,6 +253,8 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
       "开机时静默启动到托盘",
     ],
     keywords: [
+      // 「启动设置」「会话悬浮窗」是合并前的旧卡名，按名字搜仍要落在这一张卡上。
+      "启动设置",
       "外观",
       "主题",
       "浅色",
@@ -282,7 +289,11 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
     title: "日志与历史",
     group: "data",
     rows: ["应用内提示存档", "清空", "打开日志位置"],
-    keywords: ["通知", "提示", "历史", "存档", "清空", "错误", "日志", "崩溃", "排障", "反馈"],
+    keywords: [
+      // 「通知历史」「错误日志」是旧卡名（合并前各是一个节的 `title`）。
+      "通知历史", "错误日志",
+      "通知", "提示", "历史", "存档", "清空", "错误", "日志", "崩溃", "排障", "反馈",
+    ],
     availability: "always",
     segments: [
       { id: "settings-notifications", title: "", rows: ["应用内提示存档", "清空"] },
@@ -321,6 +332,8 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
     group: "data",
     rows: ["预览诊断包", "导出诊断包", "查看与结束"],
     keywords: [
+      // 旧卡名（合并前是独立节的 `title`）：按名字搜仍要命中这张合并卡。
+      "未完成的写入",
       "诊断", "诊断包", "导出", "复制", "日志", "反馈", "报障", "issue", "排障", "脱敏",
       "support", "未完成", "写入", "同步失败", "恢复", "中断", "卡住", "pending", "recovery",
     ],
@@ -339,6 +352,8 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
     group: "system",
     rows: ["当前版本", "启动时检查更新", "更新代理地址", "检查更新", "导出设置包", "导入设置包"],
     keywords: [
+      // 「自动更新」是旧卡名（合并前是独立节的 `title`）。
+      "自动更新",
       "更新", "升级", "版本", "github", "代理", "release",
       "导出", "导入", "备份", "恢复", "设置包", "迁移", "换机",
     ],
