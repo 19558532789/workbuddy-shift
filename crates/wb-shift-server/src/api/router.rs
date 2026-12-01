@@ -149,6 +149,10 @@ pub fn router(state: SharedState) -> Router {
         )
         .route("/api/session-groups/delete", post(api_delete_session_group))
         .route(
+            "/api/session-groups/delete-batch",
+            post(api_delete_session_groups),
+        )
+        .route(
             "/api/session-groups/prune-dead",
             post(api_prune_session_groups),
         )

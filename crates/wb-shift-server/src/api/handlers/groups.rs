@@ -289,6 +289,26 @@ pub(crate) async fn api_delete_session_group(
     }
 }
 
+/// 批量删除关联组：整批一次锁、一次写盘，只解除管理关系，不触碰账号内的会话内容。
+///
+/// 未知 id 进 `notFound`、不影响其余组的删除（并发删除 / 切换客户端都会造成）。
+pub(crate) async fn api_delete_session_groups(
+    body: Result<Json<SessionGroupBatchDeleteRequest>, JsonRejection>,
+) -> Response {
+    let request = match parse_body(body) {
+        Ok(request) => request,
+        Err(rejection) => return invalid_body(rejection),
+    };
+    let (client, scope) = match client_scope(&request.client, request.variant_scope.as_deref()) {
+        Ok(value) => value,
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
+    match session_groups::delete_groups(client, scope, &request.group_ids) {
+        Ok(outcome) => json_ok(outcome.report(client)),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
 /// 批量清理失效关联组：组内所有成员指向的会话行都已不存活时才删整组。
 ///
 /// `dryRun` 只统计不写盘；真删会先备份关联记录。判定不可用时 core 返回可读错误（不 fail-open）。

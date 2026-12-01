@@ -243,7 +243,21 @@ pub(crate) struct SessionGroupListRequest {
     pub(crate) variant_scope: Option<String>,
 }
 
-/// `POST /api/session-groups/detail`、`.../delete`。
+/// `POST /api/session-groups/delete-batch`。
+///
+/// 一次请求删除多个关联组（issue #54：50 多个组逐个删，每次都要重写整份关联主表）。
+/// `groupIds` 里未知 / 已被别处删掉 / 属于别的客户端的 id **不报错**，如实回报在 `notFound` 里
+/// —— 否则其中一个在别处被删掉就会让整批失败。与 Tauri command `delete_session_groups`
+/// 的参数逐字一致。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct SessionGroupBatchDeleteRequest {
+    pub(crate) client: String,
+    pub(crate) variant_scope: Option<String>,
+    pub(crate) group_ids: Vec<String>,
+}
+
+/// `POST /api/session-groups/detail`、`.../delete`（单组操作）。
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct SessionGroupRequest {

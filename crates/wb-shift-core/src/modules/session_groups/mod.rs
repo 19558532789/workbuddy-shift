@@ -124,7 +124,8 @@ mod view;
 pub use graph::{sync_safe_batch, sync_unify_batch, GroupUnifyTarget};
 pub use maintenance::prune_dead_groups;
 pub use members::{
-    add_member, copy_linked_sessions, delete_group, list_account_sessions, remove_member,
+    add_member, copy_linked_sessions, delete_group, delete_groups, list_account_sessions,
+    remove_member, DeleteGroupsOutcome,
 };
 pub use sync::{jetbrains_restart_precheck, preview_pair, sync_pair, vscode_restart_precheck};
 pub use sync_all::sync_all_safe;

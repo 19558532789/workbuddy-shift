@@ -677,6 +677,53 @@ async fn prune_without_dry_run_is_rejected_at_the_boundary() {
 }
 
 // ---------------------------------------------------------------------------
+// R11 / issue #54：批量删除关联组（`groupIds` 一次提交）
+// ---------------------------------------------------------------------------
+
+/// 请求体是 camelCase 的 `groupIds`（与 Tauri command `delete_session_groups` 逐字一致）；
+/// 缺省时是一个空批，语义只能是「一个都不删」，不会退化成「删全部」。
+#[test]
+fn batch_delete_dto_takes_camel_case_group_ids() {
+    let request: super::SessionGroupBatchDeleteRequest = serde_json::from_value(json!({
+        "client": "codebuddyIde",
+        "variantScope": "cn",
+        "groupIds": ["g-1", "g-2"],
+    }))
+    .expect("解析批量删除请求体");
+    assert_eq!(request.client, "codebuddyIde");
+    assert_eq!(request.variant_scope.as_deref(), Some("cn"));
+    assert_eq!(request.group_ids, ["g-1", "g-2"]);
+
+    let empty: super::SessionGroupBatchDeleteRequest =
+        serde_json::from_value(json!({ "client": "workbuddy" })).expect("groupIds 可缺省");
+    assert!(empty.group_ids.is_empty());
+}
+
+/// 空批在边界上就是一次「什么都没删」的成功：不取存储锁、不写盘。
+///
+/// 这里只用空批，所以 core 在读路径之前就返回了——不会碰测试机的真实关联主表。
+#[tokio::test]
+async fn batch_delete_with_no_ids_reports_an_empty_result() {
+    let response = app_router(shared_state())
+        .oneshot(post_json(
+            "/api/session-groups/delete-batch",
+            json!({"client": "workbuddy", "groupIds": []}),
+        ))
+        .await
+        .expect("Router 应返回响应");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("读取响应体");
+    let value: serde_json::Value = serde_json::from_slice(&body).expect("响应是 JSON");
+    assert_eq!(value["status"], json!("groupsRemoved"));
+    assert_eq!(value["client"], json!("workbuddy"));
+    assert_eq!(value["deleted"], json!([]));
+    assert_eq!(value["notFound"], json!([]));
+    assert_eq!(value["removed"], json!(0));
+}
+
+// ---------------------------------------------------------------------------
 // R9-05：凭据保存的可选动作（`probeNow` / `variant`）
 // ---------------------------------------------------------------------------
 

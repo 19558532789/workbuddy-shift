@@ -559,6 +559,90 @@ pub(super) fn delete_group_in(
     Ok(removed)
 }
 
+/// 批量删除关联组的回报（只含 id 与计数，不在这里拼装 JSON 之外的业务语义）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeleteGroupsOutcome {
+    /// 真正被移除的组 id（按请求顺序，重复 id 只算一次）。
+    pub deleted: Vec<String>,
+    /// 未知 / 已不属于当前客户端的 id：不报错，如实回报。
+    pub not_found: Vec<String>,
+    /// 被删除组内的成员总数（只用于回报「共解除多少账号的关联」）。
+    pub removed_members: usize,
+}
+
+impl DeleteGroupsOutcome {
+    /// 两个宿主共用的响应形状：桌面端 `invoke` 与 WebUI 的 `fetch` 必须逐字相同。
+    pub fn report(self, client: SessionClient) -> Value {
+        json!({
+            "status": "groupsRemoved",
+            "client": client.as_str(),
+            "deleted": self.deleted,
+            "notFound": self.not_found,
+            "removed": self.removed_members,
+        })
+    }
+}
+
+/// 批量删除关联组：整批**一次**存储锁、**一次**写盘。
+///
+/// 为什么要批量（issue #54）：50 多个组逐个删 = 50 次「读表 + 校验 + 写盘」，每次都要重写
+/// 整份关联主表，前端还要重拉一次列表。这里照 `prune_dead_groups` 的写法把循环放进
+/// **同一个** [`session_link::with_link_store_write`]：组 id 之间没有依赖，失败面只剩
+/// 「这个 id 不存在」，所以中途既不需要重新读表，也不能再取一次锁 / 再写一次盘。
+///
+/// 语义与单个 [`delete_group`] 完全一致：**只**从关联表里移除整组，不删除任何会话文件、
+/// 不写回收站；`pair_bases` 随组一起消失（`validate_store` 要求成员对引用不越组）。
+///
+/// 未知 id 不算错误（并发删除、切了客户端都会造成）：进 `not_found` 并继续删剩下的——
+/// 否则用户一次选了 50 个组，其中任何一个在别处被删掉就整批失败。
+pub fn delete_groups(
+    client: SessionClient,
+    scope: Option<WbVariant>,
+    group_ids: &[String],
+) -> Result<DeleteGroupsOutcome, String> {
+    client.validate_scope(scope)?;
+    delete_groups_at(&client.store_paths(), client, scope, group_ids)
+}
+
+/// [`delete_groups`] 的可注入版本：显式传入关联存储路径，便于用夹具断言「只写一次盘」。
+pub(super) fn delete_groups_at(
+    paths: &SessionPaths,
+    client: SessionClient,
+    scope: Option<WbVariant>,
+    group_ids: &[String],
+) -> Result<DeleteGroupsOutcome, String> {
+    // 没选任何组：不取锁、不写盘、不推进 revision（`with_link_store_write` 恒定写回）。
+    if group_ids.is_empty() {
+        return Ok(DeleteGroupsOutcome::default());
+    }
+    // 去重但保持请求顺序：同一个 id 提交两次只算一次命中，`deleted` 里不重复。
+    let mut seen = HashSet::new();
+    let unique: Vec<&str> = group_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| seen.insert(*id))
+        .collect();
+    // 单次存储锁内完成「重读 → 逐组删 → 校验 → 落盘」：失败不写盘、不推进 revision。
+    session_link::with_link_store_write(paths, |store| {
+        let mut outcome = DeleteGroupsOutcome {
+            deleted: Vec::with_capacity(unique.len()),
+            not_found: Vec::new(),
+            removed_members: 0,
+        };
+        for id in unique {
+            match delete_group_in(store, client, scope, id) {
+                Ok(members) => {
+                    outcome.removed_members = outcome.removed_members.saturating_add(members);
+                    outcome.deleted.push(id.to_string());
+                }
+                // `delete_group_in` 唯一的错误就是「不存在或不属于当前客户端」。
+                Err(_) => outcome.not_found.push(id.to_string()),
+            }
+        }
+        Ok(outcome)
+    })
+}
+
 /// 列出某账号在指定客户端下的可复制会话（四个宿主共用同一份实现）。
 ///
 /// 四个客户端的数据来源完全不同（数据库 / VS Code 插件仓 / CodeBuddy IDE 仓 / JetBrains

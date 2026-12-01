@@ -125,6 +125,14 @@ export interface SessionGroupsController {
    * 有在途请求时默认直接返回（不重发）；动作链用 `{ force: true }` 排队重拉一次。
    */
   reloadGroups: (options?: ReloadGroupsOptions) => Promise<void>;
+  /**
+   * 从本地快照里直接移除若干组（批量删除成功后的乐观更新）。
+   *
+   * 批量删除的回报里已经明确列出哪些 id 被删了（`deleted`），再为它们整表重拉一次在大库上
+   * 要几十秒（issue #54 抱怨的就是这个）。这里只改本地列表与缓存，紧随其后的**一次**
+   * 刷新负责补齐 `deadGroupCount` / `pruneBlocked` 这类列表外字段。
+   */
+  removeGroups: (groupIds: readonly string[]) => void;
 }
 
 /**
@@ -219,6 +227,17 @@ export function useSessionGroups(
       setLoading(false);
       setRefreshing(false);
     });
+  }, []);
+
+  const removeGroups = useCallback((groupIds: readonly string[]): void => {
+    if (groupIds.length === 0) return;
+    const dropped = new Set(groupIds);
+    const keep = (group: SessionGroupSummary) => !dropped.has(group.groupId);
+    // 缓存也要同步删：否则退出页面再进来会看到刚删掉的组（缓存是首屏快照的唯一来源）。
+    const key = contextKeyOf(contextRef.current);
+    const cached = groupListCache.get(key);
+    if (cached) groupListCache.set(key, { ...cached, groups: cached.groups.filter(keep) });
+    setGroups((previous) => previous.filter(keep));
   }, []);
 
   useEffect(() => {
@@ -318,5 +337,6 @@ export function useSessionGroups(
     grouped,
     showPagination,
     reloadGroups,
+    removeGroups,
   };
 }

@@ -14,6 +14,7 @@ import type {
 // 同步结果的提示文案在 `../notify`（纯函数 + 单测）：这里只负责在动作结束后发一次。
 import { emitSyncToasts } from "../notify";
 import type { SyncToastReport } from "../notify";
+import { runBatchDelete } from "../batch-delete";
 import { attemptPrune, pruneFailureDescription, runPrune } from "../prune";
 import { restartPrecheckClient } from "../restart";
 import { selectSyncAllCandidates } from "../sync-all";
@@ -26,6 +27,9 @@ export interface SessionActionsController {
   setRestartPrompt: (prompt: { actionLabel: string; run: () => Promise<void> } | null) => void;
   deleteTarget: SessionGroupSummary | null;
   setDeleteTarget: (target: SessionGroupSummary | null) => void;
+  /** 批量删除的待确认目标（选中组的 id）：非空即打开「删除所选」二次确认框。 */
+  deleteBatchTarget: string[] | null;
+  setDeleteBatchTarget: (target: string[] | null) => void;
   /** dry-run 统计结果：非空即打开「清理失效关联组」二次确认框。 */
   pruneTarget: SessionGroupPruneReport | null;
   setPruneTarget: (target: SessionGroupPruneReport | null) => void;
@@ -41,6 +45,9 @@ export interface SessionActionsController {
   confirmRestart: () => Promise<void>;
   unlinkMember: (member: SessionGroupMemberDetail) => Promise<void>;
   deleteGroup: () => Promise<void>;
+  /** 打开批量删除确认框（选中 0 个时只提示，不弹「0 个组」的空框）。 */
+  requestDeleteGroups: (groupIds: readonly string[]) => void;
+  confirmDeleteGroups: () => Promise<void>;
   requestPrune: () => Promise<void>;
   confirmPrune: () => Promise<void>;
 }
@@ -60,6 +67,10 @@ interface Options {
   closeDetail: () => void;
   detail: SessionDetailController;
   reloadGroups: () => Promise<void>;
+  /** 乐观更新：批量删除成功后先把这些组从本地列表里摘掉（`useSessionGroups`）。 */
+  removeGroups: (groupIds: readonly string[]) => void;
+  /** 批量删除成功后清空页面上的选中态（并退出选择模式）。 */
+  clearSelection: () => void;
 }
 
 /**
@@ -77,9 +88,13 @@ export function useSessionActions({
   closeDetail,
   detail,
   reloadGroups,
+  removeGroups,
+  clearSelection,
 }: Options): SessionActionsController {
   const [actionBusy, setActionBusy] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<SessionGroupSummary | null>(null);
+  /** 批量删除的待确认 id 列表（确认框打开时非空）。 */
+  const [deleteBatchTarget, setDeleteBatchTarget] = useState<string[] | null>(null);
   const [pruneTarget, setPruneTarget] = useState<SessionGroupPruneReport | null>(null);
   /** 跨组批量同步的候选（确认框打开时非空）。 */
   const [syncAllTarget, setSyncAllTarget] = useState<SyncAllCandidates | null>(null);
@@ -354,6 +369,71 @@ export function useSessionActions({
   }
 
   /**
+   * 打开「删除所选」确认框。
+   *
+   * 0 个时不弹空确认框（那只会让用户以为按钮坏了），直接说明要怎么开始选。
+   */
+  function requestDeleteGroups(groupIds: readonly string[]) {
+    if (actionBusy) return;
+    if (groupIds.length === 0) {
+      toast.info("还没有选中会话组", { description: "先勾选要解除关联的组，再点「删除所选」。" });
+      return;
+    }
+    setDeleteBatchTarget([...groupIds]);
+  }
+
+  /**
+   * 确认批量删除：一次性提交整批，成功后**乐观移除**并只刷新一次。
+   *
+   * 为什么不再每组刷一次：issue #54 里 50 多个组逐个删，每次都要重写整份关联主表、再整表
+   * 重拉一次列表，用户要等很久。后端现在整批一次锁、一次写盘（`delete_groups`），回报里
+   * 直接给出被删的 id；这里先按回报把本地列表摘干净，再发**一次**刷新补齐 `deadGroupCount`
+   * / `pruneBlocked` 这类列表外计数——那一次刷新不 `await`：大库重拉要几十秒，确认框不该卡住。
+   */
+  async function confirmDeleteGroups() {
+    const groupIds = deleteBatchTarget;
+    if (!groupIds || groupIds.length === 0 || actionBusy) return;
+    setActionBusy(true);
+    try {
+      const outcome = await runBatchDelete(groupIds, {
+        request: (ids) => api.deleteSessionGroups({ client, groupIds: ids, variantScope: scope }),
+        removeGroups,
+        clearSelection,
+        reloadGroups,
+      });
+      // 失败时列表与选中都没动：保留确认框，用户再点一次就是一次全新的、不写盘的请求。
+      if (outcome.status === "failed") {
+        toast.error("批量删除关联失败", { description: api.asError(outcome.error) });
+        return;
+      }
+      if (outcome.status === "skipped") {
+        setDeleteBatchTarget(null);
+        return;
+      }
+      const { report } = outcome;
+      setDeleteBatchTarget(null);
+      if (selectedGroupId && report.deleted.includes(selectedGroupId)) {
+        closeDetail();
+        setSelectedGroupId(null);
+      }
+      if (report.deleted.length > 0) {
+        toast.success(`已删除 ${report.deleted.length} 个关联组的关联`, {
+          description: `共解除 ${report.removed} 个账号的关联，账号内的会话内容不受影响`,
+        });
+      } else {
+        toast.info("没有可删除的关联组", { description: "选中的组可能已在别处删除，列表已刷新。" });
+      }
+      if (report.notFound.length > 0) {
+        toast.info(`另有 ${report.notFound.length} 个组已不存在`, {
+          description: "它们可能已在别处删除，其余组已按预期解除关联。",
+        });
+      }
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  /**
    * 检查有多少失效关联组（`dryRun` 只统计不写盘）。
    *
    * 数量为 0 时直接提示、不弹确认框：让用户对着「0 组」点一次「确认清理」没有意义。
@@ -427,6 +507,8 @@ export function useSessionActions({
     setRestartPrompt,
     deleteTarget,
     setDeleteTarget,
+    deleteBatchTarget,
+    setDeleteBatchTarget,
     pruneTarget,
     setPruneTarget,
     syncAllTarget,
@@ -440,6 +522,8 @@ export function useSessionActions({
     confirmRestart,
     unlinkMember,
     deleteGroup,
+    requestDeleteGroups,
+    confirmDeleteGroups,
     requestPrune,
     confirmPrune,
   };
