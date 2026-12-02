@@ -62,8 +62,10 @@ mod run;
 mod sync;
 
 pub use copy::{
-    copy_sessions_cross, copy_sessions_cross_opts, copy_sessions_for_switch,
-    copy_sessions_for_switch_opts, CopyOptions,
+    copy_sessions_cross, copy_sessions_cross_opts, copy_sessions_cross_opts_with_migrate,
+    copy_sessions_for_switch, copy_sessions_for_switch_opts,
+    copy_sessions_for_switch_opts_with_migrate, session_copy_preview, session_copy_preview_cross,
+    CopyOptions,
 };
 pub use paths::{workbuddy_db_path, LinkNamespace, SessionPaths};
 use query::*;
@@ -152,6 +154,11 @@ const SETTLED_ROW_STATUSES: [&str; 4] = ["completed", "error", "terminated", "ar
 /// 操作日志的 kind 取值。
 const OPERATION_KIND_COPY: &str = "copy";
 const OPERATION_KIND_SYNC: &str = "sync";
+/// 主动迁移（issue #59）：改写会话行归属，保留原 session id。
+///
+/// 与 `copy` 的区别只在**是否保留源账号的那一份**：`copy` 写新 id 副本、源原地不动；
+/// `migrate` 改归属、源不再显示。恢复路径按 kind 分派（见 `recovery::recover_operation`）。
+const OPERATION_KIND_MIGRATE: &str = "migrate";
 
 /// 「只前进不回退」的活跃时间：取两个候选里的较大值，任一缺失时取另一个。
 ///

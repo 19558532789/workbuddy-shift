@@ -100,6 +100,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/sessions/account", get(api_account_sessions))
         .route("/api/sessions/copy", post(api_copy_sessions))
         .route("/api/sessions/copy-cross", post(api_copy_sessions_cross))
+        .route("/api/sessions/copy-preview", post(api_session_copy_preview))
         .route(
             "/api/session-links/preview",
             post(api_session_links_preview),

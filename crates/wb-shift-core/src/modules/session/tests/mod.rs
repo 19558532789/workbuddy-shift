@@ -423,3 +423,6 @@ include!("memory.rs");
 
 // R11-B：`projects/` 正文路径索引（单次扫描 vs 逐成员定位的口径一致）。
 include!("query_index.rs");
+
+// issue #59：复制/迁移预览的四态判定 + 用户主动迁移（默认关闭）。
+include!("copy_preview_migrate.rs");

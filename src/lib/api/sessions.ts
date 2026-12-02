@@ -3,6 +3,7 @@ import type {
   PendingSessionWrite,
   Session,
   SessionCopyReport,
+  SessionCopyPreview,
   SessionLinksPreview,
   SessionSyncMode,
   SessionGroupAllSafeReport,
@@ -47,6 +48,9 @@ export function listAccountSessions(accountId: string, client?: SessionGroupClie
  *
  * `copyMemory` 为复制弹窗里**默认不勾**的「同时复制工作记忆（MEMORY.md）」：
  * 不勾时请求体不带该字段（后端缺省 false），后端连源文件都不读。
+ *
+ * `migrateSessionIds` 是用户**显式勾选迁移**的会话（issue #59）：命中的改归属、保留原 id，
+ * 源账号不再显示；不传时请求体不带该字段，行为与改造前逐字一致（全部按复制处理）。
  */
 export function copySessionsCross(
   sourceAccountId: string,
@@ -55,6 +59,7 @@ export function copySessionsCross(
   ignoreAuxData?: boolean,
   copyMemory?: boolean,
   dropDamagedLines?: boolean,
+  migrateSessionIds?: string[],
 ): Promise<SessionCopyReport & { variant?: WbVariant }> {
   return call("copy_sessions_cross", {
     sourceAccountId,
@@ -66,6 +71,28 @@ export function copySessionsCross(
     ...(copyMemory ? { copyMemory: true } : {}),
     // 只由二次确认框的「跳过并继续」传 true：缺省 false 时坏行照旧拒绝（fail-closed）。
     ...(dropDamagedLines ? { dropDamagedLines: true } : {}),
+    // 只在用户逐条勾选迁移时传：空数组等于没勾，请求体不带该字段（缺省仍是复制）。
+    ...(migrateSessionIds && migrateSessionIds.length > 0
+      ? { migrateSessionIds }
+      : {}),
+  });
+}
+
+/**
+ * 预览勾选的会话「这次会复用还是新增」以及能否迁移（只读，issue #59）。
+ *
+ * `sourceAccountId` 不传表示来源是当前登录账号（切号弹窗视角）；传了按跨档入口处理
+ * （会话管理页视角）。返回的 `plan` / `migration` 全部由后端判定，前端不得自行推断。
+ */
+export function previewSessionCopy(
+  targetAccountId: string,
+  sessionIds: string[],
+  sourceAccountId?: string,
+): Promise<SessionCopyPreview> {
+  return call("preview_session_copy", {
+    targetAccountId,
+    sessionIds,
+    ...(sourceAccountId ? { sourceAccountId } : {}),
   });
 }
 

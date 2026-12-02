@@ -155,6 +155,11 @@ pub(super) fn recover_operation(
     if operation.kind == OPERATION_KIND_SYNC {
         return recover_sync_operation(paths, operation);
     }
+    // 迁移有自己的现场判定（只看会话行归属）：正文原地不动，不能套用复制的
+    // 「目标正文是否已写成」那套检查。
+    if operation.kind == OPERATION_KIND_MIGRATE {
+        return recover_migrate_operation(paths, variant, operation);
+    }
     recover_copy_operation(paths, variant, operation, source_paths)
 }
 
