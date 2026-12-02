@@ -530,18 +530,15 @@ pub(in crate::modules::session) fn insert_session_copy(
 ///   而副本里没有任何东西在跑，一律写 `completed`。
 ///
 /// 用「保留集合取反」而不是另立「运行中白名单」：白名单会漏掉 `Pending` 这类合法默认值
-/// 和未来新增状态。非文本值（含 NULL）原样返回。
+/// 和未来新增状态。非文本值（含 NULL）原样返回。命中判定走 [`status_matches`]，与
+/// `sync/wait.rs::source_settled_for_normalize` 同一份口径（`trim` + 大小写不敏感）。
 pub(in crate::modules::session) fn normalize_copy_row_status(
     value: rusqlite::types::Value,
 ) -> rusqlite::types::Value {
     let rusqlite::types::Value::Text(text) = &value else {
         return value;
     };
-    let status = text.trim();
-    let is_preserved = SETTLED_ROW_STATUSES
-        .iter()
-        .any(|preserved| status.eq_ignore_ascii_case(preserved));
-    if is_preserved {
+    if status_matches(text, &SETTLED_ROW_STATUSES) {
         return value;
     }
     rusqlite::types::Value::Text("completed".to_string())
