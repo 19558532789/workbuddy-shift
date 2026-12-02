@@ -176,4 +176,5 @@ mod tests {
     include!("tests/graph.rs");
     include!("tests/sync_all.rs");
     include!("tests/perf_r10.rs");
+    include!("tests/perf_r13.rs");
 }
