@@ -313,6 +313,47 @@ pub async fn repair_session_links(
     .map_err(|error| error.to_string())?
 }
 
+/// 旧版关联导入（issue #58）的四个入口：先 `status` 提示、再 `preview` 分类、
+/// 用户确认后 `apply` 落盘；`dismiss` 只记「稍后再看」。
+///
+/// 四个命令只导 WorkBuddy 命名空间；其它客户端由 core 直接拒绝（不猜、不混命名空间）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn legacy_link_import_status(client: String) -> Result<Value, String> {
+    let client = session_groups::SessionClient::parse(&client)?;
+    tauri::async_runtime::spawn_blocking(move || session_groups::legacy_import_status(client))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn legacy_link_import_preview(client: String) -> Result<Value, String> {
+    let client = session_groups::SessionClient::parse(&client)?;
+    tauri::async_runtime::spawn_blocking(move || session_groups::legacy_import_preview(client))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn legacy_link_import_apply(
+    client: String,
+    import_unrecoverable: bool,
+) -> Result<Value, String> {
+    let client = session_groups::SessionClient::parse(&client)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        session_groups::legacy_import_apply(client, import_unrecoverable)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn legacy_link_import_dismiss(client: String) -> Result<Value, String> {
+    let client = session_groups::SessionClient::parse(&client)?;
+    tauri::async_runtime::spawn_blocking(move || session_groups::legacy_import_dismiss(client))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
 // ---------------------------------------------------------------------------
 // 阶段 3：签到 + token 刷新
 // ---------------------------------------------------------------------------

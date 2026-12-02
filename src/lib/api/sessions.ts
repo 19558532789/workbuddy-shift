@@ -1,5 +1,8 @@
 import type {
   DiscardedSessionWrite,
+  LegacyLinkImportPreview,
+  LegacyLinkImportReport,
+  LegacyLinkImportStatus,
   PendingSessionWrite,
   Session,
   SessionCopyReport,
@@ -299,4 +302,57 @@ export async function pendingSessionWrites(): Promise<PendingSessionWrite[]> {
  */
 export function discardSessionWrite(operationId: string): Promise<DiscardedSessionWrite> {
   return call("session_discard_write", { operationId });
+}
+
+// ---------------------------------------------------------------------------
+// 旧版关联导入（issue #58）
+// ---------------------------------------------------------------------------
+
+/**
+ * 首次检测：只回答「有没有旧版关联数据、多少组多少成员」，不写任何文件。
+ *
+ * 界面用它决定要不要提示一次；提示可以被「稍后再看」关掉，但关掉只是不再主动提示，
+ * 设置页的手动入口照旧可用。
+ */
+export function legacyLinkImportStatus(
+  client: SessionGroupClient = "workbuddy",
+): Promise<LegacyLinkImportStatus> {
+  return call("legacy_link_import_status", { client });
+}
+
+/**
+ * 分类预览：四类分组 + 汇总计数 + 待写入规模（只读）。
+ *
+ * 「能不能导」由后端一处判定，前端只负责展示；执行时后端会重新算一遍，
+ * 因此预览与执行不会因为中间状态变化而各说一套。
+ */
+export function legacyLinkImportPreview(
+  client: SessionGroupClient = "workbuddy",
+): Promise<LegacyLinkImportPreview> {
+  return call("legacy_link_import_preview", { client });
+}
+
+/**
+ * 执行导入：写入关联组与（能证明的）配对同步进度。
+ *
+ * `importUnrecoverable` 决定是否连「历史进度不可恢复」的组一起导入——那些组的成员关系
+ * 仍会保留，只是不写同步进度。后端可中断、可重试、幂等：重复导入计入 `alreadyPresentGroups`
+ * 而不是把同一批组写两遍。
+ */
+export function legacyLinkImportApply(args: {
+  client?: SessionGroupClient;
+  importUnrecoverable: boolean;
+}): Promise<LegacyLinkImportReport> {
+  if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
+  return call("legacy_link_import_apply", {
+    client: args.client ?? "workbuddy",
+    importUnrecoverable: args.importUnrecoverable,
+  });
+}
+
+/** 记下「稍后再看」：只影响是否再主动提示，不影响能否导入。 */
+export function legacyLinkImportDismiss(
+  client: SessionGroupClient = "workbuddy",
+): Promise<{ dismissed: boolean }> {
+  return call("legacy_link_import_dismiss", { client });
 }

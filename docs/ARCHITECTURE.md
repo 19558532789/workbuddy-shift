@@ -74,8 +74,21 @@ Workspace 成员与共享依赖版本见根 [`Cargo.toml`](../Cargo.toml)。
 | 主题 | 模块（`src/modules/` 下） |
 | --- | --- |
 | 账号与切换 | `account/`（`store`/`display`/`identity`）、`auth_file/`（`read`/`sync`）、`switch/`（`plan`/`execute`）、`variant.rs`（档位单一来源）、`oauth.rs`、`export_import/`（`export`/`import`）；`process/`（`mod.rs` 公共入口 + `windows/`（进程/注册表/解析）+ `win_close.rs`（Windows 可见窗口 `SC_CLOSE` 投递与窗口标题探测，当前由 `vscode_ext` 使用，二期接入其余客户端）+ `windows/self_guard.rs`（关进程前的自我保护：进程内 Toolhelp32 快照取祖先链 + `IsProcessInJob` 探测、fail-closed 判定与拒绝文案）+ `macos.rs`） |
-| 会话复制 / 同步 / 恢复 | `session/mod.rs`（公共入口与共享口径）、`session/paths.rs`（存储/数据根与命名空间）、`session/query.rs`（会话列表、DB 探测与会话行存活索引 `LiveSessionRows`）、`session/copy/{mod,body,db,db_spaces,plan,plan_prepare,plan_execute,repair}.rs`、`session/exec/{mod,backup,write,write_replay}.rs`、`session/sync/{mod,preview,liveness,plan,wait}.rs`、`session/recovery.rs`、`session/discard.rs`（手动结束卡住的同步记录）、`session/run.rs`、`session/tests/`、`session_backup.rs`、`session_groups/`（`view` 列表/详情、`liveness` 插件/IDE 的组级存活汇总与清理拒绝原因、`sync` 配对、`sync_all` 跨组安全批量（一次确认同步所有可安全快进的副本，分歧组整组跳过、编辑器只关/开一次）、`members` 成员操作、`graph` 统一批次、`maintenance` 失效组清理、`jetbrains_guard` 切换前的组一致性守卫） |
-| 会话关联存储与判定 | `session_link.rs`（模块声明与 re-export）与其子模块 `session_link/{content,content_repair,link_store,link_store/{baseline,store},operation_log,preview,sync_decision}.rs`、`session_link/tests/` |
+| 会话复制 / 同步 / 恢复 | `session/mod.rs`（公共入口与共享口径）、`session/paths.rs`（存储/数据根与命名空间）、`session/query.rs`（会话列表、DB 探测与会话行存活索引 `LiveSessionRows`）、`session/copy/{mod,body,db,db_spaces,plan,plan_prepare,plan_execute,repair}.rs`、`session/exec/{mod,backup,write,write_replay}.rs`、`session/sync/{mod,preview,liveness,plan,wait}.rs`、`session/recovery.rs`、`session/discard.rs`（手动结束卡住的同步记录）、`session/run.rs`、`session/tests/`、`session_backup.rs`、`session_groups/`（`view` 列表/详情、`liveness` 插件/IDE 的组级存活汇总与清理拒绝原因、`sync` 配对、`sync_all` 跨组安全批量（一次确认同步所有可安全快进的副本，分歧组整组跳过、编辑器只关/开一次）、`members` 成员操作、`graph` 统一批次、`maintenance` 失效组清理、`jetbrains_guard` 切换前的组一致性守卫、`legacy_import` 旧版关联导入的宿主门面（WorkBuddy 专用：`legacy_import_{status,preview,apply,dismiss}`） |
+| 会话关联存储与判定 | `session_link.rs`（模块声明与 re-export）与其子模块 `session_link/{content,content_repair,link_store,link_store/{baseline,store},operation_log,preview,sync_decision}.rs`、`session_link/legacy_import/`（`detect` 只读识别旧版目录与旧摘要算法 / `preview` 四类分类与计划装配 / `recover` 单个配对基线的正文证明与重算 / `apply` 两阶段提交与中断恢复）、`session_link/tests/` |
+
+会话关联的**旧版导入**（issue #58）单独说清三件事，避免下次误改：
+
+1. 旧主表与当前主表**都写 `version = 1`**，但正文归一化规则不同（会话 id 占位符与总摘要
+   域前缀都换了，具体字符串只在 `legacy_import/detect.rs` 的两个常量里出现一次），
+   因此旧基线**不能**直接当新格式读；
+   导入必须先用旧算法校验旧基线自洽，再用成员正文作证据（旧摘要是有序前缀）重算新摘要；
+2. 只导 WorkBuddy 命名空间；旧版为 VS Code 插件 / CodeBuddy IDE 各存的一份只做只读识别，
+   在预览里标注「属于其它宿主，本轮不导入」；
+3. 落盘顺序固定为「中间态标记 → 基线 → 主表」。中断时会出现「有基线、没主表」，
+   `link_store::store::has_unfinished_traces` 只在该标记存在时豁免这类现场（否则主文件一旦
+   缺失就整库不可写，用户只能手工删掉自己刚导入的进度）。重跑同一份导入幂等：已提交的组
+   归入「已存在」，计数不叠加。
 | 其它客户端 | `codebuddy_cli/`（`state`/`settings`/`helper`/`switch`）、`codebuddy_ide/`、`codebuddy_cn_ide/`、`codebuddy_ide_session/`、`codebuddy_ide_session_sync/`、`vscode_ext/`、`vscode_session/`、`vscode_session_sync/`（`index` 工作区索引四态/定位/会话目录证据、`liveness` 会话存活判定（三处消费方共用）、`register` 复制后登记、`preview` 预览、`plan`/`exec` 同步、`backup` 回滚）、`vscode_session_link/`、`vscode_cn_inject/`、`jetbrains/`（`mod/status/switch/detect/...`，`diagnose` 输出切换前诊断与阻断原因） |
 | 存储查看与清理 | `storage/`（`catalog` 分类聚合、`snapshot` 单次遍历快照（总览/会话/回收站共用）、`protected` 受保护目录判定与延迟计量、`reveal` 文件管理器定位（`scope=storage` 白名单 / `scope=cwd` 只读任意绝对目录）、`roots/` 白名单根） |
 | 限额 | `limits/`（`scan` 日志扫描、`parse/{mod,workbuddy,ide_cli}` 解析分类、`ledger/{mod,cache,payload}` 台账与缓存、`payload` 输出、`vscode_ext` VS Code 插件日志能力探测（只诊断，不产出限额条目））、`rate_limit_events/`（`state`/`parse`/`watch`）、`rate_limit_hook/`（`install`/`uninstall`/`status`） |
@@ -235,7 +248,7 @@ channel 由 `scripts/check-companion-contract.mjs` 校验。
 | `workbuddy_exe.json`、`codebuddy_cn_app.json`、`codebuddy_ide_app.json` | 各客户端安装路径缓存 |
 | `codebuddy_ide.json`、`codebuddy_cn_ide.json`、`vscode_ext.json`、`jetbrains.json` | 各客户端当前账号 / 切换状态 |
 | `github_config.json`、`notifications.json`、`error.log` | 更新代理配置、提示存档、前端错误日志 |
-| `session_links.json`、`session-links/` | WorkBuddy 关联组、基线、操作日志、预览凭据 |
+| `session_links.json`、`session-links/` | WorkBuddy 关联组、基线、操作日志、预览凭据；`session-links/legacy-import-pending.json`（旧版导入的中间态标记）、`session-links/legacy-import-notice.json`（「稍后再看」） |
 | `vscode_session_links.json`、`vscode-session-links/` | VS Code 插件同构存储 |
 | `codebuddy_ide_session_links.json`、`codebuddy-ide-session-links/` | CodeBuddy IDE 同构存储 |
 | `locks/` | 跨进程锁：`session-ops-{variant}.lock` / `session-links.lock`（会话操作，顺序见 `session_link.rs` 文件头）、`credentials.lock`（凭据写入：切号写回 ↔ 令牌刷新回写同一把锁，见 `auth_file/sync.rs` 文件头） |
@@ -500,7 +513,7 @@ WorkBuddy 的会话复制需要「正文 + `workbuddy.db` sessions 表」同时�
 | `crates/wb-shift-core/src/modules/automation_sync.rs` | 761 | 定时任务同步 | 只读统计、备份、复制、暂停与设置读写共用同一份 `automations` 列清单与判定函数，拆开会让「跳过的任务」与「复制的列」口径分叉；其中约 300 行为单测。 | 下一轮把 `tests` 段拆到 `automation_sync_tests.rs` 即可回落到 500 行内。 |
 | `crates/wb-shift-core/src/modules/refresh.rs` | 4710 | 认证刷新 | 失败分级、标记自愈、单飞与退避共用同一份账号库读写与 `accounts.json` 语义；拆开会让「写标记」与「清标记」读到不同版本。T01 加入 live 认证文件的 adopt / skip 判定（`decide_live_action`），它必须在 `credentials.lock` 内与抢锁、重读、写回同处一个临界区，与刷新主路径分开就会把「锁外读到的旧新鲜度」放回来。0.7.5 的保活策略（阈值 + 比例兜底 + 分片 + 抖动，`keepalive_should_process` 一族纯函数）也落在这里：判据必须与 `run_keepalive_cycle` 的候选筛选、每轮 `now` 与抖动 seed 同处一个文件，否则「同一轮里分片号换掉」这类问题看不出来；测试约占 45%。 | 下一轮把 `verify_*` 复核调度抽到 `refresh/verify.rs`；adopt 判定与刷新主路径保持同文件（同一把锁、同一个临界区）。 |
 | `crates/wb-shift-core/src/modules/config/configs/bundle.rs` | 887 | 设置包 | 导出/导入四份配置的白名单、整体拒绝语义、导入前备份与「键名 → 文件」映射共用一份 `SETTINGS_BUNDLE_KEYS`；拆开会让白名单与写入路径各持一份，出现「校验过的键」与「写下去的键」不一致。0.7.5 起 `pick_config` 只按白名单**构造**输出对象（不再「在默认值对象上覆盖」）：保活政策版本这类内部字段一旦被导出，导入侧会当成未知字段整包拒掉，而把它们加进白名单又会让老设置包「缺字段」。同一轮把包版本提到 2：`checkin.keepalive_days` 的 `0` 从「每轮全量轮换」变成「关闭后台保活」，导入按包版本（1 / 2）迁移，判据与读配置路径共用 `rewrite_legacy_keepalive_days`，且**迁移边界是独立常量** `KEEPALIVE_BUNDLE_SEMANTICS_VERSION`（不与「包形状版本」`SETTINGS_BUNDLE_VERSION` 混用：将来形状版本涨到 3 时，v2 包里的 `0` 仍是显式关闭）；三个版本迁移用例与既有拒绝用例共用同一套 `temp_paths` / `checkin_payload` 夹具，测试约占四成半。 | 配置项增加时先抽「键表 + 校验」，读写流程留在本文件；`ACCEPTED_BUNDLE_VERSIONS` 再增长时把「版本 = 迁移动作」抽成表驱动的 `bundle/migrate.rs`。 |
-| `crates/wb-shift-server/src/api/dto.rs` | 604 | 请求体 DTO | 宿主层所有 `#[serde(rename_all = "camelCase")]` 请求体集中在一处，字段名必须与 Tauri command 参数逐字一致（`check-api-contract.mjs` 逐条比对）；按域拆文件会让「一份 DTO 一个文件」，但契约校验要与命令表整表对照，拆开反而要维护映射。 | 域继续增多时按业务域拆 `dto/{settings,sessions,accounts}.rs`，`mod.rs` 只做重导出。 |
+| `crates/wb-shift-server/src/api/dto.rs` | 625 | 请求体 DTO | 宿主层所有 `#[serde(rename_all = "camelCase")]` 请求体集中在一处，字段名必须与 Tauri command 参数逐字一致（`check-api-contract.mjs` 逐条比对）；按域拆文件会让「一份 DTO 一个文件」，但契约校验要与命令表整表对照，拆开反而要维护映射。issue #58 新增两个旧版导入请求体（`LegacyLinkImportScopeRequest` / `LegacyLinkImportApplyRequest`）后 604→625。 | 域继续增多时按业务域拆 `dto/{settings,sessions,accounts}.rs`，`mod.rs` 只做重导出。 |
 | `crates/wb-shift-core/src/modules/session/sync/preview.rs` | 1144 | 同步预览 | 判定、指纹缓存、预览凭据绑定三者共享同一份内容身份（`ContentStamp`），拆开会让缓存键与判定前提分叉。 | 下一轮把 `PreviewDecision*` 缓存段抽到 `preview/cache.rs`。 |
 | `crates/wb-shift-core/src/modules/session_link/content.rs` | 1869 | 正文解析 | 严格校验、容错修复、指纹与摘要必须读同一份规范化后的记录序列，拆开会让「预览的摘要」与「执行的正文」不是同一份。本轮加入「比较口径」`comparable_line_digests`（把复制/同步写目标时的末条归一签名折算成确定性形式），它必须与存储口径（`line_digests`/`total_digest`）在读同一行的同一个循环里算出，两套口径分开维护正是不拆的理由。 | 下一轮把指纹/缓存段抽到 `content/fingerprint.rs`；比较口径随 `normalize_jsonl` 留在本文件。 |
 | `crates/wb-shift-core/src/modules/session_link/content_repair.rs` | 563 | 正文容错修复 | 「粘连拆行 / 末行截断 / NUL 填充 / 跨行合并 / 显式跳过」五类判据共用同一份切行与流式解析逻辑（`split_parts` / `classify_*` / `try_rejoin`），它们必须对「同一行算不算可修」给出同一答案；拆开会让修复策略出现第二份口径。 | R8 起按「无损（合并 / 拆行 / 剥 NUL）」与「有损（末行截断 / 跳过）」分组注释；再增长时按这两组拆子模块。 |
