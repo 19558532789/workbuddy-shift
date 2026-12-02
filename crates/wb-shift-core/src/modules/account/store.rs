@@ -61,6 +61,15 @@ pub fn save_accounts(accounts: &[Value]) -> std::io::Result<()> {
     save_accounts_to_path(&accounts_file(), accounts)
 }
 
+/// 写回**指定**账号库文件（原子写）。
+///
+/// 与 [`save_accounts`] 同一份实现（父目录自动创建 + 原子写），供「路径由调用方注入」的
+/// 场景使用：原位重登（`relogin::apply_relogin_at`）的沙箱与单测必须写到临时文件，
+/// 否则会踩到真实账号库。不要在别处另写一份 `serde_json::to_string_pretty` + 写文件。
+pub fn save_accounts_at(path: &Path, accounts: &[Value]) -> std::io::Result<()> {
+    save_accounts_to_path(path, accounts)
+}
+
 /// 按 id 或 uid 查找账号。
 pub fn find_account(account_id: &str) -> Option<Value> {
     find_account_in(&load_accounts(), account_id)

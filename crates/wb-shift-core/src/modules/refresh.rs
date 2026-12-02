@@ -1322,6 +1322,20 @@ fn forget_pending_credentials(identity: &str) {
     pending_credentials_store().remove(identity);
 }
 
+/// 丢弃某账号的进程内待落盘凭据（登录态被**整代**替换时调用，如原位重登）。
+///
+/// 为什么需要显式清理：落盘失败留下的那一代只有在「调用方手里的 RT 仍是那次被消耗的值」
+/// 时才会被 [`overlay_pending_credentials`] 采用，重登后新 RT 必然不等于它，缓存理论上
+/// 会自己失效。但用户刚重新登录、盘上已经是全新一代，把一个注定不会被采用的缓存留在
+/// 进程里，只会在下次排查「这个账号到底用哪一代令牌」时多出一条无法解释的状态。
+///
+/// 按账号身份（`id` 优先、回退 `uid`，与缓存键同口径）整体删除；没有缓存时是空操作。
+pub fn discard_pending_credentials(account: &Value) {
+    if let Some(identity) = account_identity(account) {
+        forget_pending_credentials(&identity);
+    }
+}
+
 /// 若调用方手里的 RT 仍是「已被消耗」的那一个，用进程内新凭据替换（返回是否替换过）。
 ///
 /// 三个分支必须分清：
