@@ -771,6 +771,137 @@ fn throttled_event_shows_count_and_outcomes_sum_by_count() {
     std::fs::remove_dir_all(&dir).expect("清理临时目录");
 }
 
+/// issue #202：`persist_failed`（续期成功但没落盘）必须在 `[刷新与保活]` 里可见，
+/// 且**不能**被算进成功（`refreshed`），也不是账号失效（`refresh_failed`）。
+#[test]
+fn refresh_section_counts_persist_failed_without_crediting_success() {
+    let (dir, log) = temp_log("refresh-persist-failed");
+    std::fs::write(&log, "").expect("空日志");
+    let event = |action: &str, reason: &str, count: usize| facts::CredentialEvent {
+        ts: 1_700_000_000_123,
+        account: 1,
+        variant: "cn".to_string(),
+        action: action.to_string(),
+        reason: reason.to_string(),
+        count,
+    };
+    let facts = ReportFacts {
+        credential_events: vec![
+            event(
+                crate::modules::credential_events::ACTION_PERSIST_FAILED,
+                crate::modules::credential_events::REASON_ACCOUNT_WRITE_FAILED,
+                2,
+            ),
+            event(
+                crate::modules::credential_events::ACTION_REFRESHED,
+                crate::modules::credential_events::REASON_OK,
+                1,
+            ),
+        ],
+        keepalive_days: Some(7),
+        ..Default::default()
+    };
+    let report = build_report(&input(), &base_sources(log, facts));
+
+    assert!(
+        report.contains("persist_failed=2"),
+        "未计入成功的次数必须出现在 outcome 计数里：\n{report}"
+    );
+    // 只有那 1 条真成功的算进 `refreshed`：没落盘的那 2 次不许混进去。
+    assert!(
+        report.contains("refreshed=1 "),
+        "refreshed 只能统计真正落盘的成功：\n{report}"
+    );
+    assert!(
+        report.contains("refresh_failed=0"),
+        "落盘失败不是账号失效，不能记成 refresh_failed：\n{report}"
+    );
+    // 说明行要给出「为什么没算成功 + 查什么」。
+    assert!(
+        report.contains("账号库写入失败: 2 次"),
+        "缺少落盘失败的说明行：\n{report}"
+    );
+    assert!(
+        report.contains("已从成功计数中排除"),
+        "说明行必须点明未计入成功：\n{report}"
+    );
+    assert!(
+        report.contains("磁盘空间与账号库文件权限"),
+        "说明行必须给出可操作下一步：\n{report}"
+    );
+
+    std::fs::remove_dir_all(&dir).expect("清理临时目录");
+}
+
+/// 计数行只在真的发生落盘失败时多出一行；没有该事件时报告逐行保持原样。
+#[test]
+fn refresh_section_omits_persist_failed_line_when_absent() {
+    let (dir, log) = temp_log("refresh-no-persist-failed");
+    std::fs::write(&log, "").expect("空日志");
+    let facts = ReportFacts {
+        credential_events: vec![facts::CredentialEvent {
+            ts: 1_700_000_000_123,
+            account: 1,
+            variant: "cn".to_string(),
+            action: crate::modules::credential_events::ACTION_REFRESHED.to_string(),
+            reason: crate::modules::credential_events::REASON_OK.to_string(),
+            count: 1,
+        }],
+        keepalive_days: Some(7),
+        ..Default::default()
+    };
+    let report = build_report(&input(), &base_sources(log, facts));
+    assert!(
+        !report.contains("账号库写入失败"),
+        "没有该事件时不该冒出说明行：\n{report}"
+    );
+    assert!(report.contains("persist_failed=0"), "{report}");
+
+    std::fs::remove_dir_all(&dir).expect("清理临时目录");
+}
+
+/// outcome 计数名必须**全部**是凭据事件里真实存在的 action。
+///
+/// 回归保护：旧实现手写 `temporarily_failed` / `failed` 两名字面量，而事件日志里写的是
+/// `refresh_failed`，于是这两项恒为 0 —— 「吊销了 3 个账号」在报告里显示 `failed=0`。
+#[test]
+fn outcome_counts_names_are_real_actions() {
+    let events = vec![
+        facts::CredentialEvent {
+            ts: 1,
+            account: 1,
+            variant: "cn".to_string(),
+            action: crate::modules::credential_events::ACTION_REFRESH_FAILED.to_string(),
+            reason: crate::modules::credential_events::REASON_INVALID_GRANT.to_string(),
+            count: 3,
+        },
+        facts::CredentialEvent {
+            ts: 2,
+            account: 2,
+            variant: "cn".to_string(),
+            action: crate::modules::credential_events::ACTION_PERSIST_FAILED.to_string(),
+            reason: crate::modules::credential_events::REASON_ACCOUNT_WRITE_FAILED.to_string(),
+            count: 2,
+        },
+    ];
+    let counts = facts::outcome_counts(&events);
+    for (name, _) in &counts {
+        assert!(
+            crate::modules::credential_events::ACTIONS.contains(name),
+            "`{name}` 不是凭据事件的 action 取值，这一项在报告里永远是 0"
+        );
+    }
+    let get = |wanted: &str| {
+        counts
+            .iter()
+            .find(|(name, _)| *name == wanted)
+            .map(|(_, count)| *count)
+    };
+    assert_eq!(get("refreshed"), Some(0), "没有 refreshed 事件就是 0");
+    assert_eq!(get("refresh_failed"), Some(3), "吊销按 count 求和");
+    assert_eq!(get("persist_failed"), Some(2), "落盘失败按 count 求和");
+}
+
 /// R12 / #54：诊断包要能自证「已摘除 N 条失效基线」（对外承诺的一条）。
 #[test]
 fn report_prints_removed_dangling_baselines() {

@@ -71,7 +71,8 @@ fn http_client() -> &'static reqwest::Client {
 /// 行为对齐 Python 版：
 /// - 2xx 且 body 是 JSON：原样返回解析结果；
 /// - HTTP 错误且 body 是 JSON：原样返回其 JSON（业务码一个都不动），只清掉「夹带网页
-///   正文的文案」（[`sanitize_error_payload`]）；
+///   正文的文案」（[`sanitize_error_payload`]），并在 401 + Bearer 鉴权错误时把档位
+///   提升为 `login_expired`（与下面非 JSON 分支同一套判据，issue #56）；
 /// - body 不是 JSON（整页 HTML 登录页 / 网关错误页 / 空响应 / 纯文本）：交给
 ///   [`super::failure::failure_response`] 口径（结合 `WWW-Authenticate` 头）统一分类，
 ///   **绝不把正文塞进 `message`**（issue #189）；
@@ -154,7 +155,12 @@ pub async fn http_request_with_proxy(
                     if (200..300).contains(&status) {
                         payload
                     } else {
-                        sanitize_error_payload(status, payload)
+                        // 必须把 `WWW-Authenticate` 一起传下去（issue #56）：网关的
+                        // 「401 + Bearer error="invalid_token"」是判定「登录已失效」的
+                        // 唯一信号，而网页有时被塞在 JSON 的 `message` / `data.message`
+                        // 里而不是直接当正文返回。漏传这一项，这条响应就只能落到
+                        // 「网关拦截」档，用户看不到「去重新登录」。
+                        sanitize_error_payload(status, payload, www_authenticate.as_deref())
                     }
                 }
                 // 不是 JSON：整页 HTML（登录页 / 网关错误页）、空响应、纯文本。

@@ -123,6 +123,10 @@ pub use store::{
     save_accounts, upsert_account,
 };
 
+/// 单测用的落盘失败注入点（只在 `cfg(test)` 下存在，见 [`store::fail_injection`]）。
+#[cfg(test)]
+pub(crate) use store::fail_injection;
+
 #[cfg(test)]
 mod tests {
     use super::*;
