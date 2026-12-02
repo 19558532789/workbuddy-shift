@@ -31,6 +31,10 @@ pub(crate) struct SwitchRequest {
     pub(crate) copy_session_ids: Vec<String>,
     /// `[{groupId, previewToken, mode}]`，具体形状由 `session::parse_sync_selections` 校验。
     pub(crate) sync_selections: Option<Value>,
+    /// 认领后补齐归档（issue #61 方案 2）：缺省 / `null` / `false` 都保持原语义。
+    ///
+    /// 与 Tauri command 的 `archiveClaimed` 同名同义（`check-api-contract` 逐字校验）。
+    pub(crate) archive_claimed: Option<bool>,
 }
 
 impl Default for SwitchRequest {
@@ -42,6 +46,8 @@ impl Default for SwitchRequest {
             share_sessions: false,
             copy_session_ids: Vec::new(),
             sync_selections: None,
+            // 缺省即关闭：不替用户归档，也不会因此改动目标账号的会话状态。
+            archive_claimed: None,
         }
     }
 }

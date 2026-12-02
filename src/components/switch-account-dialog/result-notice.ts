@@ -105,6 +105,18 @@ export function notifySwitchResult({
   if (skippedItems.length > 0) parts.push(`跳过 ${skippedItems.length} 个会话`);
   if (syncErrors.length > 0) parts.push(`会话同步失败 ${syncErrors.length} 个`);
   if (res.backup) parts.push(`备份: ${res.backup}`);
+  // 归档补齐（issue #61）：已归档 / 待同步 / 跳过分别计数——只报总数会让用户以为
+  // 「跳过的也归档了」。没有该回执（未勾选）时整段不出现。
+  const archiveReport = res.sessionArchive;
+  const archivedItems = archiveReport?.archived ?? [];
+  const archivePending = archiveReport?.pending ?? [];
+  const archiveSkipped = archiveReport?.skipped ?? [];
+  const archivedCount = archivedItems.filter((item) => !item.noop).length;
+  const archiveNoopCount = archivedItems.length - archivedCount;
+  if (archivedCount > 0) parts.push(`已补齐归档 ${archivedCount} 个会话`);
+  if (archiveNoopCount > 0) parts.push(`${archiveNoopCount} 个会话本来已归档`);
+  if (archivePending.length > 0) parts.push(`待同步 ${archivePending.length} 个会话`);
+  if (archiveSkipped.length > 0) parts.push(`跳过 ${archiveSkipped.length} 个会话（归档）`);
   // 成功清理：临时备份已回收，不再展示可还原路径；待清理项单独提示，不写进成功文案。
   toast.success(`已切换至「${nickname}」`, {
     description: parts.length ? parts.join("；") : `${variantAppName(accountVariant(account))} 已重启为目标账号。`,
@@ -182,6 +194,37 @@ export function notifySwitchResult({
       description: "已保留操作记录与备份，下次切换会先恢复；恢复完成前不会再改动目标账号的内容。",
     });
   }
+  // 归档补齐里没做成的那部分：待同步是「来源还没归档」（不是错误），跳过与失败必须给原因，
+  // 否则用户只看到「已补齐归档 1 个」，不知道剩下的为什么没动。
+  const archiveSessionLabel = (sourceSessionId?: string) =>
+    sourceSessionId
+      ? sessions.find((known) => known.id === sourceSessionId)?.title || sourceSessionId
+      : "全部会话";
+  const archiveIssues = [
+    ...(archiveReport?.errors ?? []).map(
+      (item) => `${archiveSessionLabel(item.sourceSessionId)}：${item.error}`,
+    ),
+    ...archiveSkipped.map((item) => `${archiveSessionLabel(item.sourceSessionId)}：${item.reason}`),
+  ];
+  if (archiveIssues.length > 0) {
+    if ((archiveReport?.errors ?? []).length > 0) {
+      toast.error("部分会话没有补齐归档", { description: archiveIssues.join("；") });
+    } else {
+      toast.warning("有会话没有补齐归档（已跳过）", { description: archiveIssues.join("；") });
+    }
+  }
+  if (archivePending.length > 0) {
+    toast.warning("有会话等来源归档后再同步", {
+      description: archivePending
+        .map((item) => `${archiveSessionLabel(item.sourceSessionId)}：${item.reason}`)
+        .join("；"),
+    });
+  }
+  if (archiveReport?.needsRecovery) {
+    toast.error("有归档写入没有完成", {
+      description: "已保留操作记录与备份，下次切换会先恢复；恢复完成前不会再改动目标账号的内容。",
+    });
+  }
   // 未完成的会话写入：可重试项只提示，阻断项由后端直接返回错误。
   const recoveryIssues = res.sessionRecovery?.needsRecovery ?? [];
   if (recoveryIssues.length > 0) {
@@ -193,6 +236,7 @@ export function notifySwitchResult({
   const temporaryFiles = dedupeTemporaryFiles([
     ...(copyReport?.temporaryFiles ?? []),
     ...(syncReport?.temporaryFiles ?? []),
+    ...(archiveReport?.temporaryFiles ?? []),
     ...(res.sessionRecovery?.temporaryFiles ?? []),
   ]);
   const pendingFiles = temporaryFiles.filter((item) => item.state === "cleanupPending");
