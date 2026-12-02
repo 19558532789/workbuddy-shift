@@ -588,6 +588,77 @@ fn credential_health_line_lists_states_without_identity() {
     std::fs::remove_dir_all(&dir).expect("清理临时目录");
 }
 
+/// `[刷新与保活]`：**关闭保活**与「很久没跑」必须能区分开。
+///
+/// 关闭后事件日志不再增长，若照旧渲染「距上次事件多久」，报告会永远显示「N 天前」——
+/// 支持场景里会被当成「保活坏了」。因此 `keepalive_days <= 0` 时只改这一行为
+/// 「后台保活已关闭」，其余字段（outcome 计数等）保持不变。
+#[test]
+fn refresh_section_distinguishes_disabled_keepalive_from_stale() {
+    let (dir, log) = temp_log("refresh-section");
+    std::fs::write(&log, "").expect("空日志");
+    // 最后一次凭据事件在 10 天前：关闭保活后就是这个形态（不会再更新）。
+    let events = vec![facts::CredentialEvent {
+        ts: 1_700_000_000_123 - 10 * 86_400_000,
+        account: 1,
+        variant: "cn".to_string(),
+        action: "refreshed".to_string(),
+        reason: "ok".to_string(),
+        count: 1,
+    }];
+    let line_for = |keepalive_days: Option<i64>| {
+        let facts = ReportFacts {
+            credential_events: events.clone(),
+            keepalive_days,
+            ..Default::default()
+        };
+        let report = build_report(&input(), &base_sources(log.clone(), facts));
+        report
+            .lines()
+            .find(|line| line.contains("最近一轮保活"))
+            .unwrap_or_else(|| panic!("缺少「最近一轮保活」行：\n{report}"))
+            .trim()
+            .to_string()
+    };
+
+    // 关闭：说清是「已关闭」，不再渲染天数。负值与 0 同义（保活实现用 `<= 0` 判关闭，
+    // 手编配置写负数时报告不能显示成「N 天前」）。
+    for days in [0, -1, i64::MIN] {
+        let disabled = line_for(Some(days));
+        assert_eq!(
+            disabled, "最近一轮保活: 后台保活已关闭",
+            "keepalive_days={days} 应当渲染成已关闭"
+        );
+    }
+
+    // 未关闭：保持原口径（距上次事件多久）。
+    let enabled = line_for(Some(7));
+    assert!(
+        enabled.contains("10d 前"),
+        "启用保活时应给出距上次事件的时间：{enabled}"
+    );
+
+    // 读不到配置：退化成改造前的口径，不得误报「已关闭」。
+    for days in [None, Some(1), Some(3)] {
+        let line = line_for(days);
+        assert!(
+            !line.contains("已关闭"),
+            "keepalive_days={days:?} 不得渲染成已关闭：{line}"
+        );
+    }
+
+    // 关闭时其它字段一字不改（outcome 计数仍在）。
+    let facts = ReportFacts {
+        credential_events: events.clone(),
+        keepalive_days: Some(0),
+        ..Default::default()
+    };
+    let report = build_report(&input(), &base_sources(log, facts));
+    assert!(report.contains("outcome 计数: refreshed=1"), "{report}");
+
+    std::fs::remove_dir_all(&dir).expect("清理临时目录");
+}
+
 /// 推断来源用中文后缀标注：无 `credentialSource` 但含 `auth` + `account` → `local（推断）`；
 /// 显式 `credentialSource: "local"` 不带后缀（有据可查的就不该说成推断）。
 #[test]
