@@ -100,6 +100,7 @@ const ROUTES: Record<string, Route> = {
   list_account_sessions: { method: "GET", path: "/api/sessions/account" },
   copy_sessions: { method: "POST", path: "/api/sessions/copy" },
   copy_sessions_cross: { method: "POST", path: "/api/sessions/copy-cross" },
+  preview_session_copy: { method: "POST", path: "/api/sessions/copy-preview" },
   session_links_preview: { method: "POST", path: "/api/session-links/preview" },
   session_links_preview_cross: { method: "POST", path: "/api/session-links/preview-cross" },
   session_pending_writes: { method: "GET", path: "/api/session-writes/pending" },

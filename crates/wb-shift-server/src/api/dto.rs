@@ -194,6 +194,10 @@ pub(crate) struct CopySessionsRequest {
     ///
     /// 缺省 false = fail-closed：坏行照旧拒绝，客户端不会在用户不知情时丢记录。
     pub(crate) drop_damaged_lines: bool,
+    /// 用户**显式勾选**的迁移项（issue #59）：命中的会话改归属、保留原 id。
+    ///
+    /// 缺省为空 = 全部按复制处理（与改造前逐字一致）。
+    pub(crate) migrate_session_ids: Vec<String>,
 }
 
 /// `POST /api/sessions/copy-cross`。
@@ -209,6 +213,21 @@ pub(crate) struct CopySessionsCrossRequest {
     pub(crate) copy_memory: bool,
     /// 显式允许跳过拦路的中间坏行（issue #45）：只由二次确认框的「跳过并继续」传 true。
     pub(crate) drop_damaged_lines: bool,
+    /// 用户**显式勾选**的迁移项（issue #59）：命中的会话改归属、保留原 id。
+    ///
+    /// 缺省为空 = 全部按复制处理（与改造前逐字一致）。
+    pub(crate) migrate_session_ids: Vec<String>,
+}
+
+/// `POST /api/sessions/copy-preview`。
+///
+/// `source_account_id` 缺省表示来源是当前登录账号（同档）；显式给出时按跨档入口处理。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct PreviewSessionCopyRequest {
+    pub(crate) source_account_id: Option<String>,
+    pub(crate) target_account_id: String,
+    pub(crate) session_ids: Vec<String>,
 }
 
 /// `POST /api/session-links/preview`。

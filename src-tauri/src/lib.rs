@@ -297,6 +297,7 @@ pub fn run() {
             commands::automation_tasks_summary,
             commands::copy_sessions,
             commands::copy_sessions_cross,
+            commands::preview_session_copy,
             commands::session_links_preview,
             commands::session_pending_writes,
             commands::session_discard_write,

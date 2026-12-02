@@ -167,6 +167,8 @@ export interface SessionCopyReport {
   targetVariant?: WbVariant;
   copied?: CopyResult[];
   alreadyLinked?: LinkedCopyResult[];
+  /** 本次迁移成功的会话（只在真的迁移了才出现该字段）。 */
+  migrated?: MigratedCopyResult[];
   errors?: { id: string; error: string }[];
   /** 仍有未完成的会话写入时为 true（失败项可重试，不会产生第二个副本）。 */
   needsRecovery?: boolean;
@@ -194,6 +196,69 @@ export interface SessionCopyReport {
   /** 工作记忆同步结果：只在勾选「同时复制工作记忆」时出现。 */
   memory?: SessionMemoryReport;
   error?: string;
+}
+
+/**
+ * 会话迁移结果（issue #59）：只出现在**用户显式勾选迁移**的那几条上。
+ *
+ * `sessionId` 恒等于 `id`（迁移保留原 id，源账号不再显示），与复制项的 `newId` 语义相反。
+ */
+export interface MigratedCopyResult {
+  id: string;
+  sessionId: string;
+  groupId: string;
+  /** 待清理位置（已清理为 null）。 */
+  backup?: string | null;
+  cleanupState?: string;
+  cleanupError?: string;
+}
+
+/**
+ * 复制 / 迁移预览的单条判定（`reuse` 表示执行后新增副本数为 0）。
+ *
+ * 三档分类是后端契约，前端只渲染、不自行推断：
+ * - `reuse`：目标账号已有这条会话，本次只登记关联；
+ * - `expected_new`：首次到该目标账号，执行会新增一份；
+ * - `needs_review`：证据不足（改名、正文分歧、成员失效…），执行结果不确定。
+ */
+export type SessionCopyPlan = "reuse" | "expected_new" | "needs_review";
+
+/** 一条会话的迁移资格（`allowed = false` 时必须展示 `reason`，由后端给原因）。 */
+export interface SessionMigrationOffer {
+  allowed: boolean;
+  reasonCode: string;
+  reason: string;
+}
+
+/** 预览里的一条：判定分类 + 迁移资格。 */
+export interface SessionCopyPreviewItem {
+  id: string;
+  title: string;
+  cwd: string;
+  plan: SessionCopyPlan;
+  reasonCode: string;
+  reason: string;
+  migration: SessionMigrationOffer;
+}
+
+/** 预览汇总计数（用于底部摘要与提示行）。 */
+export interface SessionCopyPreviewSummary {
+  reuse: number;
+  expectedNew: number;
+  needsReview: number;
+  /** 可迁移条数（只有 `expected_new` 且证据齐全才算）。 */
+  migratable: number;
+}
+
+/** 预览载荷（只读）：能力不满足时 `items` 为空，前端不应展示任何判定。 */
+export interface SessionCopyPreview {
+  supported: boolean;
+  sourceUid?: string;
+  targetUid?: string;
+  sourceVariant?: WbVariant;
+  targetVariant?: WbVariant;
+  items: SessionCopyPreviewItem[];
+  summary: SessionCopyPreviewSummary;
 }
 
 /** 切换前对未完成会话写入的恢复结果。 */

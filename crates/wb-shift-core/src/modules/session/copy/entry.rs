@@ -130,6 +130,30 @@ pub fn copy_sessions_for_switch_opts(
     )
 }
 
+/// [`copy_sessions_for_switch_opts`] + 主动迁移勾选集（issue #59）。
+///
+/// `migrate_session_ids` 里列出的会话改走迁移（改归属、保留原 id，源账号不再显示）；
+/// 其余照旧复制。传空切片时行为与 [`copy_sessions_for_switch_opts`] **逐字一致**——
+/// 这是"默认仍是复制"的唯一实现点，不要在别处再分叉一次。
+pub fn copy_sessions_for_switch_opts_with_migrate(
+    target_acc: &Value,
+    session_ids: &[String],
+    options: CopyOptions,
+    migrate_session_ids: &[String],
+) -> Result<Value, String> {
+    let variant = account::variant_of(target_acc);
+    let paths = SessionPaths::for_variant(variant);
+    copy_sessions_for_switch_at_with_options_and_migrate(
+        &paths,
+        variant,
+        target_acc,
+        session_ids,
+        options,
+        migrate_session_ids,
+        process::is_workbuddy_running,
+    )
+}
+
 /// 把勾选的会话从**显式源账号**复制到**显式目标账号**（跨档复制入口，design §2.1）。
 ///
 /// 与 [`copy_sessions_for_switch`] 的差异只在来源判定：源 uid 取自 `source_acc`，
@@ -155,6 +179,53 @@ pub fn copy_sessions_cross_opts(
     target_acc: &Value,
     session_ids: &[String],
     options: CopyOptions,
+) -> Result<Value, String> {
+    let source_variant = account::variant_of(source_acc);
+    let target_variant = account::variant_of(target_acc);
+    let source_paths = SessionPaths::for_variant(source_variant);
+    let target_paths = SessionPaths::for_variant(target_variant);
+    let source = CopySide {
+        paths: &source_paths,
+        variant: source_variant,
+        uid: account_uid(source_acc),
+        account_id: nonempty_text(
+            source_acc
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+        ),
+    };
+    let target = CopySide {
+        paths: &target_paths,
+        variant: target_variant,
+        uid: account_uid(target_acc),
+        account_id: nonempty_text(
+            target_acc
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+        ),
+    };
+    copy_sessions_cross_at_with_options(
+        source,
+        target,
+        session_ids,
+        options,
+        process::is_workbuddy_running,
+        SessionPaths::for_variant,
+    )
+}
+
+/// [`copy_sessions_cross_opts`] + 主动迁移勾选集（issue #59）。
+///
+/// 迁移只支持同档（`source_variant == target_variant`）：离档时两侧数据根不同，
+/// 正文与附件无法"原地保留"，资格判定会逐条禁用并给出原因码（见 `migrate`）。
+pub fn copy_sessions_cross_opts_with_migrate(
+    source_acc: &Value,
+    target_acc: &Value,
+    session_ids: &[String],
+    options: CopyOptions,
+    migrate_session_ids: &[String],
 ) -> Result<Value, String> {
     let source_variant = account::variant_of(source_acc);
     let target_variant = account::variant_of(target_acc);
@@ -190,11 +261,12 @@ pub fn copy_sessions_cross_opts(
                 .map(String::from),
         ),
     };
-    copy_sessions_cross_at_with_options(
+    copy_sessions_cross_at_with_options_and_migrate(
         source,
         target,
         session_ids,
         options,
+        migrate_session_ids,
         process::is_workbuddy_running,
         SessionPaths::for_variant,
     )
@@ -207,6 +279,27 @@ pub(in crate::modules::session) fn copy_sessions_cross_at_with_options(
     target: CopySide<'_>,
     session_ids: &[String],
     options: CopyOptions,
+    is_app_running: impl Fn(WbVariant) -> bool,
+    resolve_source_paths: impl Fn(WbVariant) -> SessionPaths,
+) -> Result<Value, String> {
+    copy_sessions_cross_at_with_options_and_migrate(
+        source,
+        target,
+        session_ids,
+        options,
+        &[],
+        is_app_running,
+        resolve_source_paths,
+    )
+}
+
+/// [`copy_sessions_cross_at_with_options`] + 迁移勾选集（跨档入口的真实实现）。
+pub(in crate::modules::session) fn copy_sessions_cross_at_with_options_and_migrate(
+    source: CopySide<'_>,
+    target: CopySide<'_>,
+    session_ids: &[String],
+    options: CopyOptions,
+    migrate_session_ids: &[String],
     is_app_running: impl Fn(WbVariant) -> bool,
     resolve_source_paths: impl Fn(WbVariant) -> SessionPaths,
 ) -> Result<Value, String> {
@@ -226,6 +319,7 @@ pub(in crate::modules::session) fn copy_sessions_cross_at_with_options(
         &target,
         session_ids,
         options,
+        migrate_session_ids,
         is_app_running,
         resolve_source_paths,
     )
@@ -242,6 +336,27 @@ pub(in crate::modules::session) fn copy_sessions_for_switch_at_with_options(
     target_acc: &Value,
     session_ids: &[String],
     options: CopyOptions,
+    is_app_running: impl Fn(WbVariant) -> bool,
+) -> Result<Value, String> {
+    copy_sessions_for_switch_at_with_options_and_migrate(
+        paths,
+        variant,
+        target_acc,
+        session_ids,
+        options,
+        &[],
+        is_app_running,
+    )
+}
+
+/// [`copy_sessions_for_switch_at_with_options`] + 迁移勾选集（同档入口的真实实现）。
+pub(in crate::modules::session) fn copy_sessions_for_switch_at_with_options_and_migrate(
+    paths: &SessionPaths,
+    variant: WbVariant,
+    target_acc: &Value,
+    session_ids: &[String],
+    options: CopyOptions,
+    migrate_session_ids: &[String],
     is_app_running: impl Fn(WbVariant) -> bool,
 ) -> Result<Value, String> {
     // 探测只对国际版生效（design D6 针对的是国际版数据根不同构）。国内版数据根与
@@ -283,7 +398,160 @@ pub(in crate::modules::session) fn copy_sessions_for_switch_at_with_options(
         &target,
         session_ids,
         options,
+        migrate_session_ids,
         is_app_running,
         SessionPaths::for_variant,
     )
+}
+
+// ---------------------------------------------------------------------------
+// 复制 / 迁移预览（issue #59，只读）
+// ---------------------------------------------------------------------------
+
+/// 预览「当前登录账号 → 目标账号」勾选的会话会**复用还是新增**（同档入口）。
+///
+/// 只读：不写关联存储、不写正文、不写数据库；`session_ids` 为空时返回空 `items`
+/// （前端在还没勾选时也会调一次，用 `supported` 判断能力）。
+pub fn session_copy_preview(
+    variant: WbVariant,
+    target_acc: &Value,
+    session_ids: &[String],
+) -> Result<Value, String> {
+    let paths = SessionPaths::for_variant(variant);
+    let target_uid = account_uid(target_acc);
+    if target_uid.is_empty() {
+        return Err("目标账号缺少 uid，无法预览会话".to_string());
+    }
+    let source_uid = current_user_uid_at(&paths.auth_file)
+        .ok_or_else(|| "未读取到本机登录态，无法确定来源账号".to_string())?;
+    if source_uid == target_uid {
+        return Err("当前账号与目标账号相同，无需预览会话".to_string());
+    }
+    let source_account_id = account_id_for_uid(&paths, &source_uid);
+    let target_account_id = nonempty_text(
+        target_acc
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+    );
+    session_copy_preview_at(
+        &paths,
+        variant,
+        &source_uid,
+        source_account_id,
+        &paths,
+        variant,
+        &target_uid,
+        target_account_id,
+        session_ids,
+    )
+}
+
+/// 预览「显式来源账号 → 显式目标账号」勾选的会话（跨档支持，与会话管理页一致）。
+pub fn session_copy_preview_cross(
+    source_acc: &Value,
+    target_acc: &Value,
+    session_ids: &[String],
+) -> Result<Value, String> {
+    let source_variant = account::variant_of(source_acc);
+    let target_variant = account::variant_of(target_acc);
+    let source_uid = account_uid(source_acc);
+    if source_uid.is_empty() {
+        return Err("来源账号缺少 uid，无法预览会话".to_string());
+    }
+    let target_uid = account_uid(target_acc);
+    if target_uid.is_empty() {
+        return Err("目标账号缺少 uid，无法预览会话".to_string());
+    }
+    if source_variant == target_variant && source_uid == target_uid {
+        return Err("来源账号与目标账号相同，无需预览会话".to_string());
+    }
+    let source_account_id = nonempty_text(
+        source_acc
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+    );
+    let target_account_id = nonempty_text(
+        target_acc
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+    );
+    session_copy_preview_at(
+        &SessionPaths::for_variant(source_variant),
+        source_variant,
+        &source_uid,
+        source_account_id,
+        &SessionPaths::for_variant(target_variant),
+        target_variant,
+        &target_uid,
+        target_account_id,
+        session_ids,
+    )
+}
+
+/// 预览的可注入实现（单测注入临时双档目录）。
+///
+/// 能力探测与复制同口径（国际版数据根不同构时 `supported = false`，此时不下发任何
+/// 判定——逐条判定的前提都没有，编造"会新增"只会误导）。
+#[allow(clippy::too_many_arguments)]
+pub(in crate::modules::session) fn session_copy_preview_at(
+    source_paths: &SessionPaths,
+    source_variant: WbVariant,
+    source_uid: &str,
+    source_account_id: Option<String>,
+    target_paths: &SessionPaths,
+    target_variant: WbVariant,
+    target_uid: &str,
+    target_account_id: Option<String>,
+    session_ids: &[String],
+) -> Result<Value, String> {
+    let mut supported = true;
+    for (paths, variant) in [
+        (source_paths, source_variant),
+        (target_paths, target_variant),
+    ] {
+        if variant == WbVariant::Ai && !session_copy_supported_at(&paths.data_root) {
+            supported = false;
+        }
+    }
+    let mut report = json!({
+        "supported": supported,
+        "sourceUid": source_uid,
+        "targetUid": target_uid,
+        "items": [],
+        "summary": {"reuse": 0, "expectedNew": 0, "needsReview": 0, "migratable": 0},
+    });
+    if source_variant != target_variant {
+        report["sourceVariant"] = json!(source_variant.as_str());
+        report["targetVariant"] = json!(target_variant.as_str());
+    }
+    if !supported || session_ids.is_empty() {
+        return Ok(report);
+    }
+    // 预览按「没有未完成操作」的现场判定：待恢复的现场本来就不该被承诺结果，
+    // 逐条判定里另有 `pending_operation` 分支（这里传空切片，绝不写操作记录）。
+    let pending: &[Operation] = &[];
+    let context = CopyContext {
+        paths: target_paths,
+        variant: target_variant,
+        source_paths,
+        source_variant,
+        source_uid,
+        source_account_id,
+        target_uid,
+        target_account_id,
+        pending,
+        // 预览不涉及任何增强数据开关：账本/工作记忆/坏行策略都不改变"复用还是新增"。
+        ignore_aux: false,
+        copy_usage: false,
+        copy_interruptions: false,
+        drop_damaged_lines: false,
+        rows: same_content::SessionRowIndex::default(),
+    };
+    let preview = preview_items(&context, session_ids);
+    report["items"] = preview["items"].clone();
+    report["summary"] = preview["summary"].clone();
+    Ok(report)
 }

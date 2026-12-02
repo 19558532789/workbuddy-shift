@@ -426,3 +426,6 @@ include!("query_index.rs");
 
 // issue #61 方案 2：认领后补齐归档（只对本次新认领、且本次勾选的会话对生效）。
 include!("claim_archive.rs");
+
+// issue #59：复制/迁移预览的四态判定 + 用户主动迁移（默认关闭）。
+include!("copy_preview_migrate.rs");
