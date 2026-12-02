@@ -423,3 +423,6 @@ include!("memory.rs");
 
 // R11-B：`projects/` 正文路径索引（单次扫描 vs 逐成员定位的口径一致）。
 include!("query_index.rs");
+
+// issue #61 方案 2：认领后补齐归档（只对本次新认领、且本次勾选的会话对生效）。
+include!("claim_archive.rs");

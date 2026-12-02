@@ -86,6 +86,62 @@ export interface LinkedCopyResult {
   id: string;
   sessionId: string;
   groupId: string;
+  /**
+   * 这一对是怎么来的（issue #61 的方案 2 安全边界）：
+   * - `existing`：关联主表里本来就有（本次什么都没改）；
+   * - `claimedNow`：本次才把目标账号里「内容相同但从未关联」的既有会话认领进组。
+   *
+   * 缺省按 `existing` 处理：旧后端不说，就不能当成「本次新认领」去补归档。
+   */
+  claim?: "existing" | "claimedNow";
+}
+
+/**
+ * 一对被补齐归档的会话（issue #61 方案 2）。
+ *
+ * 归档动作本身由后端走既有的 `statusOnly` 链路完成（写前复核 + 条件更新 + 备份），
+ * 前端只负责按计数与原因如实回显。
+ */
+export interface SessionArchiveItem {
+  groupId: string;
+  /** 来源账号的会话 id。 */
+  sourceSessionId: string;
+  /** 目标账号的会话 id（被归档的那一份）。 */
+  targetSessionId: string;
+}
+
+/** 已归档项：`noop` 表示目标本来就是 `archived`，本次没有重复写入。 */
+export interface SessionArchiveDoneItem extends SessionArchiveItem {
+  noop?: boolean;
+  reason?: string;
+}
+
+/** 待同步项：来源侧还没归档，等它归档后再同步即可补齐（不是错误）。 */
+export interface SessionArchivePendingItem extends SessionArchiveItem {
+  reason: string;
+}
+
+/** 跳过项：本次不能补归档，附原因（目标状态不在终态白名单、缺列、行缺失、正文不可验证等）。 */
+export interface SessionArchiveSkippedItem extends SessionArchiveItem {
+  reason: string;
+}
+
+/**
+ * 「认领后补齐归档」的回执（`SwitchResult.sessionArchive`）。
+ *
+ * 只在确认页勾选了那一个选项时出现；字段恒存在，空数组表示没有对应项。
+ */
+export interface SessionArchiveReport {
+  /** 真正进入归档链路的会话对数（不含已跳过的）。 */
+  attempted: number;
+  archived: SessionArchiveDoneItem[];
+  /** 待同步：来源未归档，用户归档后再同步即可补齐。 */
+  pending: SessionArchivePendingItem[];
+  skipped: SessionArchiveSkippedItem[];
+  /** 链路级失败（组标识可能缺失）；与 `sessionSync.errors` 同形。 */
+  errors: { groupId?: string; sourceSessionId?: string; targetSessionId?: string; error: string }[];
+  needsRecovery?: boolean;
+  temporaryFiles?: TemporaryFileInfo[];
 }
 
 /**

@@ -1,4 +1,4 @@
-import { SessionCopyReport, SessionRecoveryReport, SessionSyncReport } from "./session";
+import { SessionArchiveReport, SessionCopyReport, SessionRecoveryReport, SessionSyncReport } from "./session";
 
 /**
  * WorkBuddy 客户端档位：国内版（cn）/ 国际版（ai）。
@@ -253,6 +253,13 @@ export interface SwitchResult {
   sessionCopy?: SessionCopyReport;
   /** 本次的会话同步报告（未勾选同步时不返回）；含跳过与失败原因，不只是成功数。 */
   sessionSync?: SessionSyncReport;
+  /**
+   * 认领后补齐归档的回执（issue #61 方案 2）：只在确认页勾选了「本次补齐归档」时出现。
+   *
+   * 只覆盖**本次新认领**的会话对（复制时把目标账号里内容相同的既有会话认领进组的那批）；
+   * 原本已关联的组不在此列——它们有自己的归档状态，切号顺手改掉是越权。
+   */
+  sessionArchive?: SessionArchiveReport;
   sessionRecovery?: SessionRecoveryReport;
   /** 自动化定时任务的同步报告（开关关闭或未勾选重启时不返回）。 */
   automationSync?: AutomationSyncReport;

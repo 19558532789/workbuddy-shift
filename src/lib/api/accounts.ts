@@ -145,6 +145,13 @@ export function switchAccount(args: {
   shareSessions?: boolean;
   copySessionIds?: string[];
   syncSelections?: SessionSyncSelection[];
+  /**
+   * 认领后补齐归档（issue #61 方案 2）：只有确认页勾选了那一个选项才传 `true`。
+   *
+   * 缺省（不传 / `false`）与改造前逐字等价：只写工具关联，不碰目标账号的归档状态。
+   * 后端也只对「获授权 + 确为本次新认领」的会话对生效。
+   */
+  archiveClaimed?: boolean;
 }): Promise<SwitchResult> {
   return call("switch_account", args as unknown as Record<string, unknown>);
 }

@@ -1,7 +1,7 @@
 //! 复制执行与恢复重放：逐会话写入、操作日志推进、关联组与基线提交。
 use crate::modules::usage_origin;
 
-use super::plan::{CopyContext, CopyOutcome};
+use super::plan::{ClaimSource, CopyContext, CopyOutcome};
 use super::*;
 /// 复制单个会话：预分配 UUID → 持久化操作 → 正文 → 数据库 → 映射 → 关联/基线。
 pub(in crate::modules::session) fn copy_one_session(
@@ -57,9 +57,11 @@ pub(in crate::modules::session) fn copy_one_session(
 
     let resolution = resolve_target(context, cid)?;
     if let Some(session_id) = resolution.existing_link {
+        // 关联主表里本来就有这一对：本次没有任何改动（`ClaimSource::Existing`）。
         return Ok(CopyOutcome::AlreadyLinked {
             session_id,
             group_id: resolution.group_id.unwrap_or_default(),
+            claim: ClaimSource::Existing,
         });
     }
     // issue #22：目标账号里已有一条**内容完全相同但从未建立关联**的会话（用户以前手动
@@ -74,9 +76,11 @@ pub(in crate::modules::session) fn copy_one_session(
             resolution.group_id,
             &target_snapshot.normalized,
         )?;
+        // 这一对是**本次**才认领的（issue #61 允许的补齐归档对象）。
         return Ok(CopyOutcome::AlreadyLinked {
             session_id,
             group_id,
+            claim: ClaimSource::ClaimedNow,
         });
     }
 

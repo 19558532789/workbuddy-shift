@@ -52,6 +52,7 @@ use crate::modules::variant::WbVariant;
 // 会话业务的内部模块边界：路径（paths）、查询与数据库辅助（query）、复制（copy）、
 // 同步预览与计划（sync）、备份与执行（exec）、未完成操作恢复（recovery）。
 // 公共入口统一在下方 re-export，外部仍按 `session::` 使用。
+mod archive_claimed;
 mod copy;
 mod discard;
 mod exec;
@@ -83,6 +84,13 @@ pub(crate) use query::LiveSessionRows;
 pub(crate) use recovery::recover_pending_session_operations;
 pub use run::sync_sessions_cross;
 pub(crate) use run::sync_sessions_for_switch;
+// 认领后补齐归档（issue #61 方案 2）：只对「本次新认领」的会话对、且用户本次显式勾选时生效。
+// 单测注入版本（可注入路径、App 探针与「计划与写入之间」的钩子）不在这里再导出一次：
+// `session::tests` 是子模块，直接按 `super::archive_claimed::archive_claimed_sessions_at`
+// 取用即可（避免多一条 unused-imports 抑制）。
+pub use archive_claimed::{
+    archive_claimed_sessions, claimed_pairs_from_report, ClaimedSessionPair,
+};
 pub(crate) use sync::{group_any_alive, SyncSelection, REASON_PREVIEW_STALE};
 pub use sync::{parse_sync_selections, session_links_preview, session_links_preview_cross};
 

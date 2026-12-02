@@ -32,6 +32,8 @@ pub use entry::{
 };
 pub(in crate::modules::session) use memory::*;
 pub(in crate::modules::session) use pinned::*;
+// 「已关联」的来源标记（`existing` / `claimedNow`）：归档补齐只认本次新认领的一对。
+pub(in crate::modules::session) use plan::ClaimSource;
 pub(in crate::modules::session) use plan_execute::*;
 pub(in crate::modules::session) use plan_prepare::*;
 // 源正文兜底（严格校验失败时的容错修复）：只被 `copy_one_session` 调用。

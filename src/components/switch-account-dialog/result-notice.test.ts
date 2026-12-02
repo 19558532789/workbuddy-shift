@@ -248,3 +248,91 @@ describe("notifySwitchResult：项目归属与账本说明", () => {
     expect(toastMock.success).toHaveBeenCalledTimes(1);
   });
 });
+
+/**
+ * 认领后补齐归档的回执（issue #61 方案 2）。
+ *
+ * 契约要求：已归档 / 待同步 / 跳过三类**分别计数**并给原因——只报总数会让用户以为
+ * 「跳过的也归档了」，而归档状态用户在客户端里能直接看到。
+ */
+describe("notifySwitchResult：认领后补齐归档回执", () => {
+  beforeEach(() => {
+    for (const fn of Object.values(toastMock)) fn.mockReset();
+  });
+
+  /** 归档项的最小形状。 */
+  function archiveItem(sourceSessionId: string, targetSessionId = `${sourceSessionId}-t`) {
+    return { groupId: `group-${sourceSessionId}`, sourceSessionId, targetSessionId };
+  }
+
+  function notifyArchive(sessionArchive: SwitchResult["sessionArchive"]): void {
+    notify({ ok: true, account: "acc-target", backup: null, sessionArchive });
+  }
+
+  const ERROR_TITLE = "部分会话没有补齐归档";
+  const SKIPPED_TITLE = "有会话没有补齐归档（已跳过）";
+  const PENDING_TITLE = "有会话等来源归档后再同步";
+
+  it("分别计数：已归档 / 本来已归档 / 待同步 / 跳过", () => {
+    notifyArchive({
+      attempted: 2,
+      archived: [
+        { ...archiveItem("sess-1") },
+        { ...archiveItem("sess-2"), noop: true, reason: "目标会话已归档，无需补齐" },
+      ],
+      pending: [{ ...archiveItem("sess-3"), reason: "来源会话状态为 completed，尚未归档" }],
+      skipped: [
+        { ...archiveItem("sess-4"), reason: "目标会话状态为 working，不在可归档的终态白名单内" },
+      ],
+      errors: [],
+    });
+
+    const summary = toastMock.success.mock.calls[0]?.[1]?.description as string;
+    // noop 项不计入「已补齐归档」，否则会把没写入的算成写入。
+    expect(summary).toContain("已补齐归档 1 个会话");
+    expect(summary).toContain("1 个会话本来已归档");
+    expect(summary).toContain("待同步 1 个会话");
+    expect(summary).toContain("跳过 1 个会话（归档）");
+    // 跳过与待同步各自给原因，不能只报数量。
+    expect(warningWith(SKIPPED_TITLE)?.description).toContain("working");
+    expect(warningWith(PENDING_TITLE)?.description).toContain("尚未归档");
+    // 跳过不是失败：不能报成 error。
+    expect(toastMock.error).not.toHaveBeenCalled();
+  });
+
+  it("链路级失败走 error 提示，并带上会话标识", () => {
+    notifyArchive({
+      attempted: 1,
+      archived: [],
+      pending: [],
+      skipped: [],
+      errors: [{ ...archiveItem("sess-9"), error: "无法独占会话操作" }],
+    });
+
+    expect(warningWith(ERROR_TITLE)).toBeUndefined();
+    const failure = toastMock.error.mock.calls.find((call) => call[0] === ERROR_TITLE)?.[1] as
+      | { description?: string }
+      | undefined;
+    expect(failure?.description).toContain("sess-9");
+    expect(failure?.description).toContain("无法独占会话操作");
+  });
+
+  it("没有回执（未勾选）时整段提示不出现", () => {
+    // 未勾选复制/同步：既不请求复制，也没有归档回执。
+    notifySwitchResult({
+      result: { ok: true, account: "acc-target", backup: null },
+      account,
+      sessions: [] as Session[],
+      syncGroups: [],
+      requestedCopy: false,
+      requestedSync: false,
+    });
+    const titles = [
+      ...toastMock.warning.mock.calls.map((call) => call[0]),
+      ...toastMock.error.mock.calls.map((call) => call[0]),
+    ];
+    for (const title of [ERROR_TITLE, SKIPPED_TITLE, PENDING_TITLE]) {
+      expect(titles).not.toContain(title);
+    }
+  });
+});

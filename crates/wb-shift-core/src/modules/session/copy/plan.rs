@@ -154,10 +154,14 @@ pub(in crate::modules::session) fn run_copy(
                 Ok(CopyOutcome::AlreadyLinked {
                     session_id,
                     group_id,
+                    claim,
                 }) => already_linked.push(json!({
                     "id": cid,
                     "sessionId": session_id,
                     "groupId": group_id,
+                    // 新增字段（纯增量）：`existing` = 本来已关联，`claimedNow` = 本次新认领。
+                    // 旧前端忽略它即可；归档补齐（issue #61）只对后者生效。
+                    "claim": claim.as_str(),
                 })),
                 Err(error) => {
                     // 账本写入失败是唯一带「显式忽略」出口的失败：报告里点明可忽略，
@@ -306,6 +310,32 @@ fn mark_aux_skipped_for_requests(
     }
 }
 
+/// 「已关联」的两种来源：区别就是 issue #61 的安全边界。
+///
+/// - `Existing`：关联主表里**本来就有**这一对（`resolve_target` 命中）——今天就是这个语义，
+///   本次什么都没改，用户早就知道它们是同一条会话。
+/// - `ClaimedNow`：本次调用才把目标账号里那份「内容完全相同但从未关联」的既有会话
+///   **认领**进组（`find_same_content_session` + `link_existing_member`）。
+///
+/// 只有 `ClaimedNow` 的会话对允许在切号确认页勾选时补齐归档：用户这次的动作就是
+/// 「把这条会话交给目标账号」，目标的归档状态跟着来源走才是他要的结果；
+/// 而原本已关联的组早就有自己的归档状态，切号顺手改掉它是越权（见 `archive_claimed`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::modules::session) enum ClaimSource {
+    Existing,
+    ClaimedNow,
+}
+
+impl ClaimSource {
+    /// 报告里 `alreadyLinked[].claim` 的取值（camelCase，前端直接读）。
+    pub(in crate::modules::session) fn as_str(self) -> &'static str {
+        match self {
+            Self::Existing => "existing",
+            Self::ClaimedNow => "claimedNow",
+        }
+    }
+}
+
 /// 单个会话的一次复制结果。
 pub(in crate::modules::session) enum CopyOutcome {
     Copied {
@@ -328,5 +358,8 @@ pub(in crate::modules::session) enum CopyOutcome {
     AlreadyLinked {
         session_id: String,
         group_id: String,
+        /// 这一对是「本来已关联」还是「本次新认领」：报告里逐项下发，
+        /// 归档补齐只认后者（见 [`ClaimSource`]）。
+        claim: ClaimSource,
     },
 }

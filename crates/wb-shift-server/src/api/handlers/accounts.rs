@@ -293,6 +293,7 @@ pub(crate) async fn api_switch(
             request.share_sessions,
             &request.copy_session_ids,
             &sync_selections,
+            request.archive_claimed,
         )
     })
     .await;
