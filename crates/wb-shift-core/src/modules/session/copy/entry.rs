@@ -495,6 +495,52 @@ pub fn session_copy_preview_cross(
 ///
 /// 能力探测与复制同口径（国际版数据根不同构时 `supported = false`，此时不下发任何
 /// 判定——逐条判定的前提都没有，编造"会新增"只会误导）。
+/// # 为什么这里允许 `too_many_arguments`（AGENTS 第 9 节四项）
+///
+/// 1. **理由**：这 9 个参数是**两个对外预览入口的公共输入**，逐个都是「读哪两侧、判哪些
+///    会话」：源侧 `source_paths`（数据根）/ `source_variant`（档位）/ `source_uid`（读谁的
+///    行）/ `source_account_id`（账本与映射口径），目标侧同样四项（`target_paths` /
+///    `target_variant` / `target_uid` / `target_account_id`），外加 `session_ids`（勾选集）。
+///    同档入口 `session_copy_preview` 与跨档入口 `session_copy_preview_cross` 只是**从不同
+///    来源解析出这 8 个值**（前者源侧取本机登录态、两侧共用一个 `paths`；后者两侧都是显式
+///    账号、数据根可能不同），解析完原样交进来——参数本身就是这两条入口的交集，没有可省略
+///    的默认组合，也没有哪一个参数只有一侧需要。
+///
+///    不用参数结构体的原因有两条，都和「预览与执行必须同口径」这条不变量有关：
+///    - **不能用 `CopyContext`**（`plan.rs` 里那个现成的执行上下文）：它额外带 `pending` /
+///      `rows` 与四个增强开关（`ignore_aux` / `copy_usage` / `copy_interruptions` /
+///      `drop_damaged_lines`）。预览必须把它们钉死成「空 pending + 空行索引 + 四个全
+///      `false`」（见下方构造处与「预览不涉及任何增强数据开关」那段注释）。一旦让调用方
+///      传 `CopyContext`，「预览绝不写操作记录、不受增强开关影响」这条不变量就从本函数
+///      漏到了两个入口，两边都得各写一遍同样的四个 `false`——任一处漏写，预览与执行的
+///      判定就分叉了。
+///    - **也不用 `CopySide`**：那个类型是「一次复制的一侧」，`uid` 是 owned `String`（写入
+///      期间要持有），而预览全程只读、只借用 `&str`；更麻烦的是 `CopySide` 在下游是
+///      `run_copy` 的入参，拿它做预览入参会让人以为预览也走同一条复制通路，而预览恰恰是
+///      **不写任何东西**的那条路。
+///
+/// 2. **影响**：最坏情况是**同类相邻参数写反**且类型系统兜不住。这 9 个参数里有四组同型
+///    相邻对：`source_paths` / `target_paths`（都是 `&SessionPaths`）、`source_variant` /
+///    `target_variant`（都是 `WbVariant`）、`source_uid` / `target_uid`（都是 `&str`）、
+///    `source_account_id` / `target_account_id`（都是 `Option<String>`）。跨类型的错位
+///    （例如把 variant 传到 paths 的位置）是编译错误，挡得住；但把两个 `&SessionPaths` 写反
+///    会编译通过，然后预览会拿**目标侧的库**当来源查正文、拿**源侧的库**当目标判「是否已有
+///    同内容会话」——三档判定整体反向（本该 `reuse` 的显示成 `expected_new`，反之亦然）。
+///    而报告里的 `sourceUid` / `targetUid` 是各自独立传的、仍然是对的，所以从输出上**看不出
+///    错**：用户会照着一份自洽但反向的预览去勾「迁移」。
+///    受影响的调用方：生产侧只有 `session_copy_preview`（同档，两侧传的是**同一个**
+///    `&paths`，写反无后果，风险为零）与 `session_copy_preview_cross`（两侧数据根不同，
+///    写反才有后果——真实风险面就是跨档预览这一条），外加 `session/tests/copy_preview_migrate`
+///    的单测注入。没有序列化格式、没有持久化字段、没有外部 ABI。
+///
+/// 3. **后续计划**：参数或入口再增长时（例如新增「按关联组预览」、或出现第三组账号对），
+///    收敛成借用式请求结构 `CopyPreviewRequest<'a> { source: CopyPreviewSide<'a>,
+///    target: CopyPreviewSide<'a>, session_ids: &'a [String] }`——刻意**不含** `pending` /
+///    `rows` / 四个增强开关（理由见上文第 1 点），并把两个入口重复的组装一起收进去；届时
+///    连这条 `#[allow]` 与本登记一起删除。不提前做是因为现在只有这一处、两侧字段还完全对称，
+///    早拆反而要多维护一层映射。
+///
+/// 4. **登记位置**：本注释；AGENTS.md 第 9 节「已登记例外索引」（本函数一行）。
 #[allow(clippy::too_many_arguments)]
 pub(in crate::modules::session) fn session_copy_preview_at(
     source_paths: &SessionPaths,

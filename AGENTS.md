@@ -144,7 +144,13 @@ companion-core → companion-runtime → companion-desktop → src-tauri（仅�
   `crates/wb-shift-core/src/modules/rate_limit_hook/mod.rs` 的 `LEGACY_STORE_DIRS`（上一代数据目录名，
   只用于**识别并清理**它遗留的 `hook.sh` 与注册条目：不认出就会双触发、事件写进已废弃目录，
   hook 永远装不上——2026-11-17 实证。只读不删旧目录，旧目录在用户机上消失后连同
-  `scripts/check-structure.mjs` 的 `LEGACY_NAME_EXCEPTIONS` 登记一起删除）。
+  `scripts/check-structure.mjs` 的 `LEGACY_NAME_EXCEPTIONS` 登记一起删除）、
+  `crates/wb-shift-core/src/modules/session_link/legacy_import/detect.rs`（上一代工具的旧数据目录名、
+  旧会话 id 占位符与旧总摘要前缀，只用于**只读识别**旧版数据目录并做兼容转换：不认出旧目录就
+  发现不了待导入的关联，不认出旧占位符/旧摘要前缀就没法用旧算法校验旧基线自洽、也就没法拿
+  成员正文重算新摘要。**不用于任何写入路径，也不进任何 UI 文案**——旧目录只读、解析结果不回写，
+  越界引用另有 `safe_baseline_ref` 拦截；旧版用户全部升级完成后与该导入模块一起下线，并删除
+  `scripts/check-structure.mjs` 里的表项登记）。
 
 ## 8. 数据与安全
 
@@ -187,6 +193,28 @@ companion-core → companion-runtime → companion-desktop → src-tauri（仅�
    “必须同时配置共享密钥”。新增任何“默认放开”的改动必须先改本节。
 4. **登记位置**：`crates/wb-shift-server/src/listen.rs`、`crates/wb-shift-server/src/api/host_guard.rs`
    的文件头与本节；用户侧说明在 [`docs/docker.md`](docs/docker.md) 的「安全须知」。
+
+### 已登记例外索引
+
+「登记位置」这一项的统一落点：四件事的全文写在各处注释 / 登记表里，这里只列「位置 + 一句话
+理由」。**新增例外必须在这张表里加一行**，否则下一轮没人找得到（即使注释写得再全）。
+
+本表登记的是**已按第 9 节把四项写清**的例外：
+
+| 位置 | 一句话理由 |
+| --- | --- |
+| `crates/wb-shift-core/src/modules/session/copy/entry.rs` 的 `#[allow(clippy::too_many_arguments)]`（`session_copy_preview_at`） | 9 个参数是两个对外预览入口的公共输入，且刻意不收 `CopyContext`（预览必须把 `pending` / `rows` / 四个增强开关钉成固定值，交出去就会与执行口径分叉）。四件事在函数上方 doc 的「为什么这里允许 `too_many_arguments`」小节。 |
+| `crates/wb-shift-core/src/modules/switch/execute.rs` 的 `#[allow(clippy::too_many_arguments)]`（`switch_account`） | 7 个参数都是一次切换请求的显式输入，打包成结构体只会让两个宿主各多一层逐字段映射。四件事在函数上方 doc 的同名小节。 |
+| `scripts/check-structure.mjs` 的 `LEGACY_NAME_EXCEPTIONS`，`session_link/legacy_import/detect.rs` 一条 | 只读识别上一代工具的旧数据目录名、旧会话 id 占位符与旧总摘要前缀，用于兼容转换；不写旧目录。三项 `reason` / `impact` / `plan` 就写在表项里。 |
+
+> **这张表还不完整，而且「不在表里」不等于「允许」。**
+> `clippy::too_many_arguments` 在本仓另有约 10 处生产代码豁免尚未逐条写清第 9 节的四项，
+> 文档质量参差：`session/copy/plan_execute.rs`、`rotate/decision.rs`、
+> `session/copy/db.rs` 有较完整的理由段（缺「登记位置」或「后续计划」）；
+> `session/sync/preview.rs`、`session_groups/sync.rs`、`session/exec/backup.rs`、
+> `src-tauri/src/commands/groups.rs` 只有行内一句话；
+> `codebuddy_ide_session_sync/db_register.rs` 与 `storage/sessions.rs` 上方的注释与该 `allow`
+> 无关，等于没有理由。改动这些函数时按第 9 节补齐四项并加进本表，**不要拿「不在表里」当先例**。
 
 ## 10. 规则 → 门禁对照（CI 实际执行的）
 
