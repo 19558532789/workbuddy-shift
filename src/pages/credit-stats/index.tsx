@@ -96,6 +96,7 @@ import { useProgressiveRefresh } from "./progressive-refresh";
 import { buildCreditStatsCsv, creditStatsFileName } from "./export";
 import { buildCreditStatsXlsx, creditStatsXlsxFileName } from "./export-xlsx";
 import { StatMetric, TrendChart } from "./trend-chart";
+import { resolveUpdatedAt } from "./updated-at";
 import {
   CLIENT_VIEW_PREFERENCE,
   parseSectionList,
@@ -125,6 +126,8 @@ function rangeFileLabel(range: StatsRangeKey): string {
  *
  * 客户端筛选的偏好与「当前可用值」的派生都搬到了 `./view-preferences`（纯逻辑，
  * 可单测）：那里要守住「只有用户主动选择才写存储」这条线，混在页面里没法测。
+ * 头部「当前数据更新于」的三级口径同样抽到了 `./updated-at`（纯函数，可单测）：
+ * 页面只负责把三个来源喂进去，不在 JSX 里拼时间语义。
  */
 const VARIANT_VIEW_PREFERENCE: PersistedPreferenceOptions<StatsVariantView> = {
   key: "workbuddy-shift.credit-stats.variant",
@@ -165,6 +168,7 @@ export default function CreditStatsPage() {
     accounts,
     creditMap,
     creditLoadingMap,
+    creditUpdatedAtMap,
     fetchAll,
     refreshCredits,
   } = useAccountsStore();
@@ -612,6 +616,15 @@ export default function CreditStatsPage() {
   const monthNote = monthSliceNote(range, supports90d);
   const variantEmpty =
     viewVariant !== "all" && variantAccountIds !== null && variantAccountIds.size === 0;
+  /**
+   * 头部「当前数据更新于」：口径见 `./updated-at`（官方采集 / 账号余额成功采集取较晚者，
+   * 两者都缺才回退投影时刻）。这里只做接线，不在 JSX 里拼优先级。
+   */
+  const updatedAt = resolveUpdatedAt({
+    officialCollectedAt: official?.collectedAt,
+    accountCreditUpdatedAt: creditUpdatedAtMap,
+    generatedAt: stats?.generatedAt,
+  });
 
   const coverageHint = consumption?.absenceReason ?? null;
   const officialRangeText = official ? `${official.rangeStart} ~ ${official.rangeEnd}` : "";
@@ -652,7 +665,8 @@ export default function CreditStatsPage() {
         <div className="min-w-0">
           <h1 className="text-[28px] font-semibold tracking-tight">积分统计</h1>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
-            当前数据更新于 {stats ? formatDateTime(official?.collectedAt ?? stats.generatedAt) : "—"}
+            当前数据更新于{" "}
+            {formatDateTime(updatedAt ?? undefined)}
           </p>
           <p className="mt-1 max-w-2xl text-[11px] leading-5 text-muted-foreground">
             积分按账号汇总（国内版与国际版分开计算）；「客户端」筛选在官方明细上做，

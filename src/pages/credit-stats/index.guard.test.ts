@@ -59,6 +59,56 @@ describe("积分页源码级约束", () => {
 });
 
 /**
+ * 「两边刷新互认」的源码级约束。
+ *
+ * 2026-12-02 实证：账号页 19:18 点了刷新，切到积分页仍显示 18:51。原因是两条链路
+ * 各刷各的——账号页只写 `creditMap`，积分页头部只认 `officialUsage.collectedAt`。
+ * 这一组锁住修复后的形状：头部必须走合并口径（口径本体在 `updated-at.test.ts`），
+ * 账号页**用户主动**刷新必须让统计缓存失效。
+ */
+describe("两边刷新互认", () => {
+  const ACCOUNTS_SOURCE = (
+    import.meta.glob("../../stores/accounts.ts", { query: "?raw", import: "default", eager: true }) as Record<
+      string,
+      string
+    >
+  )["../../stores/accounts.ts"];
+
+  it("头部时间戳走合并函数，不再只认官方采集时刻", () => {
+    expect(SOURCE).toContain("resolveUpdatedAt({");
+    expect(SOURCE).toContain("accountCreditUpdatedAt: creditUpdatedAtMap,");
+    expect(SOURCE).not.toContain("formatDateTime(official?.collectedAt ?? stats.generatedAt)");
+    // 旧实现把 `generatedAt` 与采集时间同级取 max：一次普通重算就会把「刚更新」推到 now。
+    expect(SOURCE).not.toContain("mergedUpdatedAt");
+  });
+
+  it("页面订阅 creditUpdatedAtMap（账号页刷新的时刻）", () => {
+    expect(SOURCE).toContain("creditUpdatedAtMap,");
+  });
+
+  it("账号页强制刷新后让统计缓存失效（否则积分页仍读旧数字）", () => {
+    expect(ACCOUNTS_SOURCE).toContain("invalidateCreditStatisticsCache");
+    // 只在用户主动刷新（force 且非静默轮询）时失效：静默轮询把缓存打掉的话，
+    // 积分页每次轮询后都要做一次没必要的全量重算。
+    expect(ACCOUNTS_SOURCE).toContain("if (force && !silent) invalidateCreditStatisticsCache();");
+  });
+
+  it("只有成功的积分查询才推进 creditUpdatedAtMap（失败不得冒充更新时间）", () => {
+    // 失败也写时间戳的话，页头会把「上次失败尝试的时刻」显示成数据更新时间。
+    // 行为侧的复现在 `src/stores/accounts.test.ts`；这里只锁「写入点被 `result.ok` 守住」。
+    expect(ACCOUNTS_SOURCE).toContain("? { ...s.creditUpdatedAtMap, [id]: finishedAt }");
+    expect(ACCOUNTS_SOURCE).toContain(": s.creditUpdatedAtMap,");
+    expect(ACCOUNTS_SOURCE).not.toContain("[id]: Date.now()");
+  });
+
+  it("同一账号的重叠刷新用请求序号定序（乱序完成不覆盖新值）", () => {
+    // `creditInflight` 只防同 id 并发；手动刷新 + 静默轮询仍可能两次都发出。
+    expect(ACCOUNTS_SOURCE).toContain("claimCreditRequest(id)");
+    expect(ACCOUNTS_SOURCE).toContain("if (!isLatestCreditRequest(id, seq)) return;");
+  });
+});
+
+/**
  * 「记住上次看的角度」的源码级回归锁。
  *
  * 2026-12-02 实证：这几项只存在于自用分支、从没进过上游，用户换成上游包后账号筛选、
