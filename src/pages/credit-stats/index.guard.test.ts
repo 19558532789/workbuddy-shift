@@ -57,3 +57,33 @@ describe("积分页源码级约束", () => {
     expect(block).toContain("setError(api.asError(cause));");
   });
 });
+
+/**
+ * 「两边刷新互认」的源码级约束。
+ *
+ * 2026-12-02 实证：账号页 19:18 点了刷新，切到积分页仍显示 18:51。原因是两条链路
+ * 各刷各的——账号页只写 `creditMap`，积分页头部只认 `officialUsage.collectedAt`。
+ * 这一组锁住修复后的形状：头部必须合并三个时间源，账号页刷新必须让统计缓存失效。
+ */
+describe("两边刷新互认", () => {
+  it("头部时间戳走合并函数，不再只认官方采集时刻", () => {
+    expect(SOURCE).toContain("mergedUpdatedAt(official?.collectedAt, stats?.generatedAt, creditUpdatedAtMap)");
+    expect(SOURCE).not.toContain("formatDateTime(official?.collectedAt ?? stats.generatedAt)");
+  });
+
+  it("页面订阅 creditUpdatedAtMap（账号页刷新的时刻）", () => {
+    expect(SOURCE).toContain("creditUpdatedAtMap,");
+  });
+
+  it("账号页强制刷新后让统计缓存失效（否则积分页仍读旧数字）", () => {
+    const accounts = (
+      import.meta.glob("../../stores/accounts.ts", { query: "?raw", import: "default", eager: true }) as Record<
+        string,
+        string
+      >
+    )["../../stores/accounts.ts"];
+    expect(accounts).toContain("invalidateCreditStatisticsCache");
+    // 只在用户主动刷新（force）时失效：静默轮询不该把缓存打掉，否则积分页每次轮询都要重算。
+    expect(accounts).toContain("if (force) invalidateCreditStatisticsCache();");
+  });
+});
