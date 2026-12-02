@@ -378,6 +378,27 @@ pub(crate) struct SessionLinkRepairRequest {
     pub(crate) variant_scope: Option<String>,
 }
 
+/// `POST /api/session-links/legacy-import/preview` 与 `.../dismiss`。
+///
+/// 与 Tauri command `legacy_link_import_preview` / `legacy_link_import_dismiss` 的参数
+/// 逐字一致（只有一个 `client`）：本轮只导 WorkBuddy，其它客户端由 core 明确拒绝。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LegacyLinkImportScopeRequest {
+    pub(crate) client: String,
+}
+
+/// `POST /api/session-links/legacy-import/apply`。
+///
+/// `importUnrecoverable` 决定是否连「历史进度不可恢复」的组一起导入（成员关系照旧保留）；
+/// 与 Tauri command `legacy_link_import_apply` 的参数逐字一致。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LegacyLinkImportApplyRequest {
+    pub(crate) client: String,
+    pub(crate) import_unrecoverable: bool,
+}
+
 /// `POST /api/session-groups/copy-linked`。
 ///
 /// 复制由显式来源 / 目标账号决定，WorkBuddy 与两个插件侧的档位取自账号本身；只有

@@ -185,6 +185,16 @@ const LEGACY_NAME_EXCEPTIONS = new Map([
       plan: "旧目录在用户机上消失（或迁移工具接管）后删除该常量和这条登记",
     },
   ],
+  [
+    "crates/wb-shift-core/src/modules/session_link/legacy_import/detect.rs",
+    {
+      reason:
+        "识别上一代工具的关联存储并做兼容转换：目录名、家目录环境变量、旧会话 id 占位符与旧总摘要前缀都只在这里出现（issue #58）",
+      impact:
+        "只读旧目录、只把旧摘要当校验基准；解析结果不写回旧目录，越界引用另有 safe_baseline_ref 拦截",
+      plan: "旧版用户全部升级完成（或旧目录不再被发现）后，与导入入口一起下线并删除这条登记",
+    },
+  ],
 ]);
 const legacyFiles = [];
 for (const dir of ["crates", "src-tauri", "src", "companion-ui/src", "scripts", "docs", "npm"]) {
