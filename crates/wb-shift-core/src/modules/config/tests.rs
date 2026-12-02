@@ -1310,7 +1310,7 @@ fn oversized_html_is_truncated_without_markup() {
 #[test]
 fn plain_json_error_message_is_kept_verbatim() {
     let payload = json!({"code": 400, "message": "积分包已过期，请重新购买"});
-    let sanitized = sanitize_error_payload(400, payload.clone());
+    let sanitized = sanitize_error_payload(400, payload.clone(), None);
     assert_eq!(sanitized, payload, "人话必须逐字保留");
     assert!(sanitized.get(FAILURE_KIND_FIELD).is_none());
     assert!(!is_html_failure(&sanitized));
@@ -1320,7 +1320,7 @@ fn plain_json_error_message_is_kept_verbatim() {
 #[test]
 fn json_error_carrying_html_is_sanitized() {
     let payload = json!({"code": 401, "message": LOGIN_PAGE, "data": {"trace": "x"}});
-    let sanitized = sanitize_error_payload(401, payload);
+    let sanitized = sanitize_error_payload(401, payload, None);
 
     assert_eq!(sanitized["code"], 401, "业务码不得被改写");
     assert_eq!(sanitized["data"]["trace"], "x");
@@ -1334,7 +1334,7 @@ fn json_error_carrying_html_is_sanitized() {
 #[test]
 fn nested_data_message_is_sanitized() {
     let payload = json!({"code": 502, "data": {"msg": GATEWAY_PAGE}});
-    let sanitized = sanitize_error_payload(502, payload);
+    let sanitized = sanitize_error_payload(502, payload, None);
     let nested = sanitized["data"]["msg"].as_str().unwrap_or_default();
     assert!(nested.contains("代理或网关"), "{nested}");
     assert_no_markup(nested);
@@ -1644,4 +1644,205 @@ fn multi_value_www_authenticate_parses_as_comma_list() {
         failure_response_with_auth(401, "", Some(other))[FAILURE_KIND_FIELD],
         "malformed"
     );
+}
+
+// ---------------------------------------------------------------------------
+// issue #56：JSON 内嵌网关页也必须用同一套 401 + Bearer 判据
+//
+// 旧实现只在「正文不是 JSON」的分支把 `WWW-Authenticate` 传下去，于是
+// `401 + Bearer error="invalid_token"` 且网页藏在 `message` / `data.message` 时，
+// 档位停在 `gateway_html`，界面显示「网关拦截」而不是「登录已失效」。
+// ---------------------------------------------------------------------------
+
+/// 用例 1：401 + `Bearer invalid_token` + JSON `{"message": "<html>…</html>"}`。
+#[test]
+fn json_401_with_bearer_invalid_token_promotes_embedded_html_message() {
+    let payload = json!({"code": 401, "message": APISIX_401_HTML, "data": {"trace": "t-1"}});
+    let sanitized = sanitize_error_payload(401, payload, Some(APISIX_BEARER_INVALID_TOKEN_AUTH));
+
+    // 只提升档位：业务码与其余结构一个字节都不许动（401 刷新重试依赖它们）。
+    assert_eq!(sanitized["code"], 401, "业务码不得被改写：{sanitized}");
+    assert_eq!(sanitized["data"]["trace"], "t-1", "{sanitized}");
+    assert_eq!(
+        sanitized[FAILURE_KIND_FIELD], "login_expired",
+        "{sanitized}"
+    );
+    assert_eq!(
+        sanitized["message"], "登录已失效，需要重新登录",
+        "内嵌网页文案要换成重登提示：{sanitized}"
+    );
+    assert_no_markup(sanitized["message"].as_str().unwrap_or_default());
+    assert_eq!(sanitized[HTTP_STATUS_FIELD], 401);
+}
+
+/// 用例 2：网页嵌在 `data.message` 里，判据与直接返回网页时一致。
+#[test]
+fn json_401_with_bearer_invalid_token_promotes_embedded_html_in_data_message() {
+    let payload = json!({"code": 401, "data": {"message": APISIX_401_HTML}});
+    let sanitized = sanitize_error_payload(401, payload, Some(APISIX_BEARER_INVALID_TOKEN_AUTH));
+
+    assert_eq!(sanitized["code"], 401, "{sanitized}");
+    assert_eq!(
+        sanitized[FAILURE_KIND_FIELD], "login_expired",
+        "{sanitized}"
+    );
+    assert_eq!(
+        sanitized["data"]["message"], "登录已失效，需要重新登录",
+        "{sanitized}"
+    );
+    assert_no_markup(sanitized["data"]["message"].as_str().unwrap_or_default());
+}
+
+/// 用例 3：多值 `WWW-Authenticate`（`Basic realm="x"` + `Bearer invalid_token`）拼成
+/// 逗号列表后，JSON 分支同样能读出 Bearer 段。
+#[test]
+fn json_401_with_multi_value_www_authenticate_promotes_embedded_html() {
+    let joined = r#"Basic realm="x", Bearer realm="copilot", error="invalid_token""#;
+    let payload = json!({"code": 401, "message": APISIX_401_HTML});
+    let sanitized = sanitize_error_payload(401, payload, Some(joined));
+
+    assert_eq!(sanitized["code"], 401, "{sanitized}");
+    assert_eq!(
+        sanitized[FAILURE_KIND_FIELD], "login_expired",
+        "{sanitized}"
+    );
+    assert_no_markup(sanitized["message"].as_str().unwrap_or_default());
+
+    // 只有非 Bearer 的挑战：不得升级（与 `failure_response_with_auth` 同一份判据）。
+    let payload = json!({"code": 401, "message": APISIX_401_HTML});
+    let kept = sanitize_error_payload(401, payload, Some(r#"Basic realm="x""#));
+    assert_eq!(kept[FAILURE_KIND_FIELD], "gateway_html", "{kept}");
+}
+
+/// 用例 4（负向不退化）：401 但**没有** `WWW-Authenticate` 时仍是 `gateway_html`；
+/// 非 401 的 403 / 502 即使带 Bearer 头也不升级。
+#[test]
+fn json_embedded_gateway_html_without_bearer_signal_stays_gateway_html() {
+    for (status, auth) in [
+        (401, None),
+        (401, Some("")),
+        (401, Some(r#"Bearer realm="copilot""#)),
+        (401, Some(r#"Bearer error="invalid_request""#)),
+        (403, Some(APISIX_BEARER_INVALID_TOKEN_AUTH)),
+        (502, Some(APISIX_BEARER_INVALID_TOKEN_AUTH)),
+        (500, None),
+    ] {
+        let payload = json!({"code": status, "message": APISIX_401_HTML});
+        let sanitized = sanitize_error_payload(status, payload, auth);
+        assert_eq!(sanitized["code"], status, "status={status} auth={auth:?}");
+        assert_eq!(
+            sanitized[FAILURE_KIND_FIELD], "gateway_html",
+            "status={status} auth={auth:?}：{sanitized}"
+        );
+        assert!(
+            sanitized["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("代理或网关"),
+            "status={status} auth={auth:?}：{sanitized}"
+        );
+    }
+}
+
+/// 用例 5：401 + Bearer 信号，但正文是普通官方业务 JSON（无网页标记）→ 逐字保留，
+/// 不打 `failureKind`、不升级。
+#[test]
+fn json_401_with_bearer_signal_keeps_plain_official_message() {
+    let payload = json!({
+        "code": 401,
+        "message": "登录状态已失效，请重新登录",
+        "data": {"code": 401, "msg": "expired"},
+    });
+    let sanitized =
+        sanitize_error_payload(401, payload.clone(), Some(APISIX_BEARER_INVALID_TOKEN_AUTH));
+    assert_eq!(sanitized, payload, "官方人话必须逐字保留");
+    assert!(sanitized.get(FAILURE_KIND_FIELD).is_none());
+    assert!(!is_html_failure(&sanitized));
+
+    // 业务码在 `data.code` 里、顶层没有网页标记：同样不动。
+    let nested = json!({"data": {"code": 401, "message": "invalid token"}});
+    assert_eq!(
+        sanitize_error_payload(401, nested.clone(), Some(APISIX_BEARER_INVALID_TOKEN_AUTH)),
+        nested
+    );
+}
+
+/// 用例 6（端到端）：`http_request` 把响应头传进 JSON 净化分支——这正是原始缺陷所在。
+#[tokio::test]
+async fn http_request_promotes_json_embedded_html_on_401_with_bearer_header() {
+    let body = json!({"code": 401, "message": APISIX_401_HTML}).to_string();
+    let headers = format!("WWW-Authenticate: {APISIX_BEARER_INVALID_TOKEN_AUTH}\r\n");
+    let (addr, server) =
+        spawn_http_response_once("401 Authorization Required", &headers, &body).await;
+
+    let url = format!("http://{addr}/v2/billing/meter");
+    let result = http_request(&url, "GET", None, None).await;
+    server.await.expect("server task finished");
+
+    assert_eq!(result["code"], 401, "{result}");
+    assert_eq!(result[FAILURE_KIND_FIELD], "login_expired", "{result}");
+    assert_eq!(result["message"], "登录已失效，需要重新登录", "{result}");
+    assert_eq!(result[HTTP_STATUS_FIELD], 401, "{result}");
+}
+
+/// 用例 6b（端到端负向）：同一份 JSON 内嵌网页，但没有 Bearer 头 → 仍是 `gateway_html`。
+#[tokio::test]
+async fn http_request_keeps_json_embedded_html_without_bearer_header_as_gateway_html() {
+    let body = json!({"code": 401, "message": APISIX_401_HTML}).to_string();
+    let (addr, server) = spawn_http_response_once("401 Authorization Required", "", &body).await;
+
+    let url = format!("http://{addr}/v2/billing/meter");
+    let result = http_request(&url, "GET", None, None).await;
+    server.await.expect("server task finished");
+
+    assert_eq!(result["code"], 401, "{result}");
+    assert_eq!(result[FAILURE_KIND_FIELD], "gateway_html", "{result}");
+    assert_eq!(result[HTTP_STATUS_FIELD], 401, "{result}");
+}
+
+// ---------------------------------------------------------------------------
+// issue #202 第 3 条：`norm_ts` 必须把「占位 0」当成「没有这个时间」
+// ---------------------------------------------------------------------------
+
+/// `0` / 负数 / 非有限值 / 非法字符串都返回 `None`；秒与毫秒口径保持原样。
+#[test]
+fn norm_ts_treats_zero_and_negative_as_absent() {
+    use super::store::norm_ts;
+
+    // 合法值：10 位秒 → 毫秒；13 位毫秒原样；数字字符串同样认。
+    assert_eq!(
+        norm_ts(Some(&json!(1_700_000_000i64))),
+        Some(1_700_000_000_000)
+    );
+    assert_eq!(
+        norm_ts(Some(&json!(1_700_000_000_000i64))),
+        Some(1_700_000_000_000)
+    );
+    assert_eq!(
+        norm_ts(Some(&json!("1700000000"))),
+        Some(1_700_000_000_000),
+        "数字字符串按秒换算"
+    );
+
+    // 占位与脏值：一律「没有这个时间」。
+    for value in [
+        json!(0),
+        json!(0.0),
+        json!("0"),
+        json!(-1),
+        json!(-1_700_000_000i64),
+        json!(""),
+        json!("not-a-number"),
+        json!("NaN"),
+        json!(null),
+        json!(true),
+        json!({}),
+    ] {
+        assert_eq!(
+            norm_ts(Some(&value)),
+            None,
+            "必须是 None（不许把 0/负数当有效时刻）：{value}"
+        );
+    }
+    assert_eq!(norm_ts(None), None);
 }

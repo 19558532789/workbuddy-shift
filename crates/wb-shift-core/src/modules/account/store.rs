@@ -68,6 +68,11 @@ pub fn find_account(account_id: &str) -> Option<Value> {
 
 /// 按 id 覆盖；id 缺失或未命中时按 uid 回退覆盖，仍未命中则补 id 追加。
 pub fn upsert_account(updated: &Value) -> std::io::Result<()> {
+    // 单测注入点：见文件末尾的 [`fail_injection`]。`#[cfg(test)]` 保证生产构建里没有这段。
+    #[cfg(test)]
+    if fail_injection::consume() {
+        return Err(std::io::Error::other("单测注入的账号库写入失败"));
+    }
     let mut accounts = load_accounts();
     upsert_account_in(&mut accounts, updated);
     save_accounts(&accounts)
@@ -137,4 +142,46 @@ pub fn import_local(variant: WbVariant) -> Result<Value, String> {
         .ok_or("未读取到本地 WorkBuddy 登录信息")?;
     let saved = save_collected_account(acc).map_err(|e| e.to_string())?;
     Ok(account_meta(&saved))
+}
+
+/// 单测用的「下一次落盘失败」注入点（生产不编译）。
+///
+/// 为什么需要它：刷新成功但账号库写不进去是本轮要修的一类真实故障（磁盘满、权限、
+/// 杀软占用），而它**无法**用临时目录可靠复现。把注入点收敛在 [`upsert_account`] 的
+/// 唯一入口上，被测的仍是真实的「读改写 → 有界重试 → 失败反馈」链路。
+///
+/// 计数器是 `AtomicUsize`，用例串行使用（`refresh::tests::lock_env` 已串行化进程级
+/// 环境与沙箱）；用例结束时必须调用 [`clear`] 复位，避免污染后续用例。
+///
+/// 位置必须在文件末尾：`clippy::items_after_test_module` 不接受「`cfg(test)` 模块之后
+/// 还有生产 item」。
+#[cfg(test)]
+pub(crate) mod fail_injection {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static FAIL_NEXT_SAVES: AtomicUsize = AtomicUsize::new(0);
+
+    /// 让接下来的 `count` 次 `upsert_account` 直接失败。
+    pub(crate) fn fail_next_saves(count: usize) {
+        FAIL_NEXT_SAVES.store(count, Ordering::SeqCst);
+    }
+
+    /// 复位注入点。
+    pub(crate) fn clear() {
+        FAIL_NEXT_SAVES.store(0, Ordering::SeqCst);
+    }
+
+    /// 还剩多少次注入的失败没被消费（用例据此断言「重试有界」：注入 10 次、只消费 3 次）。
+    pub(crate) fn remaining() -> usize {
+        FAIL_NEXT_SAVES.load(Ordering::SeqCst)
+    }
+
+    /// 消费一次注入：返回 `true` 表示本次写入应当失败。
+    pub(crate) fn consume() -> bool {
+        FAIL_NEXT_SAVES
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+    }
 }
