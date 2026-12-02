@@ -177,11 +177,27 @@ pub(crate) mod fail_injection {
     }
 
     /// 消费一次注入：返回 `true` 表示本次写入应当失败。
+    ///
+    /// 这里刻意用 `compare_exchange` 手写递减，而不用 `fetch_update` / `try_update`：
+    /// 前者自 rustc 1.99 起报 deprecated（`-D warnings` 下直接编译失败，CI 用 1.100），
+    /// 后者的更名版在 MSRV 1.95 上还不存在。手写版本两边都能编，语义与
+    /// `fetch_update(.., |left| left.checked_sub(1)).is_ok()` 逐字等价：
+    /// 只有「读到的值 ≥ 1 且成功换成 −1」才算消费成功。
     pub(crate) fn consume() -> bool {
-        FAIL_NEXT_SAVES
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok()
+        let mut current = FAIL_NEXT_SAVES.load(Ordering::SeqCst);
+        loop {
+            if current == 0 {
+                return false;
+            }
+            match FAIL_NEXT_SAVES.compare_exchange(
+                current,
+                current - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
     }
 }
