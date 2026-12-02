@@ -264,9 +264,8 @@ pub(super) fn execute(ctx: &CleanContext, mut plan: Plan) -> Result<Value, Strin
 // ---------------------------------------------------------------------------
 // 清理后的关联表同步：`db::remove_group_members` 的行为
 // ---------------------------------------------------------------------------
-// 为什么这套断言放在 plan.rs 而不是 db.rs：`scripts/check-structure.mjs` 要求手写源码
-// ≤500 行（越线必须在 docs/ARCHITECTURE.md 登记豁免），`db.rs` 加上夹具就会越线，而本轮
-// 只允许改这两个文件。被测函数仍由 `db` 提供，本模块只补断言与夹具。
+// 为什么这套断言放在 plan.rs 而不是 db.rs：`scripts/check-structure.mjs` 要求手写源码 ≤500
+// 行，`db.rs` 加上夹具就会越线（登记豁免要改 ARCHITECTURE.md）。被测函数仍由 `db` 提供。
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,5 +465,36 @@ mod tests {
             mtime,
             "mtime 不得变化（不得空转写盘）"
         );
+    }
+
+    /// 跨档组夹具：组级 `variant` 是目标档 `ai`，成员 `m-cn` 属 `cn`、`m-ai` 属 `ai`。
+    fn cross_store_text() -> String {
+        let members = [("m-cn", "sess-cn"), ("m-ai", "sess-ai")];
+        let text = store_text(3, &members, &[["m-ai", "m-cn"]]);
+        let mut store: Value = serde_json::from_str(&text).expect("主表 JSON");
+        store["groups"][0]["variant"] = json!("ai");
+        store["groups"][0]["members"][1]["variant"] = json!("ai");
+        serde_json::to_string_pretty(&store).expect("序列化主表")
+    }
+    /// 跨档组成员按自身档位判定：清理 cn 档必须摘掉组内 cn 成员与失效配对。
+    #[test]
+    fn cross_variant_group_member_is_removed_by_its_own_variant() {
+        let fx = Fx::new("cross-variant");
+        fx.put(&cross_store_text());
+        remove_group_members(&fx.0, WbVariant::Cn, &["sess-cn".to_string()]).expect("同步关联表");
+        let store = fx.read();
+        let members = store["groups"][0]["members"].as_array().expect("成员数组");
+        assert_eq!(members.len(), 1, "cn 成员须摘除");
+        assert_eq!(members[0]["memberId"], json!("m-ai"));
+        assert_eq!(store["groups"][0]["pairBases"], json!([]), "配对须摘除");
+    }
+    /// 负向：命中 `session_id` 但属 ai 档的成员不得被 cn 档摘除（判据不是「命中就摘」）。
+    #[test]
+    fn cross_variant_group_keeps_member_of_other_variant() {
+        let fx = Fx::new("cross-other");
+        let before: Value = serde_json::from_str(&cross_store_text()).expect("主表 JSON");
+        fx.put(&cross_store_text());
+        remove_group_members(&fx.0, WbVariant::Cn, &["sess-ai".to_string()]).expect("无命中");
+        assert_eq!(fx.read(), before, "互不相同的档位下整份主表须原样保留");
     }
 }
