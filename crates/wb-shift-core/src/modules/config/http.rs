@@ -125,11 +125,26 @@ pub async fn http_request_with_proxy(
         Ok(resp) => {
             let status = resp.status().as_u16();
             // `resp.text().await` 会消费 `resp`，需在此之前提取 `WWW-Authenticate`。
-            let www_authenticate = resp
-                .headers()
-                .get(reqwest::header::WWW_AUTHENTICATE)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
+            //
+            // 必须取**全部**取值再拼成一个列表：RFC 9110 §11.6.1 允许把多段
+            // `WWW-Authenticate` 视作「逗号分隔的列表」，网关常见形态是
+            // `Basic realm="x"` 与 `Bearer error="invalid_token"` 各占一行。只取第一条
+            // （旧实现）就会漏掉 Bearer 那一段，401 随之退化成本文无关的「网关错误页」，
+            // 用户看不到「去重新登录」这一步。拼接口径与解析器一致：`", "`，
+            // 引号内的逗号由 `failure::split_outside_quotes` 保护，不会被拆错。
+            let www_authenticate = {
+                let values: Vec<&str> = resp
+                    .headers()
+                    .get_all(reqwest::header::WWW_AUTHENTICATE)
+                    .iter()
+                    .filter_map(|value| value.to_str().ok())
+                    .collect();
+                if values.is_empty() {
+                    None
+                } else {
+                    Some(values.join(", "))
+                }
+            };
             let text = resp.text().await.unwrap_or_default();
             match serde_json::from_str::<Value>(&text) {
                 // 合法 JSON：成功时逐字返回；错误时只做「夹带网页正文」这一项净化，

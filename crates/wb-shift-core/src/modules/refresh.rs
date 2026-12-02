@@ -21,9 +21,11 @@
 //!
 //! # 3. 当前账号不再被「抢刷」（T01）
 //!
-//! 保活默认无条件刷新全部账号（见 [`run_keepalive_cycle`]），而官方客户端与本工具共用
-//! 同一份 refresh token：客户端刚续期过，本工具再用**账号库里的旧令牌**去刷新，服务端会
-//! 把客户端手里的新令牌轮换掉——用户看到的现象是「客户端突然掉登录」。
+//! 保活与官方客户端共用同一份 refresh token（现在只处理「到阈值 + 分片命中 + 3 天兜底」的
+//! 账号，见 [`run_keepalive_cycle`] 与 `keepalive_should_process`：出厂 7 天阈值、7 个分片、
+//! 请求带抖动，`keepalive_days = 0` 表示**关闭**后台主动保活）：客户端刚续期过，本工具再用
+//! **账号库里的旧令牌**去刷新，服务端会把客户端手里的新令牌轮换掉——用户看到的现象是
+//! 「客户端突然掉登录」。
 //!
 //! 因此 [`refresh_account_token`] 在**抢到 `credentials.lock` 之后、构造请求之前**重读
 //! 官方认证文件（live）并三选一（判定见 [`decide_live_action`]）：
@@ -105,8 +107,13 @@ use crate::modules::credential_events::{
 };
 use crate::modules::variant::WbVariant;
 
+// `Ordering` 在生产路径也要用（抖动开关是运行期原子量），因此提到无 cfg 的 import 里；
+// 单测那边只额外要 `AtomicUsize`（请求计数器）。
+use std::sync::atomic::Ordering;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 
 static KEEPALIVE_RUNNING: AtomicBool = AtomicBool::new(false);
 static RELOGIN_SWEEP_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -1656,12 +1663,254 @@ fn should_spawn_verify(stale: bool, has_rt: bool, marked: bool) -> bool {
     !stale && has_rt && marked
 }
 
-/// 保活检查：每天由后台循环调用一次，默认（keepalive_days <= 0）无条件刷新
-/// 全部带 refresh token 的账号；keepalive_days > 0 时仅刷新剩余不足该天数的账号。
+// ---------------------------------------------------------------------------
+// 保活策略：阈值（含比例兜底）/ 分片 / 抖动
+//
+// 改造前只有一条判据 `keepalive_days <= 0 || 剩余 < keepalive_days 天`，而出厂默认是 0，
+// 于是「每次启动 + 跨天第一轮」都会把**全部**明文账号轮换一遍（实测 12 个账号 9 秒轮完）。
+// 三个问题叠在一起：
+//
+// 1. **阈值语义**：0 表示「不筛选」= 每天全量，等于没有阈值；
+// 2. **集中到期**：所有账号同一天被刷 → 所有账号同一天到期 → 同一天再次全量；
+// 3. **零延迟**：一轮内所有请求背靠背发出，既是明显的机器特征，也容易撞上服务端限流。
+//
+// 现在的口径（全部是纯函数，便于用固定时钟断言）：
+//
+// - 阈值：`keepalive_days > 0` 才启用；**比例兜底** `effective = min(N 天, lifetime × 25%)`，
+//   其中 `lifetime = expiresAt - refreshedAt`。目的：若某个档位的服务端只发很短的
+//   `expiresIn`（例如 2 小时），固定 7 天阈值会让「剩余 < 7 天」永远成立 → 又退化成每轮全量。
+//   `refreshedAt` 缺失时不做比例兜底（只认 N 天），因为算不出寿命。
+// - 分片：`keepalive_shard(id, shards) == (now/86400000) % shards` 才处理，
+//   把「同一天到期」摊到 `keepalive_shard_days`（默认 7）天里 → 单个账号约每 21 天轮换一次。
+// - 硬兜底：`剩余 < min(effective, 3 天)` 一律处理，否则应用多日未启动会错过过期。
+// - 抖动：整轮开始随机 0–120 秒（**仅当真有候选账号**），账号之间随机 500–3000 毫秒。
+// ---------------------------------------------------------------------------
+
+const DAY_MS: i64 = 24 * 3600 * 1000;
+
+/// 硬兜底：无论阈值多小（含比例兜底缩到分钟级的情形），剩余不足 3 天一律处理。
+const KEEPALIVE_HARD_FLOOR_MS: i64 = 3 * DAY_MS;
+
+/// 比例兜底：有效阈值最多取凭据寿命的这个百分比。
+const KEEPALIVE_LIFETIME_RATIO_PERCENT: i64 = 25;
+
+/// 账号之间的抖动区间（毫秒）。
+const KEEPALIVE_ACCOUNT_JITTER_MIN_MS: u64 = 500;
+const KEEPALIVE_ACCOUNT_JITTER_MAX_MS: u64 = 3_000;
+
+/// 整轮开始时的抖动上限（毫秒）。
+const KEEPALIVE_ROUND_JITTER_MAX_MS: u64 = 120_000;
+
+/// 抖动等待总开关：生产恒开；单测默认关掉。
 ///
-/// 高频保活是为了避免官方服务端清理闲置的 refresh 会话——曾出现闲置数天后
-/// 刷新返回 12153 invalid_grant（Session doesn't have required client）导致
-/// 账号被迫重新登录。
+/// 为什么需要开关：`run_keepalive_cycle` 的用例如果真等 0–120 秒 + 每账号 0.5–3 秒，
+/// 单次 `cargo test` 会被拖到分钟级。因此「等多久」抽成纯函数（[`jitter_delay_ms`] /
+/// [`keepalive_round_delay_ms`] / [`keepalive_account_delay_ms`]，用固定 seed 断言边界），
+/// 生产路径只负责生成 seed 并真的 sleep。`cfg!(test)` 只是初始值，生产构建里恒为 `true`。
+static KEEPALIVE_JITTER_ENABLED: AtomicBool = AtomicBool::new(!cfg!(test));
+
+fn keepalive_jitter_enabled() -> bool {
+    KEEPALIVE_JITTER_ENABLED.load(Ordering::SeqCst)
+}
+
+/// FNV-1a 64 位哈希：分片与抖动种子共用同一份实现。
+///
+/// 必须是**稳定可复现**的：同一个账号 id 在任何版本、任何机器上都要落到同一个分片，
+/// 否则「今天轮到谁」每天都会重排，分摊就失效了。因此用固定常量的 FNV-1a 而不是
+/// `DefaultHasher`（标准库不保证跨版本一致）。
+fn fnv1a_64(id: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// 账号 → 分片号（`0..shards`）。`shards` 为 0 时按 1 处理（绝不除零）。
+pub(crate) fn keepalive_shard(id: &str, shards: u32) -> u32 {
+    let shards = u64::from(shards.max(1));
+    (fnv1a_64(id) % shards) as u32
+}
+
+/// 当天对应的分片号：`(now / 86400000) % shards`。
+///
+/// 用 UTC 日界而不是本地时区的「今天」：这个值的唯一作用是「今天轮到哪一批」，
+/// 时区偏移只会把换批时刻挪几个小时，但会引入一个夏令时相关的漂移源。
+pub(crate) fn keepalive_today_shard(now: i64, shards: u32) -> u32 {
+    let shards = i64::from(shards.max(1));
+    let day = now.div_euclid(DAY_MS).rem_euclid(shards);
+    day as u32
+}
+
+/// 分片数：来自配置 `keepalive_shard_days`，缺省 7，收敛到 1–30。
+///
+/// 范围收敛放在**使用处**而不是保存处：后端对配置数字不做范围校验是既有约定
+/// （设置页负责把输入收敛到 0–90），这里 clamp 保证任何越界值都不会让分片逻辑失效
+/// （0 会除零、负数会让取模结果为负）。
+pub(crate) fn keepalive_shard_count(cfg: &Value) -> u32 {
+    let days = cfg
+        .get("keepalive_shard_days")
+        .and_then(Value::as_i64)
+        .unwrap_or(crate::modules::config::KEEPALIVE_SHARD_DAYS_DEFAULT);
+    days.clamp(1, crate::modules::config::KEEPALIVE_SHARD_DAYS_MAX) as u32
+}
+
+/// 账号 id（分片键）：`id` 优先，退回 `uid`，再退回展示名。
+///
+/// 分片必须对「同一个人」稳定：`id` 是本工具生成的稳定 id，`uid` 是官方 uid，
+/// 两者都比可改的展示名可靠；三者都没有时用展示名兜底（宁可抖动，也不要跳过账号）。
+fn keepalive_shard_key(account: &Value) -> String {
+    account_identity(account)
+        .unwrap_or_else(|| crate::modules::account::account_display_name(account))
+}
+
+/// 凭据寿命（`expiresAt - refreshedAt`，毫秒）；`refreshedAt` 缺失或非正 → `None`。
+///
+/// `None` 的意思是「算不出寿命」，不是「寿命为 0」：前者禁用比例兜底，后者会把阈值压到 0。
+fn keepalive_lifetime_ms(account: &Value) -> Option<i64> {
+    let expires_at = account.get("expiresAt").and_then(Value::as_i64)?;
+    let refreshed_at = account.get("refreshedAt").and_then(Value::as_i64)?;
+    if refreshed_at <= 0 || expires_at <= refreshed_at {
+        return None;
+    }
+    Some(expires_at - refreshed_at)
+}
+
+/// 有效阈值（毫秒）：`min(N 天, lifetime × 25%)`；`keepalive_days <= 0` 返回 0（= 关闭）。
+///
+/// 比例兜底的意义只在「服务端发短令牌」时才显现：寿命 2 小时 → 阈值 30 分钟，
+/// 于是「剩余 90 分钟」不会被误判成到期，而「剩余 20 分钟」会。若没有这条，
+/// 短令牌档位下 `剩余 < 7 天` 恒成立，每轮都是全量刷新。
+pub(crate) fn keepalive_effective_threshold_ms(
+    keepalive_days: i64,
+    lifetime_ms: Option<i64>,
+) -> i64 {
+    if keepalive_days <= 0 {
+        return 0;
+    }
+    let by_days = keepalive_days.saturating_mul(DAY_MS);
+    match lifetime_ms.filter(|lifetime| *lifetime > 0) {
+        Some(lifetime) => {
+            // 先乘后除会溢出到 i64 之外的可能性极低，但仍用 saturating 保住「绝不 panic」。
+            let by_lifetime = lifetime.saturating_mul(KEEPALIVE_LIFETIME_RATIO_PERCENT) / 100;
+            by_days.min(by_lifetime)
+        }
+        None => by_days,
+    }
+}
+
+/// 某个账号的有效阈值（含比例兜底）。
+pub(crate) fn keepalive_account_threshold_ms(account: &Value, cfg: &Value) -> i64 {
+    let days = cfg
+        .get("keepalive_days")
+        .and_then(Value::as_i64)
+        .unwrap_or(crate::modules::config::KEEPALIVE_DEFAULT_DAYS);
+    keepalive_effective_threshold_ms(days, keepalive_lifetime_ms(account))
+}
+
+/// 只按阈值判断「该不该续期」（不含分片过滤）。
+///
+/// - `keepalive_days <= 0` → 关闭后台保活：一律 `false`（惰性续期与 401 重试不受影响）；
+/// - `expiresAt` 缺失 → `true`（算不出到期时间，只能当作该续期，与改造前一致）；
+/// - 其余：`expiresAt - now < effective`（已过期自然成立）。
+pub(crate) fn keepalive_is_due(account: &Value, cfg: &Value, now: i64) -> bool {
+    let threshold = keepalive_account_threshold_ms(account, cfg);
+    if threshold <= 0 {
+        return false;
+    }
+    match account.get("expiresAt").and_then(Value::as_i64) {
+        Some(expires_at) => expires_at - now < threshold,
+        None => true,
+    }
+}
+
+/// 本轮是否真的处理这个账号：阈值 + 分片 + 硬兜底。
+///
+/// `process = due && (shard_match || 剩余 < hard_floor)`，`hard_floor = min(effective, 3 天)`。
+/// 硬兜底是「应用多日未启动」的保险：若只在分片日处理，错过那天就要等下一轮分片周期，
+/// 短令牌档位会直接过期。
+pub(crate) fn keepalive_should_process(account: &Value, cfg: &Value, now: i64) -> bool {
+    if !keepalive_is_due(account, cfg, now) {
+        return false;
+    }
+    let shards = keepalive_shard_count(cfg);
+    let shard_match = keepalive_shard(&keepalive_shard_key(account), shards)
+        == keepalive_today_shard(now, shards);
+    // `expiresAt` 缺失（第三方号池导入的账号常见）：没有剩余时间可用，只按分片摊开。
+    // 直接 `true` 会让这批账号「永远 due」，每轮都被全量轮换——正是本轮要消掉的形态。
+    let Some(expires_at) = account.get("expiresAt").and_then(Value::as_i64) else {
+        return shard_match;
+    };
+    let hard_floor = keepalive_account_threshold_ms(account, cfg).min(KEEPALIVE_HARD_FLOOR_MS);
+    shard_match || expires_at - now < hard_floor
+}
+
+/// 最小抖动函数：xorshift64 取一次，映射到 `[min, max]`（含两端）。
+///
+/// 仓库没有 `rand` 依赖，也不为一次抖动引入一个（构建时间与供应链成本都不值得）。
+/// 同一 `seed` 必然得到同一结果——单测靠这一点断言边界，不需要真的 sleep。
+/// `min == max` 时直接返回该值（连哈希都不用，语义最清楚）。
+pub(crate) fn jitter_delay_ms(seed: u64, min: u64, max: u64) -> u64 {
+    let (low, high) = if min <= max { (min, max) } else { (max, min) };
+    if low == high {
+        return low;
+    }
+    // xorshift64 的状态不能为 0（会永远停在 0），用 `| 1` 保证非零。
+    let mut state = seed | 1;
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    let span = high - low + 1;
+    low + state % span
+}
+
+/// 整轮开始前的抖动：没有候选账号时**不等待**（0 毫秒）。
+///
+/// 这条「零候选 → 零等待」本身就是需求的一部分：每天的例行轮询里大多数时候没人要处理，
+/// 若先睡 0–120 秒再发现无事可做，用户关窗口、进程退出都会拖一段时间。
+pub(crate) fn keepalive_round_delay_ms(seed: u64, candidates: usize) -> u64 {
+    if candidates == 0 {
+        return 0;
+    }
+    jitter_delay_ms(seed, 0, KEEPALIVE_ROUND_JITTER_MAX_MS)
+}
+
+/// 账号之间的抖动（毫秒）。
+pub(crate) fn keepalive_account_delay_ms(seed: u64) -> u64 {
+    jitter_delay_ms(
+        seed,
+        KEEPALIVE_ACCOUNT_JITTER_MIN_MS,
+        KEEPALIVE_ACCOUNT_JITTER_MAX_MS,
+    )
+}
+
+/// 生产路径的 seed：当前时间纳秒再与一个盐异或（同一毫秒内不同账号也不会同值）。
+fn keepalive_seed(salt: u64) -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0);
+    nanos ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// 生产路径的等待：抖动关掉（单测）或时长为 0 时直接返回，不产生任何 await 点。
+async fn keepalive_wait(delay_ms: u64) {
+    if delay_ms == 0 || !keepalive_jitter_enabled() {
+        return;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+}
+
+/// 保活检查：每天由后台循环调用一次。
+///
+/// 谁进入候选由 [`keepalive_should_process`] 决定（阈值 + 分片 + 硬兜底）：
+/// `keepalive_days > 0`（出厂 7 天）才启用，`0` 表示**关闭后台主动保活**。
+/// 惰性续期（`ensure_fresh_token`）与 401 重试不经这条判据，关闭保活不影响它们。
+///
+/// 为什么要保活：服务端会清理长期闲置的 refresh 会话——闲置数天后刷新返回 12153
+/// invalid_grant（Session doesn't have required client），账号被迫重新登录。
+/// 分片把「同一天到期 → 同一天全量」的共振摊开，抖动再把请求本身摊开。
 ///
 /// 每个账号的结果分三档：`ok` / `failed`（吊销，需重新登录）/ `temporary_failed`
 /// （断网、5xx 等，稍后自动重试，**不算**账号失效）。T01 之后另加几档，形状不变：
@@ -1669,32 +1918,38 @@ fn should_spawn_verify(stale: bool, has_rt: bool, marked: bool) -> bool {
 /// - `kept_plaintext`：live 是加密信封、库内明文仍有效，保留明文（R6-01）；
 /// - `skipped`：本次没刷新（认证文件正在被写 / 抢不到 `credentials.lock` /
 ///   凭据是加密信封）。**不是失败**：信封账号计入这一档，不计 `failed`（R6-02）。
+///
+/// 返回值形状不变（`checked` 仍是账号总数，`refreshed` 只含真正进入候选的账号），
+/// 前端与诊断包按同一份形状读取。
 pub async fn run_keepalive_cycle() -> Value {
     let Some(_guard) = RunFlagGuard::try_acquire(&KEEPALIVE_RUNNING) else {
         return json!({"skipped": "already_running"});
     };
     let cfg = load_checkin_config();
-    let keep_days = cfg
-        .get("keepalive_days")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+    // 整轮用**同一个** `now`：否则跨过日界的那一瞬间，分片号会在同一轮里换掉。
+    let now = now_ms();
     let accounts = crate::modules::account::load_accounts();
     let total = accounts.len();
+    // 第一遍只做纯判定，把候选筛出来：
+    // - R6-06：临时副本不该出现在账号库里（正常账号库不会有），万一出现也绝不刷新；
+    // - 不过阈值/分片的账号连「信封清理」都不做（那不是保活的职责，惰性续期路径会处理）。
+    let candidates: Vec<Value> = accounts
+        .into_iter()
+        .filter(|acc| !is_at_rest_temp(acc))
+        .filter(|acc| keepalive_should_process(acc, &cfg, now))
+        .collect();
     let mut results: Vec<Value> = Vec::new();
-    for mut acc in accounts {
-        // R6-06 防御：临时副本不该出现在账号库里（正常账号库不会有），万一出现也绝不刷新。
-        if is_at_rest_temp(&acc) {
-            continue;
-        }
-        let exp = acc.get("expiresAt").and_then(|v| v.as_i64());
-        let stale = keep_days <= 0
-            || match exp {
-                Some(e) => now_ms() >= e || e - now_ms() < keep_days * 24 * 3600 * 1000,
-                None => true,
-            };
-        if !stale {
-            continue;
-        }
+    // 没有任何候选：整轮立即返回，连抖动的 sleep 都不建立（这是「关闭保活后退出更快」
+    // 的直接体现：后台不再每天无意义地空转一分钟）。
+    if candidates.is_empty() {
+        return json!({"checked": total, "refreshed": results});
+    }
+    keepalive_wait(keepalive_round_delay_ms(
+        keepalive_seed(0),
+        candidates.len(),
+    ))
+    .await;
+    for mut acc in candidates {
         // R6-02：信封凭据必须在「缺 refresh token」判空**之前**判掉，否则每次启动/保活
         // 都会给信封账号补一条「缺少 refresh token ⇒ 需重新登录」的误导性标记。
         // 这里计 `skipped`（不是 `failed`）：账号没失效，只是本工具读不出明文。
@@ -1735,6 +1990,12 @@ pub async fn run_keepalive_cycle() -> Value {
             }));
             continue;
         }
+        // 抖动只加在**真会打接口**的那一步之前：信封与缺 refresh token 两条分支不发请求，
+        // 给它们加延迟纯属拖慢这一轮。seed 带账号身份，故同一轮里两个账号的等待互相独立。
+        keepalive_wait(keepalive_account_delay_ms(keepalive_seed(fnv1a_64(
+            &keepalive_shard_key(&acc),
+        ))))
+        .await;
         let fresh = refresh_account_token(acc).await;
         let failed = has_relogin_marker(&fresh);
         let temporary = !failed
@@ -3351,7 +3612,8 @@ mod tests {
             "variant": "cn",
             "access_token": envelope(),
             "refresh_token": envelope(),
-            // 过期 → 保活一定想处理它（默认 keepalive_days=0 时本就无条件处理）。
+            // 已过期 → 无论分片轮到谁都会进入候选（`剩余 < hard_floor` 这条硬兜底恒成立），
+            // 因此这个用例不依赖「今天是哪一片」（0.7.5 起出厂阈值是 7 天，不再是 0=全量）。
             "expiresAt": 1_700_000_000_000i64,
         });
         seed_accounts(&account);
@@ -4115,5 +4377,334 @@ mod tests {
         let kept_25h = ensure_fresh_token(fresh_25h, &cfg).await;
         assert_eq!(REFRESH_HTTP_CALLS.load(Ordering::SeqCst), calls_before);
         assert_eq!(kept_25h["access_token"], "AT1");
+    }
+
+    // -----------------------------------------------------------------------
+    // 保活策略：阈值 / 比例兜底 / 分片 / 抖动（纯函数，不碰 IO）
+    // -----------------------------------------------------------------------
+
+    /// 构造只含保活两字段的配置（其余键与判定无关）。
+    fn keepalive_cfg(days: i64, shard_days: i64) -> Value {
+        json!({"keepalive_days": days, "keepalive_shard_days": shard_days})
+    }
+
+    /// 固定时钟：2023-11-14T22:13:20Z（`/86400000 % 7 == 5`，分片用例靠它固定「今天」）。
+    const KEEPALIVE_NOW: i64 = 1_700_000_000_000;
+
+    /// 28 天寿命 + 指定剩余时间的账号（`refreshedAt` 由寿命反推）。
+    fn account_with_remaining(remaining_ms: i64, lifetime_ms: i64) -> Value {
+        let expires_at = KEEPALIVE_NOW + remaining_ms;
+        json!({
+            "expiresAt": expires_at,
+            "refreshedAt": expires_at - lifetime_ms,
+        })
+    }
+
+    /// 阈值矩阵：N 天内才轮换；N=0 是「关闭」，不再全量。
+    #[test]
+    fn keepalive_threshold_matrix() {
+        const DAYS_28: i64 = 28 * DAY_MS;
+        let cfg = keepalive_cfg(7, 7);
+
+        // 剩余 20 天（寿命 28 天 → 比例兜底 7 天，min 仍是 7 天）→ 不动。
+        assert!(
+            !keepalive_is_due(
+                &account_with_remaining(20 * DAY_MS, DAYS_28),
+                &cfg,
+                KEEPALIVE_NOW
+            ),
+            "剩余 20 天远大于 7 天阈值，不得进入候选"
+        );
+        // 剩余 6 天 → 进入候选。
+        assert!(keepalive_is_due(
+            &account_with_remaining(6 * DAY_MS, DAYS_28),
+            &cfg,
+            KEEPALIVE_NOW
+        ));
+        // 已过期 → 必然进入候选。
+        assert!(keepalive_is_due(
+            &account_with_remaining(-DAY_MS, DAYS_28),
+            &cfg,
+            KEEPALIVE_NOW
+        ));
+        // `expiresAt` 缺失 → 算不出到期时间，按「该续期」处理（与改造前一致）。
+        assert!(keepalive_is_due(
+            &json!({"refreshedAt": KEEPALIVE_NOW}),
+            &cfg,
+            KEEPALIVE_NOW
+        ));
+
+        // N=0 = 关闭后台保活：连「已过期」都不进候选（惰性续期与 401 重试另有入口）。
+        let disabled = keepalive_cfg(0, 7);
+        for remaining in [20 * DAY_MS, 6 * DAY_MS, -DAY_MS] {
+            assert!(
+                !keepalive_is_due(
+                    &account_with_remaining(remaining, DAYS_28),
+                    &disabled,
+                    KEEPALIVE_NOW
+                ),
+                "keepalive_days=0 必须关闭主动保活（remaining={remaining}）"
+            );
+        }
+        assert!(!keepalive_is_due(&json!({}), &disabled, KEEPALIVE_NOW));
+
+        // 缺字段的配置按出厂默认 7 天（生产路径上 `load_checkin_config` 总会补齐）。
+        assert!(keepalive_is_due(
+            &account_with_remaining(6 * DAY_MS, DAYS_28),
+            &json!({}),
+            KEEPALIVE_NOW
+        ));
+    }
+
+    /// 比例兜底：短寿命档位的阈值自动缩到寿命的 25%，既不「永远 due」也不「永远不 due」。
+    #[test]
+    fn keepalive_lifetime_ratio_backstop() {
+        // 寿命 2 小时 → 阈值 30 分钟。
+        assert_eq!(
+            keepalive_effective_threshold_ms(7, Some(2 * 3600 * 1000)),
+            30 * 60 * 1000
+        );
+        // 剩余 90 分钟 > 30 分钟 → 不轮换（若没有比例兜底，7 天阈值会让它恒为 due）。
+        let cfg = keepalive_cfg(7, 7);
+        let lifetime = 2 * 3600 * 1000;
+        assert!(!keepalive_is_due(
+            &account_with_remaining(90 * 60 * 1000, lifetime),
+            &cfg,
+            KEEPALIVE_NOW
+        ));
+        // 剩余 20 分钟 < 30 分钟 → 轮换。
+        assert!(keepalive_is_due(
+            &account_with_remaining(20 * 60 * 1000, lifetime),
+            &cfg,
+            KEEPALIVE_NOW
+        ));
+
+        // 寿命 28 天时退化成 N 天阈值本身（比例兜底不放大阈值）。
+        assert_eq!(
+            keepalive_effective_threshold_ms(7, Some(28 * DAY_MS)),
+            7 * DAY_MS
+        );
+        // `refreshedAt` 缺失：只认 N 天，不做比例兜底。
+        assert_eq!(keepalive_effective_threshold_ms(7, None), 7 * DAY_MS);
+        // 寿命 0 / 负值同样视为算不出寿命。
+        assert_eq!(keepalive_effective_threshold_ms(7, Some(0)), 7 * DAY_MS);
+        // N=0 恒为关闭，比例兜底不得把它变成正数。
+        assert_eq!(
+            keepalive_effective_threshold_ms(0, Some(2 * 3600 * 1000)),
+            0
+        );
+        assert_eq!(keepalive_effective_threshold_ms(-3, None), 0);
+    }
+
+    /// 分片：同一 id 稳定、7 个分片铺满、`shard_match` 与 `hard_floor` 两条分支各覆盖一次。
+    #[test]
+    fn keepalive_sharding_spreads_and_has_hard_floor() {
+        // 稳定可复现：换版本、换机器都必须是同一个分片（FNV-1a 固定常量）。
+        assert_eq!(keepalive_shard("acc-0", 7), 5);
+        assert_eq!(keepalive_shard("acc-0", 7), 5);
+        assert_eq!(keepalive_shard("acc-1", 7), 2);
+
+        // 7 个 id 在 7 个分片上正好各占一个（构造的分布，锁住哈希实现）。
+        let shards: Vec<u32> = [
+            "acc-0", "acc-1", "acc-2", "acc-3", "acc-4", "acc-6", "acc-7",
+        ]
+        .iter()
+        .map(|id| keepalive_shard(id, 7))
+        .collect();
+        assert_eq!(shards, vec![5, 2, 4, 1, 0, 6, 3]);
+
+        // 分片数退化情形绝不除零。
+        assert_eq!(keepalive_shard("acc-0", 0), 0);
+        assert_eq!(keepalive_shard("acc-0", 1), 0);
+
+        // 当天分片：`now / 86400000 % shards`。
+        assert_eq!(keepalive_today_shard(KEEPALIVE_NOW, 7), 5);
+        assert_eq!(keepalive_today_shard(KEEPALIVE_NOW + DAY_MS, 7), 6);
+        assert_eq!(keepalive_today_shard(KEEPALIVE_NOW, 0), 0);
+
+        // 配置里的分片数收敛到 1–30。
+        assert_eq!(keepalive_shard_count(&keepalive_cfg(7, 7)), 7);
+        assert_eq!(keepalive_shard_count(&json!({})), 7);
+        assert_eq!(keepalive_shard_count(&keepalive_cfg(7, 0)), 1);
+        assert_eq!(keepalive_shard_count(&keepalive_cfg(7, -5)), 1);
+        assert_eq!(keepalive_shard_count(&keepalive_cfg(7, 999)), 30);
+
+        // 分支一：due + 分片正好命中「今天」→ 处理（acc-0 的分片 == 今天的分片 5）。
+        let cfg = keepalive_cfg(7, 7);
+        let on_shard = json!({
+            "id": "acc-0",
+            "expiresAt": KEEPALIVE_NOW + 6 * DAY_MS,
+            "refreshedAt": KEEPALIVE_NOW + 6 * DAY_MS - 28 * DAY_MS,
+        });
+        assert!(keepalive_should_process(&on_shard, &cfg, KEEPALIVE_NOW));
+
+        // 分支二：due 但分片不是今天 → 本轮不动（剩余 6 天，硬兜底 3 天没触发）。
+        let off_shard = json!({
+            "id": "acc-1",
+            "expiresAt": KEEPALIVE_NOW + 6 * DAY_MS,
+            "refreshedAt": KEEPALIVE_NOW + 6 * DAY_MS - 28 * DAY_MS,
+        });
+        assert!(!keepalive_should_process(&off_shard, &cfg, KEEPALIVE_NOW));
+
+        // 分支三：分片不匹配但剩余不足硬兜底 3 天 → 仍然处理（应用多日未启动的保险）。
+        let urgent = json!({
+            "id": "acc-1",
+            "expiresAt": KEEPALIVE_NOW + DAY_MS,
+            "refreshedAt": KEEPALIVE_NOW + DAY_MS - 28 * DAY_MS,
+        });
+        assert!(keepalive_should_process(&urgent, &cfg, KEEPALIVE_NOW));
+
+        // 阈值没到 → 连分片都不看（剩余 20 天且分片命中今天也不处理）。
+        let not_due = json!({
+            "id": "acc-0",
+            "expiresAt": KEEPALIVE_NOW + 20 * DAY_MS,
+            "refreshedAt": KEEPALIVE_NOW + 20 * DAY_MS - 28 * DAY_MS,
+        });
+        assert!(!keepalive_should_process(&not_due, &cfg, KEEPALIVE_NOW));
+
+        // 分片数 = 1：每天都是同一个分片，等价于关闭分片（阈值仍然生效）。
+        let single = keepalive_cfg(7, 1);
+        assert!(keepalive_should_process(&off_shard, &single, KEEPALIVE_NOW));
+
+        // `expiresAt` 缺失：永远 due，但**只按分片**摊开。7 个 id 铺满 7 个分片，
+        // 所以「今天」只有分片 5 的那个账号被处理（否则这批账号每轮都被全量轮换）。
+        let no_expiry: Vec<Value> = [
+            "acc-0", "acc-1", "acc-2", "acc-3", "acc-4", "acc-6", "acc-7",
+        ]
+        .iter()
+        .map(|id| json!({"id": id}))
+        .collect();
+        let processed: Vec<&Value> = no_expiry
+            .iter()
+            .filter(|acc| keepalive_should_process(acc, &cfg, KEEPALIVE_NOW))
+            .collect();
+        assert_eq!(processed.len(), 1, "无 expiresAt 的账号也必须摊到某一天");
+        assert_eq!(processed[0]["id"], "acc-0");
+    }
+
+    /// 抖动：同 seed 确定、落在 `[min, max]`、`min == max` 退化，以及「无候选不等待」。
+    #[test]
+    fn keepalive_jitter_is_deterministic_and_bounded() {
+        // 同 seed 同结果（生产路径只 sleep 一次，纯函数必须可断言）。
+        assert_eq!(
+            jitter_delay_ms(42, 500, 3_000),
+            jitter_delay_ms(42, 500, 3_000)
+        );
+        // 大量 seed 都落在区间内（含两端）。
+        for seed in 0..2_000u64 {
+            for (min, max) in [(500u64, 3_000u64), (0, 120_000), (0, 0), (7, 7)] {
+                let value = jitter_delay_ms(seed, min, max);
+                assert!(
+                    value >= min && value <= max,
+                    "seed={seed} min={min} max={max} value={value}"
+                );
+            }
+        }
+        // 退化：min == max 直接返回该值（不消耗哈希）。
+        assert_eq!(jitter_delay_ms(0, 1_500, 1_500), 1_500);
+        assert_eq!(jitter_delay_ms(u64::MAX, 0, 0), 0);
+        // 参数写反也按区间处理，不 panic、不越界。
+        assert_eq!(jitter_delay_ms(9, 100, 100), 100);
+        assert!((5..=10).contains(&jitter_delay_ms(9, 10, 5)));
+
+        // 两个生产路径的包装函数：账号抖动落在 500–3000ms，整轮抖动在无候选时为 0。
+        for seed in [0u64, 1, 2, 99, u64::MAX] {
+            let account = keepalive_account_delay_ms(seed);
+            assert!((500..=3_000).contains(&account), "seed={seed} {account}");
+            assert_eq!(keepalive_round_delay_ms(seed, 0), 0, "无候选不得等待");
+            assert!(keepalive_round_delay_ms(seed, 3) <= 120_000);
+        }
+        // 有候选时整轮抖动才可能为正（seed 里必然混入当前时间，这里只断言上界与确定性）。
+        assert_eq!(
+            keepalive_round_delay_ms(7, 1),
+            keepalive_round_delay_ms(7, 1)
+        );
+    }
+
+    /// 保活整体：**未到期的账号零请求，到期的账号照常发一次**。
+    ///
+    /// 走真实的 `run_keepalive_cycle`（沙箱账号库 + 沙箱家目录）。两个账号构成对照：
+    /// - 未到期（剩余 20 天 / 阈值 7 天）→ 必须**既不进候选、也不打接口**；
+    /// - 阳性对照（剩余 2 天 < 硬兜底 3 天）→ 必须处理，**且与「今天轮到哪一片」无关**。
+    ///
+    /// 为什么必须有阳性对照：只断言「零请求」会在判据被改成恒 `false` 时依然绿（QA 抓到的
+    /// 假绿）。这里先直接断言 `keepalive_is_due` 为假（证明用例不是靠分片没命中才过），
+    /// 再断言阳性对照真的产生了一次请求，两者共同锁住「筛的是到期，不是分片」。
+    #[tokio::test]
+    async fn keepalive_cycle_only_touches_due_accounts() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let now = now_ms();
+        // 与 `run_keepalive_cycle` 内部读到的是同一份配置（出厂 7 天阈值 / 7 个分片）。
+        let cfg = load_checkin_config();
+
+        // 剩余 20 天、寿命 28 天 → 阈值 7 天，远未到期。
+        let not_due = json!({
+            "id": "acc-keepalive-not-due",
+            "uid": "uid-keepalive-not-due",
+            "variant": "cn",
+            "access_token": "at-not-due",
+            "refresh_token": "rt-not-due",
+            "expiresAt": now + 20 * DAY_MS,
+            "refreshedAt": now + 20 * DAY_MS - 28 * DAY_MS,
+        });
+        // 阳性对照：剩余 2 天 → 命中「剩余 < min(effective, 3 天)」硬兜底，不受分片影响。
+        let urgent = json!({
+            "id": "acc-keepalive-urgent",
+            "uid": "uid-keepalive-urgent",
+            "variant": "cn",
+            "access_token": "at-urgent",
+            "refresh_token": "rt-urgent",
+            "expiresAt": now + 2 * DAY_MS,
+            "refreshedAt": now + 2 * DAY_MS - 28 * DAY_MS,
+        });
+        crate::modules::account::save_accounts(&[not_due.clone(), urgent.clone()])
+            .expect("写入沙箱账号库");
+
+        // 判据自证：未到期的那个是「阈值没过」，不是「分片没命中」。
+        assert!(
+            !keepalive_is_due(&not_due, &cfg, now),
+            "夹具必须落在阈值之外（出厂 7 天）"
+        );
+        assert!(!keepalive_should_process(&not_due, &cfg, now));
+        assert!(
+            keepalive_should_process(&urgent, &cfg, now),
+            "剩余不足硬兜底 3 天必须处理，与今天是哪一片无关"
+        );
+
+        override_refresh_url("acc-keepalive-urgent");
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        let summary = run_keepalive_cycle().await;
+        clear_refresh_url_override();
+
+        assert_eq!(
+            REFRESH_HTTP_CALLS.load(Ordering::SeqCst),
+            calls_before + 1,
+            "只有硬兜底那个账号该打接口（未到期的零请求）：{summary}"
+        );
+        assert_eq!(summary["checked"], 2, "{summary}");
+        assert_eq!(
+            summary["refreshed"].as_array().map(Vec::len),
+            Some(1),
+            "候选只能是到期的那个账号：{summary}"
+        );
+
+        // 未到期的账号一个字段都不许被动过（也没有任何失败诊断）。
+        let stored = crate::modules::account::find_account("acc-keepalive-not-due")
+            .expect("未到期账号必须还在库里");
+        assert_eq!(stored["access_token"], "at-not-due");
+        assert!(
+            stored.get("refresh_failed_at").is_none(),
+            "未到期账号不该被碰到：{stored}"
+        );
+        // 阳性对照确实尝试过刷新（本机不可达端口 → 暂时失败，不是「没发」）。
+        let urgent_stored = crate::modules::account::find_account("acc-keepalive-urgent")
+            .expect("阳性对照必须还在库里");
+        assert!(
+            urgent_stored
+                .get("refresh_failed_at")
+                .is_some_and(|value| value.is_i64()),
+            "到期的账号必须真的尝试过刷新：{urgent_stored}"
+        );
     }
 }

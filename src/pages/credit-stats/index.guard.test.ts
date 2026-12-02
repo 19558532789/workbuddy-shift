@@ -90,4 +90,34 @@ describe("积分页：筛选与折叠状态的持久化约束", () => {
     );
     expect(SOURCE).toContain('key: "workbuddy-shift.credit-stats.sections"');
   });
+
+  it("折叠区空数组（全部收起）原样保存，解析走可单测的纯函数", () => {
+    // 不能用「空数组视为无效 → 回退默认」的写法，否则「收起全部」下次进页又全展开。
+    expect(SOURCE).toContain("parse: (raw) => parseSectionList(raw, ACCORDION_SECTIONS)");
+    expect(SOURCE).toContain("setOpenSections(sanitizeSectionList(next, ACCORDION_SECTIONS))");
+  });
+});
+
+/**
+ * T6.1 的源码级锁：**派生展示值的路径不许写存储**。
+ *
+ * 页面无法在本仓挂载（node 环境、无 jsdom），所以「渲染时的写入」用源码形状来锁：
+ * 只要 `setClientViewPreference` 从没被**直接调用**、且唯一出现的位置是菜单的
+ * `onChange`，就不存在「加载期 / 数据暂缺时顺手改写偏好」的代码路径。
+ * 行为侧的复现在 `memory.test.ts` 的「T6.1 复现」用例里。
+ */
+describe("积分页：客户端筛选的派生不写存储（T6.1 源码级锁）", () => {
+  it("客户端展示值由纯函数派生，不再有归一成 all 的 effect", () => {
+    expect(SOURCE).toContain("resolveClientView(clientViewPreference, clientOptions)");
+    // 旧实现：effect 里 `setClientView("all")`——clientOptions 为空时覆盖用户偏好。
+    expect(SOURCE).not.toContain('setClientView("all")');
+    expect(SOURCE).not.toContain('if (!clientOptions.some((option) => option.key === clientView))');
+  });
+
+  it("偏好写入只发生在用户点菜单时（setter 从不被直接调用）", () => {
+    expect(SOURCE).not.toMatch(/setClientViewPreference\(/);
+    expect(SOURCE).toContain("onChange={setClientViewPreference}");
+    // 偏好读取与写入仍是同一套 `persisted-preference`，没有第二个偏好存储。
+    expect(SOURCE).toContain("usePersistedPreferenceState(CLIENT_VIEW_PREFERENCE)");
+  });
 });

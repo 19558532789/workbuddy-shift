@@ -45,6 +45,10 @@ use super::store::parse_workbuddy_exe_cache_json_for;
 use super::store::upsert_workbuddy_exe_cache_json;
 use super::CHECKIN_LOG_KEEP_DAYS;
 use super::CHECKIN_LOG_MAX_RECORDS;
+use super::KEEPALIVE_DEFAULT_DAYS;
+use super::KEEPALIVE_POLICY_VERSION;
+use super::KEEPALIVE_POLICY_VERSION_FIELD;
+use super::KEEPALIVE_SHARD_DAYS_DEFAULT;
 use crate::modules::variant::WbVariant;
 use chrono::{Local, TimeZone};
 use serde_json::{json, Value};
@@ -331,6 +335,124 @@ fn auto_checkin_explicit_value_wins_and_invalid_value_uses_default() {
     assert_eq!(
         corrupt.get("lazy_refresh_hours").and_then(Value::as_i64),
         Some(24)
+    );
+}
+
+/// 保活政策从「0 = 每天全量」改成「0 = 关闭」后的**读路径迁移**。
+///
+/// 三条硬约束：只改内存不写盘、没有版本号的 0 才按旧语义迁移、带版本号的 0 一个字节不改。
+#[test]
+fn keepalive_policy_migration_only_touches_memory() {
+    let dir = std::env::temp_dir().join(format!(
+        "workbuddy-shift-keepalive-migration-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_path = dir.join("auto_checkin_config.json");
+    let logs_path = dir.join("auto_checkin_logs.json");
+
+    // 0.7.4 及更早写下的文件：`keepalive_days: 0` 且没有版本号 → 旧语义（每天全量轮换）
+    // → 在内存里按新默认 7 天解释，且**不写盘**。
+    std::fs::write(&config_path, r#"{"enabled": true, "keepalive_days": 0}"#).unwrap();
+    let before = std::fs::read(&config_path).unwrap();
+    let migrated = load_checkin_config_at(&config_path, &logs_path);
+    assert_eq!(
+        migrated.get("keepalive_days").and_then(Value::as_i64),
+        Some(7),
+        "旧版的 0 必须迁移成新默认 7 天：{migrated}"
+    );
+    assert_eq!(
+        migrated
+            .get(KEEPALIVE_POLICY_VERSION_FIELD)
+            .and_then(Value::as_i64),
+        Some(KEEPALIVE_POLICY_VERSION),
+        "读出来的配置必须带上新版本号：{migrated}"
+    );
+    assert_eq!(
+        std::fs::read(&config_path).unwrap(),
+        before,
+        "读路径绝不允许写盘（否则打开设置页就是一次配置写入）"
+    );
+
+    // 已有版本号的 0 是用户的显式选择（关闭后台保活），不得改写。
+    std::fs::write(
+        &config_path,
+        r#"{"enabled": true, "keepalive_days": 0, "keepalive_policy_version": 2}"#,
+    )
+    .unwrap();
+    let explicit_off = load_checkin_config_at(&config_path, &logs_path);
+    assert_eq!(
+        explicit_off.get("keepalive_days").and_then(Value::as_i64),
+        Some(0),
+        "显式关闭必须保持 0：{explicit_off}"
+    );
+
+    // 存量非 0 值不受迁移影响（只补版本号）。
+    std::fs::write(&config_path, r#"{"enabled": true, "keepalive_days": 3}"#).unwrap();
+    let kept = load_checkin_config_at(&config_path, &logs_path);
+    assert_eq!(kept.get("keepalive_days").and_then(Value::as_i64), Some(3));
+    assert_eq!(
+        kept.get(KEEPALIVE_POLICY_VERSION_FIELD)
+            .and_then(Value::as_i64),
+        Some(KEEPALIVE_POLICY_VERSION)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 保存路径必须把版本号写进文件：这是旧配置真正升级到新语义的唯一时机。
+#[test]
+fn save_keeps_explicit_zero_and_stamps_policy_version() {
+    // 用户在设置页显式填 0 = 关闭后台保活：合并结果必须保留 0，并盖上版本号。
+    let merged = merge_checkin_config(&json!({"enabled": true, "keepalive_days": 0}));
+    assert_eq!(
+        merged.get("keepalive_days").and_then(Value::as_i64),
+        Some(0)
+    );
+    assert_eq!(
+        merged
+            .get(KEEPALIVE_POLICY_VERSION_FIELD)
+            .and_then(Value::as_i64),
+        Some(KEEPALIVE_POLICY_VERSION)
+    );
+
+    // 入参里的版本号一律不采信（不能靠回传旧配置把「已迁移」标记抹掉）。
+    let forged = merge_checkin_config(&json!({
+        "enabled": true,
+        "keepalive_days": 0,
+        "keepalive_policy_version": 1,
+    }));
+    assert_eq!(
+        forged
+            .get(KEEPALIVE_POLICY_VERSION_FIELD)
+            .and_then(Value::as_i64),
+        Some(KEEPALIVE_POLICY_VERSION),
+        "版本号只由本工具写：{forged}"
+    );
+    assert_eq!(
+        forged.get("keepalive_days").and_then(Value::as_i64),
+        Some(0)
+    );
+
+    // 分片天数是可贯通的内部配置：显式值原样保留、缺失回落 7、越界值原样落盘由使用处收敛。
+    assert_eq!(
+        merge_checkin_config(&json!({"keepalive_shard_days": 3}))
+            .get("keepalive_shard_days")
+            .and_then(Value::as_i64),
+        Some(3)
+    );
+    assert_eq!(
+        default_checkin_config()
+            .get("keepalive_shard_days")
+            .and_then(Value::as_i64),
+        Some(KEEPALIVE_SHARD_DAYS_DEFAULT)
+    );
+    // 出厂默认的保活阈值是 7 天（不再是 0 = 全量）。
+    assert_eq!(
+        default_checkin_config()
+            .get("keepalive_days")
+            .and_then(Value::as_i64),
+        Some(KEEPALIVE_DEFAULT_DAYS)
     );
 }
 
@@ -1334,16 +1456,28 @@ fn failure_response_with_auth_keeps_gateway_html_when_not_bearer_invalid_token()
         assert_eq!(resp[HTTP_STATUS_FIELD], 401, "auth={auth:?}");
     }
 
-    // 非 401 的网关 HTML（403 / 502）与非 HTML 401（空/纯文本）均不改档位。
-    for (status, body, expected_kind) in [
-        (403, APISIX_401_HTML, "gateway_html"),
-        (502, GATEWAY_PAGE, "gateway_html"),
-        (401, "", "malformed"),
-        (401, "plain text", "malformed"),
+    // 非 401 的网关 HTML（403 / 502）即使带 Bearer 头也不升级；401 空正文/纯文本
+    // 在**没有**该响应头时仍是 malformed（带响应头的升级用例见
+    // `failure_response_with_auth_promotes_empty_401_with_bearer_invalid_token`）。
+    for (status, body, auth, expected_kind) in [
+        (
+            403,
+            APISIX_401_HTML,
+            Some(APISIX_BEARER_INVALID_TOKEN_AUTH),
+            "gateway_html",
+        ),
+        (
+            502,
+            GATEWAY_PAGE,
+            Some(APISIX_BEARER_INVALID_TOKEN_AUTH),
+            "gateway_html",
+        ),
+        (401, "", None, "malformed"),
+        (401, "plain text", None, "malformed"),
     ] {
-        let resp = failure_response_with_auth(status, body, Some(APISIX_BEARER_INVALID_TOKEN_AUTH));
-        assert_eq!(resp["code"], status);
-        assert_eq!(resp[FAILURE_KIND_FIELD], expected_kind);
+        let resp = failure_response_with_auth(status, body, auth);
+        assert_eq!(resp["code"], status, "auth={auth:?}");
+        assert_eq!(resp[FAILURE_KIND_FIELD], expected_kind, "auth={auth:?}");
         assert_eq!(resp[HTTP_STATUS_FIELD], status);
     }
 }
@@ -1424,4 +1558,90 @@ async fn http_request_keeps_bare_401_html_without_bearer_header_as_gateway_html(
     assert_eq!(result["code"], 401, "{result}");
     assert_eq!(result[FAILURE_KIND_FIELD], "gateway_html", "{result}");
     assert_eq!(result[HTTP_STATUS_FIELD], 401, "{result}");
+}
+
+/// 401 + `Bearer invalid_token` + **空正文**：必须报「登录已失效」。
+///
+/// 旧判据要求正文先被判成 `GatewayHtml`，于是空正文这一档退化成
+/// 「返回格式异常（HTTP 401）」——用户看不到「去重新登录」这一步（本轮修复的症状）。
+/// 无该响应头时仍是 `Malformed`（原断言不变，见上一个用例）。
+#[test]
+fn failure_response_with_auth_promotes_empty_401_with_bearer_invalid_token() {
+    for body in ["", "   \n\t ", "plain text", "upstream connect error"] {
+        let resp = failure_response_with_auth(401, body, Some(APISIX_BEARER_INVALID_TOKEN_AUTH));
+        assert_eq!(resp["code"], 401, "body={body:?}");
+        assert_eq!(
+            resp[FAILURE_KIND_FIELD], "login_expired",
+            "401 + Bearer invalid_token 不论正文形态都算登录失效：body={body:?}"
+        );
+        assert_eq!(resp["message"], "登录已失效，需要重新登录", "body={body:?}");
+        assert_no_markup(resp["message"].as_str().unwrap_or_default());
+    }
+
+    // 网关 HTML 依然升级（回归保护）。
+    assert_eq!(
+        failure_response_with_auth(401, APISIX_401_HTML, Some(APISIX_BEARER_INVALID_TOKEN_AUTH))
+            [FAILURE_KIND_FIELD],
+        "login_expired"
+    );
+
+    // 无响应头：空正文仍是 Malformed、网关页仍是 GatewayHtml（一条都不许变）。
+    assert_eq!(
+        failure_response_with_auth(401, "", None)[FAILURE_KIND_FIELD],
+        "malformed"
+    );
+    assert_eq!(
+        failure_response_with_auth(401, APISIX_401_HTML, None)[FAILURE_KIND_FIELD],
+        "gateway_html"
+    );
+
+    // 非 Bearer 的鉴权挑战（Basic / 其它 error 值）不得升级。
+    for auth in [
+        Some(r#"Basic realm="copilot""#),
+        Some(r#"Bearer error="invalid_request""#),
+        Some(r#"Bearer realm="copilot""#),
+    ] {
+        assert_eq!(
+            failure_response_with_auth(401, "", auth)[FAILURE_KIND_FIELD],
+            "malformed",
+            "auth={auth:?}"
+        );
+    }
+}
+
+/// 多段 `WWW-Authenticate`（`Basic …` 一行、`Bearer invalid_token` 另一行）必须都能读到。
+///
+/// RFC 9110 §11.6.1 允许把多段头字段当逗号分隔列表看；旧实现只取第一条，
+/// 于是 `Basic realm="x"` 之后那条 `Bearer` 被丢掉，401 退化成「网关错误页」。
+#[tokio::test]
+async fn http_request_reads_all_www_authenticate_header_values() {
+    let headers = "WWW-Authenticate: Basic realm=\"x\"\r\n\
+                   WWW-Authenticate: Bearer realm=\"copilot\", error=\"invalid_token\"\r\n";
+    let (addr, server) =
+        spawn_http_response_once("401 Authorization Required", headers, APISIX_401_HTML).await;
+
+    let url = format!("http://{addr}/v2/billing/meter");
+    let result = http_request(&url, "GET", None, None).await;
+    server.await.expect("server task finished");
+
+    assert_eq!(result["code"], 401, "{result}");
+    assert_eq!(result[FAILURE_KIND_FIELD], "login_expired", "{result}");
+    assert_eq!(result["message"], "登录已失效，需要重新登录", "{result}");
+}
+
+/// 同一份多段头拼成字符串后，解析器仍按「引号内逗号不拆」的规则工作。
+#[test]
+fn multi_value_www_authenticate_parses_as_comma_list() {
+    // `Basic` 在引号内带逗号，也不能把后面的 `Bearer` 段挤掉。
+    let joined = r#"Basic realm="a,b", Bearer realm="copilot", error="invalid_token""#;
+    assert_eq!(
+        failure_response_with_auth(401, APISIX_401_HTML, Some(joined))[FAILURE_KIND_FIELD],
+        "login_expired"
+    );
+    // 只有非 Bearer 的挑战：不得升级。
+    let other = r#"Basic realm="x", Digest realm="y""#;
+    assert_eq!(
+        failure_response_with_auth(401, "", Some(other))[FAILURE_KIND_FIELD],
+        "malformed"
+    );
 }

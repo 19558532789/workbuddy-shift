@@ -17,7 +17,7 @@
 //!
 //! | 档位 | 判据 | 用户可见文案 |
 //! | --- | --- | --- |
-//! | [`FailureKind::LoginExpired`] | HTML 且像登录页（`login` / `signin` / `oauth` …），或 HTTP 401 网关 HTML 附带 `WWW-Authenticate: Bearer ... error="invalid_token"` / `"expired_token"` | 登录已失效，需要重新登录 |
+//! | [`FailureKind::LoginExpired`] | HTML 且像登录页（`login` / `signin` / `oauth` …），或 HTTP 401 附带 `WWW-Authenticate: Bearer ... error="invalid_token"` / `"expired_token"`（正文是网关页 / 空 / 纯文本都算） | 登录已失效，需要重新登录 |
 //! | [`FailureKind::GatewayHtml`] | HTML 但不是登录页（网关 / 代理错误页） | 服务端返回了网页而不是数据，可能是代理或网关拦截 |
 //! | [`FailureKind::Upstream`] | JSON 里有 `error` / `message` | 原样使用（官方给的人话） |
 //! | [`FailureKind::Malformed`] | 空响应 / 非 JSON 文本 | 返回格式异常（HTTP xxx） |
@@ -64,7 +64,7 @@ pub const HTTP_STATUS_FIELD: &str = "httpStatus";
 /// 失败档位（四档，见模块文档）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
-    /// 服务端给的是网页，且像官方登录页（或 401 网关页附带 Bearer `invalid_token`/`expired_token`）：登录态已失效，需要重新登录。
+    /// 服务端给的是网页，且像官方登录页（或 401 附带 Bearer `invalid_token`/`expired_token`，正文不限）：登录态已失效，需要重新登录。
     LoginExpired,
     /// 服务端给的是网页，但不是登录页：代理 / 网关拦下来了。
     GatewayHtml,
@@ -363,8 +363,17 @@ pub fn failure_response(status: u16, body: &str) -> Value {
 
 /// 带 `WWW-Authenticate` 响应头的失败分类入口（由 [`super::http`] 调用）。
 ///
-/// 当且仅当 `status == 401`、正文被判为 [`FailureKind::GatewayHtml`] 且响应头携带
-/// `Bearer` `invalid_token` / `expired_token` 时，把档位提升为 [`FailureKind::LoginExpired`]。
+/// 当且仅当 `status == 401` 且响应头携带 `Bearer` 的 `invalid_token` / `expired_token`
+/// （RFC 6750 §3.1 的「令牌本身不再有效」）时，把档位提升为 [`FailureKind::LoginExpired`]。
+///
+/// 为什么不再要求正文先被判成 [`FailureKind::GatewayHtml`]：同一个「令牌被吊销」的事实，
+/// 网关有时给整页 HTML，有时给**空正文**或一句纯文本，响应头却始终带着 `invalid_token`。
+/// 旧判据在空正文这一档会退化成「返回格式异常（HTTP 401）」，用户看到的是「格式异常」而不是
+/// 「去重新登录」——而这条文案恰恰是重登入口的唯一提示（本轮修复的症状）。
+///
+/// `Upstream` 除外：那是 JSON 里官方给的人话，原样透出比统一的「登录已失效」更有信息量，
+/// 且该分支根本不会走到这里（JSON 由 `sanitize_error_payload` 处理）。
+/// 没有该响应头时行为完全不变：401 空正文仍是 `Malformed`，401 网关页仍是 `GatewayHtml`。
 pub(super) fn failure_response_with_auth(
     status: u16,
     body: &str,
@@ -372,7 +381,7 @@ pub(super) fn failure_response_with_auth(
 ) -> Value {
     let mut kind = classify_body(body);
     if status == 401
-        && kind == FailureKind::GatewayHtml
+        && kind != FailureKind::Upstream
         && is_bearer_invalid_token_auth(www_authenticate)
     {
         kind = FailureKind::LoginExpired;
