@@ -159,6 +159,26 @@ const ARCHIVE_TARGET_TERMINAL_STATUSES: [&str; 4] = ["completed", "error", "term
 /// 语义不同，不要合并成一个常量。
 const SETTLED_ROW_STATUSES: [&str; 4] = ["completed", "error", "terminated", "archived"];
 
+/// 判定一个**从库里读出的** `sessions.status` 是否命中给定取值集合。
+///
+/// 真实库（WorkBuddy 5.12.2）的列定义是 `status TEXT NOT NULL DEFAULT 'Completed'`（大写
+/// C），而客户端自己写入的行是全小写（872 行实测：`completed` 608 / `active` 130 /
+/// `error` 123 / `working` 5 / `terminated` 5 / `pending` 1）。也就是说靠列默认值插入的
+/// 行会是大写 `Completed`，历史数据还可能是首尾带空格——按字面量 `==` 比较会把这些行判成
+/// 「未知状态」，归档传导与幂等判定都会**静默**失效。
+///
+/// 归一方式与 `copy/db.rs::normalize_copy_row_status` 一致：`trim` + ASCII 大小写不敏感。
+/// 只做「更宽的命中」，不做前缀/包含匹配——`complete` / `archivedx` 这类值必须仍然不命中。
+///
+/// **只用于比较库里的值**：内部枚举（`MemberState` / `SyncMode` / `SyncVerdict` 等）的
+/// `as_str()` 输出与前端契约字面量不受影响，也不该改用这个函数。
+pub(in crate::modules::session) fn status_matches(status: &str, candidates: &[&str]) -> bool {
+    let status = status.trim();
+    candidates
+        .iter()
+        .any(|candidate| status.eq_ignore_ascii_case(candidate))
+}
+
 /// 操作日志的 kind 取值。
 const OPERATION_KIND_COPY: &str = "copy";
 const OPERATION_KIND_SYNC: &str = "sync";

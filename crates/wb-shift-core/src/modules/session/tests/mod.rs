@@ -429,3 +429,6 @@ include!("claim_archive.rs");
 
 // issue #59：复制/迁移预览的四态判定 + 用户主动迁移（默认关闭）。
 include!("copy_preview_migrate.rs");
+
+// `sessions.status` 的大小写/首尾空格不敏感比较（真实库列默认值是 `'Completed'`）。
+include!("status_case.rs");

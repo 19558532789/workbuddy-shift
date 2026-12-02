@@ -32,11 +32,15 @@ pub(super) enum GroupPlan {
 
 /// 跨组安全批量同步：逐组、逐目标地只同步可安全快进的副本，返回跨组汇总报告。
 ///
-/// 失败语义：
+/// 失败语义（issue #62：一次点击必须把所有可同步的副本都处理掉，不能卡在第一个）：
 /// - 组级问题（详情读不出 / 没有安全来源 / 没有落后副本）进 `skippedGroups`，继续下一组；
-/// - 目标级问题（复核失败 / 复核后不再快进）进 `skipped`，继续下一个目标；
-/// - 真写盘时单个目标返回错误 → `errors` 记 `{groupId, error}` 后 **break**（不掩盖半途状态）；
-/// - 任一目标报 `needsRecovery` → 立刻 stop，交给既有恢复流程。
+/// - 目标级问题（复核失败 / 复核后不再快进 / **该目标写盘失败** / 该目标报
+///   `needsRecovery`）进 `skipped` 或 `errors`，**继续下一个目标**；
+/// - **批次级**问题（存储不可用、客户端操作锁抢不到、宿主运行态档位能力不成立）立刻停止：
+///   余下目标进 `notAttempted`——它们是「没执行」，不是「失败」，回执上必须分得清。
+///
+/// 判据没有放宽：每个目标执行前都重新 `resolve_pair` + `preview_resolved_pair`，写入仍走
+/// 内核的写前复核 / 条件更新 / 备份恢复，不存在「因为继续而半写」的目标。
 pub fn sync_all_safe(
     client: SessionClient,
     scope: Option<WbVariant>,
@@ -62,13 +66,15 @@ pub fn sync_all_safe(
         "synced": [],
         "skipped": [],
         "errors": [],
+        // 因批次级问题没被执行的目标：与 `errors` 分开，避免用户把「没跑」看成「跑了但失败」。
+        "notAttempted": [],
         "needsRecovery": false,
         "temporaryFiles": [],
     });
 
     // 准备阶段：把所有组的复核都在关闭编辑器之前做完。为注定失败的请求打断用户是
     // 无谓的，而且编辑器只该关一次（见下方 `prepare_editor_window` 的调用）。
-    let mut prepared: Vec<(String, String, PairContext, SyncSelection)> = Vec::new();
+    let mut prepared: Vec<PreparedTarget> = Vec::new();
     for group_id in group_ids {
         let (title, source_member_id, targets) = match plan_group(client, scope, group_id) {
             GroupPlan::Skip {
@@ -106,7 +112,12 @@ pub fn sync_all_safe(
                 &target_member_id,
             ) {
                 Ok((pair, selection)) => {
-                    prepared.push((group_id.to_string(), title.clone(), pair, selection));
+                    prepared.push(PreparedTarget {
+                        group_id: group_id.to_string(),
+                        title: title.clone(),
+                        pair,
+                        selection,
+                    });
                     prepared_count += 1;
                 }
                 Err((reason_code, message)) => push_entry(
@@ -142,7 +153,7 @@ pub fn sync_all_safe(
 
     let target_uids = prepared
         .iter()
-        .map(|(_, _, pair, _)| pair.target.uid.as_str())
+        .map(|target| target.pair.target.uid.as_str())
         .collect::<Vec<_>>();
     let guard = prepare_editor_window(client, restart, false, &target_uids)?;
     let editor_prepared = guard.is_some();
@@ -154,41 +165,136 @@ pub fn sync_all_safe(
     )
 }
 
+/// 执行段的一个就绪目标：准备阶段已复核通过的一次「来源 → 该目标」安全快进。
+pub(super) struct PreparedTarget {
+    pub(super) group_id: String,
+    /// 组标题：回执里每条失败的前缀，用户靠它定位到组。
+    pub(super) title: String,
+    pub(super) pair: PairContext,
+    pub(super) selection: SyncSelection,
+}
+
+/// 执行段单个目标的结局（由 [`run_prepared_with`] 注入的执行器返回，因此编排语义可单测）。
+pub(super) enum TargetOutcome {
+    /// 子报告已产出：成功、目标内跳过、目标内错误都在这份报告里。
+    Reported(Value),
+    /// 目标级失败：只影响这一个目标，后面的继续跑。
+    Failed(String),
+    /// 批次级失败：共享资源不成立，后面的目标不再执行（记「未尝试」）。
+    Aborted(String),
+}
+
 /// 执行段：顺序跑完所有就绪目标，把每份子报告的条目补上组号后并入跨组汇总。
-///
-/// 单个目标写盘报错即 `break` 并记一条 `{groupId, error}`（`error` 前缀组标题，用户能定位到组）；
-/// 任何目标报 `needsRecovery` 也立刻停，交给既有恢复流程，不继续写别的组。
 fn run_prepared(
     client: SessionClient,
     scope: Option<WbVariant>,
-    mut report: Value,
-    prepared: Vec<(String, String, PairContext, SyncSelection)>,
+    report: Value,
+    prepared: Vec<PreparedTarget>,
     editor_prepared: bool,
 ) -> Result<Value, String> {
-    for (group_id, title, pair, selection) in prepared {
-        match run_pair_sync(client, scope, &pair, &[selection], editor_prepared) {
-            Ok(item) => {
+    Ok(run_prepared_with(report, prepared, |pair, selection| {
+        // `from_ref`：每个目标只带自己那一条选择项，不为测试/拷贝多分配一次。
+        let selections = std::slice::from_ref(selection);
+        match run_pair_sync_scoped(client, scope, pair, selections, editor_prepared) {
+            Ok(item) => TargetOutcome::Reported(item),
+            Err(failure) => match failure.scope {
+                SyncFailureScope::Target => TargetOutcome::Failed(failure.message),
+                SyncFailureScope::Batch => TargetOutcome::Aborted(failure.message),
+            },
+        }
+    }))
+}
+
+/// 执行段的编排（纯函数：不读存储、不碰编辑器，执行动作由 `execute` 注入）。
+///
+/// - `Reported`：子报告补 `groupId` 后并入；带 `needsRecovery` 时**额外**记一条能定位到
+///   目标的失败，但**继续**后面的目标——恢复记录按档位/会话记，换一个账号仍然可以安全写入，
+///   而每个目标写前都有复核、写时有条件更新与备份，不存在半写叠加；
+/// - `Failed`：记进 `errors` 后继续（一次点击不能因为一个副本没写成而丢掉其余副本）；
+/// - `Aborted`：记进 `errors` 后，**剩余目标一律记进 `notAttempted`**。
+///
+/// 「未尝试」与「失败」必须分开计数：前者没被碰过（一个字节都没写），后者动过且没做成。
+/// 混在一起会让用户以为「又有 N 个失败了」。
+pub(super) fn run_prepared_with<F>(
+    mut report: Value,
+    prepared: Vec<PreparedTarget>,
+    mut execute: F,
+) -> Value
+where
+    F: FnMut(&PairContext, &SyncSelection) -> TargetOutcome,
+{
+    // 批次级失败的原因：一旦成立，之后的目标不再执行。
+    let mut aborted: Option<String> = None;
+    for target in prepared {
+        let PreparedTarget {
+            group_id,
+            title,
+            pair,
+            selection,
+        } = target;
+        let target_member_id = pair.target.member_id.clone();
+        if let Some(reason) = aborted.as_deref() {
+            push_entry(
+                &mut report,
+                "notAttempted",
+                json!({
+                    "groupId": group_id,
+                    "title": title,
+                    "targetMemberId": target_member_id,
+                    "reasonCode": "batchAborted",
+                    "message": format!(
+                        "同批次的前序目标遇到批次级问题（{reason}），该目标本次未执行"
+                    ),
+                }),
+            );
+            continue;
+        }
+        match execute(&pair, &selection) {
+            TargetOutcome::Reported(item) => {
                 let mut item = item;
                 stamp_group_id(&mut item, &group_id);
+                let needs_recovery =
+                    item.get("needsRecovery").and_then(Value::as_bool) == Some(true);
                 merge_sync_report(&mut report, item);
-                if report["needsRecovery"] == true {
-                    break;
+                if needs_recovery {
+                    push_entry(
+                        &mut report,
+                        "errors",
+                        json!({
+                            "groupId": group_id,
+                            "targetMemberId": target_member_id,
+                            "reasonCode": "needsRecovery",
+                            "error": format!("{title}：该目标写入中断，需先完成恢复再同步"),
+                        }),
+                    );
                 }
             }
-            Err(error) => {
+            TargetOutcome::Failed(error) => push_entry(
+                &mut report,
+                "errors",
+                json!({
+                    "groupId": group_id,
+                    "targetMemberId": target_member_id,
+                    "reasonCode": "targetFailed",
+                    "error": format!("{title}：{error}"),
+                }),
+            ),
+            TargetOutcome::Aborted(error) => {
                 push_entry(
                     &mut report,
                     "errors",
                     json!({
                         "groupId": group_id,
+                        "targetMemberId": target_member_id,
+                        "reasonCode": "batchAborted",
                         "error": format!("{title}：{error}"),
                     }),
                 );
-                break;
+                aborted = Some(error);
             }
         }
     }
-    Ok(report)
+    report
 }
 
 /// 读一次组详情并决定该组怎么参与本次批量（不写盘、不碰编辑器）。

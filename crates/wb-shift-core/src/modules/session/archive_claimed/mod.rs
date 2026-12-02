@@ -346,7 +346,10 @@ fn plan_claimed_archive(
     let source_status = read_member_status(paths, &source_member.session_id)?;
     let target_status = read_member_status(paths, &target_member.session_id)?;
     // 幂等：目标已经是归档态时什么都不做（不再生成凭据、不再写库）。
-    if matches!(&target_status, SessionStatus::Present(Some(status)) if status == SESSION_STATUS_ARCHIVED)
+    // 比较走 `status_matches`（`trim` + 大小写不敏感）：库里的归档值可能是客户端/默认值
+    // 写下的 `Archived`，按字面量比较会漏判，于是同一次认领会被重复归档一遍。
+    if matches!(&target_status, SessionStatus::Present(Some(status))
+        if status_matches(status, &[SESSION_STATUS_ARCHIVED]))
     {
         return Ok(ClaimedPlan::AlreadyArchived);
     }
@@ -418,9 +421,13 @@ enum ArchiveBlocker {
 /// 口径只有一份：[`archive_qualifies`]（来源 `archived` + 目标在
 /// [`ARCHIVE_TARGET_TERMINAL_STATUSES`]）。这里只负责把「为什么不行」拆成
 /// 「等来源归档」与「目标不允许」两类，便于回执分别计数。
+///
+/// 两处状态比较都必须与 [`archive_qualifies`] 同口径（`status_matches`：`trim` + 大小写
+/// 不敏感）——只改一边会让「预览说能归档、认领说不能」这种自相矛盾的回执出现。
 fn archive_blocker(source: &SessionStatus, target: &SessionStatus) -> ArchiveBlocker {
     match source {
-        SessionStatus::Present(Some(status)) if status == SESSION_STATUS_ARCHIVED => {}
+        SessionStatus::Present(Some(status))
+            if status_matches(status, &[SESSION_STATUS_ARCHIVED]) => {}
         SessionStatus::Present(Some(status)) => {
             return ArchiveBlocker::Pending(format!(
                 "来源会话状态为 {status}，尚未归档；归档后再同步即可补齐"
@@ -438,7 +445,7 @@ fn archive_blocker(source: &SessionStatus, target: &SessionStatus) -> ArchiveBlo
     }
     match target {
         SessionStatus::Present(Some(status))
-            if ARCHIVE_TARGET_TERMINAL_STATUSES.contains(&status.as_str()) =>
+            if status_matches(status, &ARCHIVE_TARGET_TERMINAL_STATUSES) =>
         {
             ArchiveBlocker::Qualified
         }
