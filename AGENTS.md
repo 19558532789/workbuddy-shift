@@ -205,16 +205,28 @@ companion-core → companion-runtime → companion-desktop → src-tauri（仅�
 | --- | --- |
 | `crates/wb-shift-core/src/modules/session/copy/entry.rs` 的 `#[allow(clippy::too_many_arguments)]`（`session_copy_preview_at`） | 9 个参数是两个对外预览入口的公共输入，且刻意不收 `CopyContext`（预览必须把 `pending` / `rows` / 四个增强开关钉成固定值，交出去就会与执行口径分叉）。四件事在函数上方 doc 的「为什么这里允许 `too_many_arguments`」小节。 |
 | `crates/wb-shift-core/src/modules/switch/execute.rs` 的 `#[allow(clippy::too_many_arguments)]`（`switch_account`） | 7 个参数都是一次切换请求的显式输入，打包成结构体只会让两个宿主各多一层逐字段映射。四件事在函数上方 doc 的同名小节。 |
+| `crates/wb-shift-core/src/modules/session/copy/plan_execute.rs` 的 `#[allow(clippy::too_many_arguments)]`（`finish_copy_from_body`） | 8 个参数是一次复制写入的显式输入，刻意不收进 `CopyContext`；最贵的错法是把同类型的 `paths`（目标档）与 `source_paths`（来源档）写反——正文会写回源档。生产调用点只 1 处。四件事在函数上方 doc 的同名小节。 |
+| `crates/wb-shift-core/src/modules/rotate/decision.rs` 的 `#[allow(clippy::too_many_arguments)]`（`decide_target`） | 纯策略函数，用例要逐条构造 8 条规则的现场；三个同类型相邻的 `i64` 毫秒阈值（冷却 / 防抖动 / 紧迫度）写反不报编译错。后续加阈值前收成 `RotatePolicy`。四件事在函数上方 doc 的同名小节。 |
+| `crates/wb-shift-core/src/modules/session/copy/db.rs` 的 `#[allow(clippy::too_many_arguments)]`（`insert_session_copy`） | 10 个参数是一次复制写库的显式输入（两侧档位/身份/session id、三个开关、正文时间），21 处调用点；`source_paths` 与 `target_paths` 写反会覆盖源会话。后续改为 `CopyRowInput`。四件事在函数上方 doc 的同名小节。 |
+| `crates/wb-shift-core/src/modules/session/sync/preview.rs` 的 `#[allow(clippy::too_many_arguments)]`（`live_preview_binding`） | 8 个参数是一份预览绑定的完整现场（组 / 两侧成员 / 两份实时正文 / 基线 / 判定 / 归档状态）；两对同类型参数写反会让两侧摘要与归档状态对调。后续把「成员 + 内容」收成 `Side<'a, T>`。四件事在函数上方 doc 的同名小节。 |
+| `crates/wb-shift-core/src/modules/session/sync/preview.rs` 的 `#[allow(clippy::too_many_arguments)]`（`fingerprint_preview_binding`） | 与 `live_preview_binding` 是同一份现场、同一份装配，签名逐位同形是刻意设计（指纹口径要与正文口径可比）；生产调用点 1 处（缓存命中分支）。四件事在函数上方 doc 的同名小节。 |
+| `crates/wb-shift-core/src/modules/session/sync/preview.rs` 的 `#[allow(clippy::too_many_arguments)]`（`build_binding`） | `PreviewBinding` 的唯一装配点，参数与返回结构逐字段对应，抽结构体等于把 `PreviewBinding` 抄一遍；两个 `PreviewMemberBinding` 相邻同类型，写反会造出「基线 A-B、摘要 B/A」的矛盾绑定（执行前核对判 previewStale）。四件事在函数上方 doc 的同名小节。 |
+| `crates/wb-shift-core/src/modules/session_groups/sync.rs` 的 `#[allow(clippy::too_many_arguments)]`（`sync_pair`） | 8 个参数就是「显式配对同步」的请求面，Tauri command 与 HTTP handler 各有一份逐字段映射；`source_member_id` / `target_member_id` 写反会把同步方向反过来（覆盖来源会话）。后续只随「多目标」升级一起改。四件事在函数上方 doc 的同名小节。 |
+| `crates/wb-shift-core/src/modules/session/exec/backup.rs` 的 `#[allow(clippy::too_many_arguments)]`（`create_sync_backup`） | 8 个参数与 `SyncBackupManifest` 的字段一一对应（目录三件、正文路径、两个时间戳、基线 ref）；两个相邻 `i64` 时间戳写反会让「这次写入有没有生效」判到另一个时间。后续收成 `ManifestTimes`。四件事在函数上方 doc 的同名小节。 |
+| `src-tauri/src/commands/groups.rs` 的 `#[allow(clippy::too_many_arguments)]`（`sync_session_group_pair`） | 这是 Tauri 命令的参数表本身 = IPC 契约，收 struct 会改变 IPC 形状；5 个 `String` 无类型区分度，靠三处契约脚本与 core 侧 `resolve_pair` 复核兜底。四件事在函数上方 doc 的同名小节。 |
+| `crates/wb-shift-core/src/modules/codebuddy_ide_session_sync/db_register.rs` 的 `#[allow(clippy::too_many_arguments)]`（`register_one`） | 私有函数、生产调用点 1 处；四个相邻同类型 `&str`（两个 uid + 两个 session id）写反会把别人的会话挂进这个组。后续可直接收成 `RegisterPair<'a>`。四件事在函数上方 doc 的同名小节。 |
+| `crates/wb-shift-core/src/modules/storage/sessions.rs` 的 `#[allow(clippy::too_many_arguments)]`（`build_bundle`） | 私有函数、调用点 1 处；四个相邻同类型 `&HashSet<String>`（产物 / 文件历史 / 变更索引 / 变更详情）换序会让子项存在性判到别的集合上。后续收成 `IdSets`。四件事在函数上方 doc 的同名小节。 |
 | `scripts/check-structure.mjs` 的 `LEGACY_NAME_EXCEPTIONS`，`session_link/legacy_import/detect.rs` 一条 | 只读识别上一代工具的旧数据目录名、旧会话 id 占位符与旧总摘要前缀，用于兼容转换；不写旧目录。三项 `reason` / `impact` / `plan` 就写在表项里。 |
 
-> **这张表还不完整，而且「不在表里」不等于「允许」。**
-> `clippy::too_many_arguments` 在本仓另有约 10 处生产代码豁免尚未逐条写清第 9 节的四项，
-> 文档质量参差：`session/copy/plan_execute.rs`、`rotate/decision.rs`、
-> `session/copy/db.rs` 有较完整的理由段（缺「登记位置」或「后续计划」）；
-> `session/sync/preview.rs`、`session_groups/sync.rs`、`session/exec/backup.rs`、
-> `src-tauri/src/commands/groups.rs` 只有行内一句话；
-> `codebuddy_ide_session_sync/db_register.rs` 与 `storage/sessions.rs` 上方的注释与该 `allow`
-> 无关，等于没有理由。改动这些函数时按第 9 节补齐四项并加进本表，**不要拿「不在表里」当先例**。
+> **「不在表里」不等于「允许」。**
+> R13 技术债轮已把 `grep -rn "allow(clippy::too_many_arguments)" crates/ src-tauri/` 的**全部**
+> 13 处逐条补齐第 9 节的四件事并登记到本表（上表前 13 行）；同一轮还删掉了
+> `diagnostics/mod.rs` 上一条**从未触发**的 `#[allow(clippy::module_inception)]`
+> （删掉后 `cargo clippy -p wb-shift-core --all-targets -- -D warnings` 仍然通过：
+> `mod redact` 的父模块是 `diagnostics`，两者不同名，lint 本就不会触发——留一条不触发的
+> allow 比不写理由更糟）。所以现在的清单是**可穷举**的：grep 出来的条数应当恰好等于本表
+> 里 `too_many_arguments` 的行数，多出来的就是未登记。新增例外仍必须加一行，**不要拿
+> 「不在表里」当先例**。
 
 ## 10. 规则 → 门禁对照（CI 实际执行的）
 

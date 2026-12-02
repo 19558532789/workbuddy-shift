@@ -15,7 +15,29 @@ pub fn preview_pair(
 }
 
 /// Sync one explicit pair. The existing kernel revalidates the namespace/group/member/content token.
-#[allow(clippy::too_many_arguments)] // 参数都是本次同步的显式输入（与 rotate.rs 同口径）
+///
+/// # 为什么这里允许 `too_many_arguments`（8 个参数）
+///
+/// **理由**：这 8 个就是「一次显式配对同步」的**请求面**，而且是三个宿主逐字段对齐的那一层：
+/// `src-tauri/src/commands/groups.rs::sync_session_group_pair`（camelCase IPC 参数）、
+/// `crates/wb-shift-server/src/api/handlers/groups.rs`（HTTP DTO）各有一份同名同序的映射，
+/// 本函数是它们的落点。宿主的职责就是「解析 + 校验 + 透传」，再引入参数结构体等于把同一份
+/// 字段清单抄第三遍，且客户端的同步方向要跨两台映射才能读出来。
+///
+/// **影响**：`source_member_id` 与 `target_member_id` 是**相邻同类型** `&str`，写反了编译
+/// 通过、行为反了——`run_pair_sync` 会按 context 把「目标」当来源写正文，等于用另一侧内容
+/// **覆盖用户正在用的那份会话**，是本函数唯一不可接受的错法。`group_id` 也是 `&str`，与两者
+/// 隔开一位，不至于混；`preview_token` 与 `mode` 相邻同类型，写反通常是快速失败（凭据解析
+/// 不出来 → 报「缺少会话同步预览凭据」），但错误文案会指错方向。兜底：`resolve_pair` 会按
+/// `(group_id, source, target)` 复核两个成员确实属于该组且方向合法；`parse_selection` 用词表
+/// 白名单校验 mode；`session_groups/tests/*` 的配对同步用例断言正文写入方向与目标侧内容。
+///
+/// **后续计划**：不为了省参数改 IPC 形状。若配对请求将来要支持「多目标」（现在一次一对），
+/// 那时把 `(preview_token, mode)` 收成 `PairSelectionInput`、成员三件套收成 `PairTarget`，
+/// 三端一起改，这条 allow 自然消失。
+///
+/// **登记位置**：本段注释 + `AGENTS.md` 第 9 节「已登记例外索引」表。
+#[allow(clippy::too_many_arguments)]
 pub fn sync_pair(
     client: SessionClient,
     scope: Option<WbVariant>,
