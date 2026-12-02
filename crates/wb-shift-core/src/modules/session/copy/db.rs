@@ -324,11 +324,28 @@ pub(in crate::modules::session) fn ensure_row_copyable(
 /// 不在这里回读目标文件：目标文件此时可能已被客户端改动，回读会引入 TOCTOU；
 /// `None` 表示拿不到（本次没有内存副本、正文没有时间戳），退回沿用源值。
 ///
-/// 参数过多的豁免（`clippy::too_many_arguments`）：这些都是「一次复制写库」的显式输入
-/// （两侧档位、两个身份、两个 session id、账本开关、正文时间），打包成结构体只会让
-/// 18 处调用点各写一份临时字面量、把「哪个字段是目标侧」藏起来。影响面仅限本 crate；
-/// 与 `exec/backup.rs::create_sync_backup` 同口径。后续若再加输入，改为 `CopyRowInput`
-/// 结构体一次收口（届时三处生产调用点一起改）。
+/// # 为什么这里允许 `too_many_arguments`（10 个参数）
+///
+/// **理由**：这些都是「一次复制写库」的显式输入——两侧档位（`source_paths` 只读源行、
+/// `target_paths` 只写目标行，跨档时是两个库）、两个身份（`source_uid` / `target_uid`
+/// 决定读哪一行的归属、给目标行写哪个 `user_id`）、两个 session id（旧 id 找源行、新 id
+/// 建目标行）、三个独立开关（`ignore_aux` 显式忽略、`copy_usage` 搬历史消耗、
+/// `copy_interruptions` 搬中断记录）与正文时间（`body_latest_at`，算活跃时间用）。
+/// 全函数调用点共 21 处（生产 2 处 + 用例），打包成结构体就是让每处各写一份临时字面量，
+/// 把「哪个字段是目标侧」藏起来；与 `exec/backup.rs::create_sync_backup` 同口径。
+///
+/// **影响**：`source_paths` 与 `target_paths` 同类型相邻——写反等于从目标库读源行、把副本
+/// 写回源库，源会话被覆盖；`source_uid` / `target_uid` 与 `cid` / `new_cid` 四者全是 `&str`
+/// 且两两相邻，写反编译通过：前一对写反会把副本归到源账号名下（列表里看得见但归错号），
+/// 后一对写反会「用源 id 找新行」，直接落到 `SourceRowMissing`（能拦住一半）。三个 `bool`
+/// 相邻同理，写反是静默的账本偏差。兜底：`session/tests/copy.rs` 的跨档复制用例断言
+/// 「目标库有行 + 源库行不变」，R6-08 用例逐个开关断言账本内容。
+///
+/// **后续计划**：再加输入（例如归档状态、目标空间偏好）时改为 `CopyRowInput<'a>` 一次收口
+/// （届时三处生产调用点一起改），并在结构体里用 `target_paths` / `source_paths` 的字段名
+/// 自带方向；在那之前保持平铺参数，便于与 SQL 列逐个对照。
+///
+/// **登记位置**：本段注释 + `AGENTS.md` 第 9 节「已登记例外索引」表。
 #[allow(clippy::too_many_arguments)]
 pub(in crate::modules::session) fn insert_session_copy(
     source_paths: &SessionPaths,

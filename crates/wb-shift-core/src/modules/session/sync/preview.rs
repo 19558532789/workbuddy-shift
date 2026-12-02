@@ -102,7 +102,29 @@ pub(in crate::modules::session) fn member_binding(
 }
 
 /// 由实时状态组装预览绑定（预览与执行前核对共用同一份装配逻辑）。
-// 参数都是本次绑定的显式输入（含归档状态），与复制侧同口径不做结构装箱。
+///
+/// # 为什么这里允许 `too_many_arguments`（8 个参数）
+///
+/// **理由**：这 8 个是「一个预览绑定需要知道的全部现场」——组（拿档位与 `group_fingerprint`）、
+/// 两个成员（拿 memberId / uid / sessionId，也是 `find_pair_base` 的键）、两份**实时正文
+/// 内容**（分别喂 `member_binding` 算 raw/normalized 摘要与条数）、基线（拿 total_digest 与
+/// 条数）、判定结果、归档状态。函数体只做一件事：把两组「成员 + 内容」分别投影成
+/// `PreviewMemberBinding` 再交给 [`build_binding`]。参数名与 `PreviewBinding` 的字段来源
+/// 一一对应，所以 8 处调用点（预览入口、执行前核对与用例）都能一眼看出自己给的是哪一侧。
+///
+/// **影响**：`source_member` / `target_member`（`&LinkMember`）与 `source_content` /
+/// `target_content`（`&ContentState`）是**两对同类型相邻参数**，写反不会编译错。写反后
+/// `raw_digest` / `normalized_digest` / `record_count` 会在两侧对调，预览因此给出「目标有
+/// 新增、可快进」而执行时按真实方向判成 `behind` 或 `previewStale`（用户刚点的预览直接
+/// 作废）；更糟的是 `source_status` / `target_status` 对调会把「该归档哪一侧」搞错。
+/// 兜底：`session_link::preview` 的凭据核对（执行前用同一函数重算并与预览凭据逐项比对）
+/// 与 `session/tests/sync.rs` 的预览判定用例。
+///
+/// **后续计划**：加第九个输入（例如目标空间偏好）时，先把「成员 + 内容」这两对收成
+/// `Side<'a, T> { member, content }`（它们本来就是一对，分开传才有写反的空间），
+/// 签名降到 6 个，本 allow 即可删除。
+///
+/// **登记位置**：本段注释 + `AGENTS.md` 第 9 节「已登记例外索引」表。
 #[allow(clippy::too_many_arguments)]
 pub(in crate::modules::session) fn live_preview_binding(
     group: &LinkGroup,
@@ -131,6 +153,26 @@ pub(in crate::modules::session) fn live_preview_binding(
 /// 与 [`live_preview_binding`] 装配同一份 `PreviewBinding`，差别只在成员摘要的来源；
 /// 两种来源产出的 `raw_digest` / `normalized_digest` / `record_count` 同口径，
 /// 因此预览凭据在执行前核对时仍然逐项可比。
+///
+/// # 为什么这里允许 `too_many_arguments`（8 个参数）
+///
+/// **理由**：与 [`live_preview_binding`] 是同一份现场、同一份装配（`build_binding`），只是
+/// 成员摘要来自指纹缓存（`&FingerprintedContent`，没有正文）而不是实时内容。两份签名必须
+/// **逐位同形**，否则「缓存命中」与「读正文」两条路会在凭据核对时给出不可比的绑定；保持
+/// 同形比让其中一个变形更好审查。生产调用点只有 1 处（预览判定的缓存命中分支）。
+///
+/// **影响**：`source_content` / `target_content` 是相邻同类型参数，写反后缓存命中的预览
+/// 给出反向判定（「预览说可快进、执行说已落后」）。这类错**不会被类型系统发现**：指纹口径
+/// 与正文口径刻意同形，正是为了让两条路可以互换，代价就是实参写反也同形。另一层保护是
+/// `FingerprintedContent` 与 `ContentState` 类型不同，因此「把 live 版的实参直接抄过来」
+/// 是编译错。兜底：`session_link` 的指纹缓存用例断言「同一份正文的两种来源摘要相同」，
+/// 方向写反会让两侧摘要落到错误的一侧而断言不等。
+///
+/// **后续计划**：与 [`live_preview_binding`] 一起收口——届时把「成员 + 内容」抽成
+/// `Side<'a, T>`，两份函数合并为一份泛型装配（`T` 分别取 `ContentState` /
+/// `FingerprintedContent`），本 allow 与那一处的 allow 同时删除。
+///
+/// **登记位置**：本段注释 + `AGENTS.md` 第 9 节「已登记例外索引」表。
 #[allow(clippy::too_many_arguments)]
 fn fingerprint_preview_binding(
     group: &LinkGroup,
@@ -155,6 +197,27 @@ fn fingerprint_preview_binding(
 }
 
 /// 预览绑定的唯一装配点：成员摘要与判定结果都由调用方给齐。
+///
+/// # 为什么这里允许 `too_many_arguments`（8 个参数）
+///
+/// **理由**：本函数是 `PreviewBinding` 的**唯一**写入点，参数与返回结构的字段逐项对应
+/// （`group` → variant / group_id / group_fingerprint，`source`/`target` → 两侧摘要，
+/// `baseline` → baseline_total_digest / baseline_record_count，`verdict`，
+/// `archive` → source_status / target_status / archive_action）。抽成参数结构体就等于把
+/// `PreviewBinding` 再抄一遍，还会让「哪两个字段必须来自同一侧」变得不可见；生产调用点
+/// 只有 [`live_preview_binding`] 与 [`fingerprint_preview_binding`] 两处。
+///
+/// **影响**：`source: PreviewMemberBinding` 与 `target: PreviewMemberBinding` 是同类型相邻
+/// 参数，写反了编译通过——结果是「两侧摘要对调、基线却仍按 `source_member`/`target_member`
+/// 找」，构造出一条自相矛盾的绑定（基线是 A-B 的，摘要却是 B / A 的）。它不会当场报错，
+/// 而是在执行前核对时被判 `previewStale`，把用户刚点的预览整批作废（重试也还是错）。
+/// 兜底：`session_link::preview` 的凭据绑定用例与 `session/tests/sync.rs` 的预览用例
+/// 都会断言两侧摘要分别来自哪一侧。
+///
+/// **后续计划**：与上面两个入口一起收口成 `PreviewInput`（含 `Side` 二元组），本函数签名
+/// 会变成 `fn build_binding(input: PreviewInput) -> PreviewBinding`，allow 同时删除。
+///
+/// **登记位置**：本段注释 + `AGENTS.md` 第 9 节「已登记例外索引」表。
 #[allow(clippy::too_many_arguments)]
 fn build_binding(
     group: &LinkGroup,

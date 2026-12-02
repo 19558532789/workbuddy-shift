@@ -302,6 +302,32 @@ pub fn scan_sessions_with_links(
 /// 索引类子项的存在性来自 `read_dir` 得到的 id 集合：不再为每个会话的 6 个 entry
 /// 各做一次 `symlink_metadata`（不存在也 stat），只有确实存在的子项才 `usage_of`
 /// 一次（第三轮第 6 条 6.5「entry 去掉双 stat」）。
+///
+/// # 为什么这里允许 `too_many_arguments`（11 个参数）
+///
+/// **理由**：私有函数、**只有 1 个调用点**（`scan_sessions_with_links` 里对每个资产 id 的
+/// `filter_map` 闭包）。11 个参数是「一个会话的资产包需要知道的全部事实」：档位与数据根
+/// （拼 4 个索引类子项的路径）、`ProjectIndex`（正文与附属目录）、会话行（软删除标记 →
+/// `rowStatus`）、组 id、存活副本数（冗余标记），以及**四份 id 集合**。关键在最后四份：
+/// 它们是同一个列表请求里用 `asset_ids` 逐类别扫出来的「现存 id」，必须一起传——若某一处
+/// 各取各的，就会让「同一次列表」里的存在性判据分叉（`artifact-index` 说存在、
+/// `file-history` 说不存在）。
+///
+/// **影响**：`artifact_ids` / `history_ids` / `changes_index_ids` / `changes_detail_ids`
+/// 是四个**相邻且类型完全相同**的 `&HashSet<String>`，换序编译器完全不拦：结果是子项的
+/// 存在性按另一个目录的 id 集合判定——列表里显示「有产物索引」，点删除时那个子项却判成
+/// 不存在（`exists` 带的是另一份集合的结论），或者把存在的东西标成不存在。这类错只在
+/// 用户按子项清理/查看时暴露，列表阶段看着一切正常。兜底：`storage/tests/payload_fingerprint.rs`
+/// 逐项取 `bundle["entries"]` 里 `exists == true` 的子项去比磁盘 mtime，
+/// `storage/tests.rs` 的单子项清理用例（`entries: ["file-history"]`）断言「只删那一项、
+/// 其余保持」——存在性判到别的集合上，这两类断言都会与造数对不上。
+///
+/// **后续计划**：下一轮把四个 id 集合收成 `IdSets { artifact, history, changes_index,
+/// changes_detail }`——它们在 `scan_sessions_with_links` 里本来就是同一个请求一起算出来的
+/// 四个类别，天然是一个值，签名降到 8 个，本 allow 即可删除。本轮不改是为了让这条提交
+/// 保持「纯注释」。
+///
+/// **登记位置**：本段注释 + `AGENTS.md` 第 9 节「已登记例外索引」表。
 #[allow(clippy::too_many_arguments)]
 fn build_bundle(
     variant: WbVariant,

@@ -194,8 +194,29 @@ pub(in crate::modules::session) fn copy_one_session(
 ///
 /// 返回值是两条诊断说明：账本（目标客户端不支持 / R6-08 未搬历史消耗）与空间（同目录多分组）。
 ///
-/// 参数已到 8 个（两侧档位、操作、快照、源路径、两个 R6-08 开关）：都是「一次复制」的
-/// 显式输入，打包成结构体只会把「哪个是源、哪个是目标」藏起来。影响面仅限本 crate。
+/// # 为什么这里允许 `too_many_arguments`（8 个参数）
+///
+/// **理由**：这 8 个都是「一次复制写入」的显式输入，且刻意**不**收进 `CopyContext`：
+/// 两侧档位（`paths` 是目标档、`source_paths` 是来源档，跨档复制时是两个不同的
+/// `SessionPaths`）、可变操作记录（`&mut Operation`，写正文/写库/提交关联之间要反复
+/// `save_operation` 与 `advance_operation`）、源快照（`&ContentSnapshot`，只用来算出本次
+/// 待写入正文）、源正文路径，以及两个 R6-08 的独立开关（`copy_usage` 搬历史消耗、
+/// `copy_interruptions` 搬中断记录）。打包成结构体只会把「哪个是源、哪个是目标」藏进
+/// 字段名后面，而本函数的生产调用点只有 1 处（本文件 `plan_execute` 的执行主体；
+/// 恢复重放走 `session/recovery.rs` 的另一条路径，不经过这里）。
+///
+/// **影响**：`paths` 与 `source_paths` 是**同类型、相邻位置**，写反了编译器不会报错——
+/// 正文会被写进来源档的 `projects/` 并连同会话行一起「复制到源账号自己头上」，源会话
+/// 当场被覆盖，这是本函数最贵的错法；`copy_usage` 与 `copy_interruptions` 是两个相邻的
+/// `bool`，写反则是「用量搬了、中断记录没搬」这种静默账本偏差，只有事后核对副本账本才
+/// 看得出。兜底：`session/tests/copy.rs` 的跨档复制与 R6-08 用例断言的是「目标档出现副本
+/// + 源档字节不变 + 账本只含约定字段」，参数写反会直接让这些断言红。
+///
+/// **后续计划**：再加输入（例如归档开关、目标空间偏好）时先引入 `CopyWriteInput<'a>`
+/// 一次收口，届时把前两个字段命名为 `target_paths` / `source_paths`（字段名自带方向），
+/// 唯一调用点改传结构体。
+///
+/// **登记位置**：本段注释 + `AGENTS.md` 第 9 节「已登记例外索引」表。
 #[allow(clippy::too_many_arguments)]
 pub(in crate::modules::session) fn finish_copy_from_body(
     paths: &SessionPaths,
