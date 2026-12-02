@@ -5589,4 +5589,98 @@ mod tests {
             "expiresAt=0 必须退到 expiresIn，实际 {exp}"
         );
     }
+
+    // -----------------------------------------------------------------------
+    // 进程内待落盘凭据（`PENDING_CREDENTIALS`）的生命周期
+    //
+    // 上面 B-3 只覆盖「一次落盘失败 + 紧接着的第二次调用」，本组补的是
+    // **长时间多账号运行**才会暴露的两件事：失效条件是否真的删条目、条目数上界。
+    // -----------------------------------------------------------------------
+
+    /// 落盘失败留下的那一代，**不得**跨重登继续生效。
+    ///
+    /// 场景：第一次续期拿到 AT2/RT2 但落盘失败（缓存以 RT1 为「已消耗」）；用户随后用
+    /// 官方客户端重登，凭据换成第四代。此时缓存的失效条件（调用方手里的 RT 仍是 RT1）
+    /// 不成立，且缓存里的 RT2 也不是盘上那一代 —— 必须**删除**，既不能替换，也不能留着。
+    #[test]
+    fn pending_credentials_do_not_survive_a_relogin() {
+        let identity = "acc-pending-lifecycle-relogin";
+        let prior = json!({
+            "id": identity,
+            "uid": "uid-pending-lifecycle",
+            "variant": "cn",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+            "expiresAt": now_ms(),
+        });
+        let mut renewed = prior.clone();
+        renewed["access_token"] = json!("AT2");
+        renewed["refresh_token"] = json!("RT2");
+        remember_pending_credentials(identity, "RT1", &renewed);
+        assert!(
+            pending_credentials_store().contains_key(identity),
+            "前置条件：落盘失败后缓存里必须有条目"
+        );
+
+        let mut relogged = prior.clone();
+        relogged["access_token"] = json!("AT-oauth");
+        relogged["refresh_token"] = json!("RT-oauth");
+        assert!(
+            !overlay_pending_credentials(&mut relogged),
+            "重登后的账号不许被上一代的缓存替换"
+        );
+        assert_eq!(relogged["refresh_token"], "RT-oauth", "{relogged}");
+        assert_eq!(relogged["access_token"], "AT-oauth", "{relogged}");
+        assert!(
+            !pending_credentials_store().contains_key(identity),
+            "盘上已是另一代时必须删条目：留着只会在将来误覆盖新登录态"
+        );
+        forget_pending_credentials(identity);
+    }
+
+    /// 条目数上界：**每个账号身份最多 1 条**，不是「每次调用新增一条」。
+    ///
+    /// 键是账号身份（`id` 优先、回退 `uid`），重复失败是整条覆盖。这条钉住「长期保活
+    /// 反复落盘失败也不会让表随调用次数增长」，以及「不同账号互不覆盖」。
+    #[test]
+    fn pending_credentials_are_bounded_to_one_entry_per_account() {
+        let first = "acc-pending-bound-first";
+        let second = "acc-pending-bound-second";
+        for round in 0..20 {
+            let account = json!({
+                "id": first,
+                "uid": "uid-pending-bound",
+                "variant": "cn",
+                "access_token": format!("AT-{round}"),
+                "refresh_token": format!("RT-{round}"),
+            });
+            remember_pending_credentials(first, &format!("consumed-{round}"), &account);
+        }
+        let (entries, consumed) = {
+            let store = pending_credentials_store();
+            (
+                store.keys().filter(|key| key.as_str() == first).count(),
+                store
+                    .get(first)
+                    .map(|pending| pending.consumed_refresh_token.clone()),
+            )
+        };
+        assert_eq!(entries, 1, "同一账号重复失败只能有 1 条");
+        assert_eq!(
+            consumed.as_deref(),
+            Some("consumed-19"),
+            "后一次失败必须整条覆盖前一次（否则会拿更旧的一代去对账）"
+        );
+
+        remember_pending_credentials(second, "consumed-second", &json!({"access_token": "AT-b"}));
+        {
+            let store = pending_credentials_store();
+            assert!(
+                store.contains_key(first) && store.contains_key(second),
+                "键是账号身份：另一个账号不得覆盖第一个"
+            );
+        }
+        forget_pending_credentials(first);
+        forget_pending_credentials(second);
+    }
 }
