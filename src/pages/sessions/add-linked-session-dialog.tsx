@@ -26,6 +26,12 @@ import type {
 import { accountVariant, variantLabel } from "@/lib/variant";
 import { useAccountsStore } from "@/stores/accounts";
 import { LINKED_TREE_MIN_H } from "./constants";
+import {
+  linkedCopyBusyLabel,
+  linkedCopyMigrateHint,
+  linkedCopyPrimaryLabel,
+  linkedCopySubmitSummary,
+} from "./add-linked-copy-labels";
 import { shouldAskToDrop, skippedLineNotes, type DamagedLineHint } from "./damaged-line-confirm";
 import { SkipDamagedLineDialog } from "./skip-damaged-line-dialog";
 import {
@@ -458,12 +464,16 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
     }
   }
   // 页脚摘要固定带目标账号名：摘要随勾选数与目标变化，执行前就能确认去向。
+  // 勾了迁移就是**破坏性语义**（源账号不再显示），摘要与主按钮都改称「迁移」——
+  // 否则勾选框的唯一可见差异就是陷阱（文案见 ./add-linked-copy-labels）。
+  const migrateCount = migrateIds.size;
+  const migrateHint = linkedCopyMigrateHint(migrateCount);
   const summarySub = !sourceAccount
     ? "先选择来源账号"
     : !targetAccount
       ? "再选择目标账号"
       : selected.size > 0
-        ? `复制并关联到「${displayName(targetAccount)}」`
+        ? linkedCopySubmitSummary(displayName(targetAccount), migrateCount)
         : `勾选要复制到「${displayName(targetAccount)}」的会话`;
   return <>
     <Dialog open={open} onOpenChange={openChange}>
@@ -479,7 +489,7 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
       </DialogHeader>
       {busy && <div className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-3 rounded-lg bg-background/85 backdrop-blur-sm">
         <Loader2 className="size-8 animate-spin text-primary" />
-        <p className="text-sm font-medium">正在复制并关联…</p>
+        <p className="text-sm font-medium">{linkedCopyBusyLabel(migrateCount)}</p>
         <p className="max-w-xs text-center text-xs text-muted-foreground">正在处理中，请勿关闭窗口</p>
       </div>}
       <div className="flex min-h-0 flex-col gap-3 overflow-x-hidden overflow-y-auto">
@@ -584,11 +594,11 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
       <DialogFooter className="shrink-0 sm:justify-between">
         <div className="min-w-0 space-y-0.5">
           <div className="text-sm font-medium">已选 {selected.size} 个会话</div>
-          <div className="text-xs text-muted-foreground">{summarySub}</div>
+          <div className="text-xs text-muted-foreground">{summarySub}{migrateHint && <span className="text-warning"> · {migrateHint}</span>}</div>
         </div>
         <div className="flex shrink-0 gap-2">
           <Button variant="outline" onClick={() => openChange(false)} disabled={busy}>取消</Button>
-          <DemoAction><Button onClick={() => void copyAndLink()} disabled={busy || !sourceAccount || !targetAccountId || sourceAccount.id === targetAccountId || selected.size === 0}>{busy ? <Loader2 className="animate-spin" /> : <Link2 />}{busy ? "处理中…" : "复制并关联"}</Button></DemoAction>
+          <DemoAction><Button onClick={() => void copyAndLink()} disabled={busy || !sourceAccount || !targetAccountId || sourceAccount.id === targetAccountId || selected.size === 0}>{busy ? <Loader2 className="animate-spin" /> : <Link2 />}{busy ? "处理中…" : linkedCopyPrimaryLabel(migrateCount)}</Button></DemoAction>
         </div>
       </DialogFooter>
     </DialogContent>
