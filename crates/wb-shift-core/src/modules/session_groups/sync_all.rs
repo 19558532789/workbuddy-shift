@@ -7,6 +7,12 @@
 //!
 //! 存在分歧 / 无法确认来源 / 没有落后副本的组一律**整组跳过**（`skippedGroups` + `reasonCode`），
 //! 不猜、也不用「覆盖」替用户决定；单个目标复核后不再属于快进范围时同样只跳过，不影响同组其它目标。
+//!
+//! 「没有落后副本」有两个完全不同的成因，回执必须分开说（issue #62 可见性）：
+//! - `noBehind`：所有副本的状态都是**确定**的（已最新 / 已失效 / 已被替代 / 内容不存在），
+//!   也就是「确实没有待同步的副本」；
+//! - `unverifiable`：组内有副本的状态无法判定先后（`unknown`：缺可验证的配对基线等），
+//!   本次**没有**也不能替用户判断。回执上说「已是最新」会误导人，所以单列一个原因码。
 
 use super::*;
 
@@ -33,7 +39,8 @@ pub(super) enum GroupPlan {
 /// 跨组安全批量同步：逐组、逐目标地只同步可安全快进的副本，返回跨组汇总报告。
 ///
 /// 失败语义（issue #62：一次点击必须把所有可同步的副本都处理掉，不能卡在第一个）：
-/// - 组级问题（详情读不出 / 没有安全来源 / 没有落后副本）进 `skippedGroups`，继续下一组；
+/// - 组级问题（详情读不出 / 没有安全来源 / 没有落后副本 / **有副本但无法判定先后**）进
+///   `skippedGroups`，继续下一组；
 /// - 目标级问题（复核失败 / 复核后不再快进 / **该目标写盘失败** / 该目标报
 ///   `needsRecovery`）进 `skipped` 或 `errors`，**继续下一个目标**；
 /// - **批次级**问题（存储不可用、客户端操作锁抢不到、宿主运行态档位能力不成立）立刻停止：
@@ -314,6 +321,10 @@ fn plan_group(client: SessionClient, scope: Option<WbVariant>, group_id: &str) -
 ///
 /// 判据全部来自既有载荷（`safeSourceMemberId` + 成员 `versionStatus`），不重算任何内容比较：
 /// 有安全来源且存在 `behind` 成员才进批量，否则整组跳过并给出可读原因。
+///
+/// 跳过的两种口径（纯报告层面，**判据不变**：`unknown` 永远不会进 `targets`）：
+/// - 有「没法判定」的副本 → `unverifiable`（请用户人工确认）；
+/// - 一个都没有 → `noBehind`（确实没有待同步的副本）。
 pub(super) fn plan_from_detail(detail: &Value) -> GroupPlan {
     let title = detail
         .get("title")
@@ -349,6 +360,17 @@ pub(super) fn plan_from_detail(detail: &Value) -> GroupPlan {
         })
         .collect::<Vec<_>>();
     if targets.is_empty() {
+        // 「真的没有待同步」与「有副本但无法判定先后」必须分开：后者旧文案说成
+        // 「可能已经是最新」，用户看到的就是「它说没事，但那些副本明明落后」。
+        // 这里只换原因码与文案，不放宽任何判据（这些成员照旧不进 `targets`）。
+        if has_unverifiable_member(detail, &source_member_id) {
+            return GroupPlan::Skip {
+                title,
+                reason_code: "unverifiable",
+                message: "该组有副本缺少可验证的配对基线，无法自动判定先后，请打开该组人工确认"
+                    .to_string(),
+            };
+        }
         return GroupPlan::Skip {
             title,
             reason_code: "noBehind",
@@ -360,6 +382,29 @@ pub(super) fn plan_from_detail(detail: &Value) -> GroupPlan {
         source_member_id,
         targets,
     }
+}
+
+/// 该组里是否存在「无法判定先后」的副本（不含来源自己）。
+///
+/// 判定口径就是 `graph` 给出的成员状态：`latest` / `stale` / `superseded` / `missing`
+/// 都是**确定**结论（已最新、已失效、已被替代、内容不存在），说明该副本此刻没有可快进的
+/// 内容，原因也已在载荷里说清；`unknown`（缺可验证的配对基线、内容不可读）以及状态缺失 /
+/// 非字符串 / 未知取值都表示「判不了」，需要用户人工确认。
+///
+/// 来源自己不算：它的状态本来就由 `safeSourceMemberId` 决定，不是「待同步的副本」。
+fn has_unverifiable_member(detail: &Value, source_member_id: &str) -> bool {
+    detail
+        .get("members")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|member| member.get("memberId").and_then(Value::as_str) != Some(source_member_id))
+        .any(|member| {
+            !matches!(
+                member.get("versionStatus").and_then(Value::as_str),
+                Some("latest" | "stale" | "superseded" | "missing")
+            )
+        })
 }
 
 /// 单个目标的复核：先 `resolve_pair`，再 `preview_resolved_pair` 确认仍是安全快进。

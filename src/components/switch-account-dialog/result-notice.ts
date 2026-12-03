@@ -101,6 +101,7 @@ export function notifySwitchResult({
   const syncedItems = syncReport?.synced ?? [];
   const skippedItems = syncReport?.skipped ?? [];
   const syncErrors = syncReport?.errors ?? [];
+  const syncNotAttempted = syncReport?.notAttempted ?? [];
   if (syncedItems.length > 0) parts.push(`已同步 ${syncedItems.length} 个会话`);
   if (skippedItems.length > 0) parts.push(`跳过 ${skippedItems.length} 个会话`);
   if (syncErrors.length > 0) parts.push(`会话同步失败 ${syncErrors.length} 个`);
@@ -187,6 +188,22 @@ export function notifySwitchResult({
   } else if (requestedSync && !syncReport) {
     toast.warning("会话同步未执行", {
       description: "没有收到同步结果：当前版本可能不支持同步会话，或本次切换没有重启应用。",
+    });
+  }
+  // 批次级问题导致没有执行的副本（issue #62）：「没跑」不是「失败」，一个字节都没被写。
+  // 用 info 单独说明，避免用户把「成功 N + 失败 M」之间的差额当成悄悄消失的副本。
+  if (syncNotAttempted.length > 0) {
+    const reasons = [
+      ...new Set(
+        syncNotAttempted
+          .map((item) => item.message)
+          .filter((message): message is string => Boolean(message)),
+      ),
+    ];
+    toast.info(`${syncNotAttempted.length} 个副本未执行（不是失败）`, {
+      description: reasons.length
+        ? reasons.join("；")
+        : "前序目标遇到批次级问题，这些副本没有被改动；处理完前面的问题后可重试。",
     });
   }
   if (syncReport?.needsRecovery) {

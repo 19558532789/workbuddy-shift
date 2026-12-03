@@ -312,3 +312,160 @@ fn kernel_failure_scope_separates_per_target_gates_from_shared_ones() {
         assert_eq!(failure.message, shared, "文案必须原样保留");
     }
 }
+
+// ---------------------------------------------------------------------------
+// issue #62（可见性）：组内有副本但**无法判定先后**时，不能报成「已是最新」
+//
+// `plan_from_detail` 只收 `behind`（判据不放宽，`unknown` 永远不进 `targets`），但「没有
+// `behind`」有两种完全不同的成因：真的没有待同步的副本，还是有一份副本缺可验证的配对基线
+// 因而判不了。旧文案把两者都说成「可能已经是最新」，用户看到的就是「它说没事，但那些副本
+// 明明落后」。下面四条分别钉住这两条出口、「判据不放宽」与「只有来源自己」的边界。
+//
+// 别名导入：`tests/sync_all.rs` 已经把同名项导入同一个 `tests` 模块（两个文件被 `include!`
+// 进同一作用域），这里用别名避免重名，也不改那个文件的既有用例。
+// ---------------------------------------------------------------------------
+
+use super::sync_all::{plan_from_detail as plan_group, GroupPlan as PlannedGroup};
+
+/// 构造 `plan_from_detail` 真正读到的字段子集；`None` 表示该成员没有 `versionStatus` 键。
+fn plan_detail(source: &str, members: &[(&str, Option<&str>)]) -> Value {
+    let members = members
+        .iter()
+        .map(|(member_id, version_status)| {
+            let mut member = json!({ "memberId": member_id });
+            if let Some(version_status) = version_status {
+                member["versionStatus"] = json!(version_status);
+            }
+            member
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "title": "组标题",
+        "groupId": "g1",
+        "safeSourceMemberId": source,
+        "members": members,
+    })
+}
+
+/// 回归：所有副本状态都**确定**（已最新 / 已失效 / 已被替代 / 内容不存在）→ 仍是 `noBehind`。
+///
+/// 这几种状态都说明该副本此刻没有可快进的内容，且原因在载荷里已经说清，不需要用户再确认；
+/// 把它们当成「无法判定」会让每次批量同步都多出一堆「请人工确认」的噪音。
+#[test]
+fn plan_keeps_no_behind_when_every_member_status_is_definite() {
+    let detail = plan_detail(
+        "src",
+        &[
+            ("src", Some("latest")),
+            ("a", Some("latest")),
+            ("b", Some("stale")),
+            ("c", Some("superseded")),
+            ("d", Some("missing")),
+        ],
+    );
+
+    match plan_group(&detail) {
+        PlannedGroup::Skip {
+            reason_code,
+            message,
+            ..
+        } => {
+            assert_eq!(
+                reason_code, "noBehind",
+                "状态全部确定时不得改口径：{message}"
+            );
+            assert!(
+                message.contains("没有待同步的副本"),
+                "确定没有待同步内容时照旧给原文案：{message}"
+            );
+        }
+        other => panic!("没有 behind 成员的组必须跳过，实际：{other:?}"),
+    }
+}
+
+/// 有成员、无 `behind`、至少一个 `unknown` → `unverifiable`，且**仍整组跳过**（判据不放宽）。
+///
+/// 这是 issue #62 里「不改安全判据」的那一半：只换回执口径，不让无法判定的副本进批量。
+#[test]
+fn plan_reports_unverifiable_when_a_member_has_no_comparable_baseline() {
+    // 显式 `unknown` 与缺 `versionStatus` 键都表示「判不了」，两种载荷必须同一条出口。
+    for members in [
+        vec![("src", Some("latest")), ("a", Some("unknown"))],
+        vec![("src", Some("latest")), ("a", None)],
+    ] {
+        let detail = plan_detail("src", &members);
+
+        match plan_group(&detail) {
+            PlannedGroup::Skip {
+                reason_code,
+                message,
+                title,
+            } => {
+                assert_eq!(
+                    reason_code, "unverifiable",
+                    "判不了就必须说「判不了」，不能报成已是最新：{message}"
+                );
+                // 文案要可行动：说清为什么判不了、以及用户下一步做什么。
+                assert!(
+                    message.contains("配对基线") && message.contains("人工确认"),
+                    "文案必须可行动（说明成因 + 出路）：{message}"
+                );
+                assert_eq!(title, "组标题", "跳过原因要能对上组名");
+            }
+            // 关键断言：无法判定的副本**不得**进批量（`Ready` 就意味着判据被放宽了）。
+            other => panic!("无法判定先后的组必须整组跳过，实际：{other:?}"),
+        }
+    }
+}
+
+/// `unknown` 与 `behind` 并存：只有 `behind` 那个进 `targets`，`unknown` 一个都不进。
+///
+/// 上一条钉住「整组跳过」，这条钉住「判据逐成员生效」——两件事一起看，才能说明新原因码
+/// 只是报告口径，没有把 `unknown` 偷偷变成可同步目标。
+#[test]
+fn plan_still_targets_only_behind_members_when_others_are_unknown() {
+    let detail = plan_detail(
+        "src",
+        &[
+            ("src", Some("latest")),
+            ("unknown-a", Some("unknown")),
+            ("behind-b", Some("behind")),
+            ("no-status", None),
+        ],
+    );
+
+    match plan_group(&detail) {
+        PlannedGroup::Ready {
+            source_member_id,
+            targets,
+            ..
+        } => {
+            assert_eq!(source_member_id, "src");
+            assert_eq!(
+                targets,
+                vec!["behind-b".to_string()],
+                "无法判定的成员绝不能被选成同步目标"
+            );
+        }
+        other => panic!("有 behind 成员时仍应可执行，实际：{other:?}"),
+    }
+}
+
+/// 组里只有来源自己 → 仍是 `noBehind`，**不能**误报 `unverifiable`。
+///
+/// 来源不是「待同步的副本」，它的状态由 `safeSourceMemberId` 决定；这里连「来源自己被标成
+/// unknown」都一并钉住，避免把来源的状态算成「有副本判不了」。
+#[test]
+fn plan_keeps_no_behind_when_the_group_only_holds_the_source() {
+    for source_status in ["latest", "unknown"] {
+        let detail = plan_detail("src", &[("src", Some(source_status))]);
+
+        match plan_group(&detail) {
+            PlannedGroup::Skip { reason_code, .. } => assert_eq!(
+                reason_code, "noBehind",
+                "只有来源自己的组没有待同步副本（来源状态 {source_status}）"
+            ),
+            other => panic!("只有来源的组必须跳过，实际：{other:?}"),
+        }
+    }
+}

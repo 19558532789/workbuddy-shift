@@ -336,3 +336,95 @@ describe("notifySwitchResult：认领后补齐归档回执", () => {
     }
   });
 });
+
+/**
+ * 会话同步的「差额」解释（issue #62）。
+ *
+ * 一次切号同步后，用户看到的是「成功 N + 失败 M」。批次级问题会让中间的副本既不成功也
+ * 不失败（core 记进 `notAttempted`，因为那些副本一个字节都没被写）。旧的 `sessionSync`
+ * 分支只消费 `errors` / `skipped`，这道差额完全没有解释——本组用例把它钉住：
+ * 有问题出 error、只有「未执行」出 info（绝不出 error）、两者都无则整段不出现。
+ */
+describe("notifySwitchResult：会话同步的「未执行」差额", () => {
+  const FAILURE_TITLE = "部分会话没有同步（失败或已跳过）";
+
+  beforeEach(() => {
+    for (const fn of Object.values(toastMock)) fn.mockReset();
+  });
+
+  /** 同步报告的最小形状：`synced` / `skipped` / `errors` 都是必填数组。 */
+  function syncResult(overrides: Partial<NonNullable<SwitchResult["sessionSync"]>> = {}) {
+    return {
+      ok: true,
+      account: "acc-target",
+      backup: null,
+      sessionSync: { synced: [], skipped: [], errors: [], ...overrides },
+    } as SwitchResult;
+  }
+
+  it("有同步失败时出 error，带上组标题与原始原因", () => {
+    notifySwitchResult({
+      result: syncResult({ errors: [{ groupId: "g-1", error: "目标账号会话写入失败" }] }),
+      account,
+      sessions: [] as Session[],
+      syncGroups: [],
+      requestedCopy: false,
+      requestedSync: true,
+    });
+
+    const failure = toastMock.error.mock.calls.find((call) => call[0] === FAILURE_TITLE)?.[1] as
+      | { description?: string }
+      | undefined;
+    expect(failure?.description).toContain("目标账号会话写入失败");
+    // 失败必须显式提示，不能被「成功摘要」吞掉。
+    expect(toastMock.error).toHaveBeenCalledTimes(1);
+  });
+
+  it("只有未执行的副本时只出 info，不出 error（没跑不是失败）", () => {
+    notifySwitchResult({
+      result: syncResult({
+        notAttempted: [
+          {
+            groupId: "g-1",
+            targetMemberId: "m-2",
+            reasonCode: "batchAborted",
+            message: "同批次的前序目标遇到批次级问题（会话数据无法打开），该目标本次未执行",
+          },
+        ],
+      }),
+      account,
+      sessions: [] as Session[],
+      syncGroups: [],
+      requestedCopy: false,
+      requestedSync: true,
+    });
+
+    expect(toastMock.error).not.toHaveBeenCalled();
+    const info = toastMock.info.mock.calls[0] as [string, { description?: string }] | undefined;
+    expect(info?.[0]).toBe("1 个副本未执行（不是失败）");
+    expect(info?.[1].description).toContain("该目标本次未执行");
+  });
+
+  it("既没有同步问题也没有未执行时，这一段提示整段不出现", () => {
+    notifySwitchResult({
+      result: syncResult({ synced: [] }),
+      account,
+      sessions: [] as Session[],
+      syncGroups: [],
+      requestedCopy: false,
+      requestedSync: true,
+    });
+
+    const titles = [
+      ...toastMock.error.mock.calls.map((call) => call[0]),
+      ...toastMock.warning.mock.calls.map((call) => call[0]),
+      ...toastMock.info.mock.calls.map((call) => call[0]),
+    ];
+    expect(titles).not.toContain(FAILURE_TITLE);
+    expect(titles).not.toContain("有会话没有同步（已跳过）");
+    // 「没有收到同步结果」只在缺整份报告时出现——这里报告在，是空的。
+    expect(titles).not.toContain("会话同步未执行");
+    expect(toastMock.error).not.toHaveBeenCalled();
+    expect(toastMock.info).not.toHaveBeenCalled();
+  });
+});
