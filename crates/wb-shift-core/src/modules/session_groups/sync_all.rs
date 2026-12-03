@@ -16,6 +16,11 @@
 
 use super::*;
 
+/// 「判不了先后」的统一文案（整组跳过与逐目标跳过**同源**：用户两处看到的解释必须一致）。
+///
+/// 判据没有放宽：这些副本既不会被选成同步目标，也不会被自动写入；这条文案只解释「为什么没同步」。
+const UNVERIFIABLE_MESSAGE: &str = "缺少可验证的配对基线，无法自动判定先后，请打开该组人工确认";
+
 /// 一组的准备结论：整组跳过（附原因），或「有可同步的落后副本」。
 ///
 /// 纯数据（不读存储、不碰编辑器），因此「这个组该不该进批量、进哪些目标」可以被单测钉住。
@@ -33,6 +38,11 @@ pub(super) enum GroupPlan {
         title: String,
         source_member_id: String,
         targets: Vec<String>,
+        /// 组内**没有进 `targets`、但原因是「判不了」**的成员（`versionStatus == unknown` 等）。
+        ///
+        /// 判据不变（它们绝不会被同步），但也不能静默消失：调用方要把它们逐条写进
+        /// `skipped`，否则「成功 N + 失败 M」中间会凭空少几个副本（issue #62）。
+        unverifiable: Vec<String>,
     },
 }
 
@@ -105,7 +115,14 @@ pub fn sync_all_safe(
                 title,
                 source_member_id,
                 targets,
-            } => (title, source_member_id, targets),
+                unverifiable,
+            } => {
+                // 「判不了先后」的副本逐条记进 `skipped`：它们一个字节都没被写过（判据不变，
+                // 仍然不进 `targets`），所以不能进 `errors`；但也不能凭空消失在
+                // 「成功 N + 失败 M」的差额里。
+                push_unverifiable_skips(&mut report, group_id, &unverifiable);
+                (title, source_member_id, targets)
+            }
         };
         // 本组真正入队的目标数：全部复核通过才计为「覆盖一个组」，避免前端 toast 把
         // 「一个副本都没同步的组」也算进「覆盖 M 个组」。
@@ -367,8 +384,7 @@ pub(super) fn plan_from_detail(detail: &Value) -> GroupPlan {
             return GroupPlan::Skip {
                 title,
                 reason_code: "unverifiable",
-                message: "该组有副本缺少可验证的配对基线，无法自动判定先后，请打开该组人工确认"
-                    .to_string(),
+                message: format!("该组有副本{UNVERIFIABLE_MESSAGE}"),
             };
         }
         return GroupPlan::Skip {
@@ -377,21 +393,77 @@ pub(super) fn plan_from_detail(detail: &Value) -> GroupPlan {
             message: "该组没有待同步的副本（可能已经是最新）".to_string(),
         };
     }
+    // 有落后副本可同步，但组内可能还夹着「判不了」的副本：它们不进 `targets`，
+    // 由调用方逐条写进 `skipped` —— 否则它们会从回执里静默消失。
+    let unverifiable = unverifiable_member_ids(detail, &source_member_id);
     GroupPlan::Ready {
         title,
         source_member_id,
         targets,
+        unverifiable,
     }
 }
 
-/// 该组里是否存在「无法判定先后」的副本（不含来源自己）。
+/// 把「判不了先后」的副本逐条写进 `skipped`（与「复核后不再快进」走同一条展示路径）。
 ///
-/// 判定口径就是 `graph` 给出的成员状态：`latest` / `stale` / `superseded` / `missing`
-/// 都是**确定**结论（已最新、已失效、已被替代、内容不存在），说明该副本此刻没有可快进的
-/// 内容，原因也已在载荷里说清；`unknown`（缺可验证的配对基线、内容不可读）以及状态缺失 /
-/// 非字符串 / 未知取值都表示「判不了」，需要用户人工确认。
+/// 语义上与 `errors` 严格区分：这些副本**没有被尝试写入**（判据不变），因此既不算成功、
+/// 也不算失败；`reasonCode` 与整组跳过时同名同义（`unverifiable`）。
+pub(super) fn push_unverifiable_skips(report: &mut Value, group_id: &str, member_ids: &[String]) {
+    for member_id in member_ids {
+        push_entry(
+            report,
+            "skipped",
+            json!({
+                "groupId": group_id,
+                "targetMemberId": member_id,
+                "reasonCode": "unverifiable",
+                "message": UNVERIFIABLE_MESSAGE,
+            }),
+        );
+    }
+}
+
+/// 成员状态是否**已知**（结论已经定了，不需要用户再确认）。
+///
+/// - 有内容可快进：`behind`（它会不会被同步由 `targets` 决定，但状态本身是明确的）；
+/// - 没有可快进内容：`latest` 已最新、`stale` 已失效、`superseded` 已被替代、`missing`
+///   内容不存在 —— 原因都写在载荷里。
+///
+/// 其余（`unknown`、缺字段、非字符串、未知取值）都表示「判不了先后」，需要人工确认。
+fn has_known_status(member: &Value) -> bool {
+    matches!(
+        member.get("versionStatus").and_then(Value::as_str),
+        Some("latest" | "behind" | "stale" | "superseded" | "missing")
+    )
+}
+
+/// 组内「判不了先后」的副本成员 id（不含来源自己）。
 ///
 /// 来源自己不算：它的状态本来就由 `safeSourceMemberId` 决定，不是「待同步的副本」。
+/// 缺 `memberId` 的残形载荷产不出条目（但仍会让整组落到 `unverifiable`，见
+/// [`has_unverifiable_member`]）——没有 id 就无法定位到具体副本。
+fn unverifiable_member_ids(detail: &Value, source_member_id: &str) -> Vec<String> {
+    detail
+        .get("members")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|member| member.get("memberId").and_then(Value::as_str) != Some(source_member_id))
+        .filter(|member| !has_known_status(member))
+        .filter_map(|member| {
+            member
+                .get("memberId")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+/// 该组里是否存在「无法判定先后」的副本（不含来源自己，含缺 `memberId` 的残形载荷）。
+///
+/// 判定口径就是 `graph` 给出的成员状态，见 [`has_known_status`]：`latest` / `behind` /
+/// `stale` / `superseded` / `missing` 都是**已知**结论；`unknown`（缺可验证的配对基线、内容
+/// 不可读）以及状态缺失 / 非字符串 / 未知取值都表示「判不了」，需要用户人工确认。
 fn has_unverifiable_member(detail: &Value, source_member_id: &str) -> bool {
     detail
         .get("members")
@@ -399,12 +471,7 @@ fn has_unverifiable_member(detail: &Value, source_member_id: &str) -> bool {
         .into_iter()
         .flatten()
         .filter(|member| member.get("memberId").and_then(Value::as_str) != Some(source_member_id))
-        .any(|member| {
-            !matches!(
-                member.get("versionStatus").and_then(Value::as_str),
-                Some("latest" | "stale" | "superseded" | "missing")
-            )
-        })
+        .any(|member| !has_known_status(member))
 }
 
 /// 单个目标的复核：先 `resolve_pair`，再 `preview_resolved_pair` 确认仍是安全快进。
