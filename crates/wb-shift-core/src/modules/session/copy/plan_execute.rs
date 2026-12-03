@@ -254,18 +254,18 @@ pub(in crate::modules::session) fn finish_copy_from_body(
     let body_latest_at = session_link::latest_record_timestamp(&body.text);
     let normalized = body.normalized;
 
-    let (aux_note, space_note) = match insert_session_copy(
+    let (aux_note, space_note) = match insert_session_copy(CopyRowInput {
         source_paths,
-        paths,
-        &operation.target.session_id,
-        &operation.source.session_id,
-        &operation.source.uid,
-        &operation.target.uid,
-        operation.aux_skipped,
+        target_paths: paths,
+        source_session_id: &operation.source.session_id,
+        target_session_id: &operation.target.session_id,
+        source_uid: &operation.source.uid,
+        target_uid: &operation.target.uid,
+        ignore_aux: operation.aux_skipped,
         copy_usage,
         copy_interruptions,
         body_latest_at,
-    )? {
+    })? {
         DbCopyOutcome::Inserted {
             aux_note,
             space_note,

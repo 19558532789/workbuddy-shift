@@ -180,6 +180,7 @@ mod tests {
     include!("tests/members.rs");
     include!("tests/graph.rs");
     include!("tests/sync_all.rs");
+    include!("tests/sync_all_edges.rs");
     include!("tests/sync_all_exec.rs");
     include!("tests/perf_r10.rs");
     include!("tests/perf_r13.rs");

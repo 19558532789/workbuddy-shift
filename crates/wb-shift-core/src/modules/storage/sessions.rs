@@ -230,12 +230,19 @@ pub fn scan_sessions_with_links(
     rows: Vec<Map<String, Value>>,
     links: &str,
 ) -> Vec<Bundle> {
-    let projects = project_index(data_root);
-    let artifact_ids = asset_ids(data_root, "artifact-index", Some(".json"));
-    let history_ids = asset_ids(data_root, "file-history", None);
-    let changes_index_ids = asset_ids(data_root, "changes-index", Some(".json"));
-    let changes_detail_ids = asset_ids(data_root, "changes-detail", None);
+    let scan = ScanCtx {
+        variant,
+        data_root,
+        projects: project_index(data_root),
+    };
+    let id_sets = IdSets {
+        artifact: asset_ids(data_root, "artifact-index", Some(".json")),
+        history: asset_ids(data_root, "file-history", None),
+        changes_index: asset_ids(data_root, "changes-index", Some(".json")),
+        changes_detail: asset_ids(data_root, "changes-detail", None),
+    };
     let groups = group_index_from_text(links, variant);
+    let projects = &scan.projects;
 
     let mut row_by_id: HashMap<String, Map<String, Value>> = HashMap::new();
     for row in &rows {
@@ -248,10 +255,10 @@ pub fn scan_sessions_with_links(
     let mut ids: HashSet<String> = row_by_id.keys().cloned().collect();
     ids.extend(projects.bodies.keys().cloned());
     ids.extend(projects.sidecars.keys().cloned());
-    ids.extend(artifact_ids.iter().cloned());
-    ids.extend(history_ids.iter().cloned());
-    ids.extend(changes_index_ids.iter().cloned());
-    ids.extend(changes_detail_ids.iter().cloned());
+    ids.extend(id_sets.artifact.iter().cloned());
+    ids.extend(id_sets.history.iter().cloned());
+    ids.extend(id_sets.changes_index.iter().cloned());
+    ids.extend(id_sets.changes_detail.iter().cloned());
     ids.extend(groups.keys().cloned());
 
     // 只有「本机有行」或「本机有文件」的 id 才构成资产包：关联组成员可能指向其它账号
@@ -267,19 +274,7 @@ pub fn scan_sessions_with_links(
                 Some(found) => (Some(found.group_id.clone()), found.same_uid_copies),
                 None => (None, 0),
             };
-            let bundle = build_bundle(
-                variant,
-                data_root,
-                &projects,
-                &id,
-                row,
-                group_id,
-                copies,
-                &artifact_ids,
-                &history_ids,
-                &changes_index_ids,
-                &changes_detail_ids,
-            );
+            let bundle = build_bundle(&scan, &id, row, group_id, copies, &id_sets);
             let present = bundle.entries.iter().any(|entry| entry.exists);
             (present || bundle.row.is_some()).then_some(bundle)
         })
@@ -297,51 +292,71 @@ pub fn scan_sessions_with_links(
     bundles
 }
 
+/// 一次扫描的固定上下文：档位、数据根与「正文 + 附属目录」索引。
+///
+/// 这三项在一次 `scan_sessions_with_links` 里对每个资产 id 都完全相同，抽出来是为了让
+/// [`build_bundle`] 的签名只承载「**这一条**会话自己的事实」。
+struct ScanCtx<'a> {
+    variant: WbVariant,
+    data_root: &'a Path,
+    projects: ProjectIndex,
+}
+
+/// 四类索引 / 快照子项在**同一次扫描**里得到的「现存 id」集合。
+///
+/// 四个字段必须一起产出、一起消费：它们由同一次 `asset_ids` 逐类别 `read_dir` 得到，
+/// 是「本次列表请求这一刻，四类目录里各有哪些 id」的同一份快照。拆成四个独立参数的代价
+/// 见下面 [`build_bundle`] 的说明。
+struct IdSets {
+    /// `artifact-index/{id}.json`
+    artifact: HashSet<String>,
+    /// `file-history/{id}/`
+    history: HashSet<String>,
+    /// `changes-index/{id}.json`
+    changes_index: HashSet<String>,
+    /// `changes-detail/{id}/`
+    changes_detail: HashSet<String>,
+}
+
 /// 一个会话资产包的 6 个子项（删除粒度）。
 ///
 /// 索引类子项的存在性来自 `read_dir` 得到的 id 集合：不再为每个会话的 6 个 entry
 /// 各做一次 `symlink_metadata`（不存在也 stat），只有确实存在的子项才 `usage_of`
 /// 一次（第三轮第 6 条 6.5「entry 去掉双 stat」）。
 ///
-/// # 为什么这里允许 `too_many_arguments`（11 个参数）
+/// # 参数分组的由来
 ///
-/// **理由**：私有函数、**只有 1 个调用点**（`scan_sessions_with_links` 里对每个资产 id 的
-/// `filter_map` 闭包）。11 个参数是「一个会话的资产包需要知道的全部事实」：档位与数据根
-/// （拼 4 个索引类子项的路径）、`ProjectIndex`（正文与附属目录）、会话行（软删除标记 →
-/// `rowStatus`）、组 id、存活副本数（冗余标记），以及**四份 id 集合**。关键在最后四份：
-/// 它们是同一个列表请求里用 `asset_ids` 逐类别扫出来的「现存 id」，必须一起传——若某一处
-/// 各取各的，就会让「同一次列表」里的存在性判据分叉（`artifact-index` 说存在、
-/// `file-history` 说不存在）。
+/// 11 个平铺参数曾经用 clippy 的 `too_many_arguments` 豁免（R13 技术债轮登记）。
+/// 本轮按当时的「后续计划」收口，收成两组**本来就是一个值**的东西：
 ///
-/// **影响**：`artifact_ids` / `history_ids` / `changes_index_ids` / `changes_detail_ids`
-/// 是四个**相邻且类型完全相同**的 `&HashSet<String>`，换序编译器完全不拦：结果是子项的
-/// 存在性按另一个目录的 id 集合判定——列表里显示「有产物索引」，点删除时那个子项却判成
-/// 不存在（`exists` 带的是另一份集合的结论），或者把存在的东西标成不存在。这类错只在
-/// 用户按子项清理/查看时暴露，列表阶段看着一切正常。兜底：`storage/tests/payload_fingerprint.rs`
-/// 逐项取 `bundle["entries"]` 里 `exists == true` 的子项去比磁盘 mtime，
-/// `storage/tests.rs` 的单子项清理用例（`entries: ["file-history"]`）断言「只删那一项、
-/// 其余保持」——存在性判到别的集合上，这两类断言都会与造数对不上。
+/// - [`ScanCtx`]：档位 / 数据根 / `ProjectIndex`，整次扫描恒定；
+/// - [`IdSets`]：四类索引子项的现存 id，同一次请求一起算出来。
 ///
-/// **后续计划**：下一轮把四个 id 集合收成 `IdSets { artifact, history, changes_index,
-/// changes_detail }`——它们在 `scan_sessions_with_links` 里本来就是同一个请求一起算出来的
-/// 四个类别，天然是一个值，签名降到 8 个，本 allow 即可删除。本轮不改是为了让这条提交
-/// 保持「纯注释」。
+/// 剩下 4 个才是「这一条会话自己的事实」：id、会话行（软删除标记 → `rowStatus`）、组 id、
+/// 存活副本数（冗余标记）。签名从 11 个降到 6 个，豁免随之删除。
 ///
-/// **登记位置**：本段注释 + `AGENTS.md` 第 9 节「已登记例外索引」表。
-#[allow(clippy::too_many_arguments)]
+/// **被收掉的风险**：`IdSets` 的四个字段原本是四个**相邻且类型完全相同**的
+/// `&HashSet<String>`，换序编译器完全不拦——结果是子项的存在性按另一个目录的 id 集合
+/// 判定：列表里显示「有产物索引」，点删除时那个子项却判成不存在（`exists` 带的是另一份
+/// 集合的结论），或者把存在的东西标成不存在。这类错只在用户按子项清理/查看时暴露，
+/// 列表阶段看着一切正常。现在四个字段按名字取（`id_sets.artifact` / `id_sets.history` …），
+/// 结构体字面量里也按字段名赋值，换序在语法上就不可能写出来。
+/// 原有兜底不变：`storage/tests/payload_fingerprint.rs` 逐项取 `bundle["entries"]` 里
+/// `exists == true` 的子项去比磁盘 mtime，`storage/tests.rs` 的单子项清理用例
+/// （`entries: ["file-history"]`）断言「只删那一项、其余保持」。
 fn build_bundle(
-    variant: WbVariant,
-    data_root: &Path,
-    projects: &ProjectIndex,
+    scan: &ScanCtx<'_>,
     id: &str,
     row: Option<&Map<String, Value>>,
     group_id: Option<String>,
     live_copies: usize,
-    artifact_ids: &HashSet<String>,
-    history_ids: &HashSet<String>,
-    changes_index_ids: &HashSet<String>,
-    changes_detail_ids: &HashSet<String>,
+    id_sets: &IdSets,
 ) -> Bundle {
+    let ScanCtx {
+        variant,
+        data_root,
+        projects,
+    } = scan;
     let deleted_at = row.map(deleted_at_of).filter(|value| *value != 0);
     let row_status = match (row.is_some(), deleted_at) {
         (false, _) => "none",
@@ -366,25 +381,25 @@ fn build_bundle(
             "artifact-index",
             "产物索引",
             Some(data_root.join("artifact-index").join(format!("{id}.json"))),
-            artifact_ids.contains(id),
+            id_sets.artifact.contains(id),
         ),
         entry(
             "file-history",
             "文件历史",
             Some(data_root.join("file-history").join(id)),
-            history_ids.contains(id),
+            id_sets.history.contains(id),
         ),
         entry(
             "changes-index",
             "变更索引",
             Some(data_root.join("changes-index").join(format!("{id}.json"))),
-            changes_index_ids.contains(id),
+            id_sets.changes_index.contains(id),
         ),
         entry(
             "changes-detail",
             "变更明细",
             Some(data_root.join("changes-detail").join(id)),
-            changes_detail_ids.contains(id),
+            id_sets.changes_detail.contains(id),
         ),
     ];
 
