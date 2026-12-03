@@ -193,6 +193,11 @@ export function notifySwitchResult({
     toast.error("有会话同步没有完成", {
       description: "已保留操作记录与备份，下次切换会先恢复；恢复完成前不会再改动目标账号的内容。",
     });
+  } else if ((syncReport?.retryableRecovery ?? 0) > 0) {
+    // 只有可重试项（瞬时 IO）：不需要用户动手，用 info 而不是 error。
+    toast.info("有写入会在下次同步自动完成", {
+      description: `${syncReport?.retryableRecovery} 项上次未完成的写入已标记为可重试，下次同步会自动处理`,
+    });
   }
   // 归档补齐里没做成的那部分：待同步是「来源还没归档」（不是错误），跳过与失败必须给原因，
   // 否则用户只看到「已补齐归档 1 个」，不知道剩下的为什么没动。

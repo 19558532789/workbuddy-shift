@@ -147,10 +147,14 @@ pub(super) fn sync_sessions_for_switch_at(
     }
 
     let unfinished_after = session_link::pending_operations(paths, variant);
-    let needs_recovery = store_broken || !recovery.is_clean() || !unfinished_after.is_empty();
+    let (needs_recovery, retryable_recovery) =
+        recovery_report_fields(store_broken, &recovery, unfinished_after.len());
     let mut report = json!({ "synced": synced, "skipped": skipped, "errors": errors });
     if needs_recovery {
         report["needsRecovery"] = json!(true);
+    }
+    if retryable_recovery > 0 {
+        report["retryableRecovery"] = json!(retryable_recovery);
     }
     // 本轮同步之后再扫一遍：当前项的清理失败/保护残留必须出现在报告里。
     report["temporaryFiles"] = json!(session_backup::maintain(paths, variant));
@@ -357,10 +361,14 @@ pub(super) fn sync_sessions_cross_at(
     }
 
     let unfinished_after = session_link::pending_operations(target.paths, variant);
-    let needs_recovery = store_broken || !recovery.is_clean() || !unfinished_after.is_empty();
+    let (needs_recovery, retryable_recovery) =
+        recovery_report_fields(store_broken, &recovery, unfinished_after.len());
     let mut report = json!({ "synced": synced, "skipped": skipped, "errors": errors });
     if needs_recovery {
         report["needsRecovery"] = json!(true);
+    }
+    if retryable_recovery > 0 {
+        report["retryableRecovery"] = json!(retryable_recovery);
     }
     report["temporaryFiles"] = json!(session_backup::maintain(target.paths, variant));
     if let Some(items) = report.get_mut("synced").and_then(Value::as_array_mut) {
@@ -390,3 +398,29 @@ pub(super) fn sync_sessions_cross_at(
 }
 
 // ---------------------------------------------------------------------------
+// 报告口径：needsRecovery（必须人工处理）与 retryableRecovery（下次自动重试）
+// ---------------------------------------------------------------------------
+
+/// 同步报告的两个恢复口径字段：`(needsRecovery, retryableRecovery)`。
+///
+/// 为什么不用 [`RecoveryReport::is_clean`]：那个口径是**复制准入闸门**用的
+/// （`copy/plan.rs` 的 `unusable`）——有任何异常项（含可重试的瞬时 IO）都不许继续写
+/// 第二个副本。报告要回答的是另一个问题：现场是「下次同步会自动重试」还是「必须人工
+/// 处理」。把可重试项算进 `needsRecovery`，用户看到的是一条永远自愈的假警报。
+///
+/// `unfinished_after > 0` 等价于 `!pending.is_empty()`：本轮之后仍有未完成的操作记录，
+/// 说明现场还没收敛，照旧要求恢复——这一条不区分是否可重试（记录还在就是没写完）。
+///
+/// 抽成函数的原因：让同档（[`sync_sessions_for_switch_at`]）与跨档
+/// （[`sync_sessions_cross_at`]）两个入口**由构造保证逐字一致**，并且能直接对
+/// 「只有可重试项」这种真实环境几乎构造不出来的现场做单测。
+pub(super) fn recovery_report_fields(
+    store_broken: bool,
+    recovery: &RecoveryReport,
+    unfinished_after: usize,
+) -> (bool, usize) {
+    let needs_recovery =
+        store_broken || !recovery.blocking_issues().is_empty() || unfinished_after > 0;
+    let retryable_recovery = recovery.retryable_issues().len();
+    (needs_recovery, retryable_recovery)
+}

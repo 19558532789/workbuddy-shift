@@ -336,3 +336,64 @@ describe("notifySwitchResult：认领后补齐归档回执", () => {
     }
   });
 });
+
+/**
+ * 未完成的同步写入：可重试（瞬时 IO）与必须人工处理必须分开说。
+ *
+ * 报告口径：`needsRecovery` 只覆盖「必须人工处理」的现场，
+ * `retryableRecovery` 单独给出「下次同步会自动处理」的条数。
+ */
+describe("notifySwitchResult：可重试的未完成写入", () => {
+  const INFO_TITLE = "有写入会在下次同步自动完成";
+  const ERROR_TITLE = "有会话同步没有完成";
+
+  beforeEach(() => {
+    for (const fn of Object.values(toastMock)) fn.mockReset();
+  });
+
+  /** 同步报告的 `synced`/`skipped`/`errors` 恒存在；本组只关心恢复口径字段。 */
+  function notifySessionSync(sessionSync: SwitchResult["sessionSync"]): void {
+    notifySwitchResult({
+      result: { ok: true, account: "acc-target", backup: null, sessionSync },
+      account,
+      sessions: [] as Session[],
+      syncGroups: [],
+      requestedCopy: false,
+      requestedSync: true,
+    });
+  }
+
+  it("只有可重试项时给 info（不是 error），并报出条数", () => {
+    notifySessionSync({ synced: [], skipped: [], errors: [], retryableRecovery: 2 });
+
+    // 可重试项只是「下次同步会自动处理」，不能报成需要人工处理。
+    expect(toastMock.error).not.toHaveBeenCalled();
+    expect(toastMock.info).toHaveBeenCalledTimes(1);
+    const [title, options] = toastMock.info.mock.calls[0] as [string, { description?: string }];
+    expect(title).toBe(INFO_TITLE);
+    expect(options.description).toContain("2 项");
+    expect(options.description).toContain("下次同步会自动处理");
+  });
+
+  it("两者同时存在时 error 照旧，不被 info 吞掉", () => {
+    notifySessionSync({
+      synced: [],
+      skipped: [],
+      errors: [],
+      needsRecovery: true,
+      retryableRecovery: 2,
+    });
+
+    expect(toastMock.error).toHaveBeenCalledTimes(1);
+    const [title] = toastMock.error.mock.calls[0] as [string];
+    expect(title).toBe(ERROR_TITLE);
+    expect(toastMock.info).not.toHaveBeenCalled();
+  });
+
+  it("没有可重试项时不出现 info", () => {
+    notifySessionSync({ synced: [], skipped: [], errors: [] });
+
+    expect(toastMock.info).not.toHaveBeenCalled();
+    expect(toastMock.error).not.toHaveBeenCalled();
+  });
+});
