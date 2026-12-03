@@ -13,11 +13,15 @@
 //! # 为什么单独成文件
 //!
 //! `credits/http.rs` 已经在 500 行线附近，而这条判定既不依赖请求构造，也不依赖响应解析：
-//! 它只读账号对象。独立成模块后判据只有一处实现，`http.rs`（请求出口）与
-//! `credits/mod.rs`（查询入口）都复用它，不会各写一份。
+//! 它只读账号对象。独立成模块后，`http.rs`（请求出口）与 `credits/mod.rs`（查询入口）都复用它。
+//! 判定本身（「有没有凭据」）在 `account::credential_presence`，与签到 / 旅行共用一份实现；
+//! 本文件只保留积分场景的文案与结果形状。
 //!
 //! # 与相邻判定的边界
 //!
+//! - **判据在 `account::has_any_credential`**：本模块只保留积分场景的**文案**与
+//!   **结果形状**。判定本身与签到、旅行共用同一份实现（见
+//!   `account::credential_presence`），否则三处手写判定迟早会分裂；
 //! - **不判有效性**：过期 / 被吊销的令牌仍然要发出去，让既有的「401 → 刷新 → 重试一次」
 //!   链路自己决定（那是另一档失败，文案也不同）；
 //! - **不判加密信封**：`at_rest::resolve_or_envelope_error` 已经在调用链更早处给出信封提示；
@@ -27,6 +31,7 @@
 use serde_json::{json, Value};
 
 use super::credit_error_result;
+use crate::modules::account::has_any_credential;
 
 /// 账号没有任何可用登录凭据时的**可行动**文案（不把用户引向代理 / 网关）。
 pub(super) const MISSING_CREDENTIAL_MESSAGE: &str =
@@ -34,19 +39,10 @@ pub(super) const MISSING_CREDENTIAL_MESSAGE: &str =
 
 /// 账号是否**连一个凭据都没有**：没有则返回前置错误文案，有凭据则返回 `None`。
 ///
-/// 判据刻意很窄：
-/// - `access_token` 非空字符串 → 有凭据（是否过期不在这里判）；
-/// - `refresh_token` 非空字符串 → 也算有凭据：`ensure_fresh_token` 还有一次自愈机会，
-///   提前报「没有凭据」会说假话；
-/// - 空串 / 纯空白 / 非字符串（加密信封对象）→ 算没有。
+/// 判据见 [`has_any_credential`]（`access_token` / `refresh_token` 任一非空即放行；
+/// 空串 / 纯空白 / 非字符串都算没有）。这里只负责套上积分场景的文案。
 pub(super) fn missing_credential_message(account: &Value) -> Option<String> {
-    fn has_token(account: &Value, field: &str) -> bool {
-        account
-            .get(field)
-            .and_then(Value::as_str)
-            .is_some_and(|token| !token.trim().is_empty())
-    }
-    if has_token(account, "access_token") || has_token(account, "refresh_token") {
+    if has_any_credential(account) {
         return None;
     }
     Some(MISSING_CREDENTIAL_MESSAGE.to_string())
