@@ -1597,6 +1597,17 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
         //    不是把整份账号库覆盖成手里的旧快照，因此不会像主路径那样用过期快照盖掉别人的写入。
         // 主路径（下面抢锁那段）之所以必须持锁，是因为它中间要 await 一次会轮换令牌的 HTTP 请求。
         // 走到这里已经排除了信封（上面 ⓪'），所以这条标记是真的「RT 被删/被吊销」。
+        //
+        // 这里**故意不调用** [`forget_pending_credentials`]（5 条落盘路径中不删缓存的两处之一，
+        // 另一处是上面的 `LiveAction::Adopt` 分支）。为什么不删：紧跟着的 `upsert_account` 是
+        // `let _ =`，写盘失败会被吞掉；此时盘上仍是「上一代凭据 + 没有标记」的样子，而进程内
+        // 那条 pending 凭据是上一次刷新**已拿到**的新一代副本。删掉它等于把这一代彻底丢了，
+        // 下一次调用只能拿盘上那条早被服务端轮换掉的 refresh_token 去刷 —— 精确复现 issue #202。
+        //
+        // 什么时候会被清（三条路，都有人主动收尾，不需要在这里兜底）：
+        // ① 下一次成功落盘：`WriteBack::Persisted`、或 `code == -1` 对账后 `persist_account_bounded` 成功；
+        // ② 发现盘上已是另一代：`WriteBack::Stale`，或 `overlay_pending_credentials` 判定缓存失效；
+        // ③ 账号被删除：`account::delete_account` → [`discard_pending_credentials`]。
         mark_relogin_required(&mut account, MISLABELED_RELOGIN_REASONS[0].to_string());
         let _ = upsert_account(&account);
         credential_events::record_for_account(
@@ -1667,6 +1678,17 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
     match decide_live_action(&account, crate::modules::account::variant_of(&account)) {
         LiveAction::Adopt(credentials) => {
             apply_live_credentials(&mut account, &credentials);
+            // 这里**故意不调用** [`forget_pending_credentials`]（5 条落盘路径中不删缓存的两处
+            // 之一，另一处是「缺 refresh token 按吊销处理」）。为什么不删：紧跟着的
+            // `upsert_account` 是 `let _ =`，写盘失败会被吞掉；此时盘上还是旧一代，进程内那条
+            // pending 凭据是新凭据的**唯一副本**。删了它，下一次调用就只能拿盘上那条已被服务端
+            // 轮换掉的 refresh_token 去刷 —— 精确复现 issue #202。
+            //
+            // 什么时候会被清（三条路，都有人主动收尾，不需要在这里兜底）：
+            // ① 下一次成功落盘：`WriteBack::Persisted`、或 `code == -1` 对账后
+            //    `persist_account_bounded` 成功；
+            // ② 发现盘上已是另一代：`WriteBack::Stale`，或 `overlay_pending_credentials` 判定失效；
+            // ③ 账号被删除：`account::delete_account` → [`discard_pending_credentials`]。
             let _ = upsert_account(&account);
             // 与刷新成功路径对齐：账号库落盘后把新 access 同步给 CLI settings。
             //
@@ -5351,6 +5373,52 @@ mod tests {
             "绝不能把已被消耗的旧 RT 再交出去：{second}"
         );
         assert!(!has_relogin_marker(&second), "{second}");
+    }
+
+    /// 用例 B-3b：删除账号必须顺手清掉它的进程内待落盘凭据。
+    ///
+    /// 造数走真实链路（与 B-3 同一套）：落盘失败 → `remember_pending_credentials` 留下一条 →
+    /// 从生产入口 `account::delete_account` 删号。缓存键是 `account_identity`（`id` 优先、
+    /// 回退 `uid`），所以删号时必须拿整条记录、而不是 `account_id` 字符串去算键。
+    ///
+    /// 不清的后果不是泄漏（上界「每账号 1 条」，`HashMap` insert 覆盖），而是脏状态留到进程
+    /// 退出：下次排查「这个账号到底用哪一代令牌」会多出一条无法解释的记录。
+    #[tokio::test]
+    async fn deleting_account_clears_pending_credentials() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        const DELETED_ID: &str = "acc-pending-deleted";
+        let stale = refresh_fixture(DELETED_ID, "AT1", "RT1");
+        seed_accounts(&stale);
+
+        let (url, server) =
+            spawn_refresh_server_with_hook(success_response("AT2", "RT2"), || {}).await;
+        let _override_guard = RefreshUrlOverrideGuard::set(DELETED_ID, url);
+        crate::modules::account::fail_injection::fail_next_saves(10);
+        let first = refresh_account_token(stale).await;
+        server.abort();
+        crate::modules::account::fail_injection::clear();
+
+        assert_eq!(
+            refresh_outcome(&first),
+            Some(REFRESH_OUTCOME_PERSIST_FAILED),
+            "{first}"
+        );
+        assert!(
+            pending_credentials_store().contains_key(DELETED_ID),
+            "造数：落盘失败后进程内必须留着一条待落盘凭据"
+        );
+
+        crate::modules::account::delete_account(DELETED_ID).expect("删除沙箱里的账号");
+
+        assert!(
+            crate::modules::account::find_account(DELETED_ID).is_none(),
+            "账号本身必须已从账号库删除"
+        );
+        assert!(
+            !pending_credentials_store().contains_key(DELETED_ID),
+            "删除账号后不得再留着它的待落盘凭据"
+        );
     }
 
     /// 用例 B-4：旧快照 + 期间同 UID 新登录 → 写回被拒，盘上代次不倒退。

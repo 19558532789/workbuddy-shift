@@ -141,8 +141,30 @@ pub(super) fn upsert_account_in(accounts: &mut Vec<Value>, updated: &Value) {
 }
 
 /// 删除账号（按 id）。
+///
+/// 删除成功后清掉该账号的进程内待落盘凭据（[`crate::modules::refresh::discard_pending_credentials`]）：
+/// 账号已经不在了，这条缓存既不会再被采用，也不会自己消失，只会在下次排查「这个账号到底用
+/// 哪一代令牌」时多出一条无法解释的状态；不清就一直留到进程退出（上界是「每账号 1 条」，
+/// `HashMap` insert 覆盖，所以不是泄漏，但仍是脏状态）。
+///
+/// 键的构造规则与写侧同源 —— `refresh::account_identity`：`id` 优先、回退 `uid`。因此这里
+/// 必须拿**整条记录**去算键，不能只把 `account_id` 字符串传下去：删除只按 `id` 匹配，
+/// 而缓存当初可能是按 `uid` 落的（记录那时还没有 `id`）。
+///
+/// 查记录用 `id` 精确匹配（与 [`delete_account_from_path`] 同一判据），不用 [`find_account`]
+/// 的「id 或 uid」口径：后者在「A 的 uid 恰好等于 B 的 id」这条脏数据上会先命中 A，
+/// 清掉的是 A 的缓存、B 的那条反而留下。
 pub fn delete_account(account_id: &str) -> Result<(), String> {
-    delete_account_from_path(&accounts_file(), account_id)
+    let removed = load_accounts()
+        .into_iter()
+        .find(|account| account.get("id").and_then(Value::as_str) == Some(account_id));
+    delete_account_from_path(&accounts_file(), account_id)?;
+    // 只有盘上确实删掉了才清：删除失败（账号不存在 / 写盘失败）时账号还在，
+    // 缓存还得留给它下一次落盘用。
+    if let Some(removed) = removed {
+        crate::modules::refresh::discard_pending_credentials(&removed);
+    }
+    Ok(())
 }
 
 /// 导入本机当前账号（从该档位的登录态文件读取）。
