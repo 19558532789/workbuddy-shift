@@ -210,3 +210,5 @@ fn class_of(preview: &LegacyImportPreview, group_id: &str) -> LegacyGroupClass {
 include!("plan.rs");
 
 include!("commit.rs");
+
+include!("real_v0158.rs");
