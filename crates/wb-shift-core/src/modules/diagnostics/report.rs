@@ -760,6 +760,19 @@ fn push_refresh_section(body: &mut Vec<String>, facts: &ReportFacts, now: i64) {
         .collect::<Vec<_>>()
         .join(" ");
     body.push(format!("  outcome 计数: {counts_line}"));
+    // `persist_failed > 0` 时补一句「为什么没算成功、下一步查什么」（issue #202）：
+    // 计数行只有数字，而这一档的成因（磁盘/权限/占用）与处置动作是用户最需要看到的。
+    // 只在真的发生时才多出一行，零值保持原报告的逐行不变。
+    if let Some((_, count)) = counts
+        .iter()
+        .find(|(name, _)| *name == crate::modules::credential_events::ACTION_PERSIST_FAILED)
+    {
+        if *count > 0 {
+            body.push(format!(
+                "  账号库写入失败: {count} 次（续期成功但未落盘，已从成功计数中排除；新凭据保留在内存等待重试，请检查磁盘空间与账号库文件权限）"
+            ));
+        }
+    }
     // 惰性刷新时间没有独立事件来源，只能写未知。
     body.push("  最近一次惰性刷新: 未知".to_string());
 }
