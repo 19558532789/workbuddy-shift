@@ -179,6 +179,7 @@ mod tests {
     include!("tests/plugin_liveness.rs");
     include!("tests/members.rs");
     include!("tests/graph.rs");
+    include!("tests/sync_report_kind.rs");
     include!("tests/sync_all.rs");
     include!("tests/sync_all_exec.rs");
     include!("tests/perf_r10.rs");

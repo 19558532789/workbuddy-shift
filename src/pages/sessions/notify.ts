@@ -35,6 +35,16 @@ export interface SyncToastReport {
   skipped?: unknown[];
   errors?: { error: string }[];
   needsRecovery?: boolean;
+  /**
+   * `needsRecovery` 为真时的细分口径（与切号对话框的 `sessionSync.recoveryKind` 同一契约）：
+   *
+   * - `"blocking"`：必须人工处理（关系表/操作日志损坏、中间产物被改动）；
+   * - `"retryable"`：只剩可重试的未完成写入，下次同步会自动重试，不需要用户动手。
+   *
+   * 缺省按 `blocking` 处理：插件内核与旧后端没有该字段，保守起来宁可多弹一条 error，
+   * 也不能把必须人工处理的现场说成「会自动重试」。
+   */
+  recoveryKind?: "blocking" | "retryable";
   temporaryFiles?: { reason: string }[];
   restartedVariants?: WbVariant[];
   restartedEditor?: boolean;
@@ -129,10 +139,17 @@ export function buildSyncToasts(report: SyncToastReport, targetName?: string): S
     });
   }
   if (report.needsRecovery) {
+    // 判定不变（`needsRecovery` 仍为真就说明现场没收敛），但等级按后端的细分口径走：
+    // 「下次同步会自动重试」的写入不该弹红色告警。缺省（含插件内核 / 旧后端）仍按
+    // `blocking` 保守回退——只有后端明确说 retryable 才降为 info。
+    const retryable = report.recoveryKind === "retryable";
     toasts.push({
-      tone: "error",
-      title: "会话操作待恢复",
-      description: report.temporaryFiles?.map((item) => item.reason).join("；") || "已保留恢复所需材料。",
+      tone: retryable ? "info" : "error",
+      title: retryable ? "有写入会在下次同步自动完成" : "会话操作待恢复",
+      description: retryable
+        ? report.temporaryFiles?.map((item) => item.reason).join("；") ||
+          "上次有一项写入还没完成，下次同步会自动重试"
+        : report.temporaryFiles?.map((item) => item.reason).join("；") || "已保留恢复所需材料。",
     });
   }
   if (report.editorError) {
