@@ -156,6 +156,13 @@ companion-core → companion-runtime → companion-desktop → src-tauri（仅�
   二进制跑完整链路后原样拷回的，用例只比对一个目录名字符串，**不读真实用户目录、不写旧目录**；
   旧版用户全部升级完成后与夹具、导入入口一起下线并删除表项登记）。
 
+上一条清单里**只有 3 处**含旧产品名字面量、需要在 `scripts/check-structure.mjs` 的
+`LEGACY_NAME_EXCEPTIONS` 里按文件登记（`rate_limit_hook/mod.rs`、`legacy_import/detect.rs`、
+`legacy_import/tests/real_v0158.rs`，每项都带 `reason` / `impact` / `plan`）。其余几处是旧 slug、
+旧偏好 key 或**连写形式**（`WorkBuddySwitch.exe`）、`astra.*` key，不含
+`workbuddy[-_ ]switch` / `wb[-_]switch` 两种模式，脚本不拦、也就不该往表里加。改这一节时
+两边一起数：`node scripts/check-structure.mjs` 通过时会打印「已登记例外 N 处」，N 必须等于 3。
+
 ## 8. 数据与安全
 
 - 工具数据在 `~/.workbuddy-shift`，开发构建默认沙箱 `~/.wb-shift-dev`（`WB_SHIFT_HOME` 覆盖）。
@@ -232,6 +239,12 @@ companion-core → companion-runtime → companion-desktop → src-tauri（仅�
 > 里 `too_many_arguments` 的行数，多出来的就是未登记。新增例外仍必须加一行，**不要拿
 > 「不在表里」当先例**。
 
+复核方式（两个数字必须相等，2026-12-03 实测 **13 / 13**）：
+`grep -rn "allow(clippy::too_many_arguments)" crates/ src-tauri/ | wc -l` 得到的条数，
+与本表里带 `too_many_arguments` 的行数逐条对照——同一文件里三个 allow（`session/sync/preview.rs`）
+占三行，所以行的粒度是「函数」而不是「文件」。`clippy::module_inception` 现存 **0** 处
+（仅剩的那条不触发的 allow 已删），因此本表**不应**再出现该类目。
+
 ## 10. 规则 → 门禁对照（CI 实际执行的）
 
 | 规则 | 门禁 | 位置 |
@@ -250,6 +263,7 @@ companion-core → companion-runtime → companion-desktop → src-tauri（仅�
 | 只用 pnpm（`pnpm-lock.yaml` 存在、无其它锁文件） | 同上脚本的锁文件检测 | 本机 + CI |
 | 悬浮窗演示桥一致 | `node scripts/check-companion-contract.mjs` | 本机 + CI |
 | 结构约束（长文件豁免表、core 依赖方向、旧名称、capability 最小化、lint 抑制棘轮） | `node scripts/check-structure.mjs` | test.yml · lint job |
+| 发布资产的名字规则（预发布版本也要认成带版本号的安装包；离线自测，不联网） | `python scripts/check-release-assets.py --selftest` | test.yml · lint job |
 | 发版后验收结果契约（结果 JSON 字段 / `status` 词表 / `upgradeMode` 词表 / 禁用口径） | `python3 scripts/smoke/common.py selftest`（离线），Gate 用 `scripts/smoke/render-conclusion.py --gate` | release-smoke.yml · 各验收 job 的 Gate + triage |
 | 最低 Rust 版本 1.95 | `cargo +1.95 check -p wb-shift-core -p wb-shift-server -p companion-core -p companion-runtime --all-targets` | test.yml · msrv job |
 | 格式 | `cargo fmt --all -- --check` | 本机 + CI |
@@ -258,12 +272,14 @@ companion-core → companion-runtime → companion-desktop → src-tauri（仅�
 
 - 本机验证命令（Windows GNU 环境需要 PATH 含 `D:\Rust\cargo\bin;D:\mingw64\bin`）：
   `cargo fmt --all -- --check`、三个 clippy 目标、
-  `cargo test -p wb-shift-core`（本机 Windows GNU：891 通过；平台 cfg 会增减）、
+  `cargo test -p wb-shift-core`（本机 Windows GNU 2026-12-03 实测：**2019 通过 / 0 失败 /
+  6 ignored**，平台 cfg 会增减——这个数字随时会涨，**以实测为准**，不要按它判断测试是否跑全）、
   `cargo test -p wb-shift-server`、companion 两个 test、`pnpm test`、`pnpm run typecheck`、
   `pnpm run lint`、`pnpm run build`、`pnpm --filter workbuddy-shift-companion-ui run typecheck/test/build:embed`、
   `node scripts/check-versions.mjs`、`node scripts/check-command-routes.mjs`、
   `node scripts/check-api-contract.mjs`、`node scripts/check-rust-locks.mjs`、
-  `node scripts/check-structure.mjs`、`node scripts/check-companion-contract.mjs`。
+  `node scripts/check-structure.mjs`、`node scripts/check-companion-contract.mjs`、
+  `python scripts/check-release-assets.py --selftest`。
 - 工具链：`Cargo.toml` 的 `[workspace.package] rust-version = 1.95` 是**实测**最低版本
   （`cargo +1.95 check --workspace --all-targets`，本机 Windows GNU）；CI 用 stable 构建，
   另有 msrv job 防止无意中使用更新语法。Node 要求见 `package.json` 的 `engines`；
