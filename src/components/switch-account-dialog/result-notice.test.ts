@@ -340,8 +340,9 @@ describe("notifySwitchResult：认领后补齐归档回执", () => {
 /**
  * 未完成的同步写入：可重试（瞬时 IO）与必须人工处理必须分开说。
  *
- * 报告口径：`needsRecovery` 只覆盖「必须人工处理」的现场，
- * `retryableRecovery` 单独给出「下次同步会自动处理」的条数。
+ * 报告口径：`needsRecovery` 回答「有没有没收敛的写入」，
+ * `retryableRecovery` 单独给出「下次同步会自动处理」的条数；后端再补
+ * `recoveryKind`（`blocking` / `retryable`）告诉前端该用 error 还是 info。
  */
 describe("notifySwitchResult：可重试的未完成写入", () => {
   const INFO_TITLE = "有写入会在下次同步自动完成";

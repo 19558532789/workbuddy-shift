@@ -956,9 +956,13 @@ fn recovery_report_fields_keep_retryable_out_of_needs_recovery() {
         ..RecoveryReport::default()
     };
 
-    let (needs_recovery, retryable_recovery) = recovery_report_fields(false, &recovery, 0);
-    assert!(!needs_recovery, "只有可重试项时不得上报 needsRecovery");
-    assert_eq!(retryable_recovery, 2, "可重试项必须按实际条数上报");
+    let fields = recovery_report_fields(false, &recovery, 0);
+    assert!(!fields.needs_recovery, "只有可重试项时不得上报 needsRecovery");
+    assert_eq!(fields.retryable_recovery, 2, "可重试项必须按实际条数上报");
+    assert_eq!(
+        fields.kind, None,
+        "不需要恢复时不得给出细分（报告里也不出现 recoveryKind）"
+    );
     // 复制准入口径不变：有任何异常项（含可重试）都不许继续写第二个副本。
     assert!(
         !recovery.is_clean(),
@@ -978,22 +982,116 @@ fn recovery_report_fields_count_blocking_and_retryable_separately() {
         ..RecoveryReport::default()
     };
 
-    let (needs_recovery, retryable_recovery) = recovery_report_fields(false, &recovery, 0);
-    assert!(needs_recovery, "有不可解释的现场必须要求恢复");
-    assert_eq!(retryable_recovery, 1, "只数可重试项，不把阻断项算进去");
-    // 空报告两项都为假。
-    let (needs_recovery, retryable_recovery) =
-        recovery_report_fields(false, &RecoveryReport::default(), 0);
-    assert!(!needs_recovery);
-    assert_eq!(retryable_recovery, 0);
+    let fields = recovery_report_fields(false, &recovery, 0);
+    assert!(fields.needs_recovery, "有不可解释的现场必须要求恢复");
+    assert_eq!(fields.retryable_recovery, 1, "只数可重试项，不把阻断项算进去");
+    // 空报告三项都为假 / 无细分。
+    let fields = recovery_report_fields(false, &RecoveryReport::default(), 0);
+    assert!(!fields.needs_recovery);
+    assert_eq!(fields.retryable_recovery, 0);
+    assert_eq!(fields.kind, None);
     // 关系表损坏 / 残留未完成操作记录：这两条老口径不受影响，也不影响可重试计数。
     assert!(
-        recovery_report_fields(true, &RecoveryReport::default(), 0).0,
+        recovery_report_fields(true, &RecoveryReport::default(), 0).needs_recovery,
         "关系表损坏必须要求恢复"
     );
-    let (needs_recovery, retryable_recovery) = recovery_report_fields(false, &recovery, 1);
-    assert!(needs_recovery, "残留未完成操作记录必须要求恢复");
-    assert_eq!(retryable_recovery, 1);
+    let fields = recovery_report_fields(false, &recovery, 1);
+    assert!(fields.needs_recovery, "残留未完成操作记录必须要求恢复");
+    assert_eq!(fields.retryable_recovery, 1);
+}
+
+/// 口径细分：关系表损坏 → `blocking`（这不是「下次自动重试」能解决的）。
+///
+/// 同时断言 `needsRecovery` 仍为真：细分只影响前端措辞等级，判定一字不改。
+///
+/// 断言用**字面量**而不是 `RECOVERY_KIND_*` 常量：`blocking` / `retryable` 是与前端
+/// 之间的线上契约，拿常量自比会让「两个常量取值对调」这种事故全绿地漏过去。
+#[test]
+fn recovery_report_fields_mark_store_broken_as_blocking() {
+    let fields = recovery_report_fields(true, &RecoveryReport::default(), 0);
+
+    assert!(fields.needs_recovery, "关系表损坏必须要求恢复（判定不变）");
+    assert_eq!(
+        fields.kind,
+        Some("blocking"),
+        "关系表损坏必须细分成 blocking"
+    );
+}
+
+/// 口径细分：恢复流程判定「现场不可解释」→ `blocking`，即使只剩一条未完成记录。
+///
+/// 这条钉住「人工处理项一定优先于可重试细分」：`unfinished_after > 0` 也在场，
+/// 但有非可重试项时不得降级成 `retryable`（否则前端会把必须人工处理的现场说成
+/// 「下次自动重试」）。
+#[test]
+fn recovery_report_fields_mark_non_retryable_issue_as_blocking() {
+    let recovery = RecoveryReport {
+        needs_recovery: vec![blocking_issue("op-blocking")],
+        ..RecoveryReport::default()
+    };
+
+    let fields = recovery_report_fields(false, &recovery, 1);
+    assert!(fields.needs_recovery, "必须人工处理的项必须要求恢复（判定不变）");
+    assert_eq!(
+        fields.kind,
+        Some("blocking"),
+        "有非可重试项时不得细分成 retryable，哪怕还残留未完成记录"
+    );
+}
+
+/// 口径细分：只剩可重试项 / 只有未完成记录 → `retryable`（下次同步会自动重试）。
+///
+/// `needsRecovery` 仍为真——用户看到的是措辞降级（error → info），不是判定放宽。
+#[test]
+fn recovery_report_fields_mark_unfinished_only_as_retryable() {
+    // ① 只有可重试项，且该记录仍未完成（真实环境里的瞬时 IO）。
+    let recovery = RecoveryReport {
+        needs_recovery: vec![retryable_issue("op-retryable")],
+        ..RecoveryReport::default()
+    };
+    let fields = recovery_report_fields(false, &recovery, 1);
+    assert!(fields.needs_recovery, "记录没收敛仍要求恢复（判定不变）");
+    assert_eq!(fields.kind, Some("retryable"));
+    assert_eq!(fields.retryable_recovery, 1);
+
+    // ② 本轮刚产生的未完成记录（恢复那一轮还没看到它，因此没有任何异常项）。
+    let fields = recovery_report_fields(false, &RecoveryReport::default(), 2);
+    assert!(fields.needs_recovery, "残留未完成记录仍要求恢复（判定不变）");
+    assert_eq!(
+        fields.kind,
+        Some("retryable"),
+        "没有任何 blocking 来源时只剩「下次自动重试」这一类"
+    );
+    assert_eq!(fields.retryable_recovery, 0);
+}
+
+/// 报告投影：`recoveryKind` 只在 `needsRecovery` 为真时出现（旧前端不认该字段）。
+#[test]
+fn apply_recovery_fields_omits_kind_without_needs_recovery() {
+    let mut clean = json!({ "errors": [] });
+    apply_recovery_fields(
+        &mut clean,
+        recovery_report_fields(false, &RecoveryReport::default(), 0),
+    );
+    assert!(clean.get("needsRecovery").is_none(), "{clean}");
+    assert!(clean.get("recoveryKind").is_none(), "{clean}");
+    assert!(clean.get("retryableRecovery").is_none(), "{clean}");
+
+    let mut blocking = json!({ "errors": [] });
+    apply_recovery_fields(
+        &mut blocking,
+        recovery_report_fields(true, &RecoveryReport::default(), 0),
+    );
+    assert_eq!(blocking["needsRecovery"], json!(true));
+    assert_eq!(blocking["recoveryKind"], json!("blocking"));
+
+    let mut retryable = json!({ "errors": [] });
+    apply_recovery_fields(
+        &mut retryable,
+        recovery_report_fields(false, &RecoveryReport::default(), 1),
+    );
+    assert_eq!(retryable["needsRecovery"], json!(true));
+    assert_eq!(retryable["recoveryKind"], json!("retryable"));
 }
 
 /// 现场是「可重试的瞬时失败」时，报告必须把条数单列到 `retryableRecovery`。
@@ -1055,6 +1153,11 @@ fn sync_reports_retryable_recovery_count_separately_from_needs_recovery() {
     assert_eq!(
         report["needsRecovery"], true,
         "未完成的操作记录还在，报告仍要求恢复：{report}"
+    );
+    // 判定不变、只是措辞分级：可重试现场必须细分成 `retryable`（前端据此出 info）。
+    assert_eq!(
+        report["recoveryKind"], "retryable",
+        "只有可重试项的现场必须细分 retryable：{report}"
     );
     // 现场是可解释的（会话行归目标账号），只是这轮写不进去：不得上报成阻断项。
     let recovery = recover_pending_session_operations_at(&paths, WbVariant::Cn);
