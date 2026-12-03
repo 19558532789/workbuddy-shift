@@ -86,6 +86,10 @@ pub(crate) use query::LiveSessionRows;
 pub(crate) use recovery::recover_pending_session_operations;
 pub use run::sync_sessions_cross;
 pub(crate) use run::sync_sessions_for_switch;
+// 同步报告 `needsRecovery` 的细分取值：聚合层（`session_groups::sync::carry_recovery_kind`）
+// 只需要认「blocking 优先」，所以这里只导出 `blocking` 一个（`retryable` 由判定处自己用）。
+// 判定仍只在 `run::recovery_report_fields` 定义一次，聚合层不重算。
+pub(crate) use run::RECOVERY_KIND_BLOCKING;
 // 认领后补齐归档（issue #61 方案 2）：只对「本次新认领」的会话对、且用户本次显式勾选时生效。
 // 单测注入版本（可注入路径、App 探针与「计划与写入之间」的钩子）不在这里再导出一次：
 // `session::tests` 是子模块，直接按 `super::archive_claimed::archive_claimed_sessions_at`

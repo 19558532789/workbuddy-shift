@@ -659,17 +659,60 @@ pub(super) fn run_pair_sync_scoped(
             .map_err(classify_kernel_failure)?
         }
     };
-    Ok(json!({
+    Ok(pair_sync_report(
+        client,
+        &pair.group.id,
+        &pair.source.member_id,
+        &pair.target.member_id,
+        &report,
+    ))
+}
+
+/// 单对同步报告的字段重整：把内核报告投影成宿主可读的同形报告。
+///
+/// 只做**原样搬运**：`recoveryKind` 的判定在 `session::run::recovery_report_fields` 里
+/// 定义一次，这一层不重新判 blocking/retryable（否则两套口径必然分叉）。内核没给该字段时
+/// （插件内核只有 `needsRecovery`、旧版本也没有）不补——前端按 `blocking` 保守回退。
+pub(super) fn pair_sync_report(
+    client: SessionClient,
+    group_id: &str,
+    source_member_id: &str,
+    target_member_id: &str,
+    inner: &Value,
+) -> Value {
+    let mut report = json!({
         "client": client.as_str(),
-        "groupId": pair.group.id,
-        "sourceMemberId": pair.source.member_id,
-        "targetMemberId": pair.target.member_id,
-        "synced": report.get("synced").cloned().unwrap_or(json!([])),
-        "skipped": report.get("skipped").cloned().unwrap_or(json!([])),
-        "errors": report.get("errors").cloned().unwrap_or(json!([])),
-        "needsRecovery": report.get("needsRecovery").cloned().unwrap_or(json!(false)),
-        "temporaryFiles": report.get("temporaryFiles").cloned().unwrap_or(json!([])),
-    }))
+        "groupId": group_id,
+        "sourceMemberId": source_member_id,
+        "targetMemberId": target_member_id,
+        "synced": inner.get("synced").cloned().unwrap_or(json!([])),
+        "skipped": inner.get("skipped").cloned().unwrap_or(json!([])),
+        "errors": inner.get("errors").cloned().unwrap_or(json!([])),
+        "needsRecovery": inner.get("needsRecovery").cloned().unwrap_or(json!(false)),
+        "temporaryFiles": inner.get("temporaryFiles").cloned().unwrap_or(json!([])),
+    });
+    carry_recovery_kind(&mut report, inner);
+    report
+}
+
+/// 把已判好的 `recoveryKind` 搬到聚合结果上（缺省不补、不重算）。
+///
+/// 合并规则是**单调的**：`blocking` 一旦出现就粘住——必须人工处理的现场不能被后面的
+/// 可重试项盖掉（否则批量结果会把「需要人看」说成「会自动重试」）。这条规则只是对
+/// 已判结论取最强值，`blocking` / `retryable` 本身的判据仍然只有 `session::run` 一处。
+pub(super) fn carry_recovery_kind(into: &mut Value, item: &Value) {
+    let Some(kind) = item.get("recoveryKind").and_then(Value::as_str) else {
+        return;
+    };
+    // 与 `merge_sync_report` 同口径的防御：汇总槽位可能不是对象（初始化 schema 漂移），
+    // 这里静默跳过而不是 panic。
+    if !into.is_object() {
+        return;
+    }
+    if into.get("recoveryKind").and_then(Value::as_str) == Some(session::RECOVERY_KIND_BLOCKING) {
+        return;
+    }
+    into["recoveryKind"] = json!(kind);
 }
 
 pub(super) fn parse_selection(
@@ -691,6 +734,9 @@ pub(super) fn parse_selection(
 }
 
 pub(super) fn merge_sync_report(into: &mut Value, item: Value) {
+    // 语气分级随 `needsRecovery` 一起归并：子报告已判好的细分原样合并，本层不重算。
+    // 放在解构之前是因为下面的 `let Value::Object(combined) = into` 会把 `into` 移走。
+    carry_recovery_kind(into, &item);
     let Value::Object(combined) = into else {
         return;
     };

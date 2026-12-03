@@ -391,11 +391,15 @@ pub(super) fn sync_sessions_cross_at(
 
 /// `needsRecovery` 为真时的细分口径：现场**必须人工处理**（关系表/操作日志损坏，
 /// 或恢复流程判定中间产物被改动/丢失）。
-pub(super) const RECOVERY_KIND_BLOCKING: &str = "blocking";
+///
+/// 这是与前端之间的**线上契约取值**（`sessionSync.recoveryKind`）。聚合层
+/// （`session_groups::sync` 的 `merge_sync_report`）只做「blocking 优先」的单调合并，
+/// 判定本身仍只在这里定义一次。
+pub const RECOVERY_KIND_BLOCKING: &str = "blocking";
 
 /// `needsRecovery` 为真时的细分口径：只剩**下次同步会自动重试**的未完成写入
 /// （瞬时 IO，例如映射库/关联表暂不可用、本轮刚产生还没来得及收敛的记录）。
-pub(super) const RECOVERY_KIND_RETRYABLE: &str = "retryable";
+pub const RECOVERY_KIND_RETRYABLE: &str = "retryable";
 
 /// 同步报告的两个恢复口径字段。
 ///

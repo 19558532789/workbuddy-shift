@@ -373,6 +373,12 @@ export interface SessionGroupAllSafeReport {
    */
   notAttempted?: SessionSyncNotAttemptedItem[];
   needsRecovery: boolean;
+  /**
+   * 待恢复现场的细分口径（与 `SessionSyncReport.recoveryKind` 同一契约，聚合层原样透传）：
+   * `"blocking"` 必须人工处理、`"retryable"` 下次同步会自动重试。缺省按 `blocking` 处理
+   * （插件内核与旧后端没有该字段）。
+   */
+  recoveryKind?: "blocking" | "retryable";
   temporaryFiles: TemporaryFileInfo[];
   restartedEditor?: boolean;
   /** 写入已完成但宿主未能自动重新打开（无 `errors` 数组时用它兜底）。 */
@@ -388,6 +394,8 @@ export interface SessionGroupActionReport {
   skipped: SessionSyncSkippedItem[];
   errors: { groupId?: string; error: string }[];
   needsRecovery?: boolean;
+  /** 见 `SessionGroupAllSafeReport.recoveryKind`：缺省按 `blocking` 保守回退。 */
+  recoveryKind?: "blocking" | "retryable";
   temporaryFiles?: TemporaryFileInfo[];
   restartedVariants?: WbVariant[];
   /** 插件侧：本次由 workbuddy-shift 关闭并成功重开了 VS Code。 */
