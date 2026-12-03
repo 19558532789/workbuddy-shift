@@ -188,3 +188,56 @@ describe("buildSyncToasts（顺序与空态）", () => {
     expect(toasts[0].tone).toBe("warning");
   });
 });
+
+describe("buildSyncToasts（未执行的副本）", () => {
+  it("未执行只给 info：不参与失败计数，也不被说成「失败」", () => {
+    const toasts = buildSyncToasts({
+      synced: [{ groupId: "g-1" }],
+      groups: [group("g-1", "组一")],
+      // 批次级问题之后的目标：core 侧记进 `notAttempted`，不是 `errors`。
+      notAttempted: [
+        {
+          groupId: "g-2",
+          targetMemberId: "m-2",
+          message: "同批次的前序目标遇到批次级问题（会话数据无法打开），该目标本次未执行",
+        },
+        {
+          groupId: "g-3",
+          targetMemberId: "m-3",
+          message: "同批次的前序目标遇到批次级问题（会话数据无法打开），该目标本次未执行",
+        },
+      ],
+    });
+
+    const info = toasts.filter((item) => item.tone === "info");
+    expect(info).toHaveLength(1);
+    expect(info[0].title).toBe("2 个副本未执行（不是失败）");
+    // 原因原样保留，且同一条原因只出现一次（两个目标同一个批次级原因）。
+    expect(info[0].description).toBe(
+      "同批次的前序目标遇到批次级问题（会话数据无法打开），该目标本次未执行",
+    );
+    // 差额不是失败：不能出现 error，也不能把「成功 N + 失败 M」说成失败。
+    expect(toasts.some((item) => item.tone === "error")).toBe(false);
+  });
+
+  it("未执行与失败并存：两条提示都在，顺序是 未执行 → 失败（info 不盖住失败）", () => {
+    const toasts = buildSyncToasts({
+      errors: [{ error: "目标账号会话写入失败" }],
+      notAttempted: [{ message: "同批次的前序目标遇到批次级问题，该目标本次未执行" }],
+    });
+
+    expect(toasts.map((item) => item.tone)).toEqual(["info", "error"]);
+    expect(toasts[0].title).toBe("1 个副本未执行（不是失败）");
+    expect(toasts[1].title).toBe("部分会话同步失败");
+  });
+
+  it("未执行缺原因时给兜底说明，且不出空态（空态会盖住真实结论）", () => {
+    const toasts = buildSyncToasts({ notAttempted: [{ groupId: "g-1" }] });
+
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0].tone).toBe("info");
+    expect(toasts[0].description).toContain("这些副本没有被改动");
+    // 有「未执行」就不是「什么都需要同步」：空态标题绝对不能同时出现。
+    expect(toasts.map((item) => item.title)).not.toContain("当前没有需要同步的副本");
+  });
+});

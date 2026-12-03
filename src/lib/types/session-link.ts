@@ -11,6 +11,7 @@
 import type { AccountMeta, WbVariant } from "./account";
 import type {
   SessionSyncMode,
+  SessionSyncNotAttemptedItem,
   SessionSyncResultItem,
   SessionSyncSkippedItem,
   SessionSyncVerdict,
@@ -335,7 +336,14 @@ export interface SessionGroupAllSafeSkippedItem {
   targetMemberId?: string;
   status?: "skipped";
   verdict?: SessionSyncVerdict | null;
-  /** `detailFailed` / `noSafeSource` / `noBehind`（整组）/ `previewFailed` / `recheckNotFastForward`（单目标）。 */
+  /**
+   * `detailFailed` / `noSafeSource` / `noBehind` / `unverifiable`（整组）/
+   * `previewFailed` / `recheckNotFastForward`（单目标）。
+   *
+   * - `noBehind`：组内副本状态全部确定，确实没有待同步的副本（**不是**「判不了」）；
+   * - `unverifiable`：组内有副本缺可验证的配对基线（`versionStatus == unknown`），
+   *   无法自动判定先后 —— 需要用户打开该组人工确认，不能显示成「已是最新」。
+   */
   reasonCode: string;
   message: string;
 }
@@ -351,10 +359,19 @@ export interface SessionGroupAllSafeReport {
   client: SessionGroupClient;
   variantScope: WbVariant | null;
   groups: { groupId: string; title: string; targetCount: number }[];
+  /** 整组跳过：`reasonCode` 见 `SessionGroupAllSafeSkippedItem`（含 `noBehind` / `unverifiable`）。 */
   skippedGroups: { groupId: string; title: string; reasonCode: string; message: string }[];
   synced: SessionSyncResultItem[];
   skipped: SessionGroupAllSafeSkippedItem[];
-  errors: { groupId?: string; error: string }[];
+  /** 逐目标的失败；`targetMemberId` / `reasonCode` 由 core 汇总时补上（旧后端可能缺）。 */
+  errors: { groupId?: string; targetMemberId?: string; reasonCode?: string; error: string }[];
+  /**
+   * 因**批次级**问题没有执行的副本（`reasonCode: "batchAborted"`）：它们是「没跑」，不是
+   * 「跑了但失败」，一个字节都没被写过，因此必须与 `errors` 分开计数。
+   *
+   * core 侧现在恒给 `[]`；这里设为可选 + 前端按空数组兜底，兼容不返回该字段的旧后端。
+   */
+  notAttempted?: SessionSyncNotAttemptedItem[];
   needsRecovery: boolean;
   temporaryFiles: TemporaryFileInfo[];
   restartedEditor?: boolean;

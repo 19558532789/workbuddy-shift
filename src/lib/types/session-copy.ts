@@ -296,11 +296,30 @@ export interface SessionSyncSkippedItem {
   verdict: SessionSyncVerdict | null;
 }
 
+/**
+ * 因**批次级**问题没有执行的副本（`reasonCode: "batchAborted"`）。
+ *
+ * 「没跑」与「跑了但失败」必须分开：前者一个字节都没被写过，混进 `errors` 的计数会让用户
+ * 以为「又多了 N 个失败」。`message` 说明为什么没跑、以及是哪个共享前置条件不成立。
+ */
+export interface SessionSyncNotAttemptedItem {
+  groupId?: string;
+  title?: string;
+  targetMemberId?: string;
+  reasonCode?: string;
+  message: string;
+}
+
 /** 同步执行报告；`errors` 里可能是整批被拒（无 groupId）。 */
 export interface SessionSyncReport {
   synced: SessionSyncResultItem[];
   skipped: SessionSyncSkippedItem[];
-  errors: { groupId?: string; error: string }[];
+  errors: { groupId?: string; targetMemberId?: string; reasonCode?: string; error: string }[];
+  /**
+   * 批次级问题导致没有执行的副本：批量回执才会带，单组回执缺省。旧后端不返回该字段，
+   * 所以可选 + 调用方按空数组兜底。
+   */
+  notAttempted?: SessionSyncNotAttemptedItem[];
   /** 仍有未完成/无法安全恢复的会话写入时为 true。 */
   needsRecovery?: boolean;
   /**

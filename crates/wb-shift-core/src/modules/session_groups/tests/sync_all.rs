@@ -6,7 +6,7 @@
     // 没有 behind → 跳过；标题缺失 → 空串（前端回退显示 groupId）。
     // -----------------------------------------------------------------------
 
-    use super::sync_all::{plan_from_detail, GroupPlan};
+    use super::sync_all::{plan_from_detail, push_unverifiable_skips, GroupPlan};
 
     /// 构造 `plan_from_detail` 真正读到的字段子集（`title` / `safeSourceMemberId` / `members`）。
     fn group_detail(source: Option<&str>, members: &[(&str, &str)]) -> Value {
@@ -65,10 +65,17 @@
                 title,
                 source_member_id,
                 targets,
+                // issue #62：Ready 多带一份「判不了先后」的成员清单（只用于回执，不进 targets）。
+                // 这里的载荷全是确定状态（latest / behind），所以必须为空。
+                unverifiable,
             } => {
                 assert_eq!(title, "会话标题");
                 assert_eq!(source_member_id, "src", "来源来自载荷，不在这里重算");
                 assert_eq!(targets, vec!["a".to_string(), "b".to_string()]);
+                assert!(
+                    unverifiable.is_empty(),
+                    "状态全部确定时不该产生「无法判定」条目：{unverifiable:?}"
+                );
             }
             other => panic!("有来源且有落后副本的组必须可执行，实际：{other:?}"),
         }
@@ -290,3 +297,223 @@
             );
         }
     }
+
+// ---------------------------------------------------------------------------
+// issue #62（可见性）：组内有副本但**无法判定先后**时，不能报成「已是最新」
+//
+// `plan_from_detail` 只收 `behind`（判据不放宽，`unknown` 永远不进 `targets`），但「没有
+// `behind`」有两种完全不同的成因：真的没有待同步的副本，还是有一份副本缺可验证的配对基线
+// 因而判不了。旧文案把两者都说成「可能已经是最新」，用户看到的就是「它说没事，但那些副本
+// 明明落后」。下面四条分别钉住这两条出口、「判据不放宽」与「只有来源自己」的边界。
+
+// ---------------------------------------------------------------------------
+
+
+
+/// 构造 `plan_from_detail` 真正读到的字段子集；`None` 表示该成员没有 `versionStatus` 键。
+fn plan_detail(source: &str, members: &[(&str, Option<&str>)]) -> Value {
+    let members = members
+        .iter()
+        .map(|(member_id, version_status)| {
+            let mut member = json!({ "memberId": member_id });
+            if let Some(version_status) = version_status {
+                member["versionStatus"] = json!(version_status);
+            }
+            member
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "title": "组标题",
+        "groupId": "g1",
+        "safeSourceMemberId": source,
+        "members": members,
+    })
+}
+
+/// 回归：所有副本状态都**确定**（已最新 / 已失效 / 已被替代 / 内容不存在）→ 仍是 `noBehind`。
+///
+/// 这几种状态都说明该副本此刻没有可快进的内容，且原因在载荷里已经说清，不需要用户再确认；
+/// 把它们当成「无法判定」会让每次批量同步都多出一堆「请人工确认」的噪音。
+#[test]
+fn plan_keeps_no_behind_when_every_member_status_is_definite() {
+    let detail = plan_detail(
+        "src",
+        &[
+            ("src", Some("latest")),
+            ("a", Some("latest")),
+            ("b", Some("stale")),
+            ("c", Some("superseded")),
+            ("d", Some("missing")),
+        ],
+    );
+
+    match plan_from_detail(&detail) {
+        GroupPlan::Skip {
+            reason_code,
+            message,
+            ..
+        } => {
+            assert_eq!(
+                reason_code, "noBehind",
+                "状态全部确定时不得改口径：{message}"
+            );
+            assert!(
+                message.contains("没有待同步的副本"),
+                "确定没有待同步内容时照旧给原文案：{message}"
+            );
+        }
+        other => panic!("没有 behind 成员的组必须跳过，实际：{other:?}"),
+    }
+}
+
+/// 有成员、无 `behind`、至少一个 `unknown` → `unverifiable`，且**仍整组跳过**（判据不放宽）。
+///
+/// 这是 issue #62 里「不改安全判据」的那一半：只换回执口径，不让无法判定的副本进批量。
+#[test]
+fn plan_reports_unverifiable_when_a_member_has_no_comparable_baseline() {
+    // 显式 `unknown` 与缺 `versionStatus` 键都表示「判不了」，两种载荷必须同一条出口。
+    for members in [
+        vec![("src", Some("latest")), ("a", Some("unknown"))],
+        vec![("src", Some("latest")), ("a", None)],
+    ] {
+        let detail = plan_detail("src", &members);
+
+        match plan_from_detail(&detail) {
+            GroupPlan::Skip {
+                reason_code,
+                message,
+                title,
+            } => {
+                assert_eq!(
+                    reason_code, "unverifiable",
+                    "判不了就必须说「判不了」，不能报成已是最新：{message}"
+                );
+                // 文案要可行动：说清为什么判不了、以及用户下一步做什么。
+                assert!(
+                    message.contains("配对基线") && message.contains("人工确认"),
+                    "文案必须可行动（说明成因 + 出路）：{message}"
+                );
+                assert_eq!(title, "组标题", "跳过原因要能对上组名");
+            }
+            // 关键断言：无法判定的副本**不得**进批量（`Ready` 就意味着判据被放宽了）。
+            other => panic!("无法判定先后的组必须整组跳过，实际：{other:?}"),
+        }
+    }
+}
+
+/// `unknown` 与 `behind` 并存：只有 `behind` 那个进 `targets`，`unknown` 一个都不进。
+///
+/// 上一条钉住「整组跳过」，这条钉住「判据逐成员生效」——两件事一起看，才能说明新原因码
+/// 只是报告口径，没有把 `unknown` 偷偷变成可同步目标。
+#[test]
+fn plan_still_targets_only_behind_members_when_others_are_unknown() {
+    let detail = plan_detail(
+        "src",
+        &[
+            ("src", Some("latest")),
+            ("unknown-a", Some("unknown")),
+            ("behind-b", Some("behind")),
+            ("no-status", None),
+        ],
+    );
+
+    match plan_from_detail(&detail) {
+        GroupPlan::Ready {
+            source_member_id,
+            targets,
+            ..
+        } => {
+            assert_eq!(source_member_id, "src");
+            assert_eq!(
+                targets,
+                vec!["behind-b".to_string()],
+                "无法判定的成员绝不能被选成同步目标"
+            );
+        }
+        other => panic!("有 behind 成员时仍应可执行，实际：{other:?}"),
+    }
+}
+
+/// 组内 `behind-b` + `unknown-c`：`c` 既不是目标、也必须**逐条出现在回执里**。
+///
+/// 这是 issue #62 可见性的最后一格：旧实现里 `c` 既不进 `targets` 也不进任何列表，用户看到
+/// 「成功 1 个副本」，却永远不知道那份副本为什么没被同步。现在它进 `skipped`
+/// （`reasonCode: "unverifiable"`、带 `targetMemberId`），且**依然不算失败**（不进 `errors`）。
+#[test]
+fn plan_reports_a_mixed_group_member_as_skipped_not_as_a_target() {
+    let detail = plan_detail(
+        "src",
+        &[
+            ("src", Some("latest")),
+            ("behind-b", Some("behind")),
+            ("unknown-c", Some("unknown")),
+        ],
+    );
+
+    let unverifiable = match plan_from_detail(&detail) {
+        GroupPlan::Ready {
+            targets,
+            unverifiable,
+            ..
+        } => {
+            // 判据一个字都没放宽：能同步的只有 behind 那个。
+            assert_eq!(targets, vec!["behind-b".to_string()]);
+            unverifiable
+        }
+        other => panic!("有 behind 成员时仍应可执行，实际：{other:?}"),
+    };
+    assert_eq!(
+        unverifiable,
+        vec!["unknown-c".to_string()],
+        "组内判不了先后的副本必须被点名，不能静默消失"
+    );
+
+    // 与 `sync_all_safe` 同一条写入路径：空报告 → 逐条补 `skipped`。
+    let mut report = empty_report();
+    push_unverifiable_skips(&mut report, "g-1", &unverifiable);
+
+    let skipped = report["skipped"].as_array().expect("skipped 必须是数组");
+    assert_eq!(skipped.len(), 1, "一条副本一条回执：{report}");
+    assert_eq!(skipped[0]["groupId"], "g-1", "{report}");
+    assert_eq!(skipped[0]["targetMemberId"], "unknown-c", "{report}");
+    assert_eq!(skipped[0]["reasonCode"], "unverifiable", "{report}");
+    let message = skipped[0]["message"].as_str().expect("message 必须是字符串");
+    assert!(
+        message.contains("配对基线") && message.contains("人工确认"),
+        "文案要与整组跳过同源、且可行动：{message}"
+    );
+    // 「没跑」不是「跑了但失败」：不得出现在 errors 里，也不得产生同步成功记录。
+    assert!(
+        report["errors"]
+            .as_array()
+            .expect("errors 必须是数组")
+            .is_empty(),
+        "{report}"
+    );
+    assert!(
+        report["synced"]
+            .as_array()
+            .expect("synced 必须是数组")
+            .is_empty(),
+        "还没进入执行段，不该有成功记录：{report}"
+    );
+}
+
+/// 组里只有来源自己 → 仍是 `noBehind`，**不能**误报 `unverifiable`。
+///
+/// 来源不是「待同步的副本」，它的状态由 `safeSourceMemberId` 决定；这里连「来源自己被标成
+/// unknown」都一并钉住，避免把来源的状态算成「有副本判不了」。
+#[test]
+fn plan_keeps_no_behind_when_the_group_only_holds_the_source() {
+    for source_status in ["latest", "unknown"] {
+        let detail = plan_detail("src", &[("src", Some(source_status))]);
+
+        match plan_from_detail(&detail) {
+            GroupPlan::Skip { reason_code, .. } => assert_eq!(
+                reason_code, "noBehind",
+                "只有来源自己的组没有待同步副本（来源状态 {source_status}）"
+            ),
+            other => panic!("只有来源的组必须跳过，实际：{other:?}"),
+        }
+    }
+}
