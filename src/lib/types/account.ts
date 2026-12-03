@@ -121,6 +121,16 @@ export interface AccountMeta {
   /** 账号所属档位；缺省（旧后端/历史账号）按国内版处理。 */
   variant?: WbVariant;
   /**
+   * 最近一次续期/写回**没有成功**的原因（R13 T1.4，后端字段 `refresh_failed_reason`）。
+   *
+   * 三种来源：接口暂时失败（断网 / 5xx / 429）、续期成功但账号库写不进去（磁盘满、
+   * 权限、杀软占用）、抢不到凭据写入锁被跳过。文案由后端给全，前端只展示不拼接。
+   *
+   * **可选且「键缺省 = 一切正常」**：后端只在有值时下发该键（不是 `null`），旧后端与
+   * 历史快照都读不到它，卡片行为与改造前完全一致。
+   */
+  refreshFailureReason?: string;
+  /**
    * 企业版账号（有 enterpriseId，或 type 为 ultimate/exclusive）；
    * 缺省（旧后端/历史账号）按非企业处理。
    */

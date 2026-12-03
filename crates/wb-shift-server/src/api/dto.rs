@@ -52,11 +52,26 @@ impl Default for SwitchRequest {
     }
 }
 
-/// 只带档位的请求体（`import-local` / `oauth/start`），body 可缺省。
+/// 只带档位的请求体（`import-local`），body 可缺省。
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct VariantRequest {
     pub(crate) variant: Option<String>,
+}
+
+/// `POST /api/oauth/start`（body 可缺省）。
+///
+/// 为什么单独一个 DTO 而不是复用 [`VariantRequest`]：`reloginAccountId`（R13 T1.4）只对
+/// 登录有意义，`import-local` 收到它没有语义。`check-api-contract.mjs` 要求 DTO 字段与
+/// Tauri 命令参数**逐字一致**，共用 DTO 会逼着 `import_local` 也接受这个参数。
+///
+/// 两个字段都是可选：缺省 = 首次添加账号，行为与改造前逐字一致。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct OAuthStartRequest {
+    pub(crate) variant: Option<String>,
+    /// 原位重登的目标账号 id；缺省 = 首次添加。
+    pub(crate) relogin_account_id: Option<String>,
 }
 
 /// `POST /api/delete`。

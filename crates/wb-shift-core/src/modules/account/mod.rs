@@ -120,7 +120,7 @@ pub use source::{
 };
 pub use store::{
     accounts_file_in, delete_account, find_account, import_local, load_accounts, load_accounts_at,
-    save_accounts, upsert_account,
+    save_accounts, save_accounts_at, upsert_account,
 };
 
 /// 单测用的落盘失败注入点（只在 `cfg(test)` 下存在，见 [`store::fail_injection`]）。
