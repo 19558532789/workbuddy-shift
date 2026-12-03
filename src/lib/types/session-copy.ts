@@ -323,6 +323,17 @@ export interface SessionSyncReport {
   /** 仍有未完成/无法安全恢复的会话写入时为 true。 */
   needsRecovery?: boolean;
   /**
+   * `needsRecovery` 为真时的细分口径，决定提示等级（error / info）：
+   *
+   * - `"blocking"`：关系表/操作日志损坏，或恢复流程判定现场不可解释——必须人工处理；
+   * - `"retryable"`：只剩可重试的未完成写入（瞬时 IO、本轮刚产生的记录），
+   *   下次同步会自动重试，不需要用户动手。
+   *
+   * 只在 `needsRecovery` 为真时下发。**缺省按 `"blocking"` 处理**：旧后端没有该字段，
+   * 保守起见不能把它当成「可自动自愈」，否则真实的人工处理现场会被降级成 info。
+   */
+  recoveryKind?: "blocking" | "retryable";
+  /**
    * 上次未完成但**可重试**的写入条数（瞬时 IO，下次同步会自动处理）。
    *
    * 与 `needsRecovery` 分开口径：可重试项不需要用户动手，不能报成「需要恢复」。

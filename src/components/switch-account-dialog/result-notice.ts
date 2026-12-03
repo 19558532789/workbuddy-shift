@@ -206,14 +206,29 @@ export function notifySwitchResult({
         : "前序目标遇到批次级问题，这些副本没有被改动；处理完前面的问题后可重试。",
     });
   }
-  if (syncReport?.needsRecovery) {
+  // 未完成的会话写入：判定（`needsRecovery`）一字不变，只是措辞按后端给的
+  // `recoveryKind` 分级——「下次同步会自动重试」的现场不该弹红色告警。
+  const syncNeedsRecovery = Boolean(syncReport?.needsRecovery);
+  const recoveryKind = syncReport?.recoveryKind;
+  const retryableRecovery = syncReport?.retryableRecovery ?? 0;
+  // 可重试的未完成写入：新后端用 `recoveryKind` 说明「只剩可重试的」，旧后端只有
+  // `retryableRecovery` 条数。两者归并成**同一条** info，同一次操作不弹两条。
+  const retryableOnly = syncNeedsRecovery
+    ? recoveryKind === "retryable"
+    : retryableRecovery > 0;
+  if (retryableOnly) {
+    // 瞬时 IO / 本轮刚产生、还没来得及收敛的写入：下次同步开头会先恢复，用户无需动手。
+    toast.info("有写入会在下次同步自动完成", {
+      description:
+        retryableRecovery > 0
+          ? `${retryableRecovery} 项上次未完成的写入已标记为可重试，下次同步会自动处理`
+          : "上次有一项写入还没完成，下次同步会自动重试",
+    });
+  } else if (syncNeedsRecovery) {
+    // `recoveryKind` 缺失（旧后端）也走这一支：缺省按 blocking 处理是**保守回退**——
+    // 宁可多弹一条 error，也不能把必须人工处理的现场说成「会自动重试」。
     toast.error("有会话同步没有完成", {
       description: "已保留操作记录与备份，下次切换会先恢复；恢复完成前不会再改动目标账号的内容。",
-    });
-  } else if ((syncReport?.retryableRecovery ?? 0) > 0) {
-    // 只有可重试项（瞬时 IO）：不需要用户动手，用 info 而不是 error。
-    toast.info("有写入会在下次同步自动完成", {
-      description: `${syncReport?.retryableRecovery} 项上次未完成的写入已标记为可重试，下次同步会自动处理`,
     });
   }
   // 归档补齐里没做成的那部分：待同步是「来源还没归档」（不是错误），跳过与失败必须给原因，
