@@ -195,6 +195,16 @@ const LEGACY_NAME_EXCEPTIONS = new Map([
       plan: "旧版用户全部升级完成（或旧目录不再被发现）后，与导入入口一起下线并删除这条登记",
     },
   ],
+  [
+    "crates/wb-shift-core/src/modules/session_link/legacy_import/tests/real_v0158.rs",
+    {
+      reason:
+        "真实旧库夹具的回归用例：断言 detect 认的目录名与上一代工具**实际写出**的目录名一致（旧名清单见 rate_limit_hook 的 LEGACY_STORE_DIRS 登记）。名字只作为「旧版真实产物」的证据出现，不是产品名",
+      impact:
+        "只在测试里比对一个目录名字符串；夹具已从真实旧版二进制产出并原样拷回，用例不读真实用户目录、不写任何旧目录",
+      plan: "旧版用户全部升级完成、夹具与导入入口一起下线时，删除这条登记与整个 real_v0158 夹具",
+    },
+  ],
 ]);
 const legacyFiles = [];
 for (const dir of ["crates", "src-tauri", "src", "companion-ui/src", "scripts", "docs", "npm"]) {

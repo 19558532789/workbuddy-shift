@@ -150,7 +150,11 @@ companion-core → companion-runtime → companion-desktop → src-tauri（仅�
   发现不了待导入的关联，不认出旧占位符/旧摘要前缀就没法用旧算法校验旧基线自洽、也就没法拿
   成员正文重算新摘要。**不用于任何写入路径，也不进任何 UI 文案**——旧目录只读、解析结果不回写，
   越界引用另有 `safe_baseline_ref` 拦截；旧版用户全部升级完成后与该导入模块一起下线，并删除
-  `scripts/check-structure.mjs` 里的表项登记）。
+  `scripts/check-structure.mjs` 里的表项登记）、
+  `crates/wb-shift-core/src/modules/session_link/legacy_import/tests/real_v0158.rs`（真实旧库夹具的
+  回归用例：断言 detect 认的目录名与上一代工具**实际写出**的目录名一致——夹具是用 v0.1.58 真实
+  二进制跑完整链路后原样拷回的，用例只比对一个目录名字符串，**不读真实用户目录、不写旧目录**；
+  旧版用户全部升级完成后与夹具、导入入口一起下线并删除表项登记）。
 
 ## 8. 数据与安全
 
