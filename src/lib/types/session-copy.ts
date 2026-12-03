@@ -303,6 +303,13 @@ export interface SessionSyncReport {
   errors: { groupId?: string; error: string }[];
   /** 仍有未完成/无法安全恢复的会话写入时为 true。 */
   needsRecovery?: boolean;
+  /**
+   * 上次未完成但**可重试**的写入条数（瞬时 IO，下次同步会自动处理）。
+   *
+   * 与 `needsRecovery` 分开口径：可重试项不需要用户动手，不能报成「需要恢复」。
+   * 只在 > 0 时下发（旧后端没有该字段，按 0 处理）。
+   */
+  retryableRecovery?: number;
   /** 临时备份残留（待清理/待恢复）；无异常时为空数组。 */
   temporaryFiles?: TemporaryFileInfo[];
 }
