@@ -274,9 +274,9 @@ companion-core → companion-runtime → companion-desktop → src-tauri（仅�
 
 - 本机验证命令（Windows GNU 环境需要 PATH 含 `D:\Rust\cargo\bin;D:\mingw64\bin`）：
   `cargo fmt --all -- --check`、三个 clippy 目标、
-  `cargo test -p wb-shift-core`（本机 Windows GNU 2026-12-03 实测：lib **2027 通过 / 0 失败 /
-  5 ignored**，另有 4 个集成测试二进制 5 + 1 + 1 + 0 全绿，合计 **2034**；平台 cfg 会增减——
-  这个数字随时会涨，**以实测为准**，不要按它判断测试是否跑全）、
+  `cargo test -p wb-shift-core`（2026-12-03 一次实测：lib 2030 通过 / 0 失败 / 5 ignored，另有 4 个
+  集成测试二进制 5 + 1 + 1 + 0，合计 2037；**这个数字每轮都在涨，平台 cfg 也会增减，不要按它判断
+  测试是否跑全，一律以 `cargo test` 实测为准**）、
   `cargo test -p wb-shift-server`、companion 两个 test、`pnpm test`、`pnpm run typecheck`、
   `pnpm run lint`、`pnpm run build`、`pnpm --filter workbuddy-shift-companion-ui run typecheck/test/build:embed`、
   `node scripts/check-versions.mjs`、`node scripts/check-command-routes.mjs`、

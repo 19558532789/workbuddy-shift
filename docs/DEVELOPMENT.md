@@ -124,7 +124,7 @@ cargo +1.95 check -p wb-shift-core -p wb-shift-server -p companion-core -p compa
 
 ### 手动 `#[ignore]` 用例台账
 
-`cargo test -p wb-shift-core` 的 lib 目标当前是 **2027 通过 / 5 ignored**。这 5 条是刻意保留的
+`cargo test -p wb-shift-core` 的 lib 目标当前约 **2030 条**（2026-12-03 一次实测 2030 通过 / 5 ignored；这个数字每轮都在涨，以实测为准）。这 5 条是刻意保留的
 `#[ignore]`：共同点是**要一份本机私有的大样本，或要跑半分钟以上**，放进常规回归会让秒级反馈
 失效。保留它们的前提是下面两条纪律，防的都是同一种问题——**假绿**（用例报「通过」，而证据
 一条都没产出）：
