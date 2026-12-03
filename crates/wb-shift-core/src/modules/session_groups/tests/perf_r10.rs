@@ -71,6 +71,34 @@ fn sample_path() -> PathBuf {
     path
 }
 
+/// 样本内容必须**真的是一份 jsonl**：至少 `needed_lines` 行非空，且首行能解析成 JSON 对象。
+///
+/// 为什么还要这条（`sample_path` 只验「是个存在的文件」）：把 `R10_SAMPLE` 指到一份普通文本
+/// （哪怕只有两行）时，`r10_list_perf_evidence` 全程没有断言，会照样打印表格并报「通过」——
+/// 而记录数两边都是 0，量出来的倍数毫无意义。这类假绿比失败更难发现，所以在源头直接拦掉。
+fn assert_sample_usable(text: &str, path: &Path, needed_lines: usize) {
+    let lines = text.lines().filter(|line| !line.trim().is_empty()).count();
+    assert!(
+        lines >= needed_lines.max(1),
+        "样本可用行数不足：{lines} 行 < 需要的 {} 行（R10_SAMPLE={}）。\
+         r10_list_perf_evidence 按 R10_LINES 截取正文，行数不够量到的是退化场景。",
+        needed_lines.max(1),
+        path.display()
+    );
+    let first = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default();
+    let is_object = serde_json::from_str::<serde_json::Value>(first)
+        .map(|value| value.is_object())
+        .unwrap_or(false);
+    assert!(
+        is_object,
+        "样本首行不是 JSON 对象（R10_SAMPLE={}）：它必须指向真实会话 .jsonl，不能是任意文本文件",
+        path.display()
+    );
+}
+
 /// 本会话的 id：文件名就是会话 id（真实库里 `<sessionId>.jsonl`），回退到首行 `sessionId`。
 fn source_id_of(text: &str, path: &Path) -> Option<String> {
     if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
@@ -98,6 +126,8 @@ fn r10_real_sample_acceptance() {
     // 缺样本时 `sample_path` 直接 panic：跳过会让 `--ignored` 报「通过」而什么都没产出。
     let path = sample_path();
     let text = std::fs::read_to_string(&path).expect("读真实样本");
+    // 内容是普通文本时 `sample_path` 拦不住，这里补上（否则后面全是不影响判定的打印）。
+    assert_sample_usable(&text, &path, 1);
     let source_id = source_id_of(&text, &path).expect("样本应能确定会话 id");
     let copy_id = "9f8e7d6c-2222-4ccc-9ddd-abcdef012345";
     // 0.7.1 / 0.7.2 的真实写路径：逐行解析、只重写「值恰好等于旧 id」的字段。
@@ -284,6 +314,9 @@ fn r10_list_perf_evidence() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(60);
+    // 本用例唯一的硬门槛：正文行数必须够 `R10_LINES`，且样本确实是 jsonl。没有它时，
+    // 一份两行的普通文本也能打印出一张表并报「通过」（记录数 0 / 0），纯属假绿。
+    assert_sample_usable(&text, &sample, line_limit);
     let member_total: usize = std::env::var("R10_MEMBERS")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -466,6 +499,8 @@ fn r10_cost_breakdown() {
     // 缺样本时 `sample_path` 直接 panic：跳过会让 `--ignored` 报「通过」而什么都没产出。
     let sample = sample_path();
     let text = std::fs::read_to_string(&sample).expect("读真实样本");
+    // 内容不是 jsonl 时在源头失败：本用例的断言是「口径之间一致」，退化样本能自洽地骗过它们。
+    assert_sample_usable(&text, &sample, 1);
     let source_id = source_id_of(&text, &sample).expect("样本应能确定会话 id");
     let copy_id = "9f8e7d6c-2222-4ccc-9ddd-abcdef012345";
     // 脏副本（0.7.1 精确改写）：baggage 里的源 id 原样残留 → 比较口径必须多算一次摘要。
