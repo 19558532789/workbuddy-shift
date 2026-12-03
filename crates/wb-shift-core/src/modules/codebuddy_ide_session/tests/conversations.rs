@@ -667,7 +667,12 @@ async fn evidence_ownership_boundary_numbers() {
             .append(true)
             .open(&copy_body)
             .expect("open copy body");
-        file.write_all(evidence_record(now + 1_000, 400_000).as_bytes())
+        // 时间戳必须**晚于**复制/迁移设下的归属边界。原写法是 `now + 1_000`（now 在用例开头取），
+        // 边界取的是操作发生时的真实时钟：本地机器快、1 秒内做完就没事，但 CI 的 Windows runner
+        // 慢（该 job 实测 221 秒），边界会越过 `now + 1_000`，这条「操作后新增」的记录就被算成
+        // 「操作前历史」而归到来源账号 —— 表现为 A 多 400,000、B 少 400,000。改用追加时刻 + 1 小时，
+        // 与机器速度无关（边界一定早于「追加那一刻」）。
+        file.write_all(evidence_record(crate::modules::config::now_ms() + hour, 400_000).as_bytes())
             .expect("append post-copy record");
     }
     // 源会话被清理（用户在源账号里删掉它）：副本里那 210,000 只剩归属边界能救。
@@ -709,7 +714,8 @@ async fn evidence_ownership_boundary_numbers() {
             .append(true)
             .open(&moved_body)
             .expect("open migrated body");
-        file.write_all(evidence_record(now + 1_000, 30_000).as_bytes())
+        // 同上：必须在追加时刻之后取，否则慢机器上会被算成迁移前历史（CI 实测 A 多 30,000）。
+        file.write_all(evidence_record(crate::modules::config::now_ms() + hour, 30_000).as_bytes())
             .expect("append post-migrate record");
     }
     let after_move = evidence_snapshot(home, "2-after-migrate");
