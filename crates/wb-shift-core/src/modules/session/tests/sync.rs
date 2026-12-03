@@ -866,16 +866,20 @@ fn sync_rejects_forced_overwrite_when_verdict_is_unknown() {
     // 模拟强行以覆盖模式执行。
     let forged = session_link::save_preview_token(
         &paths,
-        live_preview_binding(
+        live_preview_binding(PreviewInput {
             group,
-            source_member,
-            target_member,
-            &source_content,
-            &target_content,
-            &baseline,
-            SyncVerdict::Unknown,
-            &PreviewArchiveState::default(),
-        ),
+            source: Side {
+                member: source_member,
+                content: &source_content,
+            },
+            target: Side {
+                member: target_member,
+                content: &target_content,
+            },
+            baseline: &baseline,
+            verdict: SyncVerdict::Unknown,
+            archive: &PreviewArchiveState::default(),
+        }),
     )
     .unwrap();
 

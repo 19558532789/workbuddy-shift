@@ -306,6 +306,35 @@ pub(in crate::modules::session) fn ensure_row_copyable(
     Ok(())
 }
 
+/// 一次复制写库的全部输入。
+///
+/// **字段名自带方向**：`source_*` 一侧只读（`source_paths` 关的是源库、`source_session_id`
+/// 找的是源行、`source_uid` 定的是源归属），`target_*` 一侧只写。这是本结构体存在的
+/// 唯一理由——平铺参数时 `source_paths` 与 `target_paths` 类型相同且相邻，写反等于
+/// 从目标库读源行、把副本写回源库。
+pub(in crate::modules::session) struct CopyRowInput<'a> {
+    /// 源档（跨档时只读连接读源行）。
+    pub source_paths: &'a SessionPaths,
+    /// 目标档（写入目标行）。
+    pub target_paths: &'a SessionPaths,
+    /// 源会话 id（用它找源行）。
+    pub source_session_id: &'a str,
+    /// 目标会话 id（用它建目标行）。
+    pub target_session_id: &'a str,
+    /// 源账号 uid（读哪一行、判归属）。
+    pub source_uid: &'a str,
+    /// 目标账号 uid（给目标行写哪个 `user_id`）。
+    pub target_uid: &'a str,
+    /// 显式忽略附属账本（用量 + 中断记录都不搬）。
+    pub ignore_aux: bool,
+    /// 搬历史消耗（`session_usage`）。
+    pub copy_usage: bool,
+    /// 搬中断记录。
+    pub copy_interruptions: bool,
+    /// 本次实际写入的那份正文的最新记录时间戳（算 `last_activity_at` 用）。
+    pub body_latest_at: Option<i64>,
+}
+
 /// 在 workbuddy.db 中把源会话行复制为新 id（动态列，覆盖 id/user_id/时间戳）。
 ///
 /// 跨档时源行与目标行分属两个库：源行从 `source_paths` 读取（跨档用只读连接），
@@ -324,41 +353,39 @@ pub(in crate::modules::session) fn ensure_row_copyable(
 /// 不在这里回读目标文件：目标文件此时可能已被客户端改动，回读会引入 TOCTOU；
 /// `None` 表示拿不到（本次没有内存副本、正文没有时间戳），退回沿用源值。
 ///
-/// # 为什么这里允许 `too_many_arguments`（10 个参数）
+/// # 参数分组的由来
 ///
-/// **理由**：这些都是「一次复制写库」的显式输入——两侧档位（`source_paths` 只读源行、
-/// `target_paths` 只写目标行，跨档时是两个库）、两个身份（`source_uid` / `target_uid`
-/// 决定读哪一行的归属、给目标行写哪个 `user_id`）、两个 session id（旧 id 找源行、新 id
-/// 建目标行）、三个独立开关（`ignore_aux` 显式忽略、`copy_usage` 搬历史消耗、
-/// `copy_interruptions` 搬中断记录）与正文时间（`body_latest_at`，算活跃时间用）。
-/// 全函数调用点共 21 处（生产 2 处 + 用例），打包成结构体就是让每处各写一份临时字面量，
-/// 把「哪个字段是目标侧」藏起来；与 `exec/backup.rs::create_sync_backup` 同口径。
+/// 曾经是 10 个平铺参数、靠 clippy 的 `too_many_arguments` 豁免（R13 技术债轮
+/// 登记），当时全库共 21 处调用点（生产 2 处：`copy/plan_execute.rs` 的写入阶段、
+/// `recovery.rs` 的重放；用例 19 处，全在 `session/tests/copy.rs`）。本轮按当时的
+/// 「后续计划」收成 [`CopyRowInput`]，签名降到 2 个（`input` 一项 + 返回），豁免删除。
+/// **调用点总数不变（21 处）**，只是从「位置参数」改成「按字段名构造」。
 ///
-/// **影响**：`source_paths` 与 `target_paths` 同类型相邻——写反等于从目标库读源行、把副本
-/// 写回源库，源会话被覆盖；`source_uid` / `target_uid` 与 `cid` / `new_cid` 四者全是 `&str`
+/// **被收掉的风险**：`source_paths` 与 `target_paths` 原本同类型相邻——写反等于从目标库
+/// 读源行、把副本写回源库，源会话被覆盖；`source_uid` / `target_uid` 与
+/// `source_session_id` / `target_session_id`（旧名 `cid` / `new_cid`）四者原本全是 `&str`
 /// 且两两相邻，写反编译通过：前一对写反会把副本归到源账号名下（列表里看得见但归错号），
 /// 后一对写反会「用源 id 找新行」，直接落到 `SourceRowMissing`（能拦住一半）。三个 `bool`
-/// 相邻同理，写反是静默的账本偏差。兜底：`session/tests/copy.rs` 的跨档复制用例断言
-/// 「目标库有行 + 源库行不变」，R6-08 用例逐个开关断言账本内容。
-///
-/// **后续计划**：再加输入（例如归档状态、目标空间偏好）时改为 `CopyRowInput<'a>` 一次收口
-/// （届时三处生产调用点一起改），并在结构体里用 `target_paths` / `source_paths` 的字段名
-/// 自带方向；在那之前保持平铺参数，便于与 SQL 列逐个对照。
-///
-/// **登记位置**：本段注释 + `AGENTS.md` 第 9 节「已登记例外索引」表。
-#[allow(clippy::too_many_arguments)]
+/// 相邻同理，写反是静默的账本偏差。现在方向由字段名承载（`source_*` 只读 / `target_*`
+/// 只写），换序在语法上写不出来。
+/// 原有兜底不变：`session/tests/copy.rs` 的跨档复制用例断言「目标库有行 + 源库行不变」，
+/// R6-08 用例逐个开关断言账本内容。
 pub(in crate::modules::session) fn insert_session_copy(
-    source_paths: &SessionPaths,
-    target_paths: &SessionPaths,
-    new_cid: &str,
-    cid: &str,
-    source_uid: &str,
-    target_uid: &str,
-    ignore_aux: bool,
-    copy_usage: bool,
-    copy_interruptions: bool,
-    body_latest_at: Option<i64>,
+    input: CopyRowInput<'_>,
 ) -> Result<DbCopyOutcome, String> {
+    let CopyRowInput {
+        source_paths,
+        target_paths,
+        // 局部沿用改造前的短名，正文里的 SQL 列注释因此无需改动。
+        source_session_id: cid,
+        target_session_id: new_cid,
+        source_uid,
+        target_uid,
+        ignore_aux,
+        copy_usage,
+        copy_interruptions,
+        body_latest_at,
+    } = input;
     let dst_db = target_paths.workbuddy_db();
     if !dst_db.is_file() {
         return Ok(DbCopyOutcome::NoDb);

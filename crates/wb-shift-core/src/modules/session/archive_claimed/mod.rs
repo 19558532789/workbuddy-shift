@@ -386,16 +386,20 @@ fn plan_claimed_archive(
         paths,
         &target_member.session_id,
     );
-    let binding = live_preview_binding(
+    let binding = live_preview_binding(PreviewInput {
         group,
-        source_member,
-        target_member,
-        &source_content,
-        &target_content,
-        &baseline,
-        decision.verdict,
-        &archive,
-    );
+        source: Side {
+            member: source_member,
+            content: &source_content,
+        },
+        target: Side {
+            member: target_member,
+            content: &target_content,
+        },
+        baseline: &baseline,
+        verdict: decision.verdict,
+        archive: &archive,
+    });
     match session_link::save_preview_token(paths, binding) {
         Ok(preview_token) => Ok(ClaimedPlan::Archive(SyncSelection {
             group_id: pair.group_id.clone(),

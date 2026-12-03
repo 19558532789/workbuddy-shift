@@ -101,50 +101,63 @@ pub(in crate::modules::session) fn member_binding(
     }
 }
 
+/// 预览绑定的一侧：「成员」与「这一侧的内容」。
+///
+/// 两者本来就是一对——`member_binding` 需要一个成员和一份**这个成员**的内容。拆成两个
+/// 平铺参数才会给「把两侧内容写反」留下空间，收成一个值之后两侧方向由字段归属表达：
+/// 给 `source` 装的就是来源的成员与来源的内容。
+pub(in crate::modules::session) struct Side<'a, T> {
+    pub member: &'a LinkMember,
+    pub content: &'a T,
+}
+
+/// 一份预览绑定的完整现场（实时口径与指纹口径**共用同一份**）。
+///
+/// `T` 就是「内容来源」：实时预览取 [`ContentState`]（有正文），判定缓存命中取
+/// [`FingerprintedContent`]（只有摘要）。两条路用同一个结构体，是「指纹口径必须与正文
+/// 口径逐位同形、从而在凭据核对时逐项可比」这条不变量的**类型层保证**——不再依赖两份
+/// 手写签名长得一样。
+pub(in crate::modules::session) struct PreviewInput<'a, T> {
+    /// 组：拿档位、`group_id` 与 `group_fingerprint`。
+    pub group: &'a LinkGroup,
+    /// 来源侧（成员 + 来源内容）。
+    pub source: Side<'a, T>,
+    /// 目标侧（成员 + 目标内容）。
+    pub target: Side<'a, T>,
+    /// 共同基线：拿 `total_digest` 与条数。
+    pub baseline: &'a BaselineState,
+    /// 判定结果。
+    pub verdict: SyncVerdict,
+    /// 两侧归档状态与归档动作。
+    pub archive: &'a PreviewArchiveState,
+}
+
 /// 由实时状态组装预览绑定（预览与执行前核对共用同一份装配逻辑）。
 ///
-/// # 为什么这里允许 `too_many_arguments`（8 个参数）
+/// 函数体只做一件事：把两组「成员 + 内容」分别投影成 `PreviewMemberBinding` 再交给
+/// [`build_binding`]。
 ///
-/// **理由**：这 8 个是「一个预览绑定需要知道的全部现场」——组（拿档位与 `group_fingerprint`）、
-/// 两个成员（拿 memberId / uid / sessionId，也是 `find_pair_base` 的键）、两份**实时正文
-/// 内容**（分别喂 `member_binding` 算 raw/normalized 摘要与条数）、基线（拿 total_digest 与
-/// 条数）、判定结果、归档状态。函数体只做一件事：把两组「成员 + 内容」分别投影成
-/// `PreviewMemberBinding` 再交给 [`build_binding`]。参数名与 `PreviewBinding` 的字段来源
-/// 一一对应，所以 8 处调用点（预览入口、执行前核对与用例）都能一眼看出自己给的是哪一侧。
+/// # 参数分组的由来
 ///
-/// **影响**：`source_member` / `target_member`（`&LinkMember`）与 `source_content` /
-/// `target_content`（`&ContentState`）是**两对同类型相邻参数**，写反不会编译错。写反后
+/// 曾经是 8 个平铺参数、靠 clippy 的 `too_many_arguments` 豁免（R13 技术债轮登记）。
+/// 本轮按当时的「后续计划」收成 [`PreviewInput`]，签名降到 1 个参数，豁免删除。
+///
+/// **被收掉的风险**：`source_member` / `target_member`（`&LinkMember`）与 `source_content` /
+/// `target_content`（`&ContentState`）原本是**两对同类型相邻参数**，写反不会编译错。写反后
 /// `raw_digest` / `normalized_digest` / `record_count` 会在两侧对调，预览因此给出「目标有
 /// 新增、可快进」而执行时按真实方向判成 `behind` 或 `previewStale`（用户刚点的预览直接
 /// 作废）；更糟的是 `source_status` / `target_status` 对调会把「该归档哪一侧」搞错。
-/// 兜底：`session_link::preview` 的凭据核对（执行前用同一函数重算并与预览凭据逐项比对）
-/// 与 `session/tests/sync.rs` 的预览判定用例。
-///
-/// **后续计划**：加第九个输入（例如目标空间偏好）时，先把「成员 + 内容」这两对收成
-/// `Side<'a, T> { member, content }`（它们本来就是一对，分开传才有写反的空间），
-/// 签名降到 6 个，本 allow 即可删除。
-///
-/// **登记位置**：本段注释 + `AGENTS.md` 第 9 节「已登记例外索引」表。
-#[allow(clippy::too_many_arguments)]
+/// 现在成员与内容绑在同一个 [`Side`] 里，`source` / `target` 各自字段成对赋值，写反在
+/// 语法上就写不出来。
+/// 原有兜底不变：`session_link::preview` 的凭据核对（执行前用同一函数重算并与预览凭据
+/// 逐项比对）与 `session/tests/sync.rs` 的预览判定用例。
 pub(in crate::modules::session) fn live_preview_binding(
-    group: &LinkGroup,
-    source_member: &LinkMember,
-    target_member: &LinkMember,
-    source_content: &ContentState,
-    target_content: &ContentState,
-    baseline: &BaselineState,
-    verdict: SyncVerdict,
-    archive: &PreviewArchiveState,
+    input: PreviewInput<'_, ContentState>,
 ) -> PreviewBinding {
     build_binding(
-        group,
-        source_member,
-        target_member,
-        member_binding(source_member, source_content),
-        member_binding(target_member, target_content),
-        baseline,
-        verdict,
-        archive,
+        &input,
+        member_binding(input.source.member, input.source.content),
+        member_binding(input.target.member, input.target.content),
     )
 }
 
@@ -154,81 +167,58 @@ pub(in crate::modules::session) fn live_preview_binding(
 /// 两种来源产出的 `raw_digest` / `normalized_digest` / `record_count` 同口径，
 /// 因此预览凭据在执行前核对时仍然逐项可比。
 ///
-/// # 为什么这里允许 `too_many_arguments`（8 个参数）
+/// # 参数分组的由来
 ///
-/// **理由**：与 [`live_preview_binding`] 是同一份现场、同一份装配（`build_binding`），只是
-/// 成员摘要来自指纹缓存（`&FingerprintedContent`，没有正文）而不是实时内容。两份签名必须
-/// **逐位同形**，否则「缓存命中」与「读正文」两条路会在凭据核对时给出不可比的绑定；保持
-/// 同形比让其中一个变形更好审查。生产调用点只有 1 处（预览判定的缓存命中分支）。
+/// 与 [`live_preview_binding`] 一起收口（R13 技术债轮的「后续计划」）：两者现在接受
+/// **同一个** [`PreviewInput`]，只是 `T` 从 [`ContentState`] 换成 [`FingerprintedContent`]。
+/// 「逐位同形」由此从人工约定变成编译期事实——签名不再有两份可比错的地方，豁免随之删除。
 ///
-/// **影响**：`source_content` / `target_content` 是相邻同类型参数，写反后缓存命中的预览
-/// 给出反向判定（「预览说可快进、执行说已落后」）。这类错**不会被类型系统发现**：指纹口径
-/// 与正文口径刻意同形，正是为了让两条路可以互换，代价就是实参写反也同形。另一层保护是
-/// `FingerprintedContent` 与 `ContentState` 类型不同，因此「把 live 版的实参直接抄过来」
-/// 是编译错。兜底：`session_link` 的指纹缓存用例断言「同一份正文的两种来源摘要相同」，
+/// **被收掉的风险**：`source_content` / `target_content` 原本是相邻同类型参数，写反后缓存
+/// 命中的预览给出反向判定（「预览说可快进、执行说已落后」）。这类错**不会被类型系统
+/// 发现**：指纹口径与正文口径刻意同形，正是为了让两条路可以互换，代价就是实参写反也同形。
+/// 现在两侧内容各自绑在 `Side` 里，无法互换。另一层保护不变：`FingerprintedContent` 与
+/// `ContentState` 类型不同，因此「把 live 版的实参直接抄过来」是编译错。
+/// 原有兜底不变：`session_link` 的指纹缓存用例断言「同一份正文的两种来源摘要相同」，
 /// 方向写反会让两侧摘要落到错误的一侧而断言不等。
-///
-/// **后续计划**：与 [`live_preview_binding`] 一起收口——届时把「成员 + 内容」抽成
-/// `Side<'a, T>`，两份函数合并为一份泛型装配（`T` 分别取 `ContentState` /
-/// `FingerprintedContent`），本 allow 与那一处的 allow 同时删除。
-///
-/// **登记位置**：本段注释 + `AGENTS.md` 第 9 节「已登记例外索引」表。
-#[allow(clippy::too_many_arguments)]
-fn fingerprint_preview_binding(
-    group: &LinkGroup,
-    source_member: &LinkMember,
-    target_member: &LinkMember,
-    source_content: &FingerprintedContent,
-    target_content: &FingerprintedContent,
-    baseline: &BaselineState,
-    verdict: SyncVerdict,
-    archive: &PreviewArchiveState,
-) -> PreviewBinding {
+fn fingerprint_preview_binding(input: PreviewInput<'_, FingerprintedContent>) -> PreviewBinding {
     build_binding(
-        group,
-        source_member,
-        target_member,
-        fingerprint_binding(source_member, source_content),
-        fingerprint_binding(target_member, target_content),
-        baseline,
-        verdict,
-        archive,
+        &input,
+        fingerprint_binding(input.source.member, input.source.content),
+        fingerprint_binding(input.target.member, input.target.content),
     )
 }
 
 /// 预览绑定的唯一装配点：成员摘要与判定结果都由调用方给齐。
 ///
-/// # 为什么这里允许 `too_many_arguments`（8 个参数）
+/// # 参数分组的由来
 ///
-/// **理由**：本函数是 `PreviewBinding` 的**唯一**写入点，参数与返回结构的字段逐项对应
-/// （`group` → variant / group_id / group_fingerprint，`source`/`target` → 两侧摘要，
-/// `baseline` → baseline_total_digest / baseline_record_count，`verdict`，
-/// `archive` → source_status / target_status / archive_action）。抽成参数结构体就等于把
-/// `PreviewBinding` 再抄一遍，还会让「哪两个字段必须来自同一侧」变得不可见；生产调用点
-/// 只有 [`live_preview_binding`] 与 [`fingerprint_preview_binding`] 两处。
+/// 曾经是 8 个平铺参数、靠 clippy 的 `too_many_arguments` 豁免（R13 技术债轮登记）。
+/// 本轮与两个入口一起收口：现场（组 / 两侧 / 基线 / 判定 / 归档）走 [`PreviewInput`]，
+/// 只剩「两侧已算好的成员摘要」两个位置参数——它们与 `PreviewBinding.source` /
+/// `PreviewBinding.target` 一一对应，保留位置参数正是为了让这一对应一眼可见。
+/// 签名从 8 个降到 3 个，豁免删除。
 ///
-/// **影响**：`source: PreviewMemberBinding` 与 `target: PreviewMemberBinding` 是同类型相邻
-/// 参数，写反了编译通过——结果是「两侧摘要对调、基线却仍按 `source_member`/`target_member`
-/// 找」，构造出一条自相矛盾的绑定（基线是 A-B 的，摘要却是 B / A 的）。它不会当场报错，
-/// 而是在执行前核对时被判 `previewStale`，把用户刚点的预览整批作废（重试也还是错）。
-/// 兜底：`session_link::preview` 的凭据绑定用例与 `session/tests/sync.rs` 的预览用例
-/// 都会断言两侧摘要分别来自哪一侧。
-///
-/// **后续计划**：与上面两个入口一起收口成 `PreviewInput`（含 `Side` 二元组），本函数签名
-/// 会变成 `fn build_binding(input: PreviewInput) -> PreviewBinding`，allow 同时删除。
-///
-/// **登记位置**：本段注释 + `AGENTS.md` 第 9 节「已登记例外索引」表。
-#[allow(clippy::too_many_arguments)]
-fn build_binding(
-    group: &LinkGroup,
-    source_member: &LinkMember,
-    target_member: &LinkMember,
+/// **被收掉的风险**：`source: PreviewMemberBinding` 与 `target: PreviewMemberBinding` 原本
+/// 与现场参数混在同一个 8 参列表里，写反了编译通过——结果是「两侧摘要对调、基线却仍按
+/// `source_member`/`target_member` 找」，构造出一条自相矛盾的绑定（基线是 A-B 的，摘要
+/// 却是 B / A 的）。它不会当场报错，而是在执行前核对时被判 `previewStale`，把用户刚点的
+/// 预览整批作废（重试也还是错）。现在 `input` 里的成员方向是结构化的（`input.source` /
+/// `input.target`），`find_pair_base` 的键直接取自同一侧，摘要与基线的方向不可能分叉。
+/// 原有兜底不变：`session_link::preview` 的凭据绑定用例与 `session/tests/sync.rs` 的预览
+/// 用例都会断言两侧摘要分别来自哪一侧。
+fn build_binding<T>(
+    input: &PreviewInput<'_, T>,
     source: PreviewMemberBinding,
     target: PreviewMemberBinding,
-    baseline: &BaselineState,
-    verdict: SyncVerdict,
-    archive: &PreviewArchiveState,
 ) -> PreviewBinding {
+    let PreviewInput {
+        group,
+        source: source_side,
+        target: target_side,
+        baseline,
+        verdict,
+        archive,
+    } = input;
     PreviewBinding {
         variant: group.variant,
         group_id: group.id.clone(),
@@ -237,13 +227,13 @@ fn build_binding(
         target,
         baseline_ref: session_link::find_pair_base(
             group,
-            &source_member.member_id,
-            &target_member.member_id,
+            &source_side.member.member_id,
+            &target_side.member.member_id,
         )
         .map(|pair| pair.baseline_ref.clone()),
         baseline_total_digest: baseline.ready().map(|record| record.total_digest.clone()),
         baseline_record_count: baseline.ready().map(|record| record.record_count),
-        verdict,
+        verdict: *verdict,
         source_status: archive.source_status.clone(),
         target_status: archive.target_status.clone(),
         archive_action: archive.action.clone(),
@@ -949,16 +939,20 @@ pub(in crate::modules::session) fn preview_group_item(
         item["archiveAction"] = json!(action);
     }
     if actionable {
-        let binding = fingerprint_preview_binding(
+        let binding = fingerprint_preview_binding(PreviewInput {
             group,
-            source_member,
-            target_member,
-            &source_content,
-            &target_content,
-            &baseline,
-            decision.verdict,
-            &archive,
-        );
+            source: Side {
+                member: source_member,
+                content: &source_content,
+            },
+            target: Side {
+                member: target_member,
+                content: &target_content,
+            },
+            baseline: &baseline,
+            verdict: decision.verdict,
+            archive: &archive,
+        });
         match session_link::save_preview_token(store_paths, binding) {
             Ok(preview_id) => item["previewToken"] = json!(preview_id),
             Err(error) => {

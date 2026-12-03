@@ -400,20 +400,20 @@ pub(super) fn recover_copy_operation(
             if operation.phase >= OpPhase::DbWritten {
                 return needs("目标会话记录丢失，已停止恢复".to_string(), false);
             }
-            match insert_session_copy(
-                read_paths,
-                paths,
-                &operation.target.session_id,
-                &operation.source.session_id,
-                &operation.source.uid,
-                &operation.target.uid,
-                operation.aux_skipped,
+            match insert_session_copy(CopyRowInput {
+                source_paths: read_paths,
+                target_paths: paths,
+                source_session_id: &operation.source.session_id,
+                target_session_id: &operation.target.session_id,
+                source_uid: &operation.source.uid,
+                target_uid: &operation.target.uid,
+                ignore_aux: operation.aux_skipped,
                 // R6-08：恢复重放沿用默认口径（不搬来源历史消耗）。`Operation` 里没有这个
                 // 字段（不扩持久化契约）：生产路径从不打开 `copy_usage`，默认值就是新语义。
-                false,
-                !operation.aux_skipped,
+                copy_usage: false,
+                copy_interruptions: !operation.aux_skipped,
                 body_latest_at,
-            ) {
+            }) {
                 Ok(DbCopyOutcome::Inserted { .. }) => {}
                 Ok(outcome) => {
                     let error = format!("会话记录保存失败（{outcome:?}），保留操作待重试");
