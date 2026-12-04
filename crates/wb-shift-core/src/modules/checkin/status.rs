@@ -107,7 +107,8 @@ async fn checkin_request_once_with_account(
     if is_unauthorized(&resp)
         && crate::modules::refresh::should_retry_refresh_on_unauthorized(&working_account)
     {
-        let refreshed = refresh_account_token(working_account).await;
+        let refreshed =
+            refresh_account_token_with_trigger(working_account, RefreshTrigger::Checkin).await;
         let headers = build_auth_headers(&refreshed);
         resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
         working_account = refreshed;
