@@ -27,10 +27,18 @@ export function AccountCreditSection({ account, compact, credit, creditLoading, 
   const resources = creditResources(credit);
   const visibleResources = resources.slice(0, 2);
   const expiringAmount = credit?.ok ? credit.expiringSoonRemaining ?? 0 : 0;
+  const reloginReason = account.needsReloginReason?.trim();
   return (
     <>
       <section className={cn("flex min-w-0 flex-1 flex-col", compact ? "px-3.5 pb-4 pt-3" : "px-5 pb-5 pt-4")}>
-        {creditLoading ? (
+        {account.needsRelogin ? (
+          <div className="flex min-w-0 items-start gap-2 py-3 text-sm text-danger">
+            <Coins className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <p className="min-w-0 break-words">
+              {reloginReason ? `需重新登录：${reloginReason}` : "需重新登录"}
+            </p>
+          </div>
+        ) : creditLoading ? (
           <div className="flex items-center gap-2 py-3 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />积分查询中…</div>
         ) : !credit ? (
           <div className="py-3 text-sm text-muted-foreground">等待积分数据…</div>

@@ -3,9 +3,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { creditBarTones } from "@/lib/credit-bar-palette";
-import type { CreditResource } from "@/lib/types";
+import type { AccountMeta, CreditResource } from "@/lib/types";
 
-import { CreditResourceRow } from "./credit-section";
+import { AccountCreditSection, CreditResourceRow } from "./credit-section";
 
 /**
  * 账号卡片「到期」文字与积分条同档（R10-06 / issue #50）。
@@ -22,6 +22,33 @@ import { CreditResourceRow } from "./credit-section";
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const TONES = creditBarTones("theme");
+
+it("账号需重登时，卡片正文优先显示真实续期拒绝原因", () => {
+  const account: AccountMeta = {
+    id: "fixture-account",
+    uid: null,
+    email: null,
+    nickname: null,
+    enterpriseName: null,
+    expiresAt: null,
+    refreshExpiresAt: null,
+    refreshedAt: null,
+    createdAt: null,
+    needsRelogin: true,
+    needsReloginReason: "续期被拒（code=12153）：refresh token revoked",
+  };
+  const html = renderToStaticMarkup(createElement(AccountCreditSection, {
+    account,
+    compact: false,
+    credit: { ok: false, error: "登录已失效，需要重新登录" },
+    creditLoading: true,
+    name: "测试账号",
+  }));
+
+  expect(html).toContain(`需重新登录：${account.needsReloginReason}`);
+  expect(html).not.toContain("登录已失效，需要重新登录");
+  expect(html).not.toContain("积分查询中");
+});
 
 function resource(expireAt: number | null, expiringSoon = false, expired = false): CreditResource {
   return {
