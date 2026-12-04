@@ -6522,6 +6522,7 @@ dependencies = [
  "uuid",
  "wb-shift-core",
  "windows-sys 0.52.0",
+ "winreg 0.10.1",
 ]
 
 [[package]]

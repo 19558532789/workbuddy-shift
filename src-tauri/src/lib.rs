@@ -6,6 +6,8 @@ mod instance_lock;
 #[cfg(desktop)]
 mod tray;
 mod update_service;
+#[cfg(target_os = "windows")]
+mod windows_autostart;
 
 use std::time::Duration;
 use tauri::Emitter;
@@ -216,10 +218,13 @@ pub fn run() {
 
     #[cfg(desktop)]
     {
-        builder = builder.plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            Some(vec![tray::SILENT_STARTUP_ARG]),
-        ));
+        let autostart = tauri_plugin_autostart::Builder::new()
+            .app_name(commands::STARTUP_APP_NAME)
+            .arg(tray::SILENT_STARTUP_ARG);
+        #[cfg(target_os = "macos")]
+        let autostart =
+            autostart.macos_launcher(tauri_plugin_autostart::MacosLauncher::LaunchAgent);
+        builder = builder.plugin(autostart.build());
         builder = builder.on_window_event(tray::on_window_event);
     }
 
