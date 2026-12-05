@@ -78,6 +78,7 @@ beforeEach(() => {
     creditMap: {},
     creditLoadingMap: {},
     creditUpdatedAtMap: {},
+    creditFailureMap: {},
     refreshingCredits: false,
     lastCreditRefreshAt: 0,
   });
@@ -103,8 +104,10 @@ describe("loadCredits：成功才推进 creditUpdatedAtMap", () => {
     await useAccountsStore.getState().refreshCredits(["a"]);
 
     const state = useAccountsStore.getState();
-    // 失败结果本身仍写进 `creditMap`（错误文案要用），但时间戳不动。
-    expect(state.creditMap.a).toMatchObject({ ok: false, error: "boom" });
+    // Q17 起失败**不写** `creditMap`：那里只放最后一次成功结果。
+    expect(state.creditMap.a).toBeUndefined();
+    // 失败改记在 `creditFailureMap`（文案 / 次数 / 下次重试时刻）。
+    expect(state.creditFailureMap.a).toMatchObject({ kind: "unknown", detail: "boom", attempts: 1 });
     expect(state.creditUpdatedAtMap.a).toBe(500);
   });
 
@@ -116,7 +119,8 @@ describe("loadCredits：成功才推进 creditUpdatedAtMap", () => {
     await useAccountsStore.getState().refreshCredits(["a"]);
 
     const state = useAccountsStore.getState();
-    expect(state.creditMap.a).toMatchObject({ ok: false, error: "ipc down" });
+    expect(state.creditMap.a).toBeUndefined();
+    expect(state.creditFailureMap.a).toMatchObject({ detail: "ipc down" });
     expect(state.creditUpdatedAtMap.a).toBe(500);
   });
 });
@@ -214,5 +218,153 @@ describe("deleteAccount：在途响应不得给已删账号写回数据", () => 
     const state = useAccountsStore.getState();
     expect(state.creditMap.a).toBeUndefined();
     expect(state.creditUpdatedAtMap.a).toBeUndefined();
+  });
+
+  it("删除账号时连失败记录一起清掉（否则横幅里会留下不存在的账号）", async () => {
+    mocks.deleteAccount.mockResolvedValue(undefined);
+    mocks.getCreditExpiry.mockResolvedValue({ ok: false, error: "error sending request for url (https://example.com)" });
+    await useAccountsStore.getState().refreshCredits(["a"]);
+    expect(useAccountsStore.getState().creditFailureMap.a).toBeDefined();
+
+    await useAccountsStore.getState().deleteAccount("a");
+
+    expect(useAccountsStore.getState().creditFailureMap.a).toBeUndefined();
+  });
+});
+
+/**
+ * Q17：一次网络抖动不能把卡片整块数字换成红色英文错误。
+ *
+ * 这一组锁的是清单拍板的三件事：
+ * 1. `creditMap` 只存**最后一次成功**结果，失败不覆盖它；
+ * 2. 失败另记 `creditFailureMap`（分级文案 + 连续次数 + 下次重试时刻），
+ *    退避 30s → 60s → … 30m 封顶，成功清零；
+ * 3. 手动刷新重置退避，自动重试只打「已经到点」的账号。
+ */
+describe("Q17 积分失败：保留旧数据 + 分级 + 退避重试", () => {
+  const NETWORK_ERROR = "error sending request for url (https://www.example.com/v1/user/usage)";
+
+  it("失败保留上一次成功数据，只多一条失败记录", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1_000);
+    mocks.getCreditExpiry.mockResolvedValueOnce(creditOk(640));
+    await useAccountsStore.getState().refreshCredits(["a"]);
+    expect(useAccountsStore.getState().creditMap.a).toMatchObject({ totalRemaining: 640 });
+
+    vi.spyOn(Date, "now").mockReturnValue(2_000);
+    mocks.getCreditExpiry.mockResolvedValueOnce({ ok: false, error: NETWORK_ERROR });
+    await useAccountsStore.getState().refreshCredits(["a"], { silent: true });
+
+    const state = useAccountsStore.getState();
+    // 数字还在（这就是用户看到的那组数字）。
+    expect(state.creditMap.a).toMatchObject({ ok: true, totalRemaining: 640 });
+    // 时间戳仍是上一次成功的时刻，不是这次失败的尝试时刻。
+    expect(state.creditUpdatedAtMap.a).toBe(1_000);
+    expect(state.creditFailureMap.a).toMatchObject({
+      kind: "network",
+      message: "网络连接失败，正在自动重试",
+      at: 2_000,
+      attempts: 1,
+    });
+  });
+
+  it("连续失败按 30s → 60s 递增退避，且抖动有上限", async () => {
+    const nowSpy = vi.spyOn(Date, "now");
+    mocks.getCreditExpiry.mockResolvedValue({ ok: false, error: NETWORK_ERROR });
+
+    nowSpy.mockReturnValue(1_000);
+    await useAccountsStore.getState().refreshCredits(["a"], { silent: true });
+    const first = useAccountsStore.getState().creditFailureMap.a;
+    expect(first.attempts).toBe(1);
+    expect(first.nextRetryAt - first.at).toBeGreaterThanOrEqual(30_000);
+    expect(first.nextRetryAt - first.at).toBeLessThanOrEqual(34_500);
+
+    nowSpy.mockReturnValue(2_000);
+    await useAccountsStore.getState().refreshCredits(["a"], { silent: true });
+    const second = useAccountsStore.getState().creditFailureMap.a;
+    expect(second.attempts).toBe(2);
+    expect(second.nextRetryAt - second.at).toBeGreaterThanOrEqual(60_000);
+    expect(second.nextRetryAt - second.at).toBeLessThanOrEqual(69_000);
+  });
+
+  it("成功后清空失败记录并复位退避", async () => {
+    mocks.getCreditExpiry.mockResolvedValue({ ok: false, error: NETWORK_ERROR });
+    await useAccountsStore.getState().refreshCredits(["a"], { silent: true });
+    await useAccountsStore.getState().refreshCredits(["a"], { silent: true });
+    expect(useAccountsStore.getState().creditFailureMap.a?.attempts).toBe(2);
+
+    mocks.getCreditExpiry.mockResolvedValue(creditOk(88));
+    await useAccountsStore.getState().refreshCredits(["a"], { silent: true });
+
+    const state = useAccountsStore.getState();
+    expect(state.creditFailureMap.a).toBeUndefined();
+    expect(state.creditMap.a).toMatchObject({ totalRemaining: 88 });
+  });
+
+  it("用户手动刷新立刻重试并重置 attempts", async () => {
+    mocks.getCreditExpiry.mockResolvedValue({ ok: false, error: NETWORK_ERROR });
+    await useAccountsStore.getState().refreshCredits(["a"], { silent: true });
+    await useAccountsStore.getState().refreshCredits(["a"], { silent: true });
+    expect(useAccountsStore.getState().creditFailureMap.a?.attempts).toBe(2);
+
+    // 手动刷新（非静默）把次数清零，于是这次失败重新算第一次（30s 而不是 2m）。
+    await useAccountsStore.getState().refreshCredits(["a"]);
+
+    const failure = useAccountsStore.getState().creditFailureMap.a;
+    expect(failure?.attempts).toBe(1);
+    expect((failure?.nextRetryAt ?? 0) - (failure?.at ?? 0)).toBeLessThanOrEqual(34_500);
+  });
+
+  it("凭据失效（401）不排自动重试，文案指向重新登录", async () => {
+    mocks.getCreditExpiry.mockResolvedValue({ ok: false, error: "请求失败 (401)" });
+
+    await useAccountsStore.getState().refreshCredits(["a"]);
+
+    const failure = useAccountsStore.getState().creditFailureMap.a;
+    expect(failure).toMatchObject({ kind: "unauthorized", message: "登录状态异常，需要重新登录", nextRetryAt: 0 });
+  });
+
+  it("自动重试只打「已经到点」的账号，且不推进 lastCreditRefreshAt", async () => {
+    useAccountsStore.setState({
+      lastCreditRefreshAt: 777,
+      creditFailureMap: {
+        a: { kind: "network", message: "网络连接失败，正在自动重试", detail: "x", at: 1_000, attempts: 1, nextRetryAt: 5_000 },
+        b: { kind: "network", message: "网络连接失败，正在自动重试", detail: "y", at: 1_000, attempts: 1, nextRetryAt: 50_000 },
+      },
+    });
+    mocks.getCreditExpiry.mockResolvedValue(creditOk(10));
+
+    await useAccountsStore.getState().retryFailedCredits(10_000);
+
+    // 只有 a 到点。
+    expect(mocks.getCreditExpiry).toHaveBeenCalledTimes(1);
+    expect(mocks.getCreditExpiry).toHaveBeenCalledWith("a");
+    // 后台自愈不算「本轮全量刷新」，否则 onShow 的 30 分钟刷新会被无限推迟。
+    expect(useAccountsStore.getState().lastCreditRefreshAt).toBe(777);
+    expect(useAccountsStore.getState().creditFailureMap.a).toBeUndefined();
+    expect(useAccountsStore.getState().creditFailureMap.b).toBeDefined();
+  });
+
+  it("一个都没到点时自动重试不发请求", async () => {
+    useAccountsStore.setState({
+      creditFailureMap: {
+        a: { kind: "network", message: "网络连接失败，正在自动重试", detail: "x", at: 1_000, attempts: 1, nextRetryAt: 5_000 },
+      },
+    });
+
+    await useAccountsStore.getState().retryFailedCredits(1_500);
+
+    expect(mocks.getCreditExpiry).not.toHaveBeenCalled();
+  });
+
+  it("已有失败记录的账号不再被 ensureCredits 重复补拉（避免双请求）", async () => {
+    useAccountsStore.setState({
+      creditFailureMap: {
+        a: { kind: "network", message: "网络连接失败，正在自动重试", detail: "x", at: 1_000, attempts: 1, nextRetryAt: 5_000 },
+      },
+    });
+
+    await useAccountsStore.getState().ensureCredits(["a"]);
+
+    expect(mocks.getCreditExpiry).not.toHaveBeenCalled();
   });
 });

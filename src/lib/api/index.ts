@@ -7,6 +7,7 @@
 
 export * from "./core";
 export * from "./failure";
+export * from "./credit-failure";
 export * from "./diagnostics";
 export * from "./credential";
 export * from "./accounts";

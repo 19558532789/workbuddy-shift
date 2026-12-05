@@ -11,6 +11,7 @@ import { variantAppName, variantDownloadDomain } from "@/lib/variant";
 import { cn } from "@/lib/utils";
 
 import type { AccountsPageController } from "../hooks/use-accounts-page";
+import { CreditFailureNotice } from "./credit-failure-notice";
 
 function isWorkbuddyCurrent(account: AccountMeta, current: AppStatus["current"] | undefined): boolean {
   if (!current) return false;
@@ -108,7 +109,10 @@ export function AccountsGrid({
   );
 
   return (
-    <div className={cn("grid min-w-0 gap-5", compact ? "grid-cols-[repeat(auto-fit,minmax(min(100%,300px),1fr))]" : "grid-cols-[repeat(auto-fit,minmax(min(100%,340px),1fr))]")}>
+    <>
+      {/* 多账号同时失败时只出一条聚合提示（Q17）：避免整页红色，卡片只留轻量角标。 */}
+      <CreditFailureNotice />
+      <div className={cn("grid min-w-0 gap-5", compact ? "grid-cols-[repeat(auto-fit,minmax(min(100%,300px),1fr))]" : "grid-cols-[repeat(auto-fit,minmax(min(100%,340px),1fr))]")}>
       {/* 不要给这个网格加 items-start：它会覆盖 Grid 默认的 stretch，让同排卡片因内容长度不同而
           高低参差。卡片内部 article 是 flex-col、内容区是 flex-1，会自动吸收差额、footer 自动贴底对齐。 */}
       {orderedAccounts.map((account) => (
@@ -172,6 +176,7 @@ export function AccountsGrid({
           }
         />
       ))}
-    </div>
+      </div>
+    </>
   );
 }

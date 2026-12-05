@@ -4,8 +4,15 @@ import { describe, expect, it } from "vitest";
 
 import { creditBarTones } from "@/lib/credit-bar-palette";
 import type { AccountMeta, CreditExpiry, CreditResource } from "@/lib/types";
+import type { CreditFailureState } from "@/stores/accounts";
 
-import { AccountCreditSection, CreditResourceRow } from "./credit-section";
+import {
+  AccountCreditSection,
+  CreditResourceRow,
+  CreditSectionBody,
+  creditFailureHint,
+  creditFailureView,
+} from "./credit-section";
 
 /**
  * 账号卡片「到期」文字与积分条同档（R10-06 / issue #50）。
@@ -194,5 +201,176 @@ describe("AccountCreditSection：刷新中保留已显示的数字", () => {
     const html = render({ credit: undefined, creditLoading: false });
     expect(html).toContain("等待积分数据");
     expect(html).not.toContain("积分查询中");
+  });
+});
+
+/**
+ * Q17：一次网络抖动不能让整块数字变成红色英文错误。
+ *
+ * 现场证据（问题清单）：卡片积分区出现 `error sending request for url (https://www.codeb…`，
+ * 红色、被截断，十几张卡同时出现，用户误以为账号集体掉登录。
+ * 这里锁住修好之后的三条展示口径：
+ * 1. 有旧数据 + 本次失败 → **数字一个都不动**，只多一条中文提示；
+ * 2. 没有旧数据 + 失败 → 显示归类后的中文，原文只进 `title`；
+ * 3. 凭据失效 → 指向「重新登录」，不再说「正在重试」。
+ *
+ * 渲染走纯展示的 `CreditSectionBody`（`AccountCreditSection` 的装配层只是从 store 取
+ * 本账号失败态再透传）：SSR 下 zustand 的 `getServerSnapshot` 读初始 state，`setState`
+ * 在 `renderToStaticMarkup` 里不可见，失败态只能由入参注入。
+ */
+describe("CreditSectionBody：失败保留旧数字并分级提示（Q17）", () => {
+  const ACCOUNT = { id: "acc-q17", isEnterprise: false } as AccountMeta;
+  const NAME = "测试账号";
+  const RAW = "error sending request for url (https://www.example.com/v1/user/usage)";
+
+  function credit(): CreditExpiry {
+    return {
+      ok: true,
+      accountId: ACCOUNT.id,
+      totalCapacity: 1000,
+      totalRemaining: 640,
+      resources: [resource(Date.now() + 7 * DAY_MS)],
+    };
+  }
+
+  function failure(kind: "network" | "unauthorized", nextRetryAt: number): CreditFailureState {
+    return {
+      kind,
+      message: kind === "network" ? "网络连接失败，正在自动重试" : "登录状态异常，需要重新登录",
+      detail: RAW,
+      at: Date.now(),
+      attempts: 1,
+      nextRetryAt,
+    };
+  }
+
+  function render(props: {
+    credit?: CreditExpiry;
+    creditLoading?: boolean;
+    creditUpdatedAt?: number;
+    failure?: CreditFailureState;
+  }): string {
+    return renderToStaticMarkup(
+      createElement(CreditSectionBody, { account: ACCOUNT, compact: false, name: NAME, ...props }),
+    );
+  }
+
+  it("有旧数据 + 本次失败 → 数字还在，只多一条中文提示", () => {
+    const updatedAt = new Date(2026, 0, 1, 18, 33).getTime();
+
+    const html = render({
+      credit: credit(),
+      creditUpdatedAt: updatedAt,
+      failure: failure("network", updatedAt + 30_000),
+    });
+
+    // 数字与积分包还在。
+    expect(html).toContain("640");
+    expect(html).toContain("积分包");
+    // 多出来的只有那条中文提示，且带「更新于 X」——旧数据不能让用户误以为是最新的。
+    expect(html).toContain("更新于 18:33 · 本次刷新失败，正在重试");
+    // 英文原文不上屏，只在 title 里可查。
+    expect(html).not.toContain(">error sending request");
+    expect(html).toContain(RAW);
+  });
+
+  it("有旧数据 + 本次失败 → 提示用 warning 色，不是红色大块", () => {
+    const html = render({
+      credit: credit(),
+      creditUpdatedAt: Date.now(),
+      failure: failure("network", Date.now() + 30_000),
+    });
+
+    expect(html).toContain("text-warning");
+    // 数字本身不带 danger 色（红色只留给「凭据失效」与「需重新登录」）。
+    expect(html).not.toContain("text-danger");
+  });
+
+  it("没有旧数据 + 网络失败 → 中文结论，不出现 reqwest 原文与 URL", () => {
+    const html = render({
+      credit: undefined,
+      creditLoading: false,
+      failure: failure("network", Date.now() + 30_000),
+    });
+    // 去掉标签后的可见文本：原文与 URL 只允许出现在 `title` 属性里，不允许上屏。
+    const visibleText = html.replace(/<[^>]*>/g, "");
+
+    expect(visibleText).toContain("网络连接失败，正在自动重试");
+    expect(visibleText).not.toContain("error sending request");
+    expect(visibleText).not.toContain("https://");
+    expect(visibleText).not.toContain("等待积分数据");
+    // 排障需要原文时仍可 hover 到：它被搬进 `title`，不是被丢掉了。
+    expect(html).toContain(`title="${RAW}"`);
+  });
+
+  it("没有旧数据 + 凭据失效 → 「登录状态异常，需要重新登录」，用 danger 色", () => {
+    const html = render({ credit: undefined, creditLoading: false, failure: failure("unauthorized", 0) });
+
+    expect(html).toContain("登录状态异常，需要重新登录");
+    expect(html).toContain("text-danger");
+    expect(html).not.toContain("正在重试");
+  });
+
+  it("有旧数据 + 凭据失效 → 数字还在，提示指向重新登录而不是「正在重试」", () => {
+    const html = render({
+      credit: credit(),
+      creditUpdatedAt: Date.now(),
+      failure: failure("unauthorized", 0),
+    });
+
+    expect(html).toContain("640");
+    expect(html).toContain("登录状态异常，需要重新登录");
+    expect(html).not.toContain("正在重试");
+  });
+
+  it("刷新中 + 失败：转圈、数字、提示三者同时存在（互不取代）", () => {
+    const html = render({
+      credit: credit(),
+      creditLoading: true,
+      creditUpdatedAt: Date.now(),
+      failure: failure("network", Date.now() + 30_000),
+    });
+
+    expect(html).toContain('aria-label="正在刷新积分"');
+    expect(html).toContain("640");
+    expect(html).toContain("本次刷新失败，正在重试");
+    expect(html).not.toContain("积分查询中");
+  });
+
+  it("没有任何失败记录时不出现失败提示", () => {
+    const html = render({ credit: credit(), creditUpdatedAt: Date.now() });
+    expect(html).not.toContain("本次刷新失败");
+    expect(html).not.toContain("正在自动重试");
+  });
+});
+
+describe("creditFailureView / creditFailureHint：展示口径的纯函数", () => {
+  it("store 里的失败态优先，凭据失效标记为 danger 且不再重试", () => {
+    const view = creditFailureView(
+      { kind: "unauthorized", message: "登录状态异常，需要重新登录", detail: "raw", at: 1, attempts: 1, nextRetryAt: 0 },
+      undefined,
+    );
+    expect(view).toMatchObject({ danger: true, retrying: false, message: "登录状态异常，需要重新登录" });
+  });
+
+  it("历史入参（credit.ok === false）也会被即时归类，不用等 store", () => {
+    const view = creditFailureView(undefined, { ok: false, error: "error sending request for url (https://example.com)" });
+    expect(view).toMatchObject({ danger: false, retrying: true, message: "网络连接失败，正在自动重试" });
+    expect(view?.detail).toContain("error sending request");
+  });
+
+  it("成功数据 + 无失败 → 没有任何失败视图", () => {
+    expect(creditFailureView(undefined, { ok: true, totalRemaining: 1 })).toBeUndefined();
+  });
+
+  it("提示文案总是带「更新于 X」，避免旧数字被当成最新值", () => {
+    const updatedAt = new Date(2026, 0, 1, 9, 5).getTime();
+    const view = { message: "网络连接失败，正在自动重试", detail: "", danger: false, retrying: true };
+    expect(creditFailureHint(view, updatedAt)).toBe("更新于 09:05 · 本次刷新失败，正在重试");
+  });
+
+  it("没有时间戳时退化成「上次数据可能已过期」，不显示「更新于 —」", () => {
+    const view = { message: "暂时无法获取积分", detail: "", danger: false, retrying: true };
+    expect(creditFailureHint(view, undefined)).toBe("上次数据可能已过期 · 本次刷新失败，正在重试");
   });
 });
