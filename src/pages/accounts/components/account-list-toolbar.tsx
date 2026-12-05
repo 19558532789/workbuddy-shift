@@ -38,7 +38,9 @@ interface Props {
    */
   keepaliveCount: number;
   /**
-   * 本档位里被**保活排除名单**（Q5）跳过的账号数：`> 0` 时按钮文案补「（已跳过 N 个）」。
+   * 本档位里被**保活排除名单**（Q5）跳过的账号数：`> 0` 时并进按钮括号，
+   * 文案读作「续期当前档位（5 个账号，已跳过 2 个）」—— 两个数同源（本档位可见账号），
+   * 所以放同一对括号里；为 `0` 时只剩「（5 个账号）」，不带一个空后缀。
    *
    * 缺省 `0` = 「没有账号被排除」。做成可选（而不是必填）是为了两件事：
    * 1. 老调用方（还没接这个计数的页面 / 单测里的旧 props）不需要跟着改；
@@ -153,7 +155,21 @@ export function AccountListToolbar({
   }, [cooldownSeconds]);
 
   const keepaliveCoolingDown = cooldownSeconds > 0;
-  const excludedLabel = keepaliveExcludedCount > 0 ? `（已跳过 ${keepaliveExcludedCount} 个）` : "";
+  /**
+   * 按钮上的范围文案（Q5 + Q7，**单一对括号**）。
+   *
+   * 「N 个账号」是候选数，「已跳过 M 个」是其中命中保活排除名单、这一轮不会发请求的个数 ——
+   * 两个数同源（都按本档位的可见账号算），所以并进同一对括号：`（5 个账号，已跳过 2 个）`
+   * 读作「5 个里有 2 个会跳过」。拆成两对并排括号（`（5）（已跳过 2 个）`）会被读成两件
+   * 不相干的事，用户会以为「跳过的那 2 个」不在那 5 个里面。
+   *
+   * 「逐个写回账号库」**不进按钮**：tooltip 与确认框里都已经讲了这件事，塞进来按钮会重新
+   * 变长，375px 那一排要多折一行。
+   */
+  const scopeLabel =
+    keepaliveExcludedCount > 0
+      ? `当前档位（${keepaliveCount} 个账号，已跳过 ${keepaliveExcludedCount} 个）`
+      : `当前档位（${keepaliveCount} 个账号）`;
 
   const onKeepaliveClick = () => {
     // 先定下静默期，再打开确认框：按钮立刻置灰，连点就进不来了。
@@ -340,7 +356,7 @@ export function AccountListToolbar({
                         ? "续期中…"
                         : keepaliveCoolingDown
                           ? `续期：${cooldownSeconds} 秒后可再次点击`
-                          : `续期当前档位（${keepaliveCount} 个账号，逐个写回账号库）${excludedLabel}`
+                          : `续期${scopeLabel}`
                     }
                     aria-busy={keepaliveBusy || undefined}
                   >
@@ -353,27 +369,15 @@ export function AccountListToolbar({
                       <>
                         <KeyRound />
                         {/*
-                          窄屏只留「续期」：数量写在确认框标题里，不挤掉按钮本身。
-                          「已跳过 N 个」（Q5）用 `hidden sm:inline` 挡在窄屏外——`aria-label`
-                          里始终带着它，信息不丢；375px 那一排按钮宁可折行，也不许溢出。
+                          窄屏只留「续期」：范围与跳过数在 `aria-label` 与确认框里都有，
+                          不必挤掉按钮本身。静默期把剩余秒数写在按钮上 —— 置灰若没有原因，
+                          用户只会反复点。
                         */}
                         <span>
                           续期
-                          <span className="hidden sm:inline">
-                            {/* 静默期里把剩余秒数写在按钮上：置灰若没有原因，用户只会反复点。 */}
-                            {keepaliveCoolingDown ? (
-                              <span className="tabular-nums">（{cooldownSeconds} 秒）</span>
-                            ) : (
-                              <>
-                                （<span className="tabular-nums">{keepaliveCount}</span>）
-                              </>
-                            )}
+                          <span className="hidden sm:inline tabular-nums">
+                            {keepaliveCoolingDown ? `（${cooldownSeconds} 秒）` : scopeLabel}
                           </span>
-                          {keepaliveExcludedCount > 0 && (
-                            <span className="hidden sm:inline text-muted-foreground">
-                              （已跳过 <span className="tabular-nums">{keepaliveExcludedCount}</span> 个）
-                            </span>
-                          )}
                         </span>
                       </>
                     )}
