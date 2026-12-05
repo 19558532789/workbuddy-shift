@@ -14,7 +14,15 @@ import {
 } from "@/components/ui/dialog";
 import * as api from "@/lib/api";
 import { DEFAULT_VARIANT, variantLabel } from "@/lib/variant";
-import type { ImportPreviewAccount, WbVariant } from "@/lib/types";
+import type { ImportPreviewAccount, ImportProbeResult, ImportResult, WbVariant } from "@/lib/types";
+
+/**
+ * 探活结论区一次最多渲染多少条。
+ *
+ * 导入 11 个账号时列表还能看，几百个就会把弹窗撑成一整屏；超出折叠成
+ * 「显示全部 N 条」按钮，用户要排查时再展开。
+ */
+const PROBE_LIST_LIMIT = 20;
 
 interface Props {
   open: boolean;
@@ -39,6 +47,135 @@ function previewLabel(a: ImportPreviewAccount): string {
   return asLabel(a.nickname) || asLabel(a.email) || asLabel(a.uid) || `第 ${a.index + 1} 项`;
 }
 
+/**
+ * 探活条目的展示名：昵称 → 邮箱 → uid → 账号 id 前 8 位 → 文件内序号。
+ *
+ * 逐级回退的理由与 [`previewLabel`] 相同（对象字段一律当空），但多一层 id：
+ * 探活条目来自**导入后的账号记录**，第三方号池的备份可能只有 id 没有昵称/邮箱，
+ * 这时「前 8 位 id」仍能让用户对上文件里的那一行。
+ */
+function probeLabel(p: ImportProbeResult): string {
+  const asLabel = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  return (
+    asLabel(p.nickname) ||
+    asLabel(p.email) ||
+    asLabel(p.uid) ||
+    asLabel(p.accountId).slice(0, 8) ||
+    `第 ${p.index + 1} 项`
+  );
+}
+
+/**
+ * 探活结论汇总（纯函数，便于单测）：失效 / 未知 / 有效 三个计数。
+ *
+ * 只认三个已知取值：后端将来新增状态时按「未知」以外的值忽略，不会被算进
+ * 「全部有效」——否则一个新状态就能把警告块吞掉。
+ */
+export function probeCounts(probes: readonly ImportProbeResult[]): {
+  invalid: number;
+  unknown: number;
+  valid: number;
+} {
+  let invalid = 0;
+  let unknown = 0;
+  let valid = 0;
+  for (const probe of probes) {
+    if (probe.status === "invalid") invalid += 1;
+    else if (probe.status === "unknown") unknown += 1;
+    else if (probe.status === "valid") valid += 1;
+  }
+  return { invalid, unknown, valid };
+}
+
+/**
+ * 从对话框状态算出 `api.importAccounts` 的三个实参。
+ *
+ * 第三参 `skipProbe` 就是「跳过有效性检查（离线导入）」：勾选即 `true`，后端会
+ * 完全跳过探活（不联网、不产生任何请求），行为与 Q25 改造前逐字一致。
+ *
+ * 为什么单独抽成纯函数：本工程的 Vitest 跑在 **node** 环境（`vitest.config.ts`），
+ * 没有 DOM，而 Radix `DialogContent` 走 Portal、`renderToStaticMarkup` 下产出空串，
+ * 「勾选复选框 → 传参」这一跳无法在组件级断言。抽出来后它至少是被用例钉住的，
+ * 而不是只靠评审看代码。
+ */
+export function importAccountsArgs(
+  fileText: string,
+  selected: Iterable<number>,
+  skipProbe: boolean,
+): [string, number[], boolean] {
+  return [fileText, [...selected], skipProbe];
+}
+
+/**
+ * 导入结果里的探活结论区（Q25）。
+ *
+ * 数据源是 `ImportResult.probes`：每个账号一条 `{ status, httpStatus, reason }`，
+ * 不含 token。三种形态：
+ * - 全部有效 → 一行绿色「N 个账号凭据有效」，不出现警告块；
+ * - 有失效 / 未知 → 警告块：先给两句汇总（失效 = 需重新登录；未知 = 未能探活），
+ *   再逐账号列出，最多 [`PROBE_LIST_LIMIT`] 条，超出折叠；
+ * - 没有探活结论（跳过检查 / 加密导入 / 旧后端）→ 不渲染任何东西。
+ *
+ * 刻意**不**把结论塞进 toast：一次导入可能有十几个失效账号，toast 会被挤成一团
+ * 且会自动消失，用户来不及核对。
+ */
+export function ImportProbeReport({ probes }: { probes: readonly ImportProbeResult[] }) {
+  const [expanded, setExpanded] = useState(false);
+  const { invalid, unknown, valid } = probeCounts(probes);
+  if (probes.length === 0) return null;
+
+  const problems = probes.filter((p) => p.status === "invalid" || p.status === "unknown");
+  if (problems.length === 0) {
+    return (
+      <p className="rounded-lg border border-success-border bg-success-soft px-3 py-2 text-xs text-success">
+        {valid} 个账号凭据有效。
+      </p>
+    );
+  }
+
+  const shown = expanded ? problems : problems.slice(0, PROBE_LIST_LIMIT);
+  return (
+    <div
+      className="space-y-2 rounded-lg border border-warning-border bg-warning-soft px-3 py-2 text-xs"
+      data-import-probe-report
+    >
+      {invalid > 0 && (
+        <p className="font-medium text-danger">
+          {invalid} 个账号的凭据已失效，需重新登录（仍已导入）。
+        </p>
+      )}
+      {unknown > 0 && (
+        <p className="text-warning-foreground">
+          {unknown} 个账号未能探活（网络或加密凭据），建议稍后手动刷新确认。
+        </p>
+      )}
+      <ul className="space-y-1">
+        {shown.map((probe) => (
+          <li key={probe.index} className="flex min-w-0 items-center gap-2">
+            <span className="min-w-0 flex-1 truncate" title={probeLabel(probe)}>
+              {probeLabel(probe)}
+            </span>
+            {probe.status === "invalid" ? (
+              <Badge variant="danger">需重新登录</Badge>
+            ) : (
+              <Badge variant="warning">未探活</Badge>
+            )}
+          </li>
+        ))}
+      </ul>
+      {!expanded && problems.length > PROBE_LIST_LIMIT && (
+        <button
+          type="button"
+          className="cursor-pointer text-primary hover:underline"
+          onClick={() => setExpanded(true)}
+        >
+          显示全部 {problems.length} 条
+        </button>
+      )}
+    </div>
+  );
+}
+
 /** 导入账号弹框：选 JSON 文件 → 后端解析预览 → 勾选账号 → 导入合并。 */
 export function ImportAccountsDialog({
   open,
@@ -54,6 +191,10 @@ export function ImportAccountsDialog({
   const [parsing, setParsing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  /** Q25：跳过有效性检查（离线导入），默认不勾 = 探活开。 */
+  const [skipProbe, setSkipProbe] = useState(false);
+  /** 导入结果（含逐账号探活结论）；非空即「已导入，等待用户看完再关窗」。 */
+  const [result, setResult] = useState<(ImportResult & { encrypted: number }) | null>(null);
 
   useEffect(() => {
     if (open) {
@@ -64,6 +205,8 @@ export function ImportAccountsDialog({
       setParsing(false);
       setBusy(false);
       setError("");
+      setSkipProbe(false);
+      setResult(null);
     }
   }, [open]);
 
@@ -121,9 +264,17 @@ export function ImportAccountsDialog({
     try {
       // 所选账号中的加密凭据数：随导入结果上报，供宿主附加能力限制提醒。
       const encrypted = preview.filter((a) => selected.has(a.index) && a.encrypted).length;
-      const res = await api.importAccounts(fileText, [...selected]);
-      onImported?.({ ...res, encrypted });
-      onOpenChange(false);
+      const [text, indexes, skip] = importAccountsArgs(fileText, selected, skipProbe);
+      const res = await api.importAccounts(text, indexes, skip);
+      // 父级提示（toast）语义不变：仍然先回调，列表照旧刷新。
+      onImported?.({
+        imported: res.imported,
+        skipped: res.skipped,
+        overwritten: res.overwritten,
+        encrypted,
+      });
+      // Q25：不再立即关窗 —— 探活结论要留在对话框里给用户看（toast 装不下逐账号结论）。
+      setResult({ ...res, encrypted });
     } catch (e) {
       setError(api.asError(e));
     } finally {
@@ -165,7 +316,7 @@ export function ImportAccountsDialog({
           </div>
         )}
 
-        {!parsing && preview.length > 0 && (
+        {!result && !parsing && preview.length > 0 && (
           <>
             <div className="flex items-center justify-between text-sm">
               <span className="text-muted-foreground">
@@ -205,8 +356,26 @@ export function ImportAccountsDialog({
                 </label>
               ))}
             </div>
+            {/* Q25：离线导入开关。放在勾选区之后、错误提示之前，用户先看到「要导入谁」再决定要不要联网探活。 */}
+            <div className="space-y-1 rounded-md border px-3 py-2">
+              <label className="flex cursor-pointer items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  className="size-4 accent-primary"
+                  checked={skipProbe}
+                  disabled={busy}
+                  onChange={(e) => setSkipProbe(e.target.checked)}
+                />
+                跳过有效性检查（离线导入）
+              </label>
+              <p className="text-[11px] leading-4 text-muted-foreground">
+                不联网、不产生任何请求；导入后失效账号会在首次续期时暴露。
+              </p>
+            </div>
           </>
         )}
+
+        {result && <ImportProbeReport probes={result.probes ?? []} />}
 
         {error && (
           <Alert variant="destructive">
@@ -215,12 +384,18 @@ export function ImportAccountsDialog({
         )}
 
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
-            取消
-          </Button>
-          <Button onClick={doImport} disabled={busy || parsing || selected.size === 0}>
-            {busy ? "导入中…" : "导入勾选账号"}
-          </Button>
+          {result ? (
+            <Button onClick={() => onOpenChange(false)}>完成</Button>
+          ) : (
+            <>
+              <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
+                取消
+              </Button>
+              <Button onClick={doImport} disabled={busy || parsing || selected.size === 0}>
+                {busy ? "导入中…" : "导入勾选账号"}
+              </Button>
+            </>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>
