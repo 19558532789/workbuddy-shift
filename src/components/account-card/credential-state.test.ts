@@ -10,6 +10,11 @@ import {
   ENCRYPTED_CREDENTIAL_LABEL,
   ENCRYPTED_CREDENTIAL_PROBE_FAILED_HINT,
   ENCRYPTED_CREDENTIAL_READ_OFF_HINT,
+  RELOGIN_CONFIRMED_LABEL,
+  RELOGIN_LABEL,
+  RELOGIN_RECOVERY_HINT,
+  reloginChipState,
+  TOKEN_EXPIRED_LABEL,
 } from "./credential-state";
 
 /**
@@ -139,5 +144,58 @@ describe("credentialChipState：边界与顺序", () => {
     expect(labels).toEqual(
       new Set([DECRYPTABLE_CREDENTIAL_LABEL, ENCRYPTED_CREDENTIAL_LABEL]),
     );
+  });
+});
+
+/**
+ * 「需重新登录 / 已确认吊销 / Token 已过期」的状态派生（Q24）。
+ *
+ * 三档必须由**同一个函数**给出：卡片 chip 与续期 toast（`lib/refresh-result.ts`）如果各判
+ * 一次「是不是已确认吊销」，就会出现「卡片说已确认吊销、toast 说稍后会自动重试」这种
+ * 自相矛盾的提示 —— 用户只能蒙。
+ */
+describe("reloginChipState（Q24）", () => {
+  const NOW = 1_800_000_000_000;
+
+  it("无标记且未过期：不渲染该 chip", () => {
+    expect(reloginChipState(account(), NOW)).toBeNull();
+    expect(reloginChipState(account({ expiresAt: NOW + 1_000 }), NOW)).toBeNull();
+  });
+
+  it("未确认的标记：仍是改造前那句「需重新登录」", () => {
+    const state = reloginChipState(account({ needsRelogin: true }), NOW);
+    expect(state?.label).toBe(RELOGIN_LABEL);
+    expect(state?.reason).toBe("unconfirmed");
+    expect(state?.hint).toBe(RELOGIN_RECOVERY_HINT);
+  });
+
+  it("已确认吊销：文案点明吊销，说明点明「不再重试」", () => {
+    const state = reloginChipState(
+      account({ needsRelogin: true, needsReloginConfirmed: true }),
+      NOW,
+    );
+    expect(state?.label).toBe(RELOGIN_CONFIRMED_LABEL);
+    expect(state?.reason).toBe("confirmed-revoked");
+    expect(state?.hint).toContain("已停止自动续期与重试");
+    expect(state?.hint).toContain("重新登录");
+  });
+
+  it("needsReloginConfirmed 缺省（旧后端）不得升级成「已确认吊销」", () => {
+    const state = reloginChipState(account({ needsRelogin: true }), NOW);
+    expect(state?.reason).toBe("unconfirmed");
+  });
+
+  it("Token 过期但还没被标失效：文案回到「Token 已过期」", () => {
+    const state = reloginChipState(account({ expiresAt: NOW - 1 }), NOW);
+    expect(state?.label).toBe(TOKEN_EXPIRED_LABEL);
+    expect(state?.reason).toBe("expired");
+  });
+
+  it("标记优先于过期：两者同时成立时按吊销说法", () => {
+    const state = reloginChipState(
+      account({ expiresAt: NOW - 1, needsRelogin: true, needsReloginConfirmed: true }),
+      NOW,
+    );
+    expect(state?.label).toBe(RELOGIN_CONFIRMED_LABEL);
   });
 });

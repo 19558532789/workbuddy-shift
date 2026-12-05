@@ -14,6 +14,7 @@ import {
   ENCRYPTED_CREDENTIAL_READ_OFF_HINT,
   RELOGIN_RECOVERY_HINT,
 } from "./status-chips";
+import { RELOGIN_CONFIRMED_LABEL } from "./credential-state";
 
 /**
  * 账号卡片状态 chip 的凭据相关文案（R6-05 + R6-02 + R9-07）。
@@ -110,6 +111,39 @@ describe("失效提示的恢复路径（R6-05）", () => {
     expect(html).toContain("Token 已过期");
     expect(html).not.toContain(LEGACY_HINT_KEYWORD);
     expect(html).toContain(RELOGIN_RECOVERY_HINT);
+  });
+});
+
+describe("已确认吊销的失效提示（Q24）", () => {
+  it("未确认的标记仍是「需重新登录」（旧后端 / 旧快照缺 needsReloginConfirmed）", () => {
+    const html = render(account({ needsRelogin: true }));
+    expect(html).toContain(NEEDS_RELOGIN_LABEL);
+    expect(html).not.toContain(RELOGIN_CONFIRMED_LABEL);
+  });
+
+  it("已确认吊销渲染「需重新登录（已确认吊销）」，且说明不再重试", () => {
+    const html = render(
+      account({
+        needsRelogin: true,
+        needsReloginConfirmed: true,
+        needsReloginReason: "续期被拒（code=12153）：invalid_grant",
+      }),
+    );
+    expect(html).toContain(RELOGIN_CONFIRMED_LABEL);
+    // 关键差别：说明里必须点明「已停止自动重试」，否则用户分不出「等一下会好」和
+    // 「等多久都不会好」——这正是 Q24 之前卡片说不清的地方。恢复路径（OAuth 扫码）
+    // 仍然保留在末尾，但前面多了一句「不会再试一次」。
+    expect(html).toContain("已停止自动续期与重试");
+    expect(html).toContain(RELOGIN_RECOVERY_HINT);
+  });
+
+  it("信封凭据优先生效：已确认吊销也不显示失效 chip（读不到明文不等于坏）", () => {
+    const html = render(
+      account({ credentialKind: "envelope", needsRelogin: true, needsReloginConfirmed: true }),
+      config({ decryptReadOnly: false }),
+    );
+    expect(html).toContain(ENCRYPTED_CREDENTIAL_LABEL);
+    expect(html).not.toContain(RELOGIN_CONFIRMED_LABEL);
   });
 });
 

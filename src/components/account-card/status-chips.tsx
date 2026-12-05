@@ -23,7 +23,7 @@ import type {
 } from "@/lib/types";
 
 import { chipClass } from "./chip-class";
-import { credentialChipState, RELOGIN_RECOVERY_HINT } from "./credential-state";
+import { credentialChipState, reloginChipState } from "./credential-state";
 import { keepaliveOverdueChip } from "./keepalive-overdue-chip";
 import { refreshFailureChip } from "./refresh-failure-chip";
 import {
@@ -240,19 +240,18 @@ export function AccountStatusChips({
     });
   } else {
     // `credentialKind` 缺省（旧后端 / 旧快照）与 `plain` / `missing` 都走这里：行为与改造前一致。
-    const reloginLabel = account.needsRelogin
-      ? "需重新登录"
-      : typeof account.expiresAt === "number" && account.expiresAt < Date.now()
-        ? "Token 已过期"
-        : null;
-    if (reloginLabel) {
+    // Q24：文案与 hover 说明改由 `reloginChipState` 派生 —— 「已确认吊销」与「未确认」必须
+    // 说得不一样：前者后台已经不会再重试一次（刷新 / 复核 / 重试入队三处闸门同源），
+    // 用户看到同一句「需重新登录」根本分不出「等一下会自愈」和「等多久都不会好」。
+    const relogin = reloginChipState(account, now);
+    if (relogin) {
       chips.push({
         key: "relogin",
         priority: STATUS_PRIORITY.relogin,
-        detail: reloginLabel,
+        detail: relogin.label,
         node: (
-          <Badge variant="warning" className={chipClass} title={RELOGIN_RECOVERY_HINT}>
-            {reloginLabel}
+          <Badge variant="warning" className={chipClass} title={relogin.hint}>
+            {relogin.label}
           </Badge>
         ),
       });

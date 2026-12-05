@@ -156,6 +156,12 @@ pub(super) fn merge_import_record(accounts: &mut Vec<Value>, item: &Value) -> Me
             let mut replaced = item.clone();
             // 凭据来源：备份带了就保留，没带就按 `import`（见 `apply_import_credential_source`）。
             apply_import_credential_source(&mut replaced);
+            // 吊销状态（Q24）：导入 = **换了一份凭据**，上一代凭据的「已确认吊销」结论不
+            // 该跟着这批新 token 走。必须在继承**之前**写空值：`needs_relogin*` 已进
+            // `account::LOCAL_ACCOUNT_FIELDS`（官方重采不得抹掉吊销标记），不显式挡一下，
+            // 继承阶段就会把本地标记原样补回来 —— 用户明明刚导入了一份好凭据，卡片却
+            // 一直显示「需重新登录（已确认吊销）」，且自动续期被永久关掉。
+            account::clear_relogin_state(&mut replaced);
             // 本地展示字段（备注 / 显示选择 / 标记）：备份未携带时保留本地值；
             // 备份自带则以备份为准（导入即恢复用户当时的展示配置）。
             // 白名单见 `account::LOCAL_ACCOUNT_FIELDS`——导入**旧备份**（不含 mark）时

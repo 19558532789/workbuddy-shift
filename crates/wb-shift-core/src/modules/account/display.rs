@@ -92,6 +92,13 @@ pub fn account_meta(acc: &Value) -> Value {
         "createdAt": display_value(acc, "createdAt"),
         "needsRelogin": acc.get("needs_relogin").and_then(|v| v.as_bool()) == Some(true),
         "needsReloginReason": display_value(acc, "needs_relogin_reason"),
+        // Q24 收口：标记是「未确认」还是「已确认吊销」。
+        //
+        // 判据不在这里重复实现——`has_confirmed_revocation` 是刷新侧（停自动重试）与
+        // 展示侧（卡片文案）**共用**的那一份，见 `account::has_confirmed_revocation`。
+        // 两处各写一份必然漂移：刷新那边判「确定性」、卡片这边判「带标记」，就会出现
+        // 「卡片说已确认吊销、刷新却还在偷偷重试」这种自相矛盾。
+        "needsReloginConfirmed": has_confirmed_revocation(acc),
         // 凭据形态（R6-02）：加法式扩展，`"plain" | "envelope" | "missing"`，只有枚举没有值。
         // 前端据此把信封账号的 chip 从「需重新登录」换成「凭据已加密」。
         "credentialKind": credential_kind(acc),

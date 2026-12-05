@@ -174,6 +174,15 @@
             // `merge_marks_missing_credential_source_as_import`；这里保留样例值只为
             // 让「白名单新增字段必须补样例」这条不变量继续成立。
             "credentialSource" => json!("local"),
+            // Q24：吊销状态在导入路径上是**故意**不继承的（导入 = 换了一份凭据），
+            // 见 `merge_drops_relogin_state_for_new_backup`。样例值同样要给，否则
+            // 「白名单新增字段必须补样例」这条不变量会漏掉这六个键。
+            "needs_relogin" => json!(true),
+            "needs_relogin_reason" => json!("续期被拒（code=12153）：invalid_grant"),
+            "needs_relogin_since" => json!(1_763_654_321_000_i64),
+            "needs_relogin_fail_count" => json!(7),
+            "needs_relogin_last_result" => json!("revoked"),
+            "needs_relogin_checked_at" => json!(1_763_700_000_000_i64),
             other => panic!(
                 "LOCAL_ACCOUNT_FIELDS 新增了 `{other}`，请在导入侧不变量测试里补样例值，\
                  并确认旧备份导入不会覆盖它"
@@ -188,6 +197,13 @@
             // 不可知），按 R6-01 的口径统一补 `import`，不做本机值继承。
             // 该字段的导入语义由下面两条专门用例钉住。
             if key == account::CREDENTIAL_SOURCE_FIELD {
+                continue;
+            }
+            // Q24：`needs_relogin*` 是**第二个**有意的例外，理由与上一条相反——备份代表
+            // 「换了一份凭据」，旧凭据的吊销结论必须作废，否则导入一份好凭据后卡片仍显示
+            // 「需重新登录（已确认吊销）」。语义由 `merge_drops_relogin_state_for_new_backup`
+            // 钉住。
+            if account::RELOGIN_STATE_FIELDS.contains(&key) {
                 continue;
             }
             let mut local = record("local", Some("u1"), "旧名称", None, true);
@@ -206,6 +222,45 @@
             );
             assert_eq!(accounts[0]["nickname"], "新名称", "官方字段仍以备份为准");
         }
+    }
+
+    /// Q24：导入备份把上一代的吊销状态整条作废。
+    ///
+    /// 导入的语义是「这台机器上换了一份凭据」：备份里的 token 已经替换了本地 token，
+    /// 上一代凭据被服务端吊销的结论不该跟着新凭据走。反过来（继承标记）会让用户陷入死局：
+    /// 明明刚导入了一份能用的凭据，卡片一直显示「需重新登录（已确认吊销）」，而
+    /// `has_confirmed_revocation` 为真会让自动续期永久停摆 —— 只能靠再重新扫码才能解开。
+    ///
+    /// 六个键一起断言：漏清 `needs_relogin_fail_count` 会让下一轮复核的退避阶梯从 7 起步；
+    /// 漏清 `needs_relogin_checked_at` 则带着上一次的冷却起点。
+    #[test]
+    fn merge_drops_relogin_state_for_new_backup() {
+        let mut local = record("local", Some("u1"), "旧名称", None, true);
+        for key in account::RELOGIN_STATE_FIELDS {
+            local[key] = local_field_sample(key);
+        }
+        let mut accounts = vec![local];
+
+        let text = r#"[{ "id": "local", "uid": "u1", "nickname": "新名称", "access_token": "tok-new" }]"#;
+        merge_import_records(&mut accounts, text, &[0]).unwrap();
+
+        for key in account::RELOGIN_STATE_FIELDS {
+            assert!(
+                accounts[0].get(key).map_or(true, Value::is_null),
+                "导入新凭据后 `{key}` 必须消失（既不能继承、也不能留 null 哨兵）：{}",
+                accounts[0]
+            );
+        }
+        assert_eq!(
+            accounts[0]["access_token"], "tok-new",
+            "凭据本身以备份为准"
+        );
+        // 本地展示字段仍然按导入口径保留（对照项，证明不是「整条记录被重建」）。
+        accounts[0]["note"] = json!("工作号");
+        let mut again = accounts;
+        let text = r#"[{ "id": "local", "uid": "u1", "access_token": "tok-2" }]"#;
+        merge_import_records(&mut again, text, &[0]).unwrap();
+        assert_eq!(again[0]["note"], json!("工作号"), "备注不属于吊销状态");
     }
 
     /// R6-01：备份没有 `credentialSource`（旧备份 / 第三方号池）时，导入落 `import`。

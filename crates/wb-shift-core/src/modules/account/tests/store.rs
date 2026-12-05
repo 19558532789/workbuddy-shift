@@ -42,6 +42,62 @@
         assert!(meta.get("refresh_token").is_none(), "不得泄露 token");
     }
 
+    /// Q24：`account_meta` 下发「标记是已确认吊销还是未确认」。
+    ///
+    /// 判据与刷新侧的闸门同源（[`has_confirmed_revocation`]），三档必须分清：
+    /// - 已确认吊销（服务端 12153 / `invalid_grant`）→ `true`；
+    /// - 历史文案 / 缺原因（保留一次自愈机会）→ `false`；
+    /// - 信封凭据上的「缺少 refresh token」是 R6-02 的历史误标 → `false`（等惰性清理）。
+    #[test]
+    fn account_meta_reports_confirmed_revocation() {
+        // 服务端吊销：确定性结论。
+        let revoked = account_meta(&json!({
+            "id": "a1",
+            "needs_relogin": true,
+            "needs_relogin_reason": "续期被拒（code=12153）：invalid_grant",
+        }));
+        assert_eq!(revoked["needsRelogin"], true);
+        assert_eq!(
+            revoked["needsReloginConfirmed"], true,
+            "吊销前缀是确定性结论，卡片要能说「已确认吊销」"
+        );
+
+        // 缺 refresh token 且确实没有明文 RT：同样确定性（连请求都构造不出来）。
+        let no_rt = account_meta(&json!({
+            "id": "a2",
+            "needs_relogin": true,
+            "needs_relogin_reason": "缺少 refresh token，无法刷新，需重新登录",
+        }));
+        assert_eq!(no_rt["needsReloginConfirmed"], true);
+
+        // 缺 refresh token 但库里还有明文 RT：可能只是暂时的，不得判成确定性。
+        let has_rt = account_meta(&json!({
+            "id": "a3",
+            "access_token": "at",
+            "refresh_token": "rt",
+            "needs_relogin": true,
+            "needs_relogin_reason": "缺少 refresh token，无法刷新，需重新登录",
+        }));
+        assert_eq!(
+            has_rt["needsReloginConfirmed"], false,
+            "RT 补回来之后必须立刻恢复自愈机会，不能永久停在已确认吊销"
+        );
+
+        // 历史文案（不是那两种确定性结论）：按未确认处理。
+        let legacy = account_meta(&json!({
+            "id": "a4",
+            "needs_relogin": true,
+            "needs_relogin_reason": "刷新失败",
+        }));
+        assert_eq!(legacy["needsRelogin"], true);
+        assert_eq!(legacy["needsReloginConfirmed"], false);
+
+        // 没有标记：两个键都是 false（不能用 `needsReloginConfirmed` 暗示账号已坏）。
+        let clean = account_meta(&json!({"id": "a5"}));
+        assert_eq!(clean["needsRelogin"], false);
+        assert_eq!(clean["needsReloginConfirmed"], false);
+    }
+
     #[test]
     fn account_meta_carries_variant_for_filtering() {
         // 无字段的历史账号按国内版解释，前端仍能按 variant 过滤。
@@ -160,10 +216,46 @@
             // R6-01：凭据来源只由三个写入点（扫码 / 本机采集 / 导入）写，刷新的 `updated`
             // 对象天然不带它；不继承就会被清空、账号退回「判不出」。
             "credentialSource" => json!("oauth"),
+            // Q24：吊销状态由刷新侧写，官方采集结果里永远没有这些键。这里给的是「已确认
+            // 吊销且复核过一次」的完整形态：六件套少给一个，那条不变量就等于没覆盖到它。
+            "needs_relogin" => json!(true),
+            "needs_relogin_reason" => json!("续期被拒（code=12153）：invalid_grant"),
+            "needs_relogin_since" => json!(1_763_654_321_000_i64),
+            "needs_relogin_fail_count" => json!(7),
+            "needs_relogin_last_result" => json!("revoked"),
+            "needs_relogin_checked_at" => json!(1_763_700_000_000_i64),
             other => panic!(
                 "LOCAL_ACCOUNT_FIELDS 新增了 `{other}`，请在本不变量测试里补一条样例值，\
                  并确认三处写回路径都会保留它"
             ),
+        }
+    }
+
+    /// `RELOGIN_STATE_FIELDS` 与 `LOCAL_ACCOUNT_FIELDS` 必须逐键对齐（Q24）。
+    ///
+    /// 两份清单分工不同（一份管「官方重采不得覆盖」、一份管「清标记要清哪几个键」），
+    /// 但少对齐一个键的后果完全不同、都很难查：
+    /// - 漏进白名单 → 官方重采（自动导入本机登录态）把那个键整条删掉，吊销标记被抹成
+    ///   「正常」，下一轮自动续期拿废票重放一次（Q24 的放大器）；
+    /// - 漏进清除清单 → 续期成功后残留那一项，`needs_relogin_since` 之类会带着上一次失败
+    ///   的时间戳留在卡片 tooltip 里，看起来像「刚失败过」。
+    #[test]
+    fn relogin_state_fields_are_all_local() {
+        for key in RELOGIN_STATE_FIELDS {
+            assert!(
+                LOCAL_ACCOUNT_FIELDS.contains(&key),
+                "`{key}` 必须同时出现在 LOCAL_ACCOUNT_FIELDS 里：官方重采不得抹掉吊销状态"
+            );
+        }
+        // 反向：白名单里的认证状态只能是这六个，防止有人用 `needs_relogin_*` 命名新字段
+        // 却没登记进清除清单（那会让「清标记」漏掉它，且没有任何编译期提示）。
+        for key in LOCAL_ACCOUNT_FIELDS {
+            if key.starts_with("needs_relogin") {
+                assert!(
+                    RELOGIN_STATE_FIELDS.contains(&key),
+                    "`{key}` 是认证状态，必须登记进 RELOGIN_STATE_FIELDS，否则清不干净"
+                );
+            }
         }
     }
 
