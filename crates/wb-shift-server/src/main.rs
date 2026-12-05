@@ -105,6 +105,20 @@ fn spawn_background_loops() {
         }
     });
 
+    // 兜底复核（R14 T25）：每 6 小时扫一轮「已标记但未确认」的账号。
+    // 启动后先等 60 秒再跑首轮：避开启动瞬间的保活/签到/旅行并发，也让用户先看到界面。
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let mut interval = tokio::time::interval(refresh::RELOGIN_VERIFY_SWEEP_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // 第一拍立即返回；先消费掉，否则启动时会连扫两轮（实测 58ms 内两条日志）。
+        interval.tick().await;
+        loop {
+            let _ = refresh::run_relogin_verify_sweep().await;
+            interval.tick().await;
+        }
+    });
+
     tokio::spawn(async move {
         let mut last_cycle_at: i64 = 0;
         loop {

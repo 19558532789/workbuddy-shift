@@ -15,9 +15,13 @@
 //! 复核的三道闸都在本文件内：
 //! - 单飞：进程内 `Mutex<HashSet<account_id>>`，同账号同时只有一次（[`VerifySlot`]）；
 //! - 冷却：`needs_relogin_checked_at` + 退避阶梯（60s → 5min → 30min → … → 6h 上限）；
-//! - 旁路：[`note_auth_success`] / [`ensure_fresh_token`] 只 `spawn` 复核，不 await，
+//! - 旁路：[`ensure_fresh_token`] 只 `spawn` 复核，不 await，
 //!   触发它的那次请求的返回值不受影响。会内联刷新的账号不再 spawn（[`should_spawn_verify`]），
-//!   否则同一账号会并发打两次刷新接口，refresh token 轮换会让两次请求互相作废。
+//!   否则同一账号会并发打两次刷新接口，refresh token 轮换会让两次请求互相作废；
+//! - 兜底：宿主的 [`run_relogin_verify_sweep`] 每 6 小时扫一轮「已标记未确认」账号
+//!   （R14 T25）。原先还有一个「任意已认证请求成功时顺带复核」的
+//!   `note_auth_success`，全仓无调用方，已于 R14 删除——留着它只会让读者以为复核
+//!   在每次请求后都会发生。
 //!
 //! # 3. 当前账号不再被「抢刷」（T01）
 //!
@@ -1197,6 +1201,18 @@ fn skip_encrypted_credential(mut account: Value) -> Value {
 /// 首次复核的冷却窗口。
 pub const RELOGIN_VERIFY_COOLDOWN_MS: i64 = 60_000;
 
+/// 宿主兜底复核的扫描间隔（R14 T25）：每 6 小时一轮。
+///
+/// 与 [`verify_cooldown_ms`] 是两层节流：扫描间隔决定「多久看一次全库」，冷却决定
+/// 「这个账号这次能不能刷」。两个数字都调大才会显著降低请求量，只调一个没有意义。
+pub const RELOGIN_VERIFY_SWEEP_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// 单轮兜底复核的账号上限（R14 T25）。
+///
+/// 账号库可能很大（有用户 50+ 账号），启动后首轮扫全库会把刷新接口打成突发流量；
+/// 取前 20 个已过冷却的账号，剩下的下一轮继续（`should_verify_relogin` 仍会命中）。
+pub const RELOGIN_VERIFY_SWEEP_LIMIT: usize = 20;
+
 /// 退避阶梯：60s → 5min → 30min → 1h → 2h → 4h → 6h（封顶）。
 ///
 /// 吊销类失败连续发生时逐步拉长间隔：上游账号确实被吊销时不该每 60s 打一次接口。
@@ -1323,7 +1339,7 @@ fn account_identity(account: &Value) -> Option<String> {
 /// 复核结束后回写复核时间与结果（`needs_relogin_checked_at` 是冷却的唯一依据）。
 ///
 /// 写失败必须留一行日志（Q24）：`needs_relogin_checked_at` 没有落盘就等于**冷却没有开始**，
-/// 下一次 `note_auth_success` / 兜底扫描会立刻再复核一次。以前这里 `let _ =` 把错误吞掉，
+/// 下一次兜底扫描会立刻再复核一次。以前这里 `let _ =` 把错误吞掉，
 /// 于是「账号库写不进去」会表现成「刷新接口被频繁调用」，日志里一个字都查不到。
 fn record_verify_result(account_id: &str, recovered: bool) {
     let Some(mut account) = crate::modules::account::find_account(account_id) else {
@@ -1342,8 +1358,8 @@ fn record_verify_result(account_id: &str, recovered: bool) {
 
 /// 复核一个带「需重新登录」标记的账号：真正打一次刷新接口，成功才清标记。
 ///
-/// 返回值只用于日志/单测，**不是**业务结果：调用方（[`note_auth_success`]）不会
-/// 等它，也不会改自己那次请求的返回值。
+/// 返回值只用于日志/单测，**不是**业务结果：`spawn` 它的那次请求不会等它，
+/// 也不会改自己那次的返回值。
 ///
 /// 顺序很重要：
 /// 1. 先按 id 读档 → 不存在就跳过（不复活已删除账号）；
@@ -1442,39 +1458,72 @@ fn spawn_verify_relogin(account_id: String) {
     }
 }
 
-/// 一次已认证请求成功后调用：带旧标记的账号顺带复核续期。
-///
-/// 未带标记的账号直接返回（零额外请求）——这是方案 1 的关键前提：正常账号不会
-/// 因为这条钩子多打刷新接口。并发与频率由 [`verify_relogin`] 内部保证。
-pub fn note_auth_success(account_id: &str) {
-    let Some(account) = crate::modules::account::find_account(account_id) else {
-        return;
-    };
-    if !should_verify_relogin(&account, now_ms()) {
-        return;
-    }
-    spawn_verify_relogin(account_id.to_string());
-}
-
 /// 兜底扫描：给带标记的账号逐个复核（方案 2）。
 ///
 /// 覆盖「只有后台任务在跑、没有前端请求」的场景。已过冷却的账号才处理，
-/// 因此可以按任意间隔调用（建议 10 分钟）而不会产生额外请求。
+/// 因此可以按任意间隔调用（宿主按 [`RELOGIN_VERIFY_SWEEP_INTERVAL`] 每 6 小时一轮）。
+///
+/// 过滤口径（R14 T25）：
+/// - 只取 `needs_relogin` 且**未确认吊销**的账号（[`should_verify_relogin`]）；
+/// - 已确认吊销（12153 / invalid_grant）永不重试，只能用户手动重登；
+/// - 命中 active_client 的账号由 [`verify_relogin`] 在发请求前跳过，且**不推进冷却**；
+/// - 单轮最多 [`RELOGIN_VERIFY_SWEEP_LIMIT`] 个，按账号库顺序取前面的。
 pub async fn run_relogin_verify_sweep() -> Value {
     let Some(_guard) = RunFlagGuard::try_acquire(&RELOGIN_SWEEP_RUNNING) else {
         return json!({"skipped": "already_running"});
     };
     let now = now_ms();
-    let targets: Vec<String> = crate::modules::account::load_accounts()
-        .iter()
-        .filter(|account| should_verify_relogin(account, now))
-        .filter_map(account_identity)
-        .collect();
+    let accounts = crate::modules::account::load_accounts();
+    let targets = relogin_verify_targets(&accounts, now, RELOGIN_VERIFY_SWEEP_LIMIT);
     let mut results: Vec<Value> = Vec::with_capacity(targets.len());
     for account_id in targets {
         results.push(verify_relogin(&account_id).await);
     }
-    json!({"checked": results.len(), "results": results})
+    let verified = results
+        .iter()
+        .filter(|result| result.get("verified").and_then(Value::as_bool) == Some(true))
+        .count();
+    let revoked = results
+        .iter()
+        .filter(|result| result.get("skipped").and_then(Value::as_str) == Some("revoked"))
+        .count();
+    let active_client = results
+        .iter()
+        .filter(|result| result.get("skipped").and_then(Value::as_str) == Some("active_client"))
+        .count();
+    // 一轮一条：4 次/天不会淹没日志，同时能证明「扫描确实在跑、跑了几个」。
+    crate::modules::error_log::record(
+        "backend",
+        "兜底复核扫描完成",
+        &format!(
+            "checked={} limit={} verified={} revoked={} active_client={} elapsed_ms={}",
+            results.len(),
+            RELOGIN_VERIFY_SWEEP_LIMIT,
+            verified,
+            revoked,
+            active_client,
+            now_ms().saturating_sub(now)
+        ),
+    );
+    json!({
+        "checked": results.len(),
+        "limit": RELOGIN_VERIFY_SWEEP_LIMIT,
+        "verified": verified,
+        "results": results,
+    })
+}
+
+/// 兜底扫描的**候选筛选**（纯函数，`now` 由调用方注入便于单测）。
+///
+/// 显式列出而不是内联在 [`run_relogin_verify_sweep`] 里：这段过滤是 T25 的验收核心
+/// （只扫未确认、跳过已确认吊销、单轮封顶），直接用账号快照断言比起一个 HTTP 桩便宜。
+pub fn relogin_verify_targets(accounts: &[Value], now: i64, limit: usize) -> Vec<String> {
+    accounts
+        .iter()
+        .filter(|account| should_verify_relogin(account, now))
+        .filter_map(account_identity)
+        .take(limit)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -8660,5 +8709,66 @@ mod tests {
             crate::modules::account::find_account("acc-unconfirmed-verify").expect("账号仍在库里");
         assert!(!has_relogin_marker(&stored), "自愈后标记必须清掉：{stored}");
         assert_eq!(stored["access_token"], "AT-healed");
+    }
+}
+
+#[cfg(test)]
+mod relogin_sweep_selection_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn marked(id: &str, reason: &str, checked_at: Option<i64>) -> Value {
+        let mut account = json!({
+            "id": id,
+            "uid": id,
+            "needs_relogin": true,
+            "needs_relogin_reason": reason,
+            "access_token": "AT",
+            "refresh_token": "RT",
+        });
+        if let Some(at) = checked_at {
+            account["needs_relogin_checked_at"] = json!(at);
+        }
+        account
+    }
+
+    /// T25：只扫「已标记但未确认」，已确认吊销与冷却中的账号一个都不能进候选。
+    #[test]
+    fn sweep_targets_only_unconfirmed_marked_accounts() {
+        let now = 1_800_000_000_000_i64;
+        let accounts = vec![
+            json!({"id": "healthy", "uid": "healthy", "refresh_token": "RT"}),
+            marked(
+                "unconfirmed",
+                "刷新失败：网络异常（历史文案，未确认）",
+                Some(now - 10 * 3_600_000),
+            ),
+            marked("cooling", "刷新失败：网络异常（历史文案，未确认）", Some(now - 1_000)),
+            marked(
+                "revoked",
+                &format!("{REVOKED_REASON_PREFIX}：12153"),
+                Some(now - 10 * 3_600_000),
+            ),
+            json!({
+                "id": "no-rt",
+                "uid": "no-rt",
+                "needs_relogin": true,
+                "needs_relogin_reason": MISLABELED_RELOGIN_REASONS[0],
+                "access_token": "AT",
+            }),
+        ];
+        let targets = relogin_verify_targets(&accounts, now, RELOGIN_VERIFY_SWEEP_LIMIT);
+        assert_eq!(targets, vec!["unconfirmed".to_string()]);
+    }
+
+    /// 单轮封顶：账号库再大也只取前 `limit` 个，剩下的下一轮继续。
+    #[test]
+    fn sweep_targets_are_capped_by_limit() {
+        let now = 1_800_000_000_000_i64;
+        let accounts: Vec<Value> = (0..5)
+            .map(|index| marked(&format!("acc-{index}"), "历史文案", Some(now - 10 * 3_600_000)))
+            .collect();
+        let targets = relogin_verify_targets(&accounts, now, 2);
+        assert_eq!(targets, vec!["acc-0".to_string(), "acc-1".to_string()]);
     }
 }
