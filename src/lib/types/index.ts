@@ -18,6 +18,7 @@ export * from "./storage";
 export * from "./settings-sync";
 export * from "./settings-bundle";
 export * from "./clients";
+export * from "./client-paths";
 export * from "./diagnostics";
 export * from "./credential";
 export * from "./failure";

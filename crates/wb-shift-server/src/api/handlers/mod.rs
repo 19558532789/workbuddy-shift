@@ -3,6 +3,7 @@
 pub(crate) mod accounts;
 pub(crate) mod automation;
 pub(crate) mod checkin;
+pub(crate) mod client_paths;
 pub(crate) mod clients;
 pub(crate) mod credential;
 pub(crate) mod daily_activity;
@@ -21,6 +22,7 @@ pub(crate) mod update;
 pub(crate) use accounts::*;
 pub(crate) use automation::*;
 pub(crate) use checkin::*;
+pub(crate) use client_paths::*;
 pub(crate) use clients::*;
 pub(crate) use credential::*;
 pub(crate) use daily_activity::*;

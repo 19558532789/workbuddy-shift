@@ -494,9 +494,9 @@ fn probe_value(index: usize, record: &Value, outcome: &ProbeOutcome) -> Value {
 
 /// 并发（上限 [`PROBE_CONCURRENCY`]）探活选中记录，按 `indexes` 顺序返回逐账号条目。
 ///
-/// 单个账号失败（网络 / 超时 / 异常状态码）只影响它自己那一条，不会中断其它账号，
-/// 也不会让整次导入失败。
-async fn probe_records(records: &[Value], indexes: &[usize]) -> Vec<Value> {
+/// 单个账号失败（网络 / 超时 / 异常状态码）只影响它自己那一条，不会中断整次导入。
+/// `pub(super)`：明文导入与加密导入共用这一份实现（「每账号一次请求」只能有一处）。
+pub(super) async fn probe_records(records: &[Value], indexes: &[usize]) -> Vec<Value> {
     // 去重但保序：同一个索引被重复勾选时不该探两次（每次都是一次真实请求）。
     let mut unique: Vec<usize> = Vec::with_capacity(indexes.len());
     for &index in indexes {

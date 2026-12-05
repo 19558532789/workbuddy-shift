@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { FileUp, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 
+import { ImportProbeReport } from "@/components/import-accounts-dialog";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -31,12 +32,17 @@ interface Props {
  * 与「导入备份」的区别：加密文件是**整份**账号集，因此没有预览勾选环节，
  * 合并语义完全一样（按 uid 去重覆盖、保留本地展示字段、缺 id 补齐）。
  *
+ * T23：与「导入备份」同口径地做**只读探活**——后端在写库前对每个账号发一次请求
+ * （绝不刷新、绝不重试），结论逐账号展示（`ImportProbeReport`）。勾选「跳过有效性检查」
+ * 则一个请求都不发，行为与改造前逐字一致；失效账号**照样导入**（只标记、不拦截）。
+ *
  * 口令输入框 `type="password"`，不回显；提交中禁用按钮。口令不足 8 位时
  * `submitEncryptedImport` 直接返回 `invalid`，不会发起任何请求。
  */
 export function EncryptedImportDialog({ open, onOpenChange, onImported }: Props) {
   const [filePath, setFilePath] = useState("");
   const [password, setPassword] = useState("");
+  const [skipProbe, setSkipProbe] = useState(false);
   const [busy, setBusy] = useState(false);
   const [picking, setPicking] = useState(false);
   const [error, setError] = useState("");
@@ -46,6 +52,7 @@ export function EncryptedImportDialog({ open, onOpenChange, onImported }: Props)
     if (open) {
       setFilePath("");
       setPassword("");
+      setSkipProbe(false);
       setBusy(false);
       setPicking(false);
       setError("");
@@ -85,7 +92,8 @@ export function EncryptedImportDialog({ open, onOpenChange, onImported }: Props)
       const outcome = await submitEncryptedImport(password, {
         // 文件已在上一步选定：这里只是把已有路径交给流程，保证"校验没过不发请求"仍成立。
         pickPath: async () => filePath || null,
-        run: (path, secret) => api.importAccountsEncrypted(path, secret),
+        // 第三参由弹窗自己决定（跳过探活 = 离线导入），纯逻辑层不需要知道这个开关。
+        run: (path, secret) => api.importAccountsEncrypted(path, secret, skipProbe),
       });
       switch (outcome.status) {
         case "invalid":
@@ -143,7 +151,47 @@ export function EncryptedImportDialog({ open, onOpenChange, onImported }: Props)
           <p className="text-xs leading-5 text-muted-foreground">
             口令只用于本机解密，不会上传。口令错误或文件损坏时不会导入任何账号。
           </p>
+
+          {/* T23：与「导入备份」同一个开关。放在口令之后、错误提示之前：用户先确认凭证，
+              再决定要不要联网校验——勾上就一个请求都不发。 */}
+          {!report && (
+            <div className="space-y-1 rounded-md border px-3 py-2">
+              <label className="flex cursor-pointer items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  className="size-4 accent-primary"
+                  checked={skipProbe}
+                  disabled={busy}
+                  onChange={(e) => setSkipProbe(e.target.checked)}
+                />
+                跳过有效性检查（离线导入）
+              </label>
+              <p className="text-[11px] leading-4 text-muted-foreground">
+                不联网、不产生任何请求；导入后失效账号会在首次续期时暴露。
+              </p>
+            </div>
+          )}
         </div>
+
+        {/* T23：导入期间的分阶段说明。
+            「进度可感」不是进度条：解密与逐账号探活在**同一个** IPC/HTTP 调用里完成
+            （不为它新增路由，也不让 core 为进度改签名——明文导入共用那条实现），
+            所以界面无从知道"第几个"。这里如实交代正在做哪几件事、以及为什么可能
+            要等十几秒，让用户在 50 个账号时不会以为卡死；按钮同时禁用，避免重复提交。 */}
+        {busy && (
+          <Alert>
+            <AlertTitle>正在导入</AlertTitle>
+            <AlertDescription className="space-y-1">
+              <span className="block">
+                先解密备份，再逐账号校验一次有效性（每个账号恰好 1 次只读请求，不刷新
+                token、不重试），最后合并写入账号库。
+              </span>
+              <span className="block text-xs">
+                账号较多时（例如 50 个）需要数十秒；期间界面可以正常操作，校验结论不会阻止导入。
+              </span>
+            </AlertDescription>
+          </Alert>
+        )}
 
         {error && (
           <Alert variant="destructive">
@@ -161,6 +209,9 @@ export function EncryptedImportDialog({ open, onOpenChange, onImported }: Props)
           </Alert>
         )}
 
+        {/* 逐账号探活结论（与「导入备份」同一份组件、同一套口径）。 */}
+        {report && <ImportProbeReport probes={report.probes ?? []} />}
+
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
             {report ? "完成" : "取消"}
@@ -168,7 +219,7 @@ export function EncryptedImportDialog({ open, onOpenChange, onImported }: Props)
           {!report && (
             <Button onClick={() => void doImport()} disabled={busy || !filePath}>
               {busy ? <Loader2 className="animate-spin" /> : null}
-              {busy ? "解密中…" : "导入"}
+              {busy ? "正在导入…" : "导入"}
             </Button>
           )}
         </DialogFooter>

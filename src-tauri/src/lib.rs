@@ -141,6 +141,20 @@ fn spawn_background_loops(app: tauri::AppHandle) {
         }
     });
 
+    // 兜底复核（R14 T25）：每 6 小时扫一轮「已标记但未确认」的账号。
+    // 与 server 同一条 core 实现；启动后先等 60 秒，避开启动瞬间的保活/签到/旅行并发。
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let mut interval = tokio::time::interval(modules::refresh::RELOGIN_VERIFY_SWEEP_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // 第一拍立即返回；先消费掉，否则启动时会连扫两轮。
+        interval.tick().await;
+        loop {
+            let _ = modules::refresh::run_relogin_verify_sweep().await;
+            interval.tick().await;
+        }
+    });
+
     // 统一更新服务：首次 15 秒后检查一次，之后每 30 分钟（未带 force，走 core 的
     // 6 小时缓存）。检查由 Rust 常驻，替代前端 30 分钟轮询：轻量模式 / 主窗口关闭时
     // 同样在跑，托盘菜单随时反映最新阶段。
@@ -268,6 +282,10 @@ pub fn run() {
             commands::get_status,
             commands::dev_environment,
             commands::get_accounts,
+            // issue #74 / T12：客户端安装位置（手动指定 + 解析链）。
+            commands::get_client_paths,
+            commands::save_client_path,
+            commands::reset_client_path,
             commands::get_codebuddy_cli_status,
             commands::open_client,
             commands::install_codebuddy_cli_helper,
@@ -318,6 +336,7 @@ pub fn run() {
             commands::session_sync_cross,
             commands::list_session_groups,
             commands::get_session_group,
+            commands::get_group_divergence_diff,
             commands::preview_session_group_pair,
             commands::sync_session_group_pair,
             commands::sync_session_group_unify,

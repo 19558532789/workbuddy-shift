@@ -371,6 +371,33 @@ pub fn windows_workbuddy_exe_path_with_source(
         return Some((manual, ClientPathSource::Manual));
     }
 
+    // 失败负缓存（issue #73 / T14）：窗口内直接回答「没找到」，不起 PowerShell、
+    // 不扫盘。手动指定在上面已经处理过——它是一次 stat，不受窗口限制（用户刚指认的
+    // 路径必须立刻生效，`client_paths::set_client_path` 也依赖这一点）。
+    if probe_cache::failure_window_active_for(variant) {
+        return None;
+    }
+
+    let found = windows_workbuddy_probe_chain(variant);
+    match found {
+        Some(hit) => {
+            // 探测成功就清掉失败时间戳：留着它只会让下一次「刚失败过」的判断被旧记录污染。
+            probe_cache::clear_probe_failure(variant);
+            Some(hit)
+        }
+        None => {
+            probe_cache::record_probe_failure(variant);
+            None
+        }
+    }
+}
+
+/// 完整探测链：运行中进程 → 缓存 → 注册表 → 快捷方式 → 常见目录扫描。
+///
+/// 与 [`windows_workbuddy_exe_path_with_source`] 拆开是 T14 的要求：入口负责手动指定与
+/// 失败负缓存，这里只回答「探测本身找到了什么」，两者的日志/落盘副作用互不牵连。
+#[cfg(target_os = "windows")]
+fn windows_workbuddy_probe_chain(variant: WbVariant) -> Option<(PathBuf, ClientPathSource)> {
     if let Some(p) = windows_running_workbuddy_exe(variant) {
         persist_workbuddy_exe(&p, variant);
         return Some((p, ClientPathSource::Process));
@@ -418,6 +445,25 @@ pub fn windows_workbuddy_exe_path_with_source(
         }
     }
     None
+}
+
+/// 只读缓存的应用路径：**不触发任何探测**（状态接口每几秒调用一次）。
+///
+/// 顺序：手动指定（校验通过，见 `config::manual_workbuddy_path`）→ 上次成功路径缓存。
+/// 两处都只做 `stat`，毫秒级；都没有就返回 `None`——状态接口据此报 `appPath: ""`，
+/// 由 `installed` 与「点击重新检测」补齐，不在这里偷偷起 PowerShell。
+#[cfg(target_os = "windows")]
+pub fn windows_cached_workbuddy_app_path(variant: WbVariant) -> Option<PathBuf> {
+    if let Some(manual) = config::manual_workbuddy_path(variant) {
+        return Some(manual);
+    }
+    config::load_workbuddy_exe_cache(variant).filter(|cached| is_existing_workbuddy_exe(cached, variant))
+}
+
+/// 默认安装路径是否存在（`stat` 一次，毫秒级）。
+#[cfg(target_os = "windows")]
+pub fn windows_default_app_path_installed(variant: WbVariant) -> bool {
+    windows_default_app_path(variant).is_file()
 }
 
 /// 只要路径、不要来源的旧入口（账号页 / 切号 / 启动都走它）。

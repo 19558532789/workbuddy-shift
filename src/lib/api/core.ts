@@ -59,6 +59,11 @@ const ROUTES: Record<string, Route> = {
   get_accounts: { method: "GET", path: "/api/accounts" },
   get_codebuddy_cli_status: { method: "GET", path: "/api/codebuddy-cli/status" },
   open_client: { method: "POST", path: "/api/clients/open" },
+  // issue #74 / T12：客户端安装位置（手动指定 + 解析链）。GET 是整卡视图，
+  // 两条 POST 分别是「保存一行」与「恢复自动检测」，都只影响本机配置。
+  get_client_paths: { method: "GET", path: "/api/client-paths" },
+  save_client_path: { method: "POST", path: "/api/client-paths" },
+  reset_client_path: { method: "POST", path: "/api/client-paths/reset" },
   install_codebuddy_cli_helper: { method: "POST", path: "/api/codebuddy-cli/install-helper" },
   switch_codebuddy_cli_account: { method: "POST", path: "/api/codebuddy-cli/switch" },
   get_codebuddy_cn_ide_status: { method: "GET", path: "/api/codebuddy-cn-ide/status" },
@@ -109,6 +114,8 @@ const ROUTES: Record<string, Route> = {
   session_sync_cross: { method: "POST", path: "/api/session-sync/cross" },
   list_session_groups: { method: "POST", path: "/api/session-groups/list" },
   get_session_group: { method: "POST", path: "/api/session-groups/detail" },
+  // issue #75：某成员相对共同旧版多出的记录（只读，按需展开）。
+  get_group_divergence_diff: { method: "POST", path: "/api/session-groups/divergence-diff" },
   preview_session_group_pair: { method: "POST", path: "/api/session-groups/preview" },
   sync_session_group_pair: { method: "POST", path: "/api/session-groups/sync" },
   sync_session_group_unify: { method: "POST", path: "/api/session-groups/unify" },

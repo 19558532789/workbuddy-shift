@@ -30,6 +30,25 @@ pub async fn get_session_group(
         .map_err(|error| error.to_string())?
 }
 
+/// 某成员相对共同旧版多出的记录（issue #75 / T07）。
+///
+/// **只读**：core 侧只读正文与关联表，不写盘、不发网络请求；宿主只做参数解析与错误字符串化。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn get_group_divergence_diff(
+    client: String,
+    variant_scope: Option<String>,
+    group_id: String,
+    member_id: String,
+) -> Result<Value, String> {
+    let client = session_groups::SessionClient::parse(&client)?;
+    let scope = session_groups::parse_variant_scope(variant_scope.as_deref())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        session_groups::divergence_diff(client, scope, &group_id, &member_id)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[tauri::command(rename_all = "camelCase")]
 pub async fn preview_session_group_pair(
     client: String,

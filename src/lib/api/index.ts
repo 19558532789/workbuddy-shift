@@ -13,6 +13,7 @@ export * from "./credential";
 export * from "./accounts";
 export * from "./automation";
 export * from "./clients";
+export * from "./client-paths";
 export * from "./daily-activity";
 export * from "./sessions";
 export * from "./stats";

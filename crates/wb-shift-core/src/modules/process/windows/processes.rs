@@ -93,17 +93,47 @@ pub(crate) fn windows_tasklist_image_rows(image: &str) -> Vec<WindowsProcessRow>
 ///
 /// 用**运行名**（含 `-app`）过滤：国内版真正运行的是 `versions\<ver>\WorkBuddy-app.exe`，
 /// 只查安装名会得到空集（本机 2026-11-29 实测）。
+///
+/// **数据来源是 Toolhelp32 快照**（issue #73 / T15）：一次内核查询拿全表映像名，不起子进程。
+/// 只有快照本身拿不到时才退回旧的 `tasklist` 路径（再不行由调用方的 PowerShell 兜底接住）。
 #[cfg(target_os = "windows")]
 pub(crate) fn windows_workbuddy_process_rows(variant: WbVariant) -> Vec<WindowsProcessRow> {
-    let self_pid = std::process::id();
-    let mut rows = Vec::new();
-    for exe in windows_process_exe_names(variant) {
-        rows.extend(windows_tasklist_image_rows(&exe));
+    match toolhelp::snapshot_image_rows() {
+        Ok(images) => toolhelp::workbuddy_rows_from_images(&images, variant),
+        Err(_) => {
+            // 兜底 1：tasklist 逐个映像名查询（旧实现，慢但兼容权限受限/句柄耗尽的环境）。
+            let mut rows = Vec::new();
+            for exe in windows_process_exe_names(variant) {
+                rows.extend(windows_tasklist_image_rows(&exe));
+            }
+            let self_pid = std::process::id();
+            filter_windows_workbuddy_rows(&rows, variant)
+                .into_iter()
+                .filter(|r| r.pid != self_pid)
+                .collect()
+        }
     }
-    filter_windows_workbuddy_rows(&rows, variant)
-        .into_iter()
-        .filter(|r| r.pid != self_pid)
-        .collect()
+}
+
+/// 同上，但为每行补上**完整路径**（`QueryFullProcessImageNameW`，只对命中的 PID 调用）。
+///
+/// 供「从运行中客户端反推安装路径」这条链路用；判「在不在跑」不要走这里，
+/// 那一步不需要路径，多一次 `OpenProcess` 没有任何收益。
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_workbuddy_process_rows_with_paths(
+    variant: WbVariant,
+) -> Vec<WindowsProcessRow> {
+    let mut rows = windows_workbuddy_process_rows(variant);
+    if !rows.is_empty() {
+        for row in &mut rows {
+            row.exe_path = toolhelp::full_process_image_path(row.pid);
+        }
+        return rows;
+    }
+    // 快照路径上已经确认「没有命中」时，唯一还需要麻烦 PowerShell 的情形是：
+    // 快照拿到的是空表且调用方要求路径（客户端可能刚启动，快照恰好在它之前拍的）。
+    // 这里保持旧行为：快照不可用 / 无命中时用 PowerShell 再确认一次带 Path 的结果。
+    windows_ps_process_rows(variant)
 }
 
 /// PowerShell 进程探测脚本：`Id|ProcessName|Path`，一行一个进程。
@@ -221,34 +251,62 @@ fn log_ps_running_rescue(variant: WbVariant) {
     );
 }
 
-/// Windows「WorkBuddy 是否在运行」：tasklist 优先，未命中时才用 PowerShell 兜底。
+/// 「WorkBuddy 是否在运行」：Toolhelp32 快照优先，**快照拿不到时**才退回 tasklist → PowerShell。
 ///
-/// 与 [`workbuddy_running_with`] 的关系：这里负责真的起进程，判定逻辑全在那边。
+/// # 为什么「快照为空」不再触发 PowerShell 兜底
+///
+/// 旧的 `tasklist` 路径有个真实故障：它偶发返回空集（假阴性），于是补了一层「空就用
+/// PowerShell 再确认」。但页头每几秒轮询一次，客户端**没在跑**的机器上「空」是常态——
+/// 结果每轮都挂一个 PowerShell 冷启动（实测 200~600ms），任务管理器里全是短命进程
+/// （issue #73 正是这么报上来的）。
+///
+/// Toolhelp32 快照不经过外部命令，不存在那种「命令本身没起来」导致的假阴性：拍到了就是
+/// 拍到了，表里没有就是没在跑。因此兜底条件收窄为「快照调用失败」（权限异常、句柄耗尽等）。
+///
+/// # 可测性
+///
+/// 判定逻辑全在 [`toolhelp::workbuddy_running_decision`] 与 [`workbuddy_running_with`] 里，
+/// 这两处都能在非 Windows 上跑单测；这里只负责真的调 Win32 与真的起 PowerShell。
 #[cfg(target_os = "windows")]
 pub(crate) fn windows_workbuddy_running(variant: WbVariant) -> bool {
-    let tasklist_rows = windows_workbuddy_process_rows(variant);
-    let running = workbuddy_running_with(variant, &tasklist_rows, || {
-        ps_output(
-            &windows_ps_process_rows_script(variant),
-            PS_RUNNING_PROBE_TIMEOUT_SECS,
-        )
+    let snapshot = toolhelp::snapshot_image_rows().map_err(|_| ());
+    let degraded_hit = std::cell::Cell::new(false);
+    let running = toolhelp::workbuddy_running_decision(variant, snapshot, || {
+        let tasklist_rows = windows_workbuddy_process_rows(variant);
+        let hit = workbuddy_running_with(variant, &tasklist_rows, || {
+            ps_output(
+                &windows_ps_process_rows_script(variant),
+                PS_RUNNING_PROBE_TIMEOUT_SECS,
+            )
+        });
+        degraded_hit.set(hit && tasklist_rows.is_empty());
+        hit
     });
-    // 只有「tasklist 空 → PowerShell 命中」值得记：它证明假阴性真实发生过，
-    // 正是此前页头误报未运行 / 切号跳过关客户端的原因。
-    if running && tasklist_rows.is_empty() {
+    // 只有「快照不可用 → tasklist 空 → PowerShell 命中」值得记：它证明这条兜底链真的救过一次。
+    if degraded_hit.get() {
         log_ps_running_rescue(variant);
     }
     running
 }
 
+/// 某 PID 是否还活着（关进程后的等待循环每 500ms 调一次）。
+///
+/// 走 Toolhelp32 快照（issue #73 / T15）：旧实现每次都要起一个 `tasklist`，等进程退出的
+/// 十几轮下来就是十几个子进程；快照是一次内核查询。快照失败时退回 `tasklist`，且与旧行为
+/// 一致——**查询失败按「仍存活」处理**（宁可多等一轮，也不要把没退干净的进程当已退出）。
 #[cfg(target_os = "windows")]
 pub(super) fn is_windows_pid_running(pid: u32) -> bool {
-    let filter = format!("PID eq {pid}");
-    match run_cmd_timeout("tasklist", &["/FI", &filter, "/FO", "CSV", "/NH"], 5) {
-        Some(out) => parse_tasklist_csv(&String::from_utf8_lossy(&out.stdout))
-            .iter()
-            .any(|r| r.pid == pid),
-        None => true,
+    match toolhelp::snapshot_image_rows() {
+        Ok(images) => images.iter().any(|(row_pid, _)| *row_pid == pid),
+        Err(_) => {
+            let filter = format!("PID eq {pid}");
+            match run_cmd_timeout("tasklist", &["/FI", &filter, "/FO", "CSV", "/NH"], 5) {
+                Some(out) => parse_tasklist_csv(&String::from_utf8_lossy(&out.stdout))
+                    .iter()
+                    .any(|r| r.pid == pid),
+                None => true,
+            }
+        }
     }
 }
 
@@ -289,7 +347,9 @@ pub(crate) fn existing_windows_drives() -> Vec<char> {
 /// **不会**把 `-app` 写进缓存。
 #[cfg(target_os = "windows")]
 pub(super) fn windows_running_workbuddy_exe(variant: WbVariant) -> Option<PathBuf> {
-    for row in windows_ps_process_rows(variant) {
+    // Toolhelp32 快照 + `QueryFullProcessImageNameW`（issue #73 / T15）；后者拿不到权限时
+    // 该行 `exe_path` 为 `None`，外层会退回 PowerShell 带 Path 的兜底探测。
+    for row in windows_workbuddy_process_rows_with_paths(variant) {
         let Some(p) = row.exe_path else {
             continue;
         };

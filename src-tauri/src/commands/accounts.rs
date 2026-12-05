@@ -187,10 +187,44 @@ pub async fn export_accounts_encrypted(path: String, password: String) -> Result
 ///
 /// 合并语义完全复用「导入备份」那条路径（按 uid 去重覆盖、保留本地展示字段、缺 id 补齐），
 /// 加密只改变"文件怎么读出来"，不改变"记录怎么合进去"。
+///
+/// **T23：三段式 + 探活（与 `/api/import` 同口径）**
+/// 1. `spawn_blocking` 里解密（PBKDF2 600000 次 ≈ 0.1–0.3 s）：留在异步线程上会把
+///    worker 占住，导入期间窗口消息循环与其它命令一起卡住；
+/// 2. 异步上下文里逐账号探活：**每账号恰好一次只读请求、绝不刷新、绝不重试**；
+/// 3. 再进 `spawn_blocking` 合并写回（重新读账号库，避免覆盖探活期间新增的账号）。
+///
+/// `skipProbe = true` 时不发任何请求、`probes` 为空，结果与改造前逐字一致
+/// （离线导入 / 旧调用方）；`invalid` 只标记不拦截，`unknown` 绝不伪造成 `valid`。
+/// 命令名、路径与响应字段都不变，只多出一个可选参数与新字段 `probes`。
 #[tauri::command]
-pub async fn import_accounts_encrypted(path: String, password: String) -> Result<Value, String> {
+pub async fn import_accounts_encrypted(
+    path: String,
+    password: String,
+    skip_probe: Option<bool>,
+) -> Result<Value, String> {
+    // 段 1（阻塞）：读文件 + 解密。错口令 / 坏文件在这里返回 Err，账号库一个字都没动。
+    let decrypted = match tauri::async_runtime::spawn_blocking(move || {
+        export_import::decrypt_backup_at(&path, &password)
+    })
+    .await
+    {
+        Ok(Ok(backup)) => backup,
+        // 解密失败与探活失败要分开表达：这里直接透传可读文案，不包装成"导入失败"。
+        Ok(Err(error)) => return Err(error),
+        Err(error) => return Err(format!("解密加密备份失败: {error}")),
+    };
+
+    // 段 2（异步）：逐账号只读探活。跳过时不发任何请求。
+    let probes = if skip_probe.unwrap_or(false) {
+        Vec::new()
+    } else {
+        export_import::probe_backup(&decrypted).await
+    };
+
+    // 段 3（阻塞）：合并 + 写回。
     match tauri::async_runtime::spawn_blocking(move || {
-        export_import::import_accounts_encrypted_at(&path, &password)
+        export_import::merge_backup(decrypted, probes)
     })
     .await
     {
@@ -199,6 +233,7 @@ pub async fn import_accounts_encrypted(path: String, password: String) -> Result
             "imported": result.imported,
             "skipped": result.skipped,
             "overwritten": result.overwritten,
+            "probes": result.probes,
         })),
         Ok(Err(error)) => Err(error),
         Err(error) => Err(format!("导入加密备份失败: {error}")),

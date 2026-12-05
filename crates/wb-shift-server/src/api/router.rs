@@ -120,6 +120,11 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/session-sync/cross", post(api_session_sync_cross))
         .route("/api/session-groups/list", post(api_list_session_groups))
         .route("/api/session-groups/detail", post(api_get_session_group))
+        // issue #75：某成员相对共同旧版多出的记录（只读，按需展开）。
+        .route(
+            "/api/session-groups/divergence-diff",
+            post(api_get_group_divergence_diff),
+        )
         .route(
             "/api/session-groups/preview",
             post(api_preview_session_group_pair),
@@ -278,6 +283,11 @@ pub fn router(state: SharedState) -> Router {
         // 设置页「关于 / 设置包」：数据目录只读回路径；导出与导入走同一份 core 白名单校验
         // （导入任一键非法即整体拒绝、零写入，见 config/configs/bundle.rs）。
         .route("/api/data-dir", get(api_data_dir))
+        // issue #74 / T12：客户端安装位置（手动指定 + 解析链）。GET 只读、POST 写盘。
+        // 三个路由与桌面端 `get_client_paths` / `save_client_path` / `reset_client_path` 同源。
+        .route("/api/client-paths", get(api_client_paths))
+        .route("/api/client-paths", post(api_save_client_path))
+        .route("/api/client-paths/reset", post(api_reset_client_path))
         .route("/api/settings/export", get(api_export_settings_bundle))
         .route("/api/settings/import", post(api_import_settings_bundle))
         // 排障：脱敏诊断包全文（只读）。网页版只在响应里给文本，由前端复制，

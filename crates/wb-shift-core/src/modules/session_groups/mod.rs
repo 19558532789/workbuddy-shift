@@ -134,7 +134,7 @@ pub use members::{
 };
 pub use sync::{jetbrains_restart_precheck, preview_pair, sync_pair, vscode_restart_precheck};
 pub use sync_all::sync_all_safe;
-pub use view::{detail, list};
+pub use view::{detail, divergence_diff, list};
 // 用例注入临时数据根后读组详情（断言 `summaryStatus` / `divergence`）；生产仍走 `detail`。
 // 与 `session_link::real_read_count` 同形：只在测试构建里导出，避免生产构建出现未使用导入。
 #[cfg(test)]

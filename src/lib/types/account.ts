@@ -185,7 +185,21 @@ export interface AppStatus {
     nickname: string | null;
     email: string | null;
   } | null;
+  /**
+   * 上次成功解析到的应用路径；**只读缓存**（issue #73 / T14）。
+   *
+   * 状态接口不再为了回答这个问题去跑探测链（起 PowerShell 查注册表、扫各盘符），
+   * 所以这里可能是空串——「装没装」请看 [`AppStatus.installed`]。
+   * 给「打开客户端」用的真实路径仍由后端在打开时解析。
+   */
   appPath: string;
+  /**
+   * 这台机器上是否装了本档位的 WorkBuddy（后端一次 `stat` 得出，毫秒级）。
+   *
+   * 判据 = 缓存/手动路径存在，或默认安装路径存在。旧后端不返回该字段，
+   * 前端按 `undefined` 处理并回退到 `appPath` 是否为空（见 `tool-status.tsx`）。
+   */
+  installed?: boolean;
   version: string;
   /** 上述字段所属档位；缺省按国内版处理。 */
   variant?: WbVariant;
@@ -270,10 +284,11 @@ export interface ImportResult {
   skipped: number;
   overwritten: number;
   /**
-   * 逐账号探活结论（Q25）。
+   * 逐账号探活结论（Q25；T23 起加密导入也带）。
    *
-   * **可选**：跳过探活、加密导入或旧后端都不会带这个字段，缺失时按「未探活」处理，
+   * **可选**：跳过探活或旧后端都不会带这个字段，缺失时按「未探活」处理，
    * 不要当成「全部有效」。探活结论只做提示，不影响 `imported` / `skipped`。
+   * 两个导入入口（`importAccounts` / `importAccountsEncrypted`）形状与口径完全一致。
    */
   probes?: ImportProbeResult[];
 }

@@ -288,3 +288,4 @@ fn base64_decode(text: &str) -> Vec<u8> {
     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, text)
         .expect("信封的 data 应是合法 base64")
 }
+

@@ -50,18 +50,6 @@ use crate::modules::variant::WbVariant;
 /// `pub(crate)` 只为单测能断言「超深链被截断」；生产侧没有第二处消费方。
 pub(crate) const MAX_ANCESTOR_DEPTH: usize = 32;
 
-/// `PROCESSENTRY32W::szExeFile` 的定长缓冲（`MAX_PATH`），只用于对齐结构体布局。
-const EXE_FILE_CHARS: usize = 260;
-
-/// `CreateToolhelp32Snapshot` 的失败返回值。
-const INVALID_HANDLE_VALUE: isize = -1;
-
-/// `TH32CS_SNAPPROCESS`：快照包含全系统进程，且每条都带 `th32ParentProcessID`。
-const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
-
-/// `Process32NextW` 走到表尾时 `GetLastError` 的取值 —— 属正常结束，不是失败。
-const ERROR_NO_MORE_FILES: u32 = 18;
-
 /// 关进程前的自检结论。
 ///
 /// 只有 [`SelfTreeRisk::Clear`] 允许继续关进程；其余两种都必须**在动手之前**中止，
@@ -140,42 +128,10 @@ pub(crate) fn self_in_job_object() -> bool {
     in_job_from_probe(call_ok, value != 0)
 }
 
-/// `PROCESSENTRY32W`（`tlhelp32.h`）。字段顺序与 ABI 完全一致，一个字都不能挪。
-///
-/// 只用 `th32ProcessID` / `th32ParentProcessID`，其余字段必须保留以维持布局；
-/// `szExeFile` 要留足 260 个 UTF-16 单元，否则内核会按 `dwSize` 判为非法参数。
-#[repr(C)]
-#[allow(non_snake_case, non_camel_case_types, dead_code)]
-struct PROCESSENTRY32W {
-    dwSize: u32,
-    cntUsage: u32,
-    th32ProcessID: u32,
-    th32DefaultHeapID: usize,
-    th32ModuleID: u32,
-    cntThreads: u32,
-    th32ParentProcessID: u32,
-    pcPriClassBase: i32,
-    dwFlags: u32,
-    szExeFile: [u16; EXE_FILE_CHARS],
-}
-
-impl PROCESSENTRY32W {
-    /// 全零条目，且 `dwSize` 已按 Win32 约定填好（漏设会被内核直接拒绝）。
-    fn blank() -> Self {
-        Self {
-            dwSize: std::mem::size_of::<Self>() as u32,
-            cntUsage: 0,
-            th32ProcessID: 0,
-            th32DefaultHeapID: 0,
-            th32ModuleID: 0,
-            cntThreads: 0,
-            th32ParentProcessID: 0,
-            pcPriClassBase: 0,
-            dwFlags: 0,
-            szExeFile: [0u16; EXE_FILE_CHARS],
-        }
-    }
-}
+/// `PROCESSENTRY32W` 与 Toolhelp32 的 Win32 声明**不在这里重复**：祖先链只消费
+/// [`super::toolhelp::snapshot_process_rows`] 给出的 `(pid, ppid)`，结构体布局、句柄关闭、
+/// 表尾判定都由那一处实现（同名符号重复声明会让 `-D warnings` 门禁失败，也容易出现两份
+/// 布局漂移）。本模块只保留自己独有的 `IsProcessInJob`。
 
 /// 祖先链的**纯**推演：在「pid → ppid」快照上从 `start` 向上走。
 ///
@@ -211,49 +167,13 @@ pub(crate) fn ancestor_chain(start: u32, snapshot: &[(u32, u32)]) -> Vec<u32> {
 
 /// 一次 Toolhelp32 快照 → 「pid → ppid」对，覆盖全系统进程。
 ///
-/// `None` **只**表示探测本身失败：句柄无效、首条读不到、遍历出错、缓冲申请失败。
-/// 句柄在返回前一定会被 [`CloseHandle`] 关掉（含 early return 路径）。
+/// `None` **只**表示探测本身失败（快照句柄无效 / 遍历中途真错误）。实现委托给
+/// [`super::toolhelp::snapshot_process_rows`]：那里已经处理了 `dwSize` 重填、表尾与真错误的
+/// 区分、句柄关闭，本模块不再维护第二份同样的 Win32 代码。
 #[cfg(target_os = "windows")]
 fn process_parent_pairs() -> Option<Vec<(u32, u32)>> {
-    // SAFETY: 两个参数都是常量（全系统进程快照），无输入指针。
-    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if raw == INVALID_HANDLE_VALUE || raw == 0 {
-        return None;
-    }
-    let pairs = collect_parent_pairs(raw);
-    // SAFETY: `raw` 是上面刚取得、尚未关闭的快照句柄，且只关这一次。
-    let _ = unsafe { CloseHandle(raw) };
-    pairs
-}
-
-/// 遍历快照句柄并收集 `(pid, ppid)`；句柄的关闭由调用方负责。
-#[cfg(target_os = "windows")]
-fn collect_parent_pairs(snapshot: isize) -> Option<Vec<(u32, u32)>> {
-    let mut entry = PROCESSENTRY32W::blank();
-    // SAFETY: 句柄有效；`entry` 是栈上按 ABI 对齐的结构，`dwSize` 已就位。
-    if unsafe { Process32FirstW(snapshot, &mut entry) } == 0 {
-        return None;
-    }
-    let mut pairs: Vec<(u32, u32)> = Vec::new();
-    loop {
-        if entry.th32ProcessID != 0 {
-            // 快照可达数百条，预留失败（内存不足）按「探测失败」处理，不走会 panic 的路径。
-            pairs.try_reserve(1).ok()?;
-            pairs.push((entry.th32ProcessID, entry.th32ParentProcessID));
-        }
-        // SAFETY: 同首条；`entry` 一直是有效的栈上结构。
-        if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
-            // 返回 0 既可能是表尾也可能是真错误，靠 `GetLastError` 区分：
-            // 只有真错误才放弃（表尾是正常结束）。
-            // SAFETY: 无参数，读当前线程的错误码。
-            let code = unsafe { GetLastError() };
-            if code != 0 && code != ERROR_NO_MORE_FILES {
-                return None;
-            }
-            break;
-        }
-    }
-    Some(pairs)
+    let rows = super::toolhelp::snapshot_process_rows().ok()?;
+    Some(rows.into_iter().map(|row| (row.pid, row.ppid)).collect())
 }
 
 /// 本进程的祖先 PID 链（父 → 祖父 → …，不含自身）。
@@ -350,17 +270,8 @@ pub(crate) fn record_in_job_degrade(ancestors: &[u32]) {
 #[cfg(target_os = "windows")]
 #[link(name = "kernel32")]
 extern "system" {
+    /// 查询本进程是否属于某个 Job 对象（本模块独有；Toolhelp32 的符号全在 `toolhelp`）。
     fn IsProcessInJob(process: isize, job: isize, result: *mut i32) -> i32;
-    /// 抓一次全系统进程快照；失败返回 [`INVALID_HANDLE_VALUE`]。
-    fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> isize;
-    /// 读快照里的第一条；返回 0 表示失败（含空快照）。
-    fn Process32FirstW(snapshot: isize, entry: *mut PROCESSENTRY32W) -> i32;
-    /// 读快照里的下一条；返回 0 表示到表尾或失败，靠 [`GetLastError`] 区分。
-    fn Process32NextW(snapshot: isize, entry: *mut PROCESSENTRY32W) -> i32;
-    /// 关闭内核句柄（快照必须显式关，否则泄漏句柄）。
-    fn CloseHandle(object: isize) -> i32;
-    /// 取上一次 Win32 调用的错误码（线程局部，紧邻调用才有效）。
-    fn GetLastError() -> u32;
 }
 
 /// 供调用方判定「该不该继续关进程」的最小上下文。

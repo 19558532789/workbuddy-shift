@@ -190,11 +190,20 @@ pub(crate) struct ExportAccountsEncryptedRequest {
 ///
 /// 字段与 [`ExportAccountsEncryptedRequest`] 同形（`path` 是待导入的信封文件），
 /// 必填理由同上。
+///
+/// `skip_probe`（camelCase `skipProbe`，T23 新增，**可选**）：跳过导入前的只读探活。
+/// 缺失 / `false` = 探活（默认，与 `POST /api/import` 同口径）；`true` = 离线导入，
+/// 行为与改造前逐字一致。字段名必须与 Tauri command `import_accounts_encrypted` 的
+/// 参数逐字对应（`scripts/check-api-contract.mjs` 会拦两侧漂移）。
+/// 单写 `#[serde(default)]` 而不是给整个结构体加 `default`：`path` / `password`
+/// 必须保持必填，缺字段仍要在边界得到 400。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ImportAccountsEncryptedRequest {
     pub(crate) path: String,
     pub(crate) password: String,
+    #[serde(default)]
+    pub(crate) skip_probe: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -310,6 +319,20 @@ pub(crate) struct SessionGroupRequest {
     pub(crate) client: String,
     pub(crate) variant_scope: Option<String>,
     pub(crate) group_id: String,
+}
+
+/// `POST /api/session-groups/divergence-diff`（issue #75 / T07）。
+///
+/// **只读**：返回某成员相对共同旧版多出的记录（`[{speaker,text}]`，最多 20 条 / 每条 500 字，
+/// 超出截断并标 `truncated`）。只解析参数、不写盘、不发网络请求。字段与 Tauri command
+/// `get_group_divergence_diff` 的参数逐字一致（`client` / `variantScope` / `groupId` / `memberId`）。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct SessionGroupMemberRequest {
+    pub(crate) client: String,
+    pub(crate) variant_scope: Option<String>,
+    pub(crate) group_id: String,
+    pub(crate) member_id: String,
 }
 
 /// `POST /api/session-groups/sync-safe`。
@@ -685,4 +708,28 @@ pub(crate) struct CredentialSwitches {
     pub(crate) decrypt_read_only: Option<bool>,
     pub(crate) decrypt_write: Option<bool>,
     pub(crate) first_prompt_shown: Option<bool>,
+}
+
+// ---------------------------------------------------------------------------
+// 客户端安装位置（issue #74 / T12）
+// ---------------------------------------------------------------------------
+
+/// `POST /api/client-paths`（= Tauri `save_client_path`）。
+///
+/// 字段名与命令参数逐字一致（`slot` / `path` / `force`）。`force` 缺省 false：
+/// 文件名不像该客户端程序时**先不写盘**、回 `needsConfirm`，用户确认后前端再带
+/// `force: true` 重发——这样「误选了一个同名目录里的别的 exe」不会静默生效。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct SaveClientPathRequest {
+    pub(crate) slot: String,
+    pub(crate) path: String,
+    pub(crate) force: bool,
+}
+
+/// `POST /api/client-paths/reset`（= Tauri `reset_client_path`）。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct ResetClientPathRequest {
+    pub(crate) slot: String,
 }

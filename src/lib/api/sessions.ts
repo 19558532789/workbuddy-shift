@@ -13,6 +13,7 @@ import type {
   SessionGroupClient,
   SessionGroupList,
   SessionGroupDetail,
+  SessionGroupDivergenceDiff,
   SessionGroupPairPreview,
   SessionGroupActionReport,
   SessionGroupPruneReport,
@@ -120,6 +121,21 @@ export function listSessionGroups(client: SessionGroupClient, variantScope?: WbV
 
 export function getSessionGroup(client: SessionGroupClient, groupId: string, variantScope?: WbVariant): Promise<SessionGroupDetail> {
   return call("get_session_group", { client, groupId, ...(variantScope ? { variantScope } : {}) });
+}
+
+/**
+ * 某成员相对「共同旧版」多出的记录（issue #75）。
+ *
+ * 只读、按需调用：组详情本身只下发条数，用户点「查看差异」时才拉这一份，
+ * 因此上千条分支的正文不会跟着详情一起进载荷。
+ */
+export function getSessionGroupDivergenceDiff(args: {
+  client: SessionGroupClient;
+  groupId: string;
+  memberId: string;
+  variantScope?: WbVariant;
+}): Promise<SessionGroupDivergenceDiff> {
+  return call("get_group_divergence_diff", args as unknown as Record<string, unknown>);
 }
 
 export function previewSessionGroupPair(args: {
