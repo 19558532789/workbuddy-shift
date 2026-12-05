@@ -210,9 +210,9 @@ export default function AccountsPage() {
     page.effectiveVariant,
   );
   /**
-   * 本档位里被「保活独立排除名单」命中、点「立即保活」会被跳过的账号数（Q5）。
+   * 本档位里被「保活独立排除名单」命中、点工具栏「续期」会被跳过的账号数（Q5）。
    *
-   * **必须与 `keepaliveCount` 同源**：按钮文案是「立即保活（N 个账号）（已跳过 M 个）」，
+   * **必须与 `keepaliveCount` 同源**：按钮文案是「续期（N）（已跳过 M 个）」，
    * N 是候选数、M 是其中会被跳过的那部分（`N >= M`）。所以两个数都只数**当前档位**：
    * 分母用 `page.visibleAccounts.length`（就是 `keepaliveCount` 的来源），分子从同一批里筛。
    * 若一个按全库、一个按档位，会出现「（3 个）（已跳过 5 个）」这种自相矛盾的文案。
