@@ -273,6 +273,8 @@ pub fn router(state: SharedState) -> Router {
         // Q15：后台保活状态（只读）。设置页按 60 秒轮询，因此这个 handler **绝不能**
         // 触发轮次：它只读 `keepalive-state.json` 与一个进程内原子量。
         .route("/api/keepalive/state", get(api_keepalive_state))
+        // R14 T01：总览页手动/后台续期记录（只读）。只读 refresh-audit.jsonl，缺失/损坏回空数组。
+        .route("/api/refresh-activity", get(api_refresh_activity))
         // 设置页「关于 / 设置包」：数据目录只读回路径；导出与导入走同一份 core 白名单校验
         // （导入任一键非法即整体拒绝、零写入，见 config/configs/bundle.rs）。
         .route("/api/data-dir", get(api_data_dir))

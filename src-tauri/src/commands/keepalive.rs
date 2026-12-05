@@ -16,7 +16,7 @@
 //!
 //! 不触发轮次、不发网络请求、不写 `keepalive-state.json`：设置页会按 60 秒轮询。
 
-use wb_shift_core::modules::refresh;
+use wb_shift_core::modules::{refresh, refresh_activity};
 
 /// 后台保活状态（只读）：`{ lastCycle, retries, runningInThisProcess, scanIntervalMs }`。
 ///
@@ -25,4 +25,15 @@ use wb_shift_core::modules::refresh;
 #[tauri::command]
 pub fn get_keepalive_state() -> refresh::KeepaliveStateSnapshot {
     refresh::get_keepalive_state()
+}
+
+/// 总览页「最近一次手动 / 后台续期」（R14 T01，**只读**）。
+///
+/// 与 [`get_keepalive_state`] 的区别：那一支看「轮次」，这一支看「账号 × 触发方式」的
+/// 最近一条审计。两者都只读 `store_dir`，不发请求、不写盘。
+///
+/// 命令名 `get_refresh_activity` = 前端 `ROUTES` 的 key = `GET /api/refresh-activity`。
+#[tauri::command]
+pub fn get_refresh_activity() -> refresh_activity::RefreshActivitySnapshot {
+    refresh_activity::get_refresh_activity()
 }

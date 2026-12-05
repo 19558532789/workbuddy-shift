@@ -16,6 +16,7 @@ export * from "./clients";
 export * from "./daily-activity";
 export * from "./sessions";
 export * from "./stats";
+export * from "./refresh-activity";
 export * from "./storage";
 export * from "./settings-sync";
 export * from "./update";

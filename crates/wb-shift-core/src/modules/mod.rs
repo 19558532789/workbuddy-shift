@@ -32,6 +32,7 @@ pub mod process;
 pub mod rate_limit_events;
 pub mod rate_limit_hook;
 pub mod refresh;
+pub mod refresh_activity;
 pub mod refresh_audit;
 /// 账号原位重登（R13 T1.4）：OAuth 扫码结果写回**既有**账号记录（UID / 档位校验后整代替换凭据）。
 pub mod relogin;

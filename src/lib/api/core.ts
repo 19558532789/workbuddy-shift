@@ -173,6 +173,7 @@ const ROUTES: Record<string, Route> = {
   // Q15：后台保活状态（**只读**）。设置页按 60 秒轮询，因此这条路由对应的 handler
   // 不得触发轮次：桌面端 invoke 与网页版 fetch 回的是同一个 core 结构。
   get_keepalive_state: { method: "GET", path: "/api/keepalive/state" },
+  get_refresh_activity: { method: "GET", path: "/api/refresh-activity" },
   get_github_config: { method: "GET", path: "/api/update/config" },
   save_github_config: { method: "POST", path: "/api/update/config" },
   check_update: { method: "GET", path: "/api/update/check" },

@@ -365,6 +365,8 @@ pub fn run() {
             commands::run_keepalive_now,
             // Q15：后台保活状态（只读）。与 `GET /api/keepalive/state` 同源同形。
             commands::get_keepalive_state,
+            // R14 T01：总览页手动/后台续期记录（只读）。与 `GET /api/refresh-activity` 同源。
+            commands::get_refresh_activity,
             commands::storage_scan,
             commands::storage_sessions,
             commands::storage_clean,
