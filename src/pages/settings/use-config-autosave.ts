@@ -71,8 +71,13 @@ export interface ConfigAutosaveController<K extends string, T extends Record<K, 
   /** 即时落盘：编辑先合并成一份最新快照，再串行提交。 */
   enqueueSave: (edits: Partial<T>, success?: SaveCommit<T>["success"]) => void;
   onToggleEnabled: (enabled: boolean) => void;
-  /** 数字参数：失焦 / 回车提交；空值回退原值，越界收敛，与落盘值相同则不发请求。 */
-  onNumberCommit: (key: K, raw: string) => void;
+  /**
+   * 数字参数：失焦 / 回车提交；空值回退原值，越界收敛，与落盘值相同则不发请求。
+   *
+   * `successTitle` 是这次提交专用的成功提示（字段级恢复默认要显示
+   * 「已恢复默认：X = N」）；不传时用「{label}已保存」。
+   */
+  onNumberCommit: (key: K, raw: string, successTitle?: string) => void;
   /** 数字输入框：输入期间只改本地草稿文本，失焦 / 回车才提交。 */
   onNumberChange: (key: K, text: string) => void;
   clearNumDraft: (key: K) => void;
@@ -171,7 +176,7 @@ export function useConfigAutosave<K extends string, T extends Record<K, number> 
     );
   }
 
-  function onNumberCommit(key: K, raw: string) {
+  function onNumberCommit(key: K, raw: string, successTitle?: string) {
     const current = draftRef.current;
     const saved = savedRef.current;
     if (!current || !saved) return;
@@ -188,7 +193,7 @@ export function useConfigAutosave<K extends string, T extends Record<K, number> 
     if (value === saved[key]) return;
     const edits: Partial<T> = {};
     Object.assign(edits, { [key]: value });
-    enqueueSave(edits, { title: `${field.label}已保存` });
+    enqueueSave(edits, { title: successTitle ?? `${field.label}已保存` });
   }
 
   function onNumberChange(key: K, text: string) {

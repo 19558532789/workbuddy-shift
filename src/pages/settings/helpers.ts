@@ -192,7 +192,80 @@ export const ROTATE_NUMBER_FIELDS = {
   cooldown_minutes: { label: "切换冷却", min: 1, max: 1440 },
   min_gap_hours: { label: "到期差异阈值", min: 0, max: 720 },
   min_urgency_hours: { label: "到期紧迫阈值", min: 0, max: 720 },
+  /**
+   * Q21：`active_guard_minutes` 早就在配置、保存白名单与设置包里，前端一直没暴露
+   * （`ROTATE_NUMBER_FIELDS` 是唯一缺口）。范围 1–1440、默认 30 由后端下发，
+   * 这里只写边界，默认值一律取 `cfg.defaults`（前端不存第二份）。
+   */
+  active_guard_minutes: { label: "客户端活跃守卫", min: 1, max: 1440 },
   min_remaining_credits: { label: "最小剩余积分", min: 0 },
 } as const satisfies Record<string, NumberFieldSpec>;
 
 export type RotateNumberKey = keyof typeof ROTATE_NUMBER_FIELDS;
+
+/**
+ * 「恢复默认会改写哪些字段」的差异项。
+ *
+ * `from` / `to` 都是**已经格式化好的字符串**：不同卡的字段类型不一样（数字 / 布尔 /
+ * 时间段 / 名单），把格式化留在各自卡片里，这里只负责比对与排版，避免一个函数里
+ * 塞五种分支。相等判断用严格等于（数字与布尔都是同类型比较；数组按引用比较，
+ * 而默认值每次加载都是同一份引用，所以「没改过」不会误报）。
+ */
+export interface DefaultChange {
+  label: string;
+  from: string;
+  to: string;
+}
+
+/** 一个可恢复字段的描述：键名 + 用户可见标题 + 值的展示格式。 */
+export interface DefaultFieldSpec {
+  key: string;
+  label: string;
+  format?: (value: unknown) => string;
+}
+
+const DEFAULT_FORMAT = (value: unknown): string => {
+  if (value === undefined || value === null) return "（未设置）";
+  if (typeof value === "boolean") return value ? "开启" : "关闭";
+  if (Array.isArray(value)) return `${value.length} 项`;
+  return String(value);
+};
+
+/**
+ * 对比「当前值」与「出厂默认值」，列出卡片级恢复默认会真正改写的字段。
+ *
+ * 三类字段**不出现在结果里**：
+ * - 后端没下发默认值（`defaults` 缺失或该键缺失）：旧后端兼容，点恢复默认也不动它；
+ * - 当前值与默认值相等：改写后没有变化，列出来只会让确认框变长；
+ * - 当前值为 `undefined`：配置还没加载完，此时按钮本就禁用。
+ *
+ * 返回值顺序与入参 `fields` 一致，确认框里的顺序因此与卡片上的行顺序相同。
+ *
+ * `current` / `defaults` 收 `object`（不是 `Record<string, unknown>`）：配置接口是具名
+ * 类型、没有索引签名，直接收 `Record` 会逼调用方写一次 `as` 断言；字段名本来就是
+ * 由 `fields` 声明的，读值时做一次形状已知的收窄更诚实。
+ */
+export function defaultChanges(
+  fields: readonly DefaultFieldSpec[],
+  current: object | null | undefined,
+  defaults: object | null | undefined,
+): DefaultChange[] {
+  if (!current || !defaults) return [];
+  const changes: DefaultChange[] = [];
+  for (const field of fields) {
+    const next = readField(defaults, field.key);
+    if (next === undefined) continue;
+    const now = readField(current, field.key);
+    if (now === undefined || now === next) continue;
+    const format = field.format ?? DEFAULT_FORMAT;
+    changes.push({ label: field.label, from: format(now), to: format(next) });
+  }
+  return changes;
+}
+
+/** 按字段名取值（键来自 `fields` 声明，形状是一次已知的收窄）。 */
+function readField(source: object, key: string): unknown {
+  return (source as Record<string, unknown>)[key];
+}
+
+

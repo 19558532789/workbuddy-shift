@@ -33,8 +33,11 @@ function bundleFileName(): string {
  * 绝对路径；设置包是纯偏好、不含任何密钥，走浏览器下载更简单，也不需要新增落盘命令。
  * 已知限制：macOS WKWebView 对 `<a download>` 支持不完整，届时用户可从浏览器下载目录
  * 找不到文件——要彻底解决需要新增「保存设置包到路径」的命令（不在本次改动范围）。
+ *
+ * 导出给「恢复所有设置」（Q22）复用：全局恢复要先备份，走的是同一条下载通道，
+ * 不新增第二条「保存文件」实现。
  */
-function downloadJson(filename: string, data: unknown): void {
+export function downloadJson(filename: string, data: unknown): void {
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");

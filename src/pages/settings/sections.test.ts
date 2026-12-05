@@ -380,4 +380,61 @@ describe("设置页节注册表", () => {
     expect(allWords).not.toContain("稍后再看");
     expect(filterSections(SETTINGS_SECTIONS, "稍后再看")).toHaveLength(0);
   });
+
+  /**
+   * Q21：四项原本「有但没暴露」的参数必须在设置页搜得到。
+   *
+   * 前三项（会话每页、积分刷新间隔、紧急窗口）此前是写死的前端常量，
+   * 用户根本不知道它们可配，所以「搜得到」是这一批改动的验收门槛之一；
+   * 第四项 `active_guard_minutes` 是补 UI，行标题直接进 `rows`。
+   */
+  it("Q21 四项参数都能搜到：活跃守卫进轮换卡，三个前端偏好进外观卡", () => {
+    const ids = (query: string) => filterSections(SETTINGS_SECTIONS, query).map((s) => s.id);
+
+    expect(ids("客户端活跃守卫")).toEqual(["settings-auto-rotate"]);
+    expect(ids("守卫")).toContain("settings-auto-rotate");
+    expect(ids("active_guard_minutes")).toContain("settings-auto-rotate");
+
+    for (const query of ["积分刷新间隔", "刷新间隔", "会话每页", "每页", "紧急窗口", "紧急"]) {
+      expect(ids(query), `关键词「${query}」应命中外观卡`).toContain("settings-desktop-behavior");
+    }
+
+    // 行标题必须真的登记在 `rows`（不是只靠 keywords 兜底）：`index.test.ts` 的渲染门禁
+    // 会逐条比对「rows 是否出现在卡片渲染文本里」，这里锁住注册表这一侧。
+    const rotate = SETTINGS_SECTIONS.find((section) => section.id === "settings-auto-rotate");
+    expect(rotate?.rows).toContain("客户端活跃守卫");
+    const appearance = SETTINGS_SECTIONS.find((section) => section.id === "settings-desktop-behavior");
+    for (const row of ["紧急窗口", "积分刷新间隔", "会话每页"]) {
+      expect(appearance?.rows, `外观卡缺少行「${row}」`).toContain(row);
+      // 段行标题必须是父节 rows 的子集（`settings.test` 的段规则）。
+      const segment = appearance?.segments?.find((entry) => entry.id === "settings-appearance");
+      expect(segment?.rows, `外观段缺少行「${row}」`).toContain(row);
+    }
+  });
+
+  /**
+   * Q22：全局恢复是**追加的独立节**（`settings-reset-all`）。
+   *
+   * 三条约束：分组在「数据与日志」（低频、破坏性维护动作）、演示模式不渲染（会写真实配置）、
+   * 整卡全是动作所以 `rows` 为空数组、搜索靠标题与 keywords 命中。
+   */
+  it("Q22「恢复所有设置」是追加的独立节，落在数据与日志组、演示模式不渲染", () => {
+    const ids = SETTINGS_SECTIONS.map((section) => section.id);
+    expect(ids).toContain("settings-reset-all");
+
+    const section = SETTINGS_SECTIONS.find((entry) => entry.id === "settings-reset-all");
+    expect(section?.title).toBe("恢复所有设置");
+    expect(section?.group).toBe("data");
+    expect(section?.availability).toBe("not-demo");
+    // 全是动作（唯一的行入口是「恢复所有设置」按钮 + 确认框），按 Q3 的分工不进 rows。
+    expect(section?.rows).toEqual([]);
+
+    const hits = (query: string) => filterSections(SETTINGS_SECTIONS, query).map((s) => s.id);
+    expect(hits("恢复所有设置")).toContain("settings-reset-all");
+    expect(hits("恢复出厂")).toContain("settings-reset-all");
+    expect(hits("重置")).toContain("settings-reset-all");
+    // 范围词也能命中它：用户会直接搜某一项来确认「它会不会被重置」。
+    expect(hits("紧凑模式")).toContain("settings-reset-all");
+    expect(hits("会话每页")).toContain("settings-reset-all");
+  });
 });

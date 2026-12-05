@@ -18,6 +18,7 @@ import { ErrorLogContent } from "./error-log-card";
 import { NotificationHistoryContent } from "./notification-history-card";
 import { PermissionCheckContent } from "./permission-check-card";
 import { RateLimitCard } from "./rate-limit-card";
+import { SettingsResetAllCard } from "./restore-defaults";
 import { SettingsBundleContent } from "./settings-bundle-card";
 import { SettingsSearch } from "./settings-search";
 import { SettingsSyncContent } from "./settings-sync-card";
@@ -126,6 +127,8 @@ export default function SettingsPage() {
       "settings-token-history": () => <TokenHistoryCard />,
       // issue #58：旧版关联的一次性迁移入口（有损分类必须在动手前看清楚）。
       "settings-legacy-import": () => <LegacyImportContent />,
+      // Q22 全局恢复：成功后 `reloadKey + 1` 重挂各配置卡（它们只在挂载时读一次配置）。
+      "settings-reset-all": () => <SettingsResetAllCard onRestored={() => setReloadKey((current) => current + 1)} />,
       "settings-repair": () => (
         <SettingsMergedCard
           id="settings-repair"

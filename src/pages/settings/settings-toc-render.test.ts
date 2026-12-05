@@ -54,20 +54,21 @@ describe("SettingsToc 目录项渲染", () => {
   /**
    * 真实注册表（node 环境 = 桌面正式版）下目录项的数量与文字。
    *
-   * 15 = 顶层节数量：20 张卡合并成 13 张之后，issue #58 新增了一个独立的
+   * 16 = 顶层节数量：20 张卡合并成 13 张之后，issue #58 新增了一个独立的
    * 「从旧版导入关联」节（迁移入口不并入「诊断与修复」，因为它带**有损判断**，
    * 需要在分类预览里单独说清），Q2（2026-12-05）又把「保活与续期」从「自动签到」卡里
-   * 拆成一张独立卡。这个数字是**精确**断言：合并卡里的段
+   * 拆成一张独立卡，Q22（2026-12-05）再追加「恢复所有设置」（全局恢复是独立的破坏性
+   * 动作，不能挂在某张配置卡里）。这个数字是**精确**断言：合并卡里的段
    * （`segments`、`title` 全为空）不是顶层节，绝不能进目录——一旦它们进了目录，
-   * 这里立刻变成 28，且多出来的项文字为空。
+   * 这里立刻变成 29，且多出来的项文字为空。
    */
-  it("目录恰好 15 项，每项文字非空，且与顶层节标题逐一对齐", () => {
+  it("目录恰好 16 项，每项文字非空，且与顶层节标题逐一对齐", () => {
     const sections = visibleSettingsSections();
     const groups = groupSettingsSections(sections);
     const nav = navOf(renderToc(groups));
     const buttons = buttonsOf(nav);
 
-    expect(buttons).toHaveLength(15);
+    expect(buttons).toHaveLength(16);
 
     // 顺序 = 分组顺序（`SETTINGS_GROUPS`）内的注册表顺序，不是注册表整体顺序：
     // 「外观与交互」属「通用」，在页面上第一组出现，所以目录里也排第一。
@@ -114,8 +115,8 @@ describe("SettingsToc 目录项渲染", () => {
     const nav = navOf(renderToc(groups));
     const texts = buttonsOf(nav).map(textOf);
 
-    // 数量仍是 15：两个坏节与那个坏组都被过滤掉了。
-    expect(texts).toHaveLength(15);
+    // 数量仍是 16：两个坏节与那个坏组都被过滤掉了。
+    expect(texts).toHaveLength(16);
     // 没有任何一项是空文字或纯空白。
     for (const text of texts) expect(text.trim()).not.toBe("");
     // 整组被过滤空时，组标题也不渲染（否则会留下一个只有组名的空分区）。

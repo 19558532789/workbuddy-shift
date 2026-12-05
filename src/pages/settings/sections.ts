@@ -290,17 +290,22 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
     id: "settings-auto-rotate",
     title: "CodeBuddy CLI 自动轮换",
     group: "automation",
+    // 「客户端活跃守卫」是 Q21 补上的 UI（`active_guard_minutes` 早就在配置与设置包里，
+    // 只是 `ROTATE_NUMBER_FIELDS` 漏了这一项）；行标题必须与卡片渲染的 label 逐字一致。
     rows: [
       "启用自动轮换",
       "检查间隔",
       "切换冷却",
       "到期差异阈值",
       "到期紧迫阈值",
+      "客户端活跃守卫",
       "最小剩余积分",
       "轮换日志",
     ],
     keywords: [
       "轮换", "切换", "cli", "到期", "积分", "恢复默认",
+      // Q21：`active_guard_minutes` 的口语写法（用户会搜「守卫」「活跃」「客户端」）。
+      "守卫", "活跃", "客户端活跃", "guard", "active_guard_minutes",
       // 按钮文案（Q3）：「立即检查一次」。
       "立即检查一次", "检查一次",
     ],
@@ -334,9 +339,14 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
     id: "settings-desktop-behavior",
     title: "外观与交互",
     group: "general",
+    // Q21 在这张卡里新增了三行前端偏好（紧急窗口 / 积分刷新间隔 / 会话每页）：
+    // 它们原先分别是写死的 24 小时、30 分钟与 8 条。行标题必须与 Select 的 label 逐字一致。
     rows: [
       "主题",
       "积分条状态色",
+      "紧急窗口",
+      "积分刷新间隔",
+      "会话每页",
       "显示关联会话菜单",
       "启用会话悬浮窗",
       "开机时静默启动到托盘",
@@ -362,6 +372,10 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
       "登录项",
       "托盘",
       "静默",
+      // Q21 三项偏好的同义词 / 字段名（用户会按「多久刷一次」「一页几条」来搜）。
+      "紧急窗口", "紧急", "到期窗口", "红色", "一天", "三天", "七天",
+      "积分刷新", "刷新间隔", "自动刷新", "多久刷新", "关闭自动刷新", "refresh interval",
+      "会话每页", "每页", "分页", "页大小", "全部", "不分页", "page size",
       // 按钮文案（Q3）：「悬浮窗设置」是打开悬浮窗设置窗口的按钮，不是设置行。
       "悬浮窗设置",
     ],
@@ -369,7 +383,18 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
     // 所以整张卡按 `desktop-or-demo` 走，避免网页版出现两个点不动的开关。
     availability: "desktop-or-demo",
     segments: [
-      { id: "settings-appearance", title: "", rows: ["主题", "积分条状态色", "显示关联会话菜单"] },
+      {
+        id: "settings-appearance",
+        title: "",
+        rows: [
+          "主题",
+          "积分条状态色",
+          "紧急窗口",
+          "积分刷新间隔",
+          "会话每页",
+          "显示关联会话菜单",
+        ],
+      },
       { id: "settings-companion", title: "", rows: ["启用会话悬浮窗"] },
       { id: "settings-startup", title: "", rows: ["开机时静默启动到托盘"] },
     ],
@@ -476,6 +501,31 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
       "检测旧版关联记录", "发现旧版关联记录", "正在检测旧版数据",
       "预览分类", "重新预览", "确认导入", "导入不可恢复的历史进度",
     ],
+    availability: "not-demo",
+  },
+  {
+    // Q22 全局恢复：四份后端配置 + 7 项前端偏好一次回默认。
+    //
+    // 放在「数据与日志」组末尾：它是低频、破坏性的维护动作，与「诊断与修复」「从旧版导入」
+    // 同属「改坏了怎么办」这一类；放进「通用」会让它和日常配置挤在一起，更容易被误触。
+    //
+    // 这张卡**全是动作**（唯一入口是「恢复所有设置」按钮 + 一个确认框），按 Q3 的
+    // `rows` / `keywords` 分工不进 `rows`：按钮文案与范围说明一律进 `keywords`。
+    // 搜索命中靠节标题（「恢复所有设置」本身就在 `title` 里，`sectionMatches` 会命中）。
+    id: "settings-reset-all",
+    title: "恢复所有设置",
+    group: "data",
+    rows: [],
+    keywords: [
+      "恢复", "恢复默认", "恢复出厂", "重置", "全部恢复", "一键恢复", "清空设置",
+      "reset", "defaults", "restore", "全量",
+      // 范围词：用户可能直接搜某一项来确认「它会不会被重置」。
+      "自动签到", "派猫猫旅行", "自动轮换", "限额监听", "主题", "紧凑模式", "排序",
+      "积分条配色", "积分刷新间隔", "会话每页", "紧急窗口", "偏好",
+      // 按钮与确认框文案（Q3：按钮不进 rows）。
+      "恢复所有设置", "确认恢复所有设置", "备份",
+    ],
+    // 会写真实配置，且演示模式没有后端：与其它配置卡一致按 `not-demo` 隐藏。
     availability: "not-demo",
   },
   {

@@ -4,6 +4,7 @@ import {
   CHECKIN_NUMBER_FIELDS,
   ROTATE_NUMBER_FIELDS,
   checkinWindowIssue,
+  defaultChanges,
   isProxyDirty,
   logLabel,
   normalizeProxy,
@@ -100,3 +101,74 @@ describe("settings helpers", () => {
     expect(isProxyDirty("", "http://127.0.0.1:7897")).toBe(true);
   });
 });
+
+/**
+ * Q22 字段级 / 卡片级恢复默认的纯逻辑：`active_guard_minutes` 的字段定义与差异比对。
+ *
+ * 差异比对是确认框里「将被改写：检查间隔 15 → 5」那段文字的唯一来源，所以这里钉住
+ * 三件事：只列真正会变的字段、后端没下发默认值的键不列、旧的卡片级恢复（整份回填）
+ * 不会因为新增字段而多写一个 `undefined`。
+ */
+describe("恢复默认的差异清单（defaultChanges）", () => {
+  const FIELDS = [
+    { key: "enabled", label: "启用自动轮换" },
+    { key: "check_interval_minutes", label: "检查间隔" },
+    { key: "active_guard_minutes", label: "客户端活跃守卫" },
+  ] as const;
+
+  it("Q21 的轮换守卫：范围 1–1440，label 与卡片渲染文字一致", () => {
+    expect(ROTATE_NUMBER_FIELDS.active_guard_minutes).toEqual({
+      label: "客户端活跃守卫",
+      min: 1,
+      max: 1440,
+    });
+    // 越界收敛与其它数字参数同一条路径（后端不做范围校验，前端必须先收敛）。
+    expect(resolveNumberInput("0", ROTATE_NUMBER_FIELDS.active_guard_minutes)).toBe(1);
+    expect(resolveNumberInput("1441", ROTATE_NUMBER_FIELDS.active_guard_minutes)).toBe(1440);
+    expect(resolveNumberInput("30", ROTATE_NUMBER_FIELDS.active_guard_minutes)).toBe(30);
+  });
+
+  it("只列出真正会变的字段，顺序与入参一致，布尔按「开启 / 关闭」展示", () => {
+    const changes = defaultChanges(
+      FIELDS,
+      { enabled: false, check_interval_minutes: 15, active_guard_minutes: 30 },
+      { enabled: true, check_interval_minutes: 5, active_guard_minutes: 30 },
+    );
+    expect(changes).toEqual([
+      { label: "启用自动轮换", from: "关闭", to: "开启" },
+      { label: "检查间隔", from: "15", to: "5" },
+    ]);
+  });
+
+  it("后端没下发默认值（旧后端）时返回空清单，不列出任何字段", () => {
+    expect(defaultChanges(FIELDS, { check_interval_minutes: 15 }, undefined)).toEqual([]);
+    expect(defaultChanges(FIELDS, undefined, { check_interval_minutes: 5 })).toEqual([]);
+    // 某个键缺失：只跳过那一个键，其余照常比对。
+    expect(
+      defaultChanges(FIELDS, { check_interval_minutes: 15 }, { check_interval_minutes: 5 }),
+    ).toEqual([{ label: "检查间隔", from: "15", to: "5" }]);
+  });
+
+  it("当前值缺失（配置还没加载完）时不列出该字段", () => {
+    expect(defaultChanges(FIELDS, { enabled: false }, { enabled: true, check_interval_minutes: 5 })).toEqual([
+      { label: "启用自动轮换", from: "关闭", to: "开启" },
+    ]);
+  });
+
+  it("自定义 format 生效（时间段 / 名单这类非数字字段）", () => {
+    const fields = [
+      { key: "checkin_start", label: "签到时间段", format: (value: unknown) => `${String(value)} 起` },
+      { key: "excluded_account_ids", label: "参与自动签到的账号" },
+    ];
+    expect(
+      defaultChanges(fields, { checkin_start: "09:00", excluded_account_ids: ["a"] }, {
+        checkin_start: "08:00",
+        excluded_account_ids: [] as string[],
+      }),
+    ).toEqual([
+      { label: "签到时间段", from: "09:00 起", to: "08:00 起" },
+      { label: "参与自动签到的账号", from: "1 项", to: "0 项" },
+    ]);
+  });
+});
+
