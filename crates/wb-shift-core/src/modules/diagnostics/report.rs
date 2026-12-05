@@ -227,6 +227,11 @@ pub struct ReportFacts {
     pub workbuddy: Vec<facts::WorkBuddyFacts>,
     /// 会话关联。
     pub link: Option<facts::LinkFacts>,
+    /// 会话分歧摘要（issue #75）：已判定分歧的组各一行；空 = 没有任何组分歧。
+    ///
+    /// 与 `link` 分开：`link` 是「关联表里有多少组 / 成员」的静态计数，本段是「正文层面
+    /// 已经分叉成共同旧版 + 独立分支」的可解释形状，两者可以同时为「有组 / 无分歧」。
+    pub divergence: facts::DivergenceFacts,
     /// 统计与自动化。
     pub stats: Option<facts::StatsFacts>,
     /// 设置摘要。
@@ -306,6 +311,7 @@ pub fn collect_cheap_sources(
             )),
             workbuddy,
             link: facts::link_facts(),
+            divergence: facts::divergence_facts(),
             stats: Some(facts::stats_facts(generated_at_ms)),
             settings: facts::settings_facts(&bundle),
             credential_config: facts::credential_config_facts(),
@@ -496,6 +502,12 @@ fn assemble_report(input: &ReportInput, sources: &ReportSources, omit_log: bool)
         }
         None => body.push("  无记录".to_string()),
     }
+
+    // ---- [会话分歧摘要]（issue #75）----
+    // 段落恒存在：用户提「会话两边都有新增、不知道该留哪个」的 issue 时，作者要看的第一件事
+    // 就是这里有没有分歧组；写「无」比整段消失更能说明「这台机器上确实没分歧」。
+    push_section(&mut body, "会话分歧摘要");
+    push_divergence_section(&mut body, &facts.divergence);
 
     // ---- [统计与自动化] ----
     push_section(&mut body, "统计与自动化");
@@ -775,6 +787,44 @@ fn push_refresh_section(body: &mut Vec<String>, facts: &ReportFacts, now: i64) {
     }
     // 惰性刷新时间没有独立事件来源，只能写未知。
     body.push("  最近一次惰性刷新: 未知".to_string());
+}
+
+/// `[会话分歧摘要]` 段：每个已判定分歧的组一行，无分歧时写「无」但**不省略段落**。
+///
+/// 行的形状固定为「脱敏组 id · 成员数 · 共同 N 条 · 各分支多 M 条 · 判定」，方便作者把用户
+/// 贴来的报告与组详情截图逐项对上；不出现账号名、uid、项目名或路径，脱敏规则与别段一致。
+fn push_divergence_section(body: &mut Vec<String>, divergence: &facts::DivergenceFacts) {
+    if divergence.rows.is_empty() {
+        body.push("  无".to_string());
+    } else {
+        for row in &divergence.rows {
+            let common = row
+                .common_lines
+                .map(|lines| format!("{lines} 条"))
+                .unwrap_or_else(|| "无法确认".to_string());
+            // 各分支按 `branches` 的顺序给出「+M 条」，用 `、` 分隔；没有分支时写 `—`。
+            let extra = if row.branch_extra.is_empty() {
+                "—".to_string()
+            } else {
+                row.branch_extra
+                    .iter()
+                    .map(|lines| format!("+{lines}"))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            };
+            body.push(format!(
+                "  {} · 成员 {} · 共同 {} · 分支多 {} 条 · 判定 {}",
+                row.group, row.members, common, extra, row.verdict
+            ));
+        }
+    }
+    if divergence.skipped_groups > 0 {
+        body.push(format!(
+            "  （另有 {} 个分歧组超出展开上限（{} 个），未逐组展开）",
+            divergence.skipped_groups,
+            facts::MAX_DIVERGENCE_GROUPS
+        ));
+    }
 }
 
 fn push_stats(body: &mut Vec<String>, stats: &facts::StatsFacts) {

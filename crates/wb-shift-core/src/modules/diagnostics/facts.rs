@@ -562,6 +562,192 @@ pub fn read_link_json(path: &Path) -> Option<LinkFacts> {
 }
 
 // ---------------------------------------------------------------------------
+// 会话分歧摘要（issue #75 / R14-T10）
+// ---------------------------------------------------------------------------
+
+/// `[会话分歧摘要]` 段里的一行：一个**已判定分歧**的组。
+///
+/// 只保留「能解释分歧」的形状（成员数、共同条数、各分支多几条、判定），不保留正文、账号、
+/// uid、项目名或路径：这一段的用处是作者一眼看出「共同旧版 + 几条独立分支、各自多几条」，
+/// 复现时用户按这个拓扑自己在组详情里就能对上。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DivergenceRow {
+    /// 脱敏组 id：前 8 个字符 + `…`，与 `[会话关联]` 的失效基线审计同一套截断规则
+    /// （`session_link::LinkAudit` 的 `dangling_group_ids`），够定位又不让一行过长。
+    pub group: String,
+    /// 组内成员数（含非 active 的历史成员）。
+    pub members: usize,
+    /// 共同旧版的条目数（**比较口径**，与组判定同源）；`None` = 正文读不出，给不出条数。
+    pub common_lines: Option<usize>,
+    /// 每条独立分支比共同旧版多出的条目数，与组详情的 `branches` 同下标。
+    pub branch_extra: Vec<usize>,
+    /// 组级判定（`summaryStatus` 的 wire 值，分歧组为 `diverge`）。
+    pub verdict: String,
+}
+
+/// 会话分歧摘要：本次能解释的组 + 因上限没有逐组展开的组数。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DivergenceFacts {
+    /// 已判定分歧、本次成功展开的组（按客户端 / 存储顺序）。
+    pub rows: Vec<DivergenceRow>,
+    /// 超出 [`MAX_DIVERGENCE_GROUPS`] 而没有逐组展开的组数（报告里注明，不静默丢弃）。
+    pub skipped_groups: usize,
+}
+
+/// 一次诊断包最多逐组展开多少个分歧组。
+///
+/// 为什么设上限：展开一组要把全部成员的正文按判定口径重读一遍，几个 MB 级会话的组就能让
+/// 「导出诊断包」多花十几秒，而报告本身有 4 MiB 落盘上限。超出的部分只计数并在段里注明
+/// ——诊断包不承担「完整枚举所有组」的职责，用户按组 id 前缀去组详情里看即可。
+pub const MAX_DIVERGENCE_GROUPS: usize = 20;
+
+/// 需要扫的（客户端, 档位）组合。
+///
+/// 与 `session_groups::SessionClient` 的存储口径一致：WorkBuddy 两档共用一份主表（组内自带
+/// 档位），CodeBuddy IDE 必须显式给档位才能读到对应命名空间，插件侧与地区无关。
+fn divergence_scan_targets() -> [(&'static str, Option<&'static str>); 5] {
+    [
+        ("workbuddy", None),
+        ("codebuddyIde", Some("cn")),
+        ("codebuddyIde", Some("ai")),
+        ("vscodeExt", None),
+        ("jetbrains", None),
+    ]
+}
+
+/// 读取会话分歧摘要（**只读**：不写盘、不抢锁、不发网络请求）。
+///
+/// 主表按命名空间分文件，这里直接 `read_to_string` + `serde_json`，与 [`link_facts`] 同口径
+/// ——刻意不走 `session_link::load_store`：那个入口在读到「引用了不存在成员的配对基线」时会
+/// 顺手摘除并回写，诊断包不能借一次「导出」去改用户数据。
+///
+/// 分歧组的判定与条数一律来自 `session_groups::detail`（组详情同一个装配），不在这里复制
+/// 第二套判定：否则诊断包会和界面对同一组给出不同结论。
+pub fn divergence_facts() -> DivergenceFacts {
+    use crate::modules::session_groups::{self, SessionClient};
+    use crate::modules::session_link::{LinkStore, MemberState};
+    use crate::modules::variant::WbVariant;
+
+    let mut facts = DivergenceFacts::default();
+    for (client_name, scope_name) in divergence_scan_targets() {
+        let Ok(client) = SessionClient::parse(client_name) else {
+            continue;
+        };
+        let Ok(scope) = session_groups::parse_variant_scope(scope_name) else {
+            continue;
+        };
+        let paths = match (client, scope) {
+            (SessionClient::Workbuddy, _) => {
+                crate::modules::session::SessionPaths::for_variant(WbVariant::Cn)
+            }
+            (SessionClient::CodebuddyIde, _) => {
+                crate::modules::session::SessionPaths::for_codebuddy_ide()
+            }
+            (SessionClient::VscodeExt, _) => {
+                crate::modules::session::SessionPaths::for_vscode_ext()
+            }
+            (SessionClient::Jetbrains, _) => crate::modules::session::SessionPaths::for_jetbrains(),
+        };
+        let Ok(text) = std::fs::read_to_string(paths.session_links_file()) else {
+            continue;
+        };
+        let Ok(store) = serde_json::from_str::<LinkStore>(&text) else {
+            continue;
+        };
+        for group in &store.groups {
+            // 分歧判定要求「全部成员 active 且正文可读」（见 `common_base_branches`）：
+            // 含失效 / 被替代成员的组不可能走到分歧，先在这一步便宜地滤掉。
+            if group.members.len() < 3
+                || group
+                    .members
+                    .iter()
+                    .any(|member| member.state != MemberState::Active)
+            {
+                continue;
+            }
+            // IDE 的主表里两档的组混在一起，档位筛选要自己先对齐（`detail` 会再校验一次）。
+            if scope.is_some() && Some(group.variant) != scope {
+                continue;
+            }
+            if facts.rows.len() >= MAX_DIVERGENCE_GROUPS {
+                facts.skipped_groups += 1;
+                continue;
+            }
+            let Ok(payload) = session_groups::detail(client, scope, &group.id) else {
+                continue;
+            };
+            if let Some(row) = divergence_row(&group.id, group.members.len(), &payload) {
+                facts.rows.push(row);
+            }
+        }
+    }
+    facts
+}
+
+/// 从组详情载荷里取一行分歧摘要；**没有 `divergence` 键**（未判定分歧）返回 `None`。
+///
+/// 纯函数：单测直接喂手写的详情载荷，不依赖磁盘。
+pub fn divergence_row(group_id: &str, members: usize, detail: &Value) -> Option<DivergenceRow> {
+    let divergence = detail.get("divergence")?;
+    let common_lines = divergence
+        .get("commonLines")
+        .and_then(Value::as_u64)
+        .map(|lines| lines as usize);
+    let branch_extra = branch_extra_lines(divergence);
+    let verdict = detail
+        .get("summaryStatus")
+        .and_then(Value::as_str)
+        .unwrap_or("diverge")
+        .to_string();
+    Some(DivergenceRow {
+        group: short_group_id(group_id),
+        members,
+        common_lines,
+        branch_extra,
+        verdict,
+    })
+}
+
+/// 各分支多出的条数：优先读平行的 `branchExtraLines`（既有 `branches` 是 `string[][]`，
+/// 改成对象数组属于契约迁移）；只有 `branches` 已经是对象数组时才按 `extraLines` 读。
+fn branch_extra_lines(divergence: &Value) -> Vec<usize> {
+    if let Some(list) = divergence
+        .get("branchExtraLines")
+        .and_then(Value::as_array)
+    {
+        return list
+            .iter()
+            .map(|item| item.as_u64().unwrap_or(0) as usize)
+            .collect();
+    }
+    divergence
+        .get("branches")
+        .and_then(Value::as_array)
+        .map(|branches| {
+            branches
+                .iter()
+                .map(|branch| {
+                    branch
+                        .get("extraLines")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 组 id 截断到 8 个字符（脱敏）：诊断包只用来定位，不暴露完整标识。
+fn short_group_id(id: &str) -> String {
+    if id.chars().count() <= 8 {
+        return id.to_string();
+    }
+    let mut short: String = id.chars().take(8).collect();
+    short.push('…');
+    short
+}
+
+// ---------------------------------------------------------------------------
 // 统计与自动化
 // ---------------------------------------------------------------------------
 
