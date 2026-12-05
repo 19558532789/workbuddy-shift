@@ -12,7 +12,7 @@ use crate::modules::refresh_audit::RefreshTrigger;
 use crate::modules::session_link::{try_lock_file, FileLock, LockError};
 
 use super::{
-    has_envelope_credential, has_relogin_marker, is_at_rest_temp,
+    has_confirmed_revocation, has_envelope_credential, has_relogin_marker, is_at_rest_temp,
     refresh_account_token_with_trigger, refresh_outcome, REFRESH_OUTCOME_ACTIVE_CLIENT,
     REFRESH_OUTCOME_ADOPTED, REFRESH_OUTCOME_KEPT_PLAINTEXT, REFRESH_OUTCOME_PERSIST_FAILED,
     REFRESH_OUTCOME_SKIPPED_AT_REST, REFRESH_OUTCOME_SKIPPED_CREDENTIAL_LOCK,
@@ -278,7 +278,10 @@ pub(super) async fn run_keepalive_cycle_at(manual: bool, now: i64) -> Value {
         let renewed_at = policy::last_renewed_at(&account);
         let fresh = refresh_account_token_with_trigger(account, trigger).await;
         let conclusion = Conclusion::from_refresh(&fresh);
-        if track_retries && conclusion.retry_next_cycle() {
+        // Q24：已确认吊销（12153 / invalid_grant）的账号**不入重试队列**。
+        // 入队等于承诺「下一轮再试一次」，而这个结论永远不会变；`failed` / `temp_failed`
+        // 才需要下一轮优先。
+        if track_retries && conclusion.retry_next_cycle() && !has_confirmed_revocation(&fresh) {
             next_retries.add(&fresh, renewed_at);
         }
         report.record(&fresh, number, conclusion);
