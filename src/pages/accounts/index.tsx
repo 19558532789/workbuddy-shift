@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 
@@ -210,6 +210,22 @@ export default function AccountsPage() {
     page.effectiveVariant,
   );
   /**
+   * 本档位里被「保活独立排除名单」命中、点「立即保活」会被跳过的账号数（Q5）。
+   *
+   * **必须与 `keepaliveCount` 同源**：按钮文案是「立即保活（N 个账号）（已跳过 M 个）」，
+   * N 是候选数、M 是其中会被跳过的那部分（`N >= M`）。所以两个数都只数**当前档位**：
+   * 分母用 `page.visibleAccounts.length`（就是 `keepaliveCount` 的来源），分子从同一批里筛。
+   * 若一个按全库、一个按档位，会出现「（3 个）（已跳过 5 个）」这种自相矛盾的文案。
+   *
+   * 名单来自设置页的 `keepalive_excluded_account_ids`（与签到的 `excluded_account_ids`
+   * 是两份独立名单）；配置未加载时按「没有排除」处理，与后端默认一致。
+   */
+  const keepaliveExcludedCount = useMemo(() => {
+    const excluded = new Set(keepalive.config?.keepalive_excluded_account_ids ?? []);
+    if (excluded.size === 0) return 0;
+    return page.visibleAccounts.filter((account) => excluded.has(account.id)).length;
+  }, [keepalive.config, page.visibleAccounts]);
+  /**
    * 账号总览页（Q29）跳转落地：`/?focus=<accountId>` → 对齐档位 → 滚到卡片 → 高亮 2 秒。
    *
    * 地址栏这一层走 Router 的 `useSearchParams`（而不是自己读 `window.location`）：演示站点
@@ -307,6 +323,7 @@ export default function AccountsPage() {
               keepaliveBusy={keepaliveNow.state.running}
               keepaliveDisabled={page.visibleAccounts.length === 0}
               keepaliveCount={page.visibleAccounts.length}
+              keepaliveExcludedCount={keepaliveExcludedCount}
               onKeepaliveNow={keepaliveNow.request}
               demoMode={page.demoMode}
               onRefresh={() => void page.onRefreshCredits()}
