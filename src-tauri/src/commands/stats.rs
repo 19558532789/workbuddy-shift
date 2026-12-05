@@ -3,6 +3,7 @@
 //! 唯一 Tauri IPC 边界的一部分；只做参数解析、边界校验与错误字符串化，业务逻辑在 wb-shift-core。
 
 use serde_json::Value;
+use wb_shift_core::modules::variant::WbVariant;
 use wb_shift_core::modules::{account, credit_usage, credits, refresh, token_stats};
 
 /// POST /api/credits —— 查询单账号积分资源及到期时间。
@@ -75,15 +76,41 @@ pub async fn refresh_account_token(account_id: String) -> Result<Value, String> 
     Ok(refresh::refresh_result_meta(&fresh))
 }
 
-/// POST /api/keepalive/run —— 手动串行续期所有可处理账号。
+/// POST /api/keepalive/run —— 手动串行续期可处理账号。
+///
+/// `variant` 是**可选作用范围**（Q19）：
+/// - 不传（`None`）= 全量账号库，与改造前逐字一致，旧调用方与后台轮次都走这条；
+/// - 传 `cn` / `ai` = 只续该档位，供账号页「续期当前档位（N）」使用 —— 手动续期是
+///   界面动作，范围必须与用户看得见的列表一致（后台 `run_keepalive_cycle` 仍全量）。
+///
+/// 非法取值返回 `Err(String)`（前端行内展示），**不**静默回落国内版：回落会让
+/// 「以为全刷了 / 以为刷了国际版」变成一次真实的漏刷。
 #[tauri::command]
-pub async fn run_keepalive_now(app: tauri::AppHandle) -> Value {
+pub async fn run_keepalive_now(
+    app: tauri::AppHandle,
+    variant: Option<String>,
+) -> Result<Value, String> {
+    let scope = keepalive_scope(variant.as_deref())?;
     crate::notify_codebuddy_cli_updated(&app);
-    let summary = refresh::run_keepalive_now().await;
+    let summary = refresh::run_keepalive_now(scope).await;
     #[cfg(desktop)]
     crate::tray::notify_keepalive_overdue(&app, &summary);
     crate::notify_codebuddy_cli_updated(&app);
-    summary
+    Ok(summary)
+}
+
+/// 把 IPC 传来的档位字符串解析成 core 的作用范围。
+///
+/// 缺省 / 空串 → `None`（全量）。文案与 HTTP 侧 `keepalive_scope` **逐字一致**，
+/// 措辞同 `WbVariant::parse_submitted`（`variant.rs`）：同一个非法输入在两个宿主
+/// 必须报同一句话。
+fn keepalive_scope(raw: Option<&str>) -> Result<Option<WbVariant>, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(value) => WbVariant::parse_strict(value)
+            .map(Some)
+            .ok_or_else(|| format!("未知的档位：{value}（只接受 cn / ai）")),
+    }
 }
 
 // ---------------------------------------------------------------------------

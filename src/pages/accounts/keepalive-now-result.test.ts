@@ -105,8 +105,7 @@ describe("keepaliveNowPanelModel", () => {
     ]);
   });
 
-  it("失败与「未落库」各占一档徽标：失败不计入跳过之外，persist_failed 提示未落库", () => {
-    const summary: KeepaliveNowSummary = {
+  it("失败与「未落库」各占一档徽标：失败不计入跳过之外，persist_failed 提示未落库", () => {    const summary: KeepaliveNowSummary = {
       checked: 2,
       successful: 0,
       needsRelogin: 0,
@@ -130,8 +129,29 @@ describe("keepaliveNowPanelModel", () => {
   });
 });
 
-/** 收集 `publish` 的状态序列，模拟 React 的 `setState`。 */
-function recorder(initial: KeepaliveNowState) {
+describe("作用范围标注（Q19）", () => {
+  it("只续某个档位时写明是哪个档位，并标记 scoped", () => {
+    const cn = keepaliveNowPanelModel({ ...mixedSummary(), variant: "cn" }, accounts);
+    expect(cn.scoped).toBe(true);
+    expect(cn.scope).toBe("国内版（只续该档位）");
+
+    const ai = keepaliveNowPanelModel({ ...mixedSummary(), variant: "ai" }, accounts);
+    expect(ai.scoped).toBe(true);
+    expect(ai.scope).toBe("国际版（只续该档位）");
+  });
+
+  it("缺省（旧后端不回 variant）按全量展示，绝不能猜成某个档位", () => {
+    const legacy = keepaliveNowPanelModel(mixedSummary(), accounts);
+    expect(legacy.scoped).toBe(false);
+    expect(legacy.scope).toBe("全部档位（账号库全量）");
+
+    const nullable = keepaliveNowPanelModel({ ...mixedSummary(), variant: null }, accounts);
+    expect(nullable.scoped).toBe(false);
+    expect(nullable.scope).toBe("全部档位（账号库全量）");
+  });
+});
+
+/** 收集 `publish` 的状态序列，模拟 React 的 `setState`。 */function recorder(initial: KeepaliveNowState) {
   let current = initial;
   const seen: KeepaliveNowState[] = [];
   const publish = (next: KeepaliveNowState) => {

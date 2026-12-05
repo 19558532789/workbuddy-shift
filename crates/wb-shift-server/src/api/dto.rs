@@ -588,6 +588,19 @@ pub(crate) struct SettingsSyncRestoreRequest {
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct RefreshOfficialUsageRequest {}
 
+/// `POST /api/keepalive/run`（Q19）：手动续期的**可选**作用范围。
+///
+/// 只有一个可选字段，缺省 = 全量账号库（改造前这个端点没有请求体，老客户端仍会
+/// 不发字段直接调）。与 Tauri 命令 `run_keepalive_now` 的参数逐字一致
+/// （`scripts/check-api-contract.mjs` 会比对）。**后台** `run_keepalive_cycle`
+/// 不走这里，永远全量。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct KeepaliveRunRequest {
+    /// `cn` / `ai`；缺省或空串 = 全部档位。非法值由 handler 变成 400。
+    pub(crate) variant: Option<String>,
+}
+
 /// `POST /api/daily-activity/run`：无参数（账号由后端从账号库读取）。
 ///
 /// 空结构而不是 `Json<Value>`：手动触发的语义就是「对账号库里的全部账号跑一轮」，

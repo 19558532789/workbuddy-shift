@@ -65,6 +65,18 @@ export function KeepaliveNowPanel({ accounts, state, onDismiss }: Props) {
                 ? model.summary
                 : "上一轮没有拿到结果"}
           </p>
+          {/*
+            作用范围单独一行（Q19）：面板的明细只会列本次范围内的账号，用户如果以为
+            「另一个档位也刷了」，看明细根本发现不了 —— 这里必须写清这一轮换了哪批人。
+          */}
+          {model && (
+            <p className="mt-0.5 text-[11px] leading-4 break-words text-muted-foreground">
+              本轮范围：
+              <span className={model.scoped ? "font-medium text-foreground" : undefined}>
+                {model.scope}
+              </span>
+            </p>
+          )}
         </div>
         <div className="flex shrink-0 items-center gap-1">
           {running && (

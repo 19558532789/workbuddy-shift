@@ -92,8 +92,15 @@ function describeRow(reason: string | null, outcome: string | null): {
 
 /** 一轮结果的渲染模型：标题 + 一行计数 + 逐账号明细。 */
 export interface KeepaliveNowPanelModel {
-  /** 面板标题（固定文案，不含档位）。 */
+  /** 面板标题（固定文案，不含档位；作用范围由 `scope` 单独交代）。 */
   title: string;
+  /**
+   * 本轮**实际作用范围**（Q19）。取值来自结果本身（`summary.variant`），不从界面的
+   * 当前档位推断 —— 用户可能在请求期间切了档位，或者这一轮是别处（CLI / 旧页面）触发的。
+   */
+  scope: string;
+  /** `true` = 只续了某个档位；`false` = 全量（含旧后端不回 `variant` 的情况）。 */
+  scoped: boolean;
   /** 一行计数摘要：「成功 10 / 跳过 1 / 需重登 1」。 */
   summary: string;
   /** 有没有需要人注意的账号（跳过/失败/需重登）：面板用警示色。 */
@@ -136,8 +143,15 @@ export function keepaliveNowPanelModel(
   const parts = [`成功 ${successful}`, `跳过 ${skipped}`, `需重登 ${needsRelogin}`];
   if (failed > 0) parts.push(`失败 ${failed}`);
 
+  const scopeVariant = summary.variant ?? null;
+  const scoped = scopeVariant === "cn" || scopeVariant === "ai";
+
   return {
     title: "续期完成",
+    scope: scoped
+      ? `${scopeVariant === "ai" ? "国际版" : "国内版"}（只续该档位）`
+      : "全部档位（账号库全量）",
+    scoped,
     summary: parts.join(" / "),
     warning: skipped > 0 || failed > 0 || needsRelogin > 0,
     counts: { successful, skipped, needsRelogin, failed },

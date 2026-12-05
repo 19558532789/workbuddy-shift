@@ -30,6 +30,10 @@ interface Props {
   onRefresh: () => void;
   keepaliveBusy: boolean;
   keepaliveDisabled: boolean;
+  /**
+   * 本轮会续期的账号数（Q19）：按钮文案直接写出范围，「续期」与「只续这一档」不靠 tooltip 猜。
+   */
+  keepaliveCount: number;
   onKeepaliveNow: () => void;
   /** 当前排序（九项单选 + 同项反转）。 */
   sort: SortState;
@@ -102,6 +106,7 @@ export function AccountListToolbar({
   onRefresh,
   keepaliveBusy,
   keepaliveDisabled,
+  keepaliveCount,
   onKeepaliveNow,
   sort,
   onSortChange,
@@ -280,11 +285,30 @@ export function AccountListToolbar({
                     className="h-9 gap-1.5 rounded-lg px-2"
                     disabled={keepaliveDisabled || keepaliveBusy || busy}
                     onClick={onKeepaliveNow}
-                    aria-label={keepaliveBusy ? "续期：正在运行" : "续期（逐个写回账号库）"}
+                    aria-label={
+                      keepaliveBusy
+                        ? "续期：正在运行"
+                        : `续期当前档位（${keepaliveCount} 个账号，逐个写回账号库）`
+                    }
                     aria-busy={keepaliveBusy || undefined}
                   >
-                    <KeyRound className={keepaliveBusy ? "animate-pulse" : undefined} />
-                    <span>{keepaliveBusy ? "续期中…" : "续期"}</span>
+                    {keepaliveBusy ? (
+                      <>
+                        <KeyRound className="animate-pulse" />
+                        <span>续期中…</span>
+                      </>
+                    ) : (
+                      <>
+                        <KeyRound />
+                        {/* 窄屏只留「续期」：数量写在确认框标题里，不挤掉按钮本身。 */}
+                        <span>
+                          续期
+                          <span className="hidden sm:inline">
+                            当前档位（<span className="tabular-nums">{keepaliveCount}</span>）
+                          </span>
+                        </span>
+                      </>
+                    )}
                   </Button>
                 </DemoAction>
               </span>
@@ -294,7 +318,7 @@ export function AccountListToolbar({
                 ? "演示模式下不可操作"
                 : keepaliveDisabled
                   ? "当前没有可续期账号"
-                  : "逐个续期可处理账号（会先弹确认框），已需重登的账号会跳过"}
+                  : `逐个续期本档位的 ${keepaliveCount} 个可处理账号（会先弹确认框），已需重登的账号会跳过`}
             </TooltipContent>
           </Tooltip>
           {/*

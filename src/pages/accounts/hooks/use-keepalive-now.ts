@@ -1,7 +1,7 @@
 import { useCallback, useState } from "react";
 
 import * as api from "@/lib/api";
-import type { AccountMeta } from "@/lib/types";
+import type { AccountMeta, WbVariant } from "@/lib/types";
 import { useAccountsStore } from "@/stores/accounts";
 
 import {
@@ -40,8 +40,16 @@ export interface KeepaliveNowController {
  *
  * `busy` 是页面级的互斥信号（积分刷新 / 批量签到进行中）：这两种操作也在改写同一批
  * 账号的凭据与积分，与续期并行会让同一账号被两次写入。
+ *
+ * `variant` 是本轮的作用范围（Q19）：手动续期是**界面动作**，范围必须与用户看得见的
+ * 列表一致，否则「点了国内版页面的续期，国际版账号的凭据也被换掉」。传 `undefined`
+ * （页面还没定档位时）仍然报全量，与改造前的行为逐字一致。
  */
-export function useKeepaliveNow(accounts: AccountMeta[], busy: boolean): KeepaliveNowController {
+export function useKeepaliveNow(
+  accounts: AccountMeta[],
+  busy: boolean,
+  variant?: WbVariant,
+): KeepaliveNowController {
   const [state, setState] = useState<KeepaliveNowState>(EMPTY_KEEPALIVE_NOW_STATE);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const reconcileAccounts = useAccountsStore((store) => store.reconcileAccounts);
@@ -59,14 +67,15 @@ export function useKeepaliveNow(accounts: AccountMeta[], busy: boolean): Keepali
     void runKeepaliveNowAttempt({
       state,
       confirmed: true,
-      runner: api.runKeepaliveNow,
+      // 作用范围随请求一起下发；不传 = 全量（旧口径）。
+      runner: () => api.runKeepaliveNow(variant),
       publish: setState,
     }).then(() => {
       // 面板要展示的账号名与「需重登」状态都可能刚变，成功后重读一次账号元数据；
       // 失败时同样重读（可能有一半账号已经写入），因此不与结果是否成功绑定。
       void reconcileAccounts().catch(() => {});
     });
-  }, [accounts.length, busy, reconcileAccounts, state]);
+  }, [accounts.length, busy, reconcileAccounts, state, variant]);
 
   const dismiss = useCallback(() => {
     setState((prev) => (prev.running ? prev : EMPTY_KEEPALIVE_NOW_STATE));
