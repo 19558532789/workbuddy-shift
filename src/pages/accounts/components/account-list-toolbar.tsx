@@ -1,4 +1,5 @@
 import { ArrowDown, ArrowUp, ArrowUpDown, Columns3, KeyRound, RefreshCw, Rows3, Sparkles } from "lucide-react";
+import { useEffect, useState } from "react";
 
 import { DemoAction } from "@/components/demo-action";
 import { Badge } from "@/components/ui/badge";
@@ -14,6 +15,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { Separator } from "@/components/ui/separator";
 import { cn } from "@/lib/utils";
 
+import { KEEPALIVE_CLICK_COOLDOWN_MS, keepaliveCooldownSeconds } from "../keepalive-now-result";
 import { type SortKey, type SortState } from "../ordering";
 
 interface Props {
@@ -35,6 +37,14 @@ interface Props {
    * 本轮会续期的账号数（Q19）：按钮文案直接写出范围，「续期」与「只续这一档」不靠 tooltip 猜。
    */
   keepaliveCount: number;
+  /**
+   * 本档位里被**保活排除名单**（Q5）跳过的账号数：`> 0` 时按钮文案补「（已跳过 N 个）」。
+   *
+   * 缺省 `0` = 「没有账号被排除」。做成可选（而不是必填）是为了两件事：
+   * 1. 老调用方（还没接这个计数的页面 / 单测里的旧 props）不需要跟着改；
+   * 2. 名单为空是最常见的情形，`undefined` 与 `0` 渲染结果必须逐字一致。
+   */
+  keepaliveExcludedCount?: number;
   onKeepaliveNow: () => void;
   /** 当前排序（九项单选 + 同项反转）。 */
   sort: SortState;
@@ -108,6 +118,7 @@ export function AccountListToolbar({
   keepaliveBusy,
   keepaliveDisabled,
   keepaliveCount,
+  keepaliveExcludedCount = 0,
   onKeepaliveNow,
   sort,
   onSortChange,
@@ -118,6 +129,39 @@ export function AccountListToolbar({
   onRunDailyActivity,
 }: Props) {
   const rateLimitSortDisabled = rateLimitEnabled === false;
+
+  /**
+   * 「立即保活」点击后的静默期秒数（Q7）：`0` = 可点击，`> 0` = 还要等这么多秒。
+   *
+   * 为什么要有静默期：抢锁失败时后台那一轮本来就在跑，用户再点一次只会得到同一句话
+   * （真实反馈里是连点十几次，每次都重开一遍确认框）。30 秒既挡住连点，也留出读完
+   * 「后台轮次进行中，已运行 N 分钟」的时间；到期自动恢复，不需要刷新页面。
+   *
+   * 为什么按秒倒数、每秒 `setTimeout` 一次：存 deadline 再读时钟会在**渲染期**读
+   * `Date.now()`（React 不保证渲染纯净，且同一帧内多次渲染会读到不同值）；这里只维护
+   * 「还剩几秒」，递减到 0 自动停，不需要额外清理一次性定时器之外的任何状态。
+   */
+  const [cooldownSeconds, setCooldownSeconds] = useState(0);
+
+  useEffect(() => {
+    if (cooldownSeconds <= 0) return undefined;
+    const timer = setTimeout(
+      () => setCooldownSeconds((seconds) => Math.max(0, seconds - 1)),
+      1_000,
+    );
+    return () => clearTimeout(timer);
+  }, [cooldownSeconds]);
+
+  const keepaliveCoolingDown = cooldownSeconds > 0;
+  const excludedLabel = keepaliveExcludedCount > 0 ? `（已跳过 ${keepaliveExcludedCount} 个）` : "";
+
+  const onKeepaliveClick = () => {
+    // 先定下静默期，再打开确认框：按钮立刻置灰，连点就进不来了。
+    setCooldownSeconds(
+      keepaliveCooldownSeconds(Date.now() + KEEPALIVE_CLICK_COOLDOWN_MS, Date.now()),
+    );
+    onKeepaliveNow();
+  };
 
   return (
     /*
@@ -289,29 +333,47 @@ export function AccountListToolbar({
                     variant="outline"
                     size="sm"
                     className="h-9 gap-1.5 rounded-lg px-2"
-                    disabled={keepaliveDisabled || keepaliveBusy || busy}
-                    onClick={onKeepaliveNow}
+                    disabled={keepaliveDisabled || keepaliveBusy || busy || keepaliveCoolingDown}
+                    onClick={onKeepaliveClick}
                     aria-label={
                       keepaliveBusy
-                        ? "续期中…"
-                        : `续期当前档位（${keepaliveCount} 个账号，逐个写回账号库）`
+                        ? "立即保活中…"
+                        : keepaliveCoolingDown
+                          ? `立即保活：${cooldownSeconds} 秒后可再次点击`
+                          : `立即保活当前档位（${keepaliveCount} 个账号，逐个写回账号库）${excludedLabel}`
                     }
                     aria-busy={keepaliveBusy || undefined}
                   >
                     {keepaliveBusy ? (
                       <>
                         <KeyRound className="animate-pulse" />
-                        <span>续期中…</span>
+                        <span>保活中…</span>
                       </>
                     ) : (
                       <>
                         <KeyRound />
-                        {/* 窄屏只留「续期」：数量写在确认框标题里，不挤掉按钮本身。 */}
+                        {/*
+                          窄屏只留「立即保活」：数量写在确认框标题里，不挤掉按钮本身。
+                          「已跳过 N 个」（Q5）用 `hidden sm:inline` 挡在窄屏外——`aria-label`
+                          里始终带着它，信息不丢；375px 那一排按钮宁可折行，也不许溢出。
+                        */}
                         <span>
-                          续期
+                          立即保活
                           <span className="hidden sm:inline">
-                            当前档位（<span className="tabular-nums">{keepaliveCount}</span>）
+                            {/* 静默期里把剩余秒数写在按钮上：置灰若没有原因，用户只会反复点。 */}
+                            {keepaliveCoolingDown ? (
+                              <span className="tabular-nums">（{cooldownSeconds} 秒）</span>
+                            ) : (
+                              <>
+                                （<span className="tabular-nums">{keepaliveCount}</span>）
+                              </>
+                            )}
                           </span>
+                          {keepaliveExcludedCount > 0 && (
+                            <span className="hidden sm:inline text-muted-foreground">
+                              （已跳过 <span className="tabular-nums">{keepaliveExcludedCount}</span> 个）
+                            </span>
+                          )}
                         </span>
                       </>
                     )}
@@ -322,9 +384,11 @@ export function AccountListToolbar({
             <TooltipContent side="top">
               {demoMode
                 ? "演示模式下不可操作"
-                : keepaliveDisabled
-                  ? "当前档位没有可续期账号"
-                  : "立即续期本档位账号的登录凭据（后台会自动做，通常不用手动点）"}
+                : keepaliveCoolingDown
+                  ? `刚点过一次，${cooldownSeconds} 秒后可再次点击（后台轮次可能正在跑）`
+                  : keepaliveDisabled
+                    ? "当前档位没有可续期账号"
+                    : "立即续期本档位账号的登录凭据（后台会自动做，通常不用手动点）"}
             </TooltipContent>
           </Tooltip>
           {/*

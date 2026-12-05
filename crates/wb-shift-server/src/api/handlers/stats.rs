@@ -152,6 +152,10 @@ pub(crate) async fn api_refresh_token(Json(body): Json<Value>) -> Response {
 ///
 /// body 允许缺失（`Option<Json<..>>`）：改造前这个端点是**无请求体**的 POST，
 /// 老客户端仍会这么调。非法档位一律 400，不静默回落国内版。
+///
+/// 响应体是 core `refresh::run_keepalive_now` 的 **JSON 原样透传**（不投影、不裁剪）：
+/// Q7 的 `reason` / `runningSinceMs` / `runningForMs` / `lockError` 与 Tauri 命令
+/// `run_keepalive_now` 逐字段同形，加字段不需要动这一层。
 pub(crate) async fn api_run_keepalive_now(body: Option<Json<KeepaliveRunRequest>>) -> Response {
     let scope = match keepalive_scope(
         body.as_ref()

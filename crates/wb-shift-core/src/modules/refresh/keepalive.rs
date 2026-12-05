@@ -17,7 +17,7 @@
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::modules::account::{account_display_name, load_accounts, variant_of};
@@ -35,7 +35,9 @@ use super::{
 };
 
 pub(super) mod policy;
-mod retry;
+/// `pub(super)`（而不是私有）只为 Q15：`refresh.rs` 的只读包装 `get_keepalive_state`
+/// 要能调到 [`retry::snapshot`]。除此之外 retry 仍只在本模块内使用。
+pub(super) mod retry;
 pub use crate::modules::config::KEEPALIVE_SCAN_INTERVAL;
 use policy::{
     fnv1a_64, keepalive_account_delay_ms, keepalive_account_excluded, keepalive_is_due,
@@ -53,6 +55,128 @@ pub const KEEPALIVE_INTERVAL: Duration = KEEPALIVE_SCAN_INTERVAL;
 
 pub(super) const KEEPALIVE_LOCK_FILE: &str = "keepalive.lock";
 static KEEPALIVE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// 本进程「这一轮从何时开始」的毫秒时间戳；`0` = 本进程没有正在跑的轮次。
+///
+/// 用途（Q7）：抢不到轮次锁的一方要能说出「后台轮次已经跑了多久」。同进程里连点两次
+/// 「续期」是最常见的现场（第一次持锁、第二次立刻被挡），而**手动轮次不写状态文件**，
+/// 所以这条信息只能留在进程内 —— 它不参与任何调度判定，只是一个观察值。
+static CYCLE_STARTED_AT_MS: AtomicI64 = AtomicI64::new(0);
+
+/// 标记「本进程正在跑一轮」并记下开始时刻（Q7）。
+///
+/// 清除靠 [`Drop`]：正常结束、`return` 提前退出（「上一轮刚跑过」整轮跳过）与 panic
+/// 展开都会走到，不需要在每个出口手写一遍复位。
+struct CycleRunningMark;
+
+impl CycleRunningMark {
+    fn start(started_at_ms: i64) -> Self {
+        CYCLE_STARTED_AT_MS.store(started_at_ms, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for CycleRunningMark {
+    fn drop(&mut self) {
+        CYCLE_STARTED_AT_MS.store(0, Ordering::SeqCst);
+    }
+}
+
+/// 抢不到轮次锁时的结构化结论（Q7）。
+///
+/// 改造前只有一个 `&'static str`，前端除了「无法取得保活锁」什么都写不出来：用户既不知道
+/// 后台正在跑，也不知道跑了多久，只能反复点。现在带上「正在跑的那一轮从何时开始」，
+/// 前端据此写「后台轮次进行中，已运行 N 分钟」。
+///
+/// **不承诺剩余时间**：剩余时间要用账号数或上一轮的 `elapsedMs` 估算，两者在真实场景里
+/// （账号集中到期、单账号最长 30s 超时）都不靠谱，猜错的「还剩 2 分钟」比不写更糟。
+struct CycleLockFailure {
+    reason: &'static str,
+    /// 正在跑的那一轮的起始时刻（毫秒时间戳）。拿不到就是 `None` —— 前端只写「进行中」。
+    running_since_ms: Option<i64>,
+    /// `lock_unavailable` 的底层原因（建目录 / 打开文件失败），给用户可排障的说明。
+    detail: Option<String>,
+}
+
+/// 「正在跑的那一轮」的起始时刻（Q7）。
+///
+/// 两个来源，按可信度取：
+/// 1. `local_started_at_ms > 0` = **同进程**自己记的开始时刻（[`CYCLE_STARTED_AT_MS`]），
+///    精确且不依赖磁盘；
+/// 2. 跨进程：`keepalive-state.json` 里 `finishedAt == 0` 的「进行中」标记（写在
+///    [`run_keepalive_cycle_at`] 抢到锁之后）；
+/// 3. 都拿不到 → `None`。
+///
+/// 跨进程标记要多过一道时效检查：超过一个扫描间隔的「进行中」标记属于**已经死掉**的那一轮
+/// （进程崩溃 / 被 kill，`finishedAt` 永远写不上了）。照它算会报出「已运行 8 小时」，
+/// 所以宁可省略时长，也不给一个明显错的数字。
+fn running_since_ms(local_started_at_ms: i64, root: &Path, now: i64) -> Option<i64> {
+    if local_started_at_ms > 0 {
+        return Some(local_started_at_ms);
+    }
+    let state = KeepaliveState::load(root);
+    let started_at = state
+        .last_cycle
+        .filter(|cycle| cycle.started_at > 0 && cycle.finished_at == 0)
+        .map(|cycle| cycle.started_at)?;
+    // `max(0)`：`saturating_sub` 对 i64 只在下界饱和，另一进程时钟领先时 `age` 会是负数。
+    let age = now.saturating_sub(started_at).max(0);
+    (0..=retry::scan_interval_ms())
+        .contains(&age)
+        .then_some(started_at)
+}
+
+/// 把抢锁失败的结论补进结果（Q7）：只在最外层**追加**字段，旧字段一个都不动。
+///
+/// 前端按「有没有 `reason`」区分「这一轮跑了」与「这一轮根本没开始」，其余计数照旧读，
+/// 因此旧客户端（不认识新字段）也不会被这次改动影响。
+fn with_lock_failure(mut summary: Value, failure: Option<&CycleLockFailure>, now: i64) -> Value {
+    let Some(failure) = failure else {
+        return summary;
+    };
+    // `ok: false` = 这一轮**没有开始**（清单口径）。成功的一轮不加 `ok`：成功路径的形状是
+    // 0.8.x 以来的契约，逐字不变；客户端判「有没有 `reason`」就够了，这里再给一个布尔值
+    // 只是让「先看 ok 再看原因」的调用方少写一次 `get`。
+    summary["ok"] = json!(false);
+    summary["reason"] = json!(failure.reason);
+    if let Some(since) = failure.running_since_ms {
+        summary["runningSinceMs"] = json!(since);
+        // `max(0)`：另一进程时钟领先时 `since` 可能在未来，报「已运行 -3 分钟」比不报更糟。
+        summary["runningForMs"] = json!(now.saturating_sub(since).max(0));
+    }
+    if let Some(detail) = &failure.detail {
+        summary["lockError"] = json!(detail);
+    }
+    summary
+}
+
+/// 本轮是否应整轮静默跳过（Q6 的「上一轮刚跑过」）。
+///
+/// `finishedAt == 0` = 另一轮**正在跑**的标记（Q7 的写入点）。能调用到这里说明轮次锁
+/// 已经在手，所以那条标记只可能属于一轮已经死掉（进程崩溃 / 被 kill）的扫库 —— 让它
+/// 拦住新一轮等于一次崩溃白停一个窗口，因此按「没有上一轮记录」处理。
+fn cycle_is_blocked(state: &KeepaliveState, now: i64) -> bool {
+    let in_progress = state.last_cycle.is_some_and(|cycle| cycle.finished_at == 0);
+    !in_progress && state.blocks_new_cycle(now)
+}
+
+/// 把「本轮正在跑」写进状态文件（Q7）：另一进程抢锁失败时据此算出已运行时长。
+///
+/// `finishedAt` 留 `0` = 进行中。这份标记**不参与调度**：抢到锁之后再读到「进行中」
+/// 的标记，只可能是那一轮的进程已经死了（见 [`run_keepalive_cycle_at`] 的 `stalled` 判定），
+/// 不会拦住新一轮。写失败也不影响本轮 —— 只是少一条时长提示，不值得为它记日志刷屏。
+fn mark_cycle_in_progress(root: &Path, state: &KeepaliveState, started_at_ms: i64) {
+    let running = KeepaliveState {
+        last_cycle: Some(CycleMark {
+            started_at: started_at_ms,
+            finished_at: 0,
+            processed: 0,
+            elapsed_ms: 0,
+        }),
+        retries: state.retries.clone(),
+    };
+    drop(running.store(root));
+}
 
 #[derive(Clone, Copy)]
 enum Conclusion {
@@ -284,6 +408,11 @@ pub async fn run_keepalive_cycle() -> Value {
 /// - `None` = 全量账号库（旧调用方、CLI、任何未升级的入口）；
 /// - `Some(v)` = 只处理该档位的账号，供账号页「续期当前档位」使用（Q19：
 ///   按钮并排摆放但范围不同，手动入口必须跟随用户看得见的列表）。
+///
+/// **抢不到轮次锁时**（Q7）返回的结果在既有计数之外多两个字段，两个宿主逐字同形：
+/// - `reason`：`lock_busy`（后台轮次正在跑）或 `lock_unavailable`（锁文件本身不可用）；
+/// - `runningSinceMs` / `runningForMs`：那一轮的起始时刻与已运行毫秒数（拿不到就省略，
+///   绝不估剩余时间）；`lock_unavailable` 另外带 `lockError`（底层原因，供排障）。
 pub async fn run_keepalive_now(variant: Option<WbVariant>) -> Value {
     run_keepalive_cycle_at(true, now_ms(), variant).await
 }
@@ -292,18 +421,31 @@ fn try_cycle_lock(
     root: &Path,
     guard: Option<&RunFlagGuard<'_>>,
     enabled: bool,
-) -> Result<Option<FileLock>, &'static str> {
+) -> Result<Option<FileLock>, CycleLockFailure> {
     if !enabled {
         return Ok(None);
     }
     if guard.is_none() {
-        return Err("lock_busy");
+        // 同进程已有一轮在跑：`runningSinceMs` 由调用点从 [`CYCLE_STARTED_AT_MS`] 补上。
+        return Err(CycleLockFailure {
+            reason: "lock_busy",
+            running_since_ms: None,
+            detail: None,
+        });
     }
     try_lock_file(&root.join("locks").join(KEEPALIVE_LOCK_FILE))
         .map(Some)
         .map_err(|error| match error {
-            LockError::Busy => "lock_busy",
-            LockError::Unavailable(_) => "lock_unavailable",
+            LockError::Busy => CycleLockFailure {
+                reason: "lock_busy",
+                running_since_ms: None,
+                detail: None,
+            },
+            LockError::Unavailable(detail) => CycleLockFailure {
+                reason: "lock_unavailable",
+                running_since_ms: None,
+                detail: Some(detail),
+            },
         })
 }
 
@@ -321,7 +463,16 @@ pub(super) async fn run_keepalive_cycle_at(
         &root,
         guard.as_ref(),
         manual || !keepalive_user_disabled(&cfg),
-    );
+    )
+    // Q7：抢锁失败时补上「正在跑的那一轮从何时开始」，前端据此显示已运行时长。
+    .map_err(|mut failure| {
+        failure.running_since_ms =
+            running_since_ms(CYCLE_STARTED_AT_MS.load(Ordering::SeqCst), &root, now);
+        failure
+    });
+    // 抢到轮次锁 = 这一轮由本进程跑：记下开始时刻，供同进程的下一次点击读出已运行时长。
+    // 标记的清除交给 `Drop`（提前 `return` 的「上一轮刚跑过」分支也会走到）。
+    let _running_mark = cycle_lock.is_ok().then(|| CycleRunningMark::start(now));
     let trigger = if manual {
         RefreshTrigger::Manual
     } else {
@@ -335,10 +486,15 @@ pub(super) async fn run_keepalive_cycle_at(
     } else {
         KeepaliveState::default()
     };
-    if track_state && state.blocks_new_cycle(now) {
+    // `finishedAt == 0` = 另一轮**正在跑**的标记（Q7 的写入点，见 `cycle_is_blocked`）：
+    // 抢到锁之后再读到它，说明那一轮已经死了，不该拦住新一轮。
+    if track_state && cycle_is_blocked(&state, now) {
         // Q6：另一个进程刚跑过——整轮静默跳过，连库都不扫，更不写 error_log。
         drop(cycle_lock);
         return recent_cycle_summary(started);
+    }
+    if track_state {
+        mark_cycle_in_progress(&root, &state, now);
     }
     let pending = state.retries;
     // 作用范围在**取快照时**一次过滤（与 `checkin::run_checkin_all` 同一口径）：
@@ -372,8 +528,8 @@ pub(super) async fn run_keepalive_cycle_at(
             continue;
         }
         report.candidates += 1;
-        if let Err(reason) = &cycle_lock {
-            report.record(&account, number, Conclusion::Skipped(reason));
+        if let Err(failure) = &cycle_lock {
+            report.record(&account, number, Conclusion::Skipped(failure.reason));
             continue;
         }
 
@@ -406,7 +562,13 @@ pub(super) async fn run_keepalive_cycle_at(
         }
     }
 
-    let summary = report.finish(started, &cfg, manual);
+    // Q7：抢锁失败时在结果最外层追加 `reason` / `runningSinceMs` / `runningForMs`
+    // （`lock_unavailable` 还有 `lockError`）。成功的一轮形状逐字不变。
+    let summary = with_lock_failure(
+        report.finish(started, &cfg, manual),
+        cycle_lock.as_ref().err(),
+        now,
+    );
     if track_state {
         next_retries.retain_known(&known);
         let elapsed_ms = summary
@@ -446,6 +608,31 @@ pub(super) async fn run_keepalive_cycle_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    const NOW: i64 = 1_765_000_000_000;
+
+    fn temp_root(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "workbuddy-shift-keepalive-q7-{label}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        dir
+    }
+
+    /// 状态文件里的一条标记（只造 Q7 关心的两个时刻）。
+    fn store_mark(root: &Path, started_at: i64, finished_at: i64) {
+        let state = KeepaliveState {
+            last_cycle: Some(CycleMark {
+                started_at,
+                finished_at,
+                ..CycleMark::default()
+            }),
+            retries: RetryLedger::default(),
+        };
+        state.store(root).expect("写保活状态");
+    }
 
     /// Q1：两个宿主的循环、core 的重复轮次窗口必须是**同一个常量**。
     ///
@@ -626,5 +813,205 @@ mod tests {
             keepalive_skip_reason(&account, &checkin_only, now, false, false),
             None
         );
+    }
+
+    /// Q7：抢锁失败的结果要带「谁在跑、跑了多久」，且**不承诺**剩余时间。
+    ///
+    /// 清单明确「不写预计剩余时间」：剩余时间只能用账号数或上一轮 `elapsedMs` 估，
+    /// 在「账号集中到期 + 单账号 30s 超时」的现场会被系统性低估，猜错比不写更糟。
+    /// 所以这里连字段名都拦：出现 `remaining*` / `eta*` 就是越界。
+    #[test]
+    fn lock_busy_carries_running_duration_and_never_an_estimate() {
+        let started_at = NOW - 4 * 60_000;
+        let failure = CycleLockFailure {
+            reason: "lock_busy",
+            running_since_ms: Some(started_at),
+            detail: None,
+        };
+        let summary = with_lock_failure(
+            json!({"checked": 0, "candidates": 3, "accounts": []}),
+            Some(&failure),
+            NOW,
+        );
+
+        assert_eq!(summary["reason"], json!("lock_busy"));
+        assert_eq!(summary["runningSinceMs"], json!(started_at));
+        assert_eq!(summary["runningForMs"], json!(4 * 60_000));
+        // 旧字段一个不动：前端与托盘仍按原有字段读计数。
+        assert_eq!(summary["checked"], json!(0));
+        assert_eq!(summary["candidates"], json!(3));
+        assert!(
+            summary.get("lockError").is_none(),
+            "busy 不是真实错误，不带底层原因"
+        );
+
+        let keys: Vec<&str> = summary
+            .as_object()
+            .expect("结果必须是对象")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert!(
+            keys.iter().all(|key| !key.contains("remaining")
+                && !key.contains("eta")
+                && !key.contains("left")),
+            "结果里不得出现任何剩余时间字段（清单：不承诺预计剩余时间）：{keys:?}"
+        );
+
+        // 整份响应逐字段钉住：前端面板与 QA 读的就是这一份，改名 / 加字段必须同步改这条断言。
+        assert_eq!(
+            summary,
+            json!({
+                "ok": false,
+                "checked": 0,
+                "candidates": 3,
+                "accounts": [],
+                "reason": "lock_busy",
+                "runningSinceMs": started_at,
+                "runningForMs": 4 * 60_000i64,
+            }),
+            "抢锁失败的响应形状就是前端契约"
+        );
+    }
+
+    /// 拿不到开始时刻时就省略时长：**宁可只说「进行中」，也不给一个假数字**。
+    #[test]
+    fn lock_busy_without_a_start_time_omits_the_duration() {
+        let failure = CycleLockFailure {
+            reason: "lock_busy",
+            running_since_ms: None,
+            detail: None,
+        };
+        let summary = with_lock_failure(json!({"checked": 0}), Some(&failure), NOW);
+        assert_eq!(summary["reason"], json!("lock_busy"));
+        assert!(summary.get("runningSinceMs").is_none());
+        assert!(summary.get("runningForMs").is_none());
+    }
+
+    /// 另一进程时钟领先（开始时刻在未来）：已运行按 0 报，不出现负数。
+    #[test]
+    fn future_start_time_never_reports_negative_elapsed() {
+        let failure = CycleLockFailure {
+            reason: "lock_busy",
+            running_since_ms: Some(NOW + 60_000),
+            detail: None,
+        };
+        let summary = with_lock_failure(json!({}), Some(&failure), NOW);
+        assert_eq!(summary["runningForMs"], json!(0));
+    }
+
+    /// `lock_unavailable` 是**真实错误**（锁文件建不出来）：保留分支，改带底层原因供排障。
+    #[test]
+    fn lock_unavailable_keeps_the_branch_and_carries_the_reason() {
+        let failure = CycleLockFailure {
+            reason: "lock_unavailable",
+            running_since_ms: None,
+            detail: Some("拒绝访问 (os error 5)".to_string()),
+        };
+        let summary = with_lock_failure(json!({"checked": 0}), Some(&failure), NOW);
+        assert_eq!(summary["reason"], json!("lock_unavailable"));
+        assert_eq!(summary["lockError"], json!("拒绝访问 (os error 5)"));
+        assert!(summary.get("runningForMs").is_none());
+    }
+
+    /// 成功的一轮形状逐字不变：加字段只在抢锁失败那条路径上发生。
+    #[test]
+    fn successful_round_shape_is_untouched() {
+        let summary = with_lock_failure(json!({"checked": 2, "processed": 2}), None, NOW);
+        assert_eq!(summary, json!({"checked": 2, "processed": 2}));
+    }
+
+    /// 「正在跑的那一轮」的起始时刻：同进程优先，其次才是跨进程的「进行中」标记。
+    ///
+    /// 跨进程标记必须过时效检查：超过一个扫描间隔还写着 `finishedAt == 0`，那一轮已经
+    /// 死掉了（进程崩溃 / 被 kill），照它算会显示「已运行 8 小时」。
+    #[test]
+    fn running_since_prefers_the_process_mark_and_ignores_dead_ones() {
+        let root = temp_root("running-since");
+        // 什么都没有：省略时长。
+        assert_eq!(running_since_ms(0, &root, NOW), None);
+
+        // 跨进程「进行中」标记（`finishedAt == 0`）：回报它的起始时刻。
+        let live_started_at = NOW - 3 * 60_000;
+        store_mark(&root, live_started_at, 0);
+        assert_eq!(running_since_ms(0, &root, NOW), Some(live_started_at));
+
+        // 同进程的开始时刻更可信（手动轮次根本不写状态文件）。
+        assert_eq!(running_since_ms(NOW - 1_000, &root, NOW), Some(NOW - 1_000));
+
+        // 已完成的上一轮不是「正在跑」。
+        store_mark(&root, live_started_at, live_started_at + 1_000);
+        assert_eq!(running_since_ms(0, &root, NOW), None);
+
+        // 超过一个扫描间隔的「进行中」标记 = 死掉的那一轮，不给时长。
+        let dead_started_at = NOW - retry::scan_interval_ms() - 1;
+        store_mark(&root, dead_started_at, 0);
+        assert_eq!(running_since_ms(0, &root, NOW), None);
+
+        // 边界：恰好一个扫描间隔内仍然算「正在跑」（长轮次是 Q7 的现场，不能一刀切掉）。
+        store_mark(&root, NOW - retry::scan_interval_ms(), 0);
+        assert_eq!(
+            running_since_ms(0, &root, NOW),
+            Some(NOW - retry::scan_interval_ms())
+        );
+
+        // 未来的开始时刻（另一进程时钟领先）：仍然认为「正在跑」，时长由调用点夹到 0。
+        store_mark(&root, NOW + 60_000, 0);
+        assert_eq!(running_since_ms(0, &root, NOW), Some(NOW + 60_000));
+    }
+
+    /// 「进行中」标记在场时不得拦住新一轮：能抢到轮次锁就说明那一轮已经死了。
+    ///
+    /// 这条是 Q7 引入开始标记的**安全前提**——否则一次崩溃会让跨进程的下一轮白停一个窗口。
+    #[test]
+    fn in_progress_mark_never_blocks_a_cycle_that_holds_the_lock() {
+        let root = temp_root("stalled-mark");
+        let just_started = NOW - 1_000;
+        store_mark(&root, just_started, 0);
+        let state = KeepaliveState::load(&root);
+
+        // 直接调用 Q6 的判定时会拦住（`startedAt` 落在窗口内）——这正是必须另外判 `finishedAt` 的原因。
+        assert!(state.blocks_new_cycle(NOW), "窗口内确实会判成重复");
+        assert!(
+            !cycle_is_blocked(&state, NOW),
+            "已经抢到轮次锁时，「进行中」标记不得拦住新一轮"
+        );
+
+        // 上一轮真的跑完了（`finishedAt > 0`）时，Q6 的窗口照旧生效。
+        store_mark(&root, just_started, just_started + 1_000);
+        let finished = KeepaliveState::load(&root);
+        assert!(
+            cycle_is_blocked(&finished, NOW),
+            "已完成的上一轮仍要拦重复轮次"
+        );
+    }
+
+    /// 开始标记的形状：只写 `startedAt`、`finishedAt` 留 0，`retries` 原样带上。
+    #[test]
+    fn in_progress_mark_keeps_the_retry_ledger() {
+        let root = temp_root("in-progress");
+        let mut retries = RetryLedger::default();
+        retries.add(
+            &json!({"id": "acc-1", "variant": "cn", "refreshedAt": NOW - 5_000}),
+            Some(NOW - 5_000),
+            NOW,
+        );
+        let state = KeepaliveState {
+            last_cycle: None,
+            retries,
+        };
+
+        mark_cycle_in_progress(&root, &state, NOW);
+        let loaded = KeepaliveState::load(&root);
+
+        assert_eq!(
+            loaded.last_cycle,
+            Some(CycleMark {
+                started_at: NOW,
+                finished_at: 0,
+                ..CycleMark::default()
+            })
+        );
+        assert_eq!(loaded.retries, state.retries, "开始标记不得丢掉重试表");
     }
 }

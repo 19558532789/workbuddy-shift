@@ -7,6 +7,7 @@ import type {
   CreditExpiry,
   CreditStatistics,
   KeepaliveNowSummary,
+  KeepaliveStateSnapshot,
   TokenHistoryClearResult,
   TokenHistoryConfig,
   TokenStatistics,
@@ -252,6 +253,17 @@ export function refreshAccountToken(accountId: string): Promise<AccountMeta> {
  */
 export function runKeepaliveNow(variant?: WbVariant): Promise<KeepaliveNowSummary> {
   return call("run_keepalive_now", variant ? { variant } : undefined);
+}
+
+/**
+ * 后台保活状态（Q15，**只读**）。
+ *
+ * - 命令名 `get_keepalive_state` 与桌面 command、HTTP `GET /api/keepalive/state` 同源；
+ * - 不触发轮次、不发网络请求（后端只读 `keepalive-state.json`），设置页按 60 秒轮询安全；
+ * - 无状态文件时返回 `lastCycle: null`（不是错误），调用方显示「暂无轮次记录」。
+ */
+export function getKeepaliveState(): Promise<KeepaliveStateSnapshot> {
+  return call("get_keepalive_state");
 }
 
 /** 保存文本到指定路径（桌面：先弹保存对话框；只允许 .csv、≤16 MiB）。 */

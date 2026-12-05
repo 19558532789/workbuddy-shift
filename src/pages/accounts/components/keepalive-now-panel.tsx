@@ -83,6 +83,7 @@ export function KeepaliveNowPanel({ accounts, state, onDismiss }: Props) {
           {/*
             作用范围单独一行（Q19）：面板的明细只会列本次范围内的账号，用户如果以为
             「另一个档位也刷了」，看明细根本发现不了 —— 这里必须写清这一轮换了哪批人。
+            Q7：整轮没开始时也留着 —— 「没开始」不等于「范围变了」，用户下一次还要靠它判断。
           */}
           {model && (
             <p className="mt-0.5 text-[11px] leading-4 break-words text-muted-foreground">
@@ -90,6 +91,15 @@ export function KeepaliveNowPanel({ accounts, state, onDismiss }: Props) {
               <span className={model.scoped ? "font-medium text-foreground" : undefined}>
                 {model.scope}
               </span>
+            </p>
+          )}
+          {/*
+            Q7：本轮没开始时的下一步。**只给可等待 / 可排障的方向，不给预计剩余时间**——
+            剩余时间估不准，写出来就是承诺。
+          */}
+          {model?.hint && (
+            <p className="mt-0.5 text-[11px] leading-4 break-words text-muted-foreground">
+              {model.hint}
             </p>
           )}
         </div>

@@ -85,6 +85,10 @@ pub async fn refresh_account_token(account_id: String) -> Result<Value, String> 
 ///
 /// 非法取值返回 `Err(String)`（前端行内展示），**不**静默回落国内版：回落会让
 /// 「以为全刷了 / 以为刷了国际版」变成一次真实的漏刷。
+///
+/// 返回值是 core `refresh::run_keepalive_now` 的 **JSON 原样透传**（本层不投影、不裁剪），
+/// 因此 Q7 新增的 `reason` / `runningSinceMs` / `runningForMs` / `lockError` 与 HTTP
+/// `POST /api/keepalive/run` 逐字段同形 —— 加字段不需要改这一层，也不会漏掉某个宿主。
 #[tauri::command]
 pub async fn run_keepalive_now(
     app: tauri::AppHandle,

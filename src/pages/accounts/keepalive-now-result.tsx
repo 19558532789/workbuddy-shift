@@ -16,6 +16,63 @@ import type { AccountMeta, KeepaliveNowSummary } from "@/lib/types";
 /** `Badge` 组件可用的变体（与 `src/components/ui/badge.tsx` 的 variant 同名）。 */
 export type KeepaliveNowBadge = "success" | "secondary" | "warning" | "danger";
 
+/**
+ * 「续期」按钮点击后的置灰时长（Q7）。
+ *
+ * 为什么置灰：抢锁失败时后台轮次本来就在跑，用户再点一次只会得到同一句话；
+ * 给 30 秒的静默期，既挡掉连点，也给用户读完「已运行 N 分钟」的时间。到期自动
+ * 恢复（不需要刷新页面）。
+ */
+export const KEEPALIVE_CLICK_COOLDOWN_MS = 30_000;
+
+/**
+ * 「已运行」文案（Q7）：只报**已经过去**的时间。
+ *
+ * **不报剩余时间**：剩余时间要用账号数或上一轮 `elapsedMs` 估，在「账号集中到期 +
+ * 单账号 30s 超时」的现场会被系统性低估，猜错的「还剩 2 分钟」比不写更糟。
+ *
+ * 不足一分钟写「不足 1 分钟」：把 20 秒说成「已运行 1 分钟」也是一种虚报。
+ * 时长缺失 / 非法时返回 `null`，由调用方决定退化成哪句话。
+ */
+export function keepaliveRunningForText(runningForMs?: number | null): string | null {
+  if (
+    runningForMs === undefined ||
+    runningForMs === null ||
+    !Number.isFinite(runningForMs) ||
+    runningForMs < 0
+  ) {
+    return null;
+  }
+  const minutes = Math.floor(runningForMs / 60_000);
+  return minutes < 1 ? "已运行不足 1 分钟" : `已运行 ${minutes} 分钟`;
+}
+
+/**
+ * 抢锁失败（`lock_busy`）的一句话结论（Q7）。
+ *
+ * 「后台轮次进行中」是**唯一**必须出现的说法：清单明确不得再出现「无法取得保活锁」——
+ * 那是把内部实现（一把文件锁）当成了给用户的结论。
+ */
+export function keepaliveLockBusyText(runningForMs?: number | null): string {
+  const running = keepaliveRunningForText(runningForMs);
+  return running
+    ? `后台轮次进行中，${running}`
+    : "后台轮次进行中，请稍后再点一次";
+}
+
+/**
+ * 置灰剩余秒数（Q7）：`0` = 不置灰。
+ *
+ * `nowMs` / `untilMs` 有一个非正数时返回 0 —— 组件挂载的第一帧还没有时钟值，
+ * 不能因为「now = 0」就把 30 秒算成 30 年。
+ */
+export function keepaliveCooldownSeconds(untilMs: number, nowMs: number): number {
+  if (!Number.isFinite(untilMs) || !Number.isFinite(nowMs) || untilMs <= 0 || nowMs <= 0) {
+    return 0;
+  }
+  return Math.max(0, Math.ceil((untilMs - nowMs) / 1000));
+}
+
 /** core 的跳过原因 → 给用户看的一句话（原因词表见 `refresh/keepalive.rs` 的 `Conclusion`）。 */
 const SKIP_LABELS: Record<string, string> = {
   at_rest: "临时解密副本",
@@ -23,12 +80,19 @@ const SKIP_LABELS: Record<string, string> = {
   official_client: "该账号由官方客户端接管，建议勿在此处续期",
   active_client: "账号正在官方客户端里使用，本轮不续期",
   live_unreadable: "暂时无法读取官方客户端凭据",
-  lock_busy: "凭据锁忙",
-  lock_unavailable: "无法取得保活锁",
+  // Q7：`lock_busy` 有两种来源 —— 整轮抢不到轮次锁（走 `reason`，面板不逐账号列）
+  // 与单个账号抢不到凭据锁。后者才是这一行；说「凭据锁忙」只是把内部名词丢给用户。
+  lock_busy: "后台轮次正在处理该账号",
+  // Q7：真实错误（锁文件建不出来）。保留这一档，但给出可排障的方向。
+  lock_unavailable: "保活锁文件不可用（检查数据目录是否可写）",
   missing_refresh_token: "缺少刷新凭据",
   recent_cycle: "上一轮刚跑过",
   not_due: "未到续期时间",
   disabled: "自动续期已关闭",
+  // Q5：保活**独立**排除名单（`keepalive_excluded_account_ids`）命中的账号。
+  // 必须点名「名单」，因为同一批账号在别的入口（账号卡片上的单账号续期）照旧能续 ——
+  // 只说「已跳过」会让用户以为这个账号再也不会被保活，从而怀疑是不是掉登录了。
+  excluded: "已在保活名单里被排除",
 };
 
 /**
@@ -105,6 +169,14 @@ export interface KeepaliveNowPanelModel {
   summary: string;
   /** 有没有需要人注意的账号（跳过/失败/需重登）：面板用警示色。 */
   warning: boolean;
+  /**
+   * `true` = 这一轮**根本没开始**（后台轮次持锁 / 锁文件不可用，Q7）。
+   *
+   * 与「跑完了但有账号被跳过」是两件事：这里没有明细行，面板只报一句结论 + 下一步。
+   */
+  blocked: boolean;
+  /** `blocked` 时的下一步说明（等待 / 排障），否则 `null`。 */
+  hint: string | null;
   counts: {
     successful: number;
     /** 跳过里已经扣掉「需重登」与「失败」，避免同一条账号被算两次。 */
@@ -126,6 +198,34 @@ export function keepaliveNowPanelModel(
   summary: KeepaliveNowSummary,
   accounts: AccountMeta[],
 ): KeepaliveNowPanelModel {
+  const scopeVariant = summary.variant ?? null;
+  const scoped = scopeVariant === "cn" || scopeVariant === "ai";
+  const scope = scoped
+    ? `${scopeVariant === "ai" ? "国际版" : "国内版"}（只续该档位）`
+    : "全部档位（账号库全量）";
+
+  // Q7：整轮没开始。**不逐账号列**「跳过（后台轮次正在处理）」一样的十几行 ——
+  // 那不是十几条结论，而是一个原因；列出来只会让用户以为「每个账号都出了问题」。
+  if (summary.reason === "lock_busy" || summary.reason === "lock_unavailable") {
+    const busy = summary.reason === "lock_busy";
+    return {
+      title: "续期未开始",
+      scope,
+      scoped,
+      summary: busy
+        ? keepaliveLockBusyText(summary.runningForMs)
+        : "保活锁文件不可用（本轮没有开始，也没有改写任何凭据）",
+      // 不是错误也不是失败：`warning` 保持 false，面板用中性色，避免把「等一会儿」渲染成故障。
+      warning: false,
+      blocked: true,
+      hint: busy
+        ? "后台这一轮会把这批账号续完，稍后点「刷新积分」看新的到期时间；也可以等 30 秒后再点一次「续期」。"
+        : `请检查数据目录是否可写（${summary.lockError ?? "锁文件创建失败"}），处理好后重新点「续期」。`,
+      counts: { successful: 0, skipped: 0, needsRelogin: 0, failed: 0 },
+      rows: [],
+    };
+  }
+
   const { successful, failed, needsRelogin } = summary;
   // `skippedTotal` 包含需重登与失败（core 把它们也算进跳过），展示时要扣掉，
   // 否则「跳过 2」会把一个需重登账号重复计数。
@@ -143,17 +243,14 @@ export function keepaliveNowPanelModel(
   const parts = [`成功 ${successful}`, `跳过 ${skipped}`, `需重登 ${needsRelogin}`];
   if (failed > 0) parts.push(`失败 ${failed}`);
 
-  const scopeVariant = summary.variant ?? null;
-  const scoped = scopeVariant === "cn" || scopeVariant === "ai";
-
   return {
     title: "续期完成",
-    scope: scoped
-      ? `${scopeVariant === "ai" ? "国际版" : "国内版"}（只续该档位）`
-      : "全部档位（账号库全量）",
+    scope,
     scoped,
     summary: parts.join(" / "),
     warning: skipped > 0 || failed > 0 || needsRelogin > 0,
+    blocked: false,
+    hint: null,
     counts: { successful, skipped, needsRelogin, failed },
     rows,
   };

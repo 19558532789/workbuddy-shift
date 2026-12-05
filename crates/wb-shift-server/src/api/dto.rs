@@ -594,6 +594,10 @@ pub(crate) struct RefreshOfficialUsageRequest {}
 /// 不发字段直接调）。与 Tauri 命令 `run_keepalive_now` 的参数逐字一致
 /// （`scripts/check-api-contract.mjs` 会比对）。**后台** `run_keepalive_cycle`
 /// 不走这里，永远全量。
+///
+/// 响应**没有** DTO：与 Tauri 命令同源的 `Value` 原样透传，形状唯一由 core 决定
+/// （Q7 的 `reason` / `runningSinceMs` / `runningForMs` / `lockError` 就是这样同时到达
+/// 两个宿主的）。在这里另立一个结构体只会多一份会漂移的副本。
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct KeepaliveRunRequest {
