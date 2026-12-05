@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import * as api from "@/lib/api";
 import { displayName } from "@/lib/account-display";
 import { type PersistedPreferenceOptions, usePersistedPreferenceState } from "@/lib/persisted-preference";
+import { refreshResultToast } from "@/lib/refresh-result";
 import { toolEntryEnabled, useSupportedTools } from "@/lib/supported-tools";
 import type { AccountMeta, WbVariant } from "@/lib/types";
 import {
@@ -257,27 +258,17 @@ export function useAccountsPage() {
 
   async function onRefresh(account: AccountMeta) {
     try {
+      // Q8：单账号「立即续期」。结果提示的判定全部收敛在 `refreshResultToast`
+      // （纯函数，单测逐支断言）：这里只负责调用与刷新列表。
+      //
+      // 关键点：`refreshOutcome` 为 `kept_plaintext` / `skipped_encrypted` 时后端**一个请求
+      // 都没发、一个时间戳都没推进**，绝不能落进成功分支（那正是 Q9 第 4 条的假成功）。
       const res = await api.refreshAccountToken(account.id);
-      const label = displayName(account);
-      if (res.needsRelogin) {
-        toast.error("Token 刷新失败", {
-          description: `${label}：需重新登录${res.needsReloginReason ? `（${res.needsReloginReason}）` : ""}`,
-        });
-      } else if (res.refreshSkipped) {
-        // 抢不到凭据写入锁时 core 直接放弃刷新（issue #202）：既没打接口也没写盘，
-        // 绝不能报「已刷新」，否则用户以为令牌已续期，实际一个字节都没变。
-        toast.warning("稍后重试（未写入任何凭据）", {
-          description: res.refreshSkippedReason,
-        });
-        // 列表照旧刷新（诊断字段可能变化），但到此为止，绝不落进成功提示。
-        void fetchAll();
-        return;
-      } else {
-        toast.success("Token 已刷新", { description: label });
-      }
+      const notice = refreshResultToast(account, res);
+      toast[notice.level](notice.title, { description: notice.description });
       void fetchAll();
     } catch (e) {
-      toast.error("Token 刷新失败", { description: api.asError(e) });
+      toast.error("续期失败", { description: api.asError(e) });
     }
   }
 
@@ -515,6 +506,13 @@ export function useAccountsPage() {
     onCheckin,
     onRefresh,
     onRefreshCredits,
+    /**
+     * 单账号积分刷新（Q18）：账号信息弹窗的「刷新积分」快捷动作。
+     *
+     * 只刷这一个账号、不触发签到，走的是与卡片同一条 `refreshCredits` 链路；
+     * 弹窗不自己调 `api.*`，避免出现第二套加载/失败处理。
+     */
+    onRefreshAccountCredits: (account: AccountMeta) => refreshCredits([account.id]),
     onSwitchCodebuddyCli,
     confirmSwitchCodebuddyCli,
     onSwitchCodebuddyCnIde,

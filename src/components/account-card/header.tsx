@@ -13,7 +13,7 @@ import { cn } from "@/lib/utils";
 import type { AccountCardProps } from "./types";
 import { CompactToolMenu, type CompactToolEntry } from "./compact-tool-menu";
 import { truncateMarkText } from "./formatters";
-import { RELOGIN_MENU_LABEL } from "./refresh-failure-chip";
+import { RELOGIN_MENU_LABEL, REFRESH_MENU_LABEL } from "./refresh-failure-chip";
 import { jetbrainsTooltip, vscodeExtTooltip } from "./status-chips";
 
 interface Props extends AccountCardProps {
@@ -258,7 +258,9 @@ export function AccountCardHeader({ account, compact = false, codebuddyCliActive
             <DropdownMenuContent align="end" className="w-40">
               {!demoModeEnabled && (
                 <DropdownMenuItem disabled={featuresDisabled || !onRefresh} onSelect={() => onRefresh?.(account)}>
-                  <RefreshCw />刷新 Token
+                  {/* Q8-1：文案从「刷新 Token」改成「立即续期」。用户点它是要账号不断供，
+                      不是要看 token 被换掉；结果提示与失败卡片也用同一个词（`REFRESH_MENU_LABEL`）。 */}
+                  <RefreshCw />{REFRESH_MENU_LABEL}
                 </DropdownMenuItem>
               )}
               {/* R13 T1.4：原位重登。与「添加账号」同一个 OAuth 流程，成功后凭据写回**这张卡**

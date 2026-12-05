@@ -213,7 +213,9 @@ describe("演示模式下客户端操作一致禁用", () => {
         }),
       );
       expect(countDemoWrappers(html)).toBe(5);
+      // Q8-1：续期入口已改名「立即续期」；两种文案都不该在演示模式出现（菜单项不渲染）。
       expect(html).not.toContain("刷新 Token");
+      expect(html).not.toContain("立即续期");
       expect(html).not.toContain("删除账号");
       // 只读的「账号信息」入口仍在（菜单内容由 Radix 在打开时才渲染，静态标记只校验触发器）。
       expect(html).toContain("管理账号 测试账号");

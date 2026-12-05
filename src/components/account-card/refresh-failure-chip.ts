@@ -27,6 +27,18 @@ export const REFRESH_FAILURE_CHIP_LABEL = "续期未保存";
 /** 账号卡片菜单里的重登入口文案（与 chip 提的路径逐字一致，避免两处说法不同）。 */
 export const RELOGIN_MENU_LABEL = "重新登录";
 
+/**
+ * 账号卡片菜单里的续期入口文案（Q8-1）。
+ *
+ * 原文案是「刷新 Token」：它把「打接口换一对新 token」的实现细节当成功能名，用户点它
+ * 通常只是想让账号别断供（续期），而不是想看 token 被刷新。改成「立即续期」之后，菜单项、
+ * 结果提示、失败卡片里的下一步路径共用同一个词，用户不需要在两套说法之间做映射。
+ *
+ * **只在这一处定义**：菜单项（`header.tsx`）、失败 chip 的下一步提示（本文件下方）、
+ * 账号信息弹窗的快捷动作都要用它，各写一遍必然漂移。
+ */
+export const REFRESH_MENU_LABEL = "立即续期";
+
 export interface RefreshFailureChipState {
   /** chip 上的短文案（卡片宽度有限）。 */
   label: string;
@@ -45,6 +57,6 @@ export function refreshFailureChip(account: AccountMeta): RefreshFailureChipStat
   if (!reason) return null;
   const next = account.needsRelogin
     ? `：该账号同时显示「需重新登录」，请在本卡片菜单里选「${RELOGIN_MENU_LABEL}」`
-    : `；可稍后重试刷新 Token，长期失败请检查磁盘空间与账号库文件权限，或在本卡片菜单里选「${RELOGIN_MENU_LABEL}」`;
+    : `；可稍后重试「${REFRESH_MENU_LABEL}」，长期失败请检查磁盘空间与账号库文件权限，或在本卡片菜单里选「${RELOGIN_MENU_LABEL}」`;
   return { label: REFRESH_FAILURE_CHIP_LABEL, hint: `${reason}${next}` };
 }
