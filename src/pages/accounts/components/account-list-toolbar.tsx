@@ -11,6 +11,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { Separator } from "@/components/ui/separator";
 import { cn } from "@/lib/utils";
 
 import { type SortKey, type SortState } from "../ordering";
@@ -287,7 +288,7 @@ export function AccountListToolbar({
                     onClick={onKeepaliveNow}
                     aria-label={
                       keepaliveBusy
-                        ? "续期：正在运行"
+                        ? "续期中…"
                         : `续期当前档位（${keepaliveCount} 个账号，逐个写回账号库）`
                     }
                     aria-busy={keepaliveBusy || undefined}
@@ -317,14 +318,19 @@ export function AccountListToolbar({
               {demoMode
                 ? "演示模式下不可操作"
                 : keepaliveDisabled
-                  ? "当前没有可续期账号"
-                  : `逐个续期本档位的 ${keepaliveCount} 个可处理账号（会先弹确认框），已需重登的账号会跳过`}
+                  ? "当前档位没有可续期账号"
+                  : "立即续期本档位账号的登录凭据（后台会自动做，通常不用手动点）"}
             </TooltipContent>
           </Tooltip>
           {/*
+            细分隔线：续期与刷新是两个后果差一个量级的动作（换凭据 vs 只读积分），
+            贴着放会被读成一个组合控件（一个管「刷新」、一个管「刷新全部」）。
+          */}
+          <Separator orientation="vertical" className="mx-0.5 h-5" aria-hidden="true" />
+          {/*
             刷新积分（Q12）：以前是纯图标按钮，`RefreshCw` 与左边续期的环形箭头撞脸，
             用户点错就把「读积分」当成了「换凭据」。补上文案后两个动作靠文字区分；
-            完整的动作说明（含「仅在签到时间段内签到」）仍留在 tooltip 与 `aria-label` 里。
+            完整的动作说明（含「仅在签到时间段内签到」）仍留在 `aria-label` 里。
           */}
           <Tooltip>
             <TooltipTrigger asChild>
@@ -336,15 +342,20 @@ export function AccountListToolbar({
                     className="h-9 gap-1.5 rounded-lg px-2"
                     disabled={refreshDisabled || busy}
                     onClick={onRefresh}
-                    aria-label={refreshLabel}
+                    aria-label={busy ? "刷新中…" : refreshLabel}
+                    aria-busy={busy || undefined}
                   >
                     <RefreshCw className={busy ? "animate-spin" : undefined} />
-                    <span className="hidden sm:inline">刷新积分</span>
+                    <span className="hidden sm:inline">{busy ? "刷新中…" : "刷新积分"}</span>
                   </Button>
                 </DemoAction>
               </span>
             </TooltipTrigger>
-            <TooltipContent side="top">{demoMode ? "演示模式下不可操作" : refreshLabel}</TooltipContent>
+            <TooltipContent side="top">
+              {demoMode
+                ? "演示模式下不可操作"
+                : "刷新积分，并顺带签到与更新旅行状态；不改登录凭据"}
+            </TooltipContent>
           </Tooltip>
         </div>
       </TooltipProvider>

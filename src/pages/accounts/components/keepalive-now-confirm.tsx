@@ -56,12 +56,12 @@ export function KeepaliveNowConfirm({ accounts, variant, controller }: Props) {
           <AlertDialogDescription asChild>
             <div className="space-y-1.5 text-left text-xs leading-5">
               <div className="text-foreground">
-                会对每个可处理账号串行发起一次续期请求，并把新凭据写回账号库；
+                会刷新本档位可续期账号的登录凭据，并<strong>轮换 refresh token</strong>；
                 旧凭据随即作废，无法撤销。
               </div>
               <div>
-                已需重新登录、加密信封、以及由官方客户端接管的账号<strong>不发请求</strong>，
-                会直接跳过并在结果里标注原因。
+                已需重新登录、被排除、以及后台轮次正在处理的账号会<strong>跳过</strong>，
+                不发请求，并在结果里标注原因。
               </div>
               {others > 0 && (
                 <div>
@@ -71,6 +71,9 @@ export function KeepaliveNowConfirm({ accounts, variant, controller }: Props) {
               )}
               <div>
                 账号多时可能要几分钟（逐个串行），期间请勿关闭窗口；完成前不能重复触发。
+              </div>
+              <div className="text-muted-foreground">
+                点「取消」不会发出任何请求，也不会改动任何账号。
               </div>
             </div>
           </AlertDialogDescription>

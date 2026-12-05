@@ -1,8 +1,10 @@
-import { Loader2, RotateCw, X } from "lucide-react";
+import { ChevronDown, Loader2, RotateCw, X } from "lucide-react";
+import { useEffect, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { AccountMeta } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 import {
   keepaliveNowPanelModel,
@@ -30,15 +32,28 @@ const BADGE_VARIANT: Record<KeepaliveNowBadge, KeepaliveNowBadge> = {
 /**
  * 账号页「续期」的页面内结果面板（Q13）。
  *
- * 为什么不再用 toast：一轮续期最多十几行结论，toast 的 `details` 折叠区只有 `max-h-48`
- * 高、15 秒后自动消失，用户核对「第 7 个账号为什么跳过」时已经点不到了。面板常驻在
- * 工具栏下方，直到用户主动关闭或下一轮开始。
+ * 为什么不再用 toast：一轮续期最多十几行结论，toast 的折叠区只有 `max-h-48` 高、15 秒后
+ * 自动消失，用户核对「第 7 个账号为什么跳过」时已经点不到了。面板常驻在工具栏下方，
+ * 直到用户主动关闭或下一轮开始；**永不自动消失**。
  *
- * 四种状态（已续期 / 已采用 / 需重登 / 跳过…）由 `../keepalive-now-result.ts` 判定，
+ * 四条结构约束（验收条款）：
+ * 1. 标题行就是计数摘要（成功 / 跳过 / 需重登 / 失败），不开明细也能读到结论；
+ * 2. 明细**可折叠**：默认展开（结果第一时间可见），账号多时可以收起来；
+ * 3. 明细区 `max-h-64 overflow-y-auto` 内滚：十几个账号不会把下面的卡片挤出屏幕；
+ * 4. 单行 `break-words` + 账号名 `truncate` + `title`：长账号名（备注可以是任意长）
+ *    不横向撑破面板。
+ *
+ * 四种状态（已续期 / 已采用 / 需重登 / 跳过…）由 `../keepalive-now-result.tsx` 判定，
  * 这里只负责渲染 —— 判定与文案有单测，组件不重复实现。
  */
 export function KeepaliveNowPanel({ accounts, state, onDismiss }: Props) {
   const { running, result, error } = state;
+  const [detailsOpen, setDetailsOpen] = useState(true);
+  // 新一轮开始 / 新结果落地时重新展开明细：上一轮用户可能收起了明细，
+  // 若沿用折叠态，新结果会藏在「展开明细」后面，等于没给结论。
+  useEffect(() => {
+    setDetailsOpen(true);
+  }, [result]);
   const visible = running || result !== null || error !== null;
   if (!visible) return null;
 
@@ -46,7 +61,7 @@ export function KeepaliveNowPanel({ accounts, state, onDismiss }: Props) {
 
   return (
     <div
-      className="mb-4 rounded-xl border border-border bg-muted/30 px-4 py-3"
+      className="mb-4 min-w-0 rounded-xl border border-border bg-muted/30 px-4 py-3"
       role="status"
       aria-live="polite"
       aria-busy={running || undefined}
@@ -82,6 +97,23 @@ export function KeepaliveNowPanel({ accounts, state, onDismiss }: Props) {
           {running && (
             <Loader2 className="size-4 animate-spin text-muted-foreground" aria-hidden="true" />
           )}
+          {model && model.rows.length > 0 && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 gap-1 rounded-md px-2 text-[11px] font-normal text-muted-foreground"
+              onClick={() => setDetailsOpen((open) => !open)}
+              aria-expanded={detailsOpen}
+              aria-controls="keepalive-now-details"
+            >
+              {detailsOpen ? "收起明细" : "展开明细"}
+              <span className="tabular-nums">（{model.rows.length}）</span>
+              <ChevronDown
+                className={cn("size-3.5 transition-transform", detailsOpen && "rotate-180")}
+                aria-hidden="true"
+              />
+            </Button>
+          )}
           <Button
             variant="ghost"
             size="icon"
@@ -101,21 +133,28 @@ export function KeepaliveNowPanel({ accounts, state, onDismiss }: Props) {
         用户仍能看到上一轮的逐账号结论。
       */}
       {error && (
-        <p className="mt-2 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-xs leading-5 break-words text-destructive">
+        <p className="mt-2 break-words rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-xs leading-5 text-destructive">
           本轮失败：{error}
         </p>
       )}
 
-      {model && model.rows.length > 0 && (
-        <ul className="mt-3 space-y-1.5" role="list">
+      {model && model.rows.length > 0 && detailsOpen && (
+        <ul
+          id="keepalive-now-details"
+          className="mt-3 max-h-64 space-y-1.5 overflow-y-auto pr-1"
+          role="list"
+        >
           {model.rows.map((row) => (
             <li
               key={row.key}
-              className="flex items-start justify-between gap-3 rounded-lg border border-border/60 bg-background/60 px-3 py-2"
+              className="flex min-w-0 items-start justify-between gap-3 rounded-lg border border-border/60 bg-background/60 px-3 py-2"
             >
               <div className="min-w-0">
-                <p className="truncate text-xs font-medium text-foreground">{row.label}</p>
-                <p className="mt-0.5 text-[11px] leading-4 break-words text-muted-foreground">
+                {/* 账号名可以是任意长的备注：截断 + `title` 兜底，绝不横向撑破面板。 */}
+                <p className="truncate text-xs font-medium text-foreground" title={row.label}>
+                  {row.label}
+                </p>
+                <p className="mt-0.5 break-words text-[11px] leading-4 text-muted-foreground">
                   {row.detail}
                 </p>
               </div>
