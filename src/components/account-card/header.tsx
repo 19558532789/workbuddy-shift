@@ -203,6 +203,71 @@ export function AccountCardHeader({ account, compact = false, codebuddyCliActive
     });
   }
 
+  /**
+   * 「…」更多操作（触发器 + 菜单内容）。
+   *
+   * 同一个节点按卡片形态放在两处：
+   * - 紧凑卡：放进头部那一行的正常流，与产品切换胶囊同排、由 `gap` 分隔；
+   * - 非紧凑卡：仍绝对定位在右上角（那一行是「头像 + 文本块」，没有第二个右上角控件）。
+   *
+   * Q28：紧凑卡的「…」原先也是绝对定位（`right-2.5`），只靠内容行的 `pr-10` 留白让位。
+   * 状态徽标一变长（`已 66 小时未续期` + `续期未保存`），`shrink-0` 的徽标区与胶囊就把
+   * 内容行撑出右边界，胶囊直接压到「…」下面。改成流内排布后两个控件之间永远有间距，
+   * 宽度不足时由徽标区先让位（见 compact 分支的 `min-w-0 overflow-hidden`）。
+   * 演示模式只保留「账号信息」（纯本地查看 / 备注），写操作菜单项不渲染。
+   */
+  const moreMenu = (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button variant="ghost" size="icon" className={cn("rounded-lg text-muted-foreground hover:text-foreground", compact ? "size-7" : "size-8")} aria-label={`管理账号 ${name}`} title="更多账号操作">
+          <Ellipsis />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-40">
+        {!demoModeEnabled && (
+          <DropdownMenuItem disabled={featuresDisabled || !onRefresh} onSelect={() => onRefresh?.(account)}>
+            {/* Q8-1：文案从「刷新 Token」改成「立即续期」。用户点它是要账号不断供，
+                不是要看 token 被换掉；结果提示与失败卡片也用同一个词（`REFRESH_MENU_LABEL`）。 */}
+            <RefreshCw />{REFRESH_MENU_LABEL}
+          </DropdownMenuItem>
+        )}
+        {/* R13 T1.4：原位重登。与「添加账号」同一个 OAuth 流程，成功后凭据写回**这张卡**
+            的账号（UID / 档位不一致时后端拒写）。演示模式不渲染写操作菜单项。 */}
+        {!demoModeEnabled && (
+          <DropdownMenuItem disabled={featuresDisabled || !onRelogin} onSelect={() => onRelogin?.(account)}>
+            <LogIn />{RELOGIN_MENU_LABEL}
+          </DropdownMenuItem>
+        )}
+        <DropdownMenuItem disabled={featuresDisabled || !onShowInfo} onSelect={() => onShowInfo?.(account)}>
+          <Info />账号信息
+        </DropdownMenuItem>
+        {/* R5-04：标记入口——无标记时「添加标记」，有标记时「编辑标记：{文本}」。
+            演示模式不渲染写操作菜单项（与刷新 / 签到一致）。 */}
+        {!demoModeEnabled && (
+          <DropdownMenuItem disabled={featuresDisabled || !onShowMark} onSelect={() => onShowMark?.(account)}>
+            <Tag />
+            <span className="min-w-0 truncate">
+              {mark ? `编辑标记：${truncateMarkText(mark.text)}` : "添加标记"}
+            </span>
+          </DropdownMenuItem>
+        )}
+        {!demoModeEnabled && onCheckin && todayCheckedIn !== true && (
+          <DropdownMenuItem disabled={featuresDisabled || !onCheckin} onSelect={() => onCheckin?.(account)}>
+            <CircleCheck />手动签到
+          </DropdownMenuItem>
+        )}
+        {!demoModeEnabled && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem className="text-danger focus:bg-danger-soft focus:text-danger" onSelect={() => onDelete(account)}>
+              <Trash2 />删除账号
+            </DropdownMenuItem>
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+
   return (
       <header
         className={cn(
@@ -247,70 +312,27 @@ export function AccountCardHeader({ account, compact = false, codebuddyCliActive
             })}
         </div>
 
-        <div className={cn("absolute z-20", compact ? "right-2.5 top-1/2 -translate-y-1/2" : "right-3.5 top-3.5")}>
-          {/* 演示模式只保留「账号信息」（纯本地查看 / 备注），写操作菜单项不渲染。 */}
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button variant="ghost" size="icon" className={cn("rounded-lg text-muted-foreground hover:text-foreground", compact ? "size-7" : "size-8")} aria-label={`管理账号 ${name}`} title="更多账号操作">
-                <Ellipsis />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-40">
-              {!demoModeEnabled && (
-                <DropdownMenuItem disabled={featuresDisabled || !onRefresh} onSelect={() => onRefresh?.(account)}>
-                  {/* Q8-1：文案从「刷新 Token」改成「立即续期」。用户点它是要账号不断供，
-                      不是要看 token 被换掉；结果提示与失败卡片也用同一个词（`REFRESH_MENU_LABEL`）。 */}
-                  <RefreshCw />{REFRESH_MENU_LABEL}
-                </DropdownMenuItem>
-              )}
-              {/* R13 T1.4：原位重登。与「添加账号」同一个 OAuth 流程，成功后凭据写回**这张卡**
-                  的账号（UID / 档位不一致时后端拒写）。演示模式不渲染写操作菜单项。 */}
-              {!demoModeEnabled && (
-                <DropdownMenuItem disabled={featuresDisabled || !onRelogin} onSelect={() => onRelogin?.(account)}>
-                  <LogIn />{RELOGIN_MENU_LABEL}
-                </DropdownMenuItem>
-              )}
-              <DropdownMenuItem disabled={featuresDisabled || !onShowInfo} onSelect={() => onShowInfo?.(account)}>
-                <Info />账号信息
-              </DropdownMenuItem>
-              {/* R5-04：标记入口——无标记时「添加标记」，有标记时「编辑标记：{文本}」。
-                  演示模式不渲染写操作菜单项（与刷新 / 签到一致）。 */}
-              {!demoModeEnabled && (
-                <DropdownMenuItem disabled={featuresDisabled || !onShowMark} onSelect={() => onShowMark?.(account)}>
-                  <Tag />
-                  <span className="min-w-0 truncate">
-                    {mark ? `编辑标记：${truncateMarkText(mark.text)}` : "添加标记"}
-                  </span>
-                </DropdownMenuItem>
-              )}
-              {!demoModeEnabled && onCheckin && todayCheckedIn !== true && (
-                <DropdownMenuItem disabled={featuresDisabled || !onCheckin} onSelect={() => onCheckin?.(account)}>
-                  <CircleCheck />手动签到
-                </DropdownMenuItem>
-              )}
-              {!demoModeEnabled && (
-                <>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem className="text-danger focus:bg-danger-soft focus:text-danger" onSelect={() => onDelete(account)}>
-                    <Trash2 />删除账号
-                  </DropdownMenuItem>
-                </>
-              )}
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
+        {/* 非紧凑卡：「…」绝对定位在右上角（该行是「头像 + 文本块」，没有第二个右上角控件）。
+            紧凑卡把它挪进下面那一行的右侧控件区，与产品切换胶囊按正常流排布。 */}
+        {!compact && <div className="absolute z-20 right-3.5 top-3.5">{moreMenu}</div>}
 
         {compact ? (
-          <div className="relative z-10 flex w-full min-w-0 items-center gap-2 pr-10">
+          /* 紧凑卡单行：[账号名] [状态徽标（可收缩）] [切换产品胶囊 + 更多操作]。
+             右侧两个控件走正常流 + `gap`，不再靠 `pr-10` 留白去躲绝对定位的「…」。 */
+          <div className="relative z-10 flex w-full min-w-0 items-center gap-2">
             <h3 className="min-w-[3.5rem] flex-1 truncate text-[13px] font-semibold leading-5" title={name}>{name}</h3>
             {/*
               R5-05：状态区固定 3 槽（标记钉住、永不收起），其余折叠成 `+N`。
               之前是 `hidden min-[420px]:flex`——窄卡上整块隐藏，用户既看不到状态也不知道有状态。
+              Q28：`min-w-0 overflow-hidden` 让徽标区成为唯一的让位方（视觉上即截断）——
+              徽标再长（`已 66 小时未续期` + `续期未保存`）也不会把右侧控件挤出本行。
             */}
-            <div className="flex shrink-0 items-center gap-1">{statusChips}</div>
-            {/* R5-05：紧凑卡产品切换收成一个下拉（5 个按钮会把账号名压成 1–2 个字）。 */}
-            <div className="ml-auto flex shrink-0 items-center gap-1">
+            <div className="flex min-w-0 items-center gap-1 overflow-hidden">{statusChips}</div>
+            {/* R5-05：紧凑卡产品切换收成一个下拉（5 个按钮会把账号名压成 1–2 个字）。
+                Q28：胶囊与「…」同排、`gap-1` 分隔，整块 `shrink-0` 不被压缩。 */}
+            <div className="flex shrink-0 items-center gap-1">
               <CompactToolMenu entries={compactToolEntries} />
+              {moreMenu}
             </div>
           </div>
         ) : (
