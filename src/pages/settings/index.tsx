@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactElement } from "react";
+import { useEffect, useMemo, useState, type ReactElement } from "react";
 
 import * as api from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -9,6 +9,7 @@ import { AutoCheckinCard, CheckinConfigScope } from "./auto-checkin-card";
 import { AutoRotateCard } from "./auto-rotate-card";
 import { AutomationSyncCard } from "./automation-sync-card";
 import { CompanionContent } from "./companion-card";
+import { ClientPathsCard } from "./client-paths-card";
 import { CredentialContent } from "./credential-card";
 import { DiagnosticsContent } from "./diagnostics-card";
 import { KeepaliveCard } from "./keepalive-card";
@@ -44,6 +45,29 @@ export function settingsBodyClass(hasSections: boolean): string {
 }
 
 /**
+ * 深链的**行级落点**（R14 T03）：`#<节 id>` → 该节里要居中的那一行所属控件 id。
+ *
+ * 为什么需要行级落点：`/settings#settings-keepalive` 原本只把节标题滚到顶部
+ * （`SettingsToc` 的节级落点），而总览页「改频率 →」想让人看到的是**续期间隔**这一行——
+ * 卡片顶部到那一行之间还隔着「后台保活状态」三行 + 「保活频率」下拉，用户落地后仍要自己找。
+ *
+ * 现在只登记「续期间隔」一行（规格 T03 的唯一要求）。没有 hash、或 hash 指向其它锚点时
+ * 这里**一次都不滚动**：节级落点仍归 `SettingsToc` 管，两者互不抢。
+ */
+const DEEP_LINK_ROW_TARGETS: Readonly<Record<string, string>> = {
+  "settings-keepalive": "ka-keep-idle",
+};
+
+/** 行级高亮的时长（与账号页 `?focus=` 的高亮同款 2 秒）。 */
+const DEEP_LINK_HIGHLIGHT_MS = 2_000;
+/** 高亮用的类名：淡底 + 主色描边，2 秒后自动摘掉。 */
+const DEEP_LINK_HIGHLIGHT_CLASS = "bg-primary-soft ring-1 ring-primary/30";
+/** 目标行可能还没渲染（配置是异步读的）：这段时间内反复找，超时则安静放弃。 */
+const DEEP_LINK_FIND_TIMEOUT_MS = 4_000;
+/** 轮询间隔：配置加载通常在 200ms 内完成，80ms 足够细。 */
+const DEEP_LINK_FIND_POLL_MS = 80;
+
+/**
  * 设置页。
  *
  * 信息架构（T05）：
@@ -75,6 +99,9 @@ export default function SettingsPage() {
   const renderers = useMemo<Record<string, () => ReactElement>>(
     () => ({
       "settings-tools": () => <SupportedToolsCard />,
+      // issue #74 / T12：四类客户端的安装位置。行级锚点由卡片自己渲染
+      // （`client-paths-<slot>`），账号页「打开失败 → 选择安装位置」直接落到那一行。
+      "settings-client-paths": () => <ClientPathsCard />,
       "settings-account-sync": () => (
         <SettingsMergedCard
           id="settings-account-sync"
@@ -160,6 +187,57 @@ export default function SettingsPage() {
 
   /** 网页版（非演示）缺少桌面专属能力：页头写一行说明，避免用户找不到入口以为是缺陷。 */
   const webuiLimited = api.isWebui() && !api.isDemoMode();
+
+  /**
+   * 深链的**行级**落点（T03）：把「续期间隔」滚到视口中间并高亮 2 秒，**不改任何配置**。
+   *
+   * 时序：`SettingsToc` 的节级深链先在同一帧把节标题滚到顶部（`scrollIntoView({block:'start'})`），
+   * 本 effect 的 `requestAnimationFrame` 排在它之后，因此行级落点覆盖节级落点；等控件出现
+   * （配置异步加载，卡片在此期间只渲染「加载配置中…」）后再滚，最多等 4 秒。
+   *
+   * 只在挂载时读一次 hash：之后用户点目录或手动滚动不该被拽回来。
+   */
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const anchor = window.location.hash.replace(/^#/, "").split("?")[0];
+    const controlId = DEEP_LINK_ROW_TARGETS[anchor];
+    if (!controlId) return;
+
+    let cancelled = false;
+    let findTimer = 0;
+    let highlightTimer = 0;
+    const deadline = Date.now() + DEEP_LINK_FIND_TIMEOUT_MS;
+    /** 设置行的外层容器：控件 → 控件包裹 → 行（`rows.tsx` 的 `SettingsRow`）。 */
+    const findRow = (): HTMLElement | null => {
+      const control = document.getElementById(controlId);
+      return control?.closest<HTMLElement>("div.mx-4") ?? control?.parentElement ?? null;
+    };
+
+    const place = () => {
+      if (cancelled) return;
+      const row = findRow();
+      if (!row) {
+        if (Date.now() < deadline) findTimer = window.setTimeout(place, DEEP_LINK_FIND_POLL_MS);
+        return;
+      }
+      row.scrollIntoView({ block: "center" });
+      row.classList.add(...DEEP_LINK_HIGHLIGHT_CLASS.split(" "));
+      row.setAttribute("data-settings-deeplink-highlight", "true");
+      highlightTimer = window.setTimeout(() => {
+        row.classList.remove(...DEEP_LINK_HIGHLIGHT_CLASS.split(" "));
+        row.removeAttribute("data-settings-deeplink-highlight");
+      }, DEEP_LINK_HIGHLIGHT_MS);
+    };
+
+    const frame = window.requestAnimationFrame(place);
+
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(findTimer);
+      window.clearTimeout(highlightTimer);
+    };
+  }, []);
 
   return (
     /*

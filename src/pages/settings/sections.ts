@@ -24,6 +24,7 @@
  */
 
 import * as api from "@/lib/api";
+import { CLIENT_PATH_ROWS } from "@/lib/client-paths";
 import { SUPPORTED_TOOLS } from "@/lib/supported-tools";
 
 /**
@@ -133,6 +134,27 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
       "codebuddy", "vscode", "jetbrains", "intellij", "android studio",
     ],
     availability: "always",
+  },
+  {
+    // issue #74 / T12：四类客户端的安装位置（手动指定 + 恢复自动检测）。
+    //
+    // 为什么排「支持工具」之后、`account` 组：两者都是「这个客户端在本机怎么用」——
+    // 上面那张卡管「用不用」，这张管「程序在哪」。`rows` 同样由行表派生
+    // （`CLIENT_PATH_ROWS`），卡片与索引不会各自写一份标签。
+    //
+    // `not-demo`：演示页没有后端，写盘与探测都不可用；整张卡不出现比「全是禁用按钮」清楚。
+    id: "settings-client-paths",
+    title: "客户端路径",
+    group: "account",
+    rows: CLIENT_PATH_ROWS.map((row) => row.label),
+    keywords: [
+      "客户端路径", "安装位置", "安装目录", "路径", "程序位置", "找不到客户端",
+      "绿色版", "便携版", "自定义目录", "手动指定", "自动检测",
+      // 按钮文案按分工进 keywords（出错时用户会照按钮名搜）。
+      "选择文件", "选择文件夹", "恢复自动检测", "仍要使用",
+      "workbuddy", "codebuddy", "exe", "app",
+    ],
+    availability: "not-demo",
   },
   {
     // 合并卡：原先「切号时同步归档」与「设置跨账号同步」是两张卡，都讲「切号时同步什么」，
