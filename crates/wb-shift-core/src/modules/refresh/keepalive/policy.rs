@@ -259,36 +259,64 @@ pub(crate) fn keepalive_should_process(account: &Value, cfg: &Value, now: i64) -
     shard_match || expires_at.saturating_sub(now) < hard_floor
 }
 
-/// 到期判据的结论：`expiresAt - now` 与阈值比较（Q1 起与 Q9 的卡片 / 托盘同源）。
+/// 「临期」阈值（毫秒）：用户设置里的 `keepalive_days` 天；`<= 0` 返回 0（= 不预警）。
+///
+/// 这条阈值**只**用于「要不要提醒用户」，与「要不要现在发刷新请求」的
+/// [`keepalive_account_threshold_ms`] 刻意分成两条：后者还叠了「凭据寿命 25%」的比例兜底
+/// （服务端发短令牌时按寿命收紧阈值），而提醒阈值必须是用户能在设置里看懂、也能改的那一个
+/// （Q9 拍板口径：「阈值取 `keepalive_days`，基本 7 天，`<=0` 不报」）。
+///
+/// 两边混用会立刻制造新的不一致：寿命 8 天的短令牌账号，刷新阈值只有 2 天，而卡片按 7 天
+/// 提醒 —— 于是「卡片说还剩 6 天、托盘按寿命不报」，正是 Q9 要消掉的那类分歧。
+pub(crate) fn keepalive_overdue_threshold_ms(cfg: &Value) -> i64 {
+    let days = cfg
+        .get("keepalive_days")
+        .and_then(Value::as_i64)
+        .unwrap_or(crate::modules::config::KEEPALIVE_DEFAULT_DAYS);
+    if days <= 0 {
+        return 0;
+    }
+    days.saturating_mul(DAY_MS)
+}
+
+/// 到期判据的结论：`expiresAt - now` 与阈值比较（Q9 的卡片 / 托盘 / 通知同源）。
 ///
 /// 为什么把「判据」和「分级」放在同一个纯函数里：Q9 的硬要求是「账号卡片与桌面托盘对同一
 /// 账号的结论必须一致」，两边各算一次剩余时间必然漂移（前端算毫秒、托盘算小时、阈值一份取
-/// `keepalive_days` 一份取闲置间隔就是当前的误报来源）。调用方只读字段，不再自己算。
+/// `keepalive_days` 一份取闲置间隔就是当时的误报来源）。调用方只读字段，不再自己算。
 ///
 /// 判据固定为「`expiresAt - now` 小于阈值」，**不再看 `last_renewed_at`**：当前账号由官方
-/// 客户端续期时本工具不会推进 `refreshedAt`，用闲置时长判定会让健康账号永远「逾期」。
+/// 客户端续期时本工具不会推进 `refreshedAt`，用闲置时长判定会让健康账号永远「逾期」
+/// （实证：灰太狼剩余 25 天 / 609 小时，旧判据报「已 62 小时未续期」）。
+///
+/// `pub`：`src-tauri` 的托盘要直接复用同一条判据，`refresh.rs` 会把它再导出一次；
+/// 类放在这里而不是宿主，是为了让「判据只有一份」不靠约定。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Overdue {
+pub struct Overdue {
     /// 剩余毫秒（负数 = 已过期这么久）。
-    pub(crate) remaining_ms: i64,
+    pub remaining_ms: i64,
     /// 剩余小时（向下取整；负数表示已过期的小时数）。
-    pub(crate) remaining_hours: i64,
+    pub remaining_hours: i64,
     /// 是否已过期（`expiresAt <= now`）。
-    pub(crate) expired: bool,
-    /// 触发本次结论的阈值（毫秒）：`keepalive_days` 天与凭据寿命 25% 取小。
-    pub(crate) threshold_ms: i64,
+    pub expired: bool,
+    /// 触发本次结论的阈值（毫秒）：就是 [`keepalive_overdue_threshold_ms`]（`keepalive_days` 天）。
+    pub threshold_ms: i64,
     /// 展示分级：`warning` / `danger`（已过期恒为 `danger`）。
-    pub(crate) level: &'static str,
+    pub level: &'static str,
 }
 
-/// 「这个账号是否已临期/已过期」的唯一判据（Q1 起供 tray 与后续前端同源使用）。
+/// 「这个账号是否已临期/已过期」的唯一判据（Q9：卡片徽标、托盘通知、弹窗共用这一条）。
 ///
 /// 返回 `None` 的四种情形都是「不报」：
-/// - 用户关闭了后台保活（`keepalive_days <= 0 && policy_version >= 2`）；
+/// - 用户关闭了后台保活（`keepalive_days <= 0`）；
 /// - 账号已被上游吊销（`needs_relogin`，另有独立的「需重新登录」入口）；
-/// - 账号没有可用的 `expiresAt`（算不出到期时间时宁可沉默，也不造一个误报）；
-/// - 剩余时间仍 ≥ 阈值（阈值也含「寿命 25%」的比例兜底，与刷新判据一致）。
-pub(crate) fn overdue_from_expiry(account: &Value, cfg: &Value, now: i64) -> Option<Overdue> {
+/// - 账号没有可用的 `expiresAt`（算不准就不猜：由 [`keepalive_overdue_accounts`] 决定是否
+///   退化到旧判据，单独的调用方一律沉默）；
+/// - 剩余时间仍 ≥ 阈值。
+///
+/// 分级固定两条线（与前端 `renewal-status.ts` 的 `expiryTone` 逐档一致）：
+/// 剩余 `< 3 天` → `danger`、`< keepalive_days` → `warning`、`≥ keepalive_days` → 不报。
+pub fn overdue_from_expiry(account: &Value, cfg: &Value, now: i64) -> Option<Overdue> {
     if keepalive_user_disabled(cfg) || has_relogin_marker(account) {
         return None;
     }
@@ -296,7 +324,7 @@ pub(crate) fn overdue_from_expiry(account: &Value, cfg: &Value, now: i64) -> Opt
     if expires_at <= 0 {
         return None;
     }
-    let threshold_ms = keepalive_account_threshold_ms(account, cfg);
+    let threshold_ms = keepalive_overdue_threshold_ms(cfg);
     if threshold_ms <= 0 {
         return None;
     }
@@ -320,8 +348,9 @@ pub(crate) fn overdue_from_expiry(account: &Value, cfg: &Value, now: i64) -> Opt
 
 /// 旧的闲置维度预警阈值（小时）：闲置间隔的两倍，最低 6 小时。
 ///
-/// 只在 `keepalive_only_when_due = false`（出厂口径）时使用；开启「仅在临期时续期」后
-/// 判据换成 [`overdue_from_expiry`]（`expiresAt` 剩余时间）。
+/// **只**作为 [`keepalive_overdue_accounts`] 里「`expiresAt` 不可用」时的兜底判据使用，
+/// 不再是提醒主判据（Q9）：健康账号由官方客户端续期时 `refreshedAt` 不推进，用它判定会
+/// 把剩余 25 天的账号报成「已 62 小时未续期」。
 fn keepalive_warning_threshold_hours(cfg: &Value) -> i64 {
     keepalive_idle_threshold_ms(cfg)
         .saturating_mul(2)
@@ -329,6 +358,88 @@ fn keepalive_warning_threshold_hours(cfg: &Value) -> i64 {
         / HOUR_MS
 }
 
+/// 旧闲置判据的结论（`expiresAt` 不可用时的兜底，字段与 Q9 之前的 `keepalive_overdue_accounts`
+/// 逐字一致，保证「退化」不是「换一套算法」）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IdleOverdue {
+    /// 距本工具上次续期多少小时；`None` = 账号库里连 `refreshedAt` / `createdAt` 都没有。
+    idle_hours: Option<i64>,
+    /// 触发本次结论的阈值（小时）：闲置间隔的两倍，最低 6 小时。
+    threshold_hours: i64,
+}
+
+/// 旧闲置判据（**兜底**）：闲置超过阈值才算逾期，`None` 表示还没到阈值。
+///
+/// 只有 `expiresAt` 读不出来时才走这里；判据本体仍与改造前逐字一致
+/// （连「时间未知也报」这一条都保留），所以退化路径不会新增误报。
+fn overdue_from_idle(account: &Value, cfg: &Value, now: i64) -> Option<IdleOverdue> {
+    let idle_hours = last_renewed_at(account).map(|at| now.saturating_sub(at).max(0) / HOUR_MS);
+    let threshold_hours = keepalive_warning_threshold_hours(cfg);
+    if idle_hours.is_some_and(|hours| hours < threshold_hours) {
+        return None;
+    }
+    Some(IdleOverdue {
+        idle_hours,
+        threshold_hours,
+    })
+}
+
+/// 单个账号的提醒行；`None` = 不提醒。
+///
+/// 判据顺序是 Q9 的核心：
+/// 1. `expiresAt` 可用 → **只**按到期判据（[`overdue_from_expiry`]）决定报不报；
+/// 2. `expiresAt` 可用但不临期 → 到此为止（这一条正是旧判据的误报来源）；
+/// 3. `expiresAt` 不可用 → 退化到旧闲置判据 [`overdue_from_idle`]（只在
+///    `keepalive_only_when_due` 关闭时；开启后闲置维度整体不参与续期，再去报它只会变成噪音）；
+/// 4. `needs_relogin` → 一律不报（由「需重新登录」入口负责）。
+fn overdue_row(account: &Value, ordinal: usize, cfg: &Value, now: i64) -> Option<Value> {
+    if has_relogin_marker(account) {
+        return None;
+    }
+    let account_key = crate::modules::notifications::keepalive_account_dedupe_key(account);
+    // `hours` 的语义**保持不变**（距本工具上次续期多久），老消费者不会因为换了判据读到错值。
+    let idle_hours = last_renewed_at(account).map(|at| now.saturating_sub(at).max(0) / HOUR_MS);
+    if let Some(overdue) = overdue_from_expiry(account, cfg, now) {
+        return Some(json!({
+            "account": ordinal,
+            "accountKey": account_key,
+            // 判据来源：消费方（托盘通知）据此选文案，不必再自己推断。
+            "criterion": "expiry",
+            "hours": idle_hours,
+            "thresholdHours": overdue.threshold_ms / HOUR_MS,
+            "remainingHours": overdue.remaining_hours,
+            "expired": overdue.expired,
+            "level": overdue.level,
+        }));
+    }
+    // 有可用的到期时间 = 「不临期」：不报。旧判据在 Q9 之前就是在这里误报的。
+    if account
+        .get("expiresAt")
+        .and_then(Value::as_i64)
+        .is_some_and(|at| at > 0)
+    {
+        return None;
+    }
+    // 「仅在临期时续期」：闲置维度不参与续期，也就不该拿它提醒。
+    if keepalive_only_when_due(cfg) {
+        return None;
+    }
+    let idle = overdue_from_idle(account, cfg, now)?;
+    Some(json!({
+        "account": ordinal,
+        "accountKey": account_key,
+        "criterion": "idle",
+        "hours": idle.idle_hours,
+        "thresholdHours": idle.threshold_hours,
+        "level": "warning",
+    }))
+}
+
+/// 本轮需要提醒的账号（Q9：判据统一为到期，`expiresAt` 不可用时才退化到旧闲置判据）。
+///
+/// 输出形状只**新增**字段（`criterion` / `remainingHours` / `expired` / `level`），
+/// `account` / `accountKey` / `hours` / `thresholdHours` 四个旧字段语义不变：
+/// 去重键与「距上次续期多久」的老消费者（通知存档）无需改动。
 pub(in crate::modules::refresh) fn keepalive_overdue_accounts(
     accounts: &[Value],
     cfg: &Value,
@@ -337,43 +448,10 @@ pub(in crate::modules::refresh) fn keepalive_overdue_accounts(
     if keepalive_user_disabled(cfg) {
         return Vec::new();
     }
-    let by_expiry = keepalive_only_when_due(cfg);
-    let warning_hours = keepalive_warning_threshold_hours(cfg);
     accounts
         .iter()
         .enumerate()
-        .filter_map(|(index, account)| {
-            if has_relogin_marker(account) {
-                return None;
-            }
-            // `hours` 的语义**保持不变**（距本工具上次续期多久，通知文案直接用它），
-            // 到期信息放在新增字段里，老的消费者不会因为换了判据而读到错的值。
-            let overdue_hours =
-                last_renewed_at(account).map(|at| now.saturating_sub(at).max(0) / HOUR_MS);
-            if by_expiry {
-                // Q1：开了「仅在临期时续期」后，逾期提醒必须与续期判据同源，
-                // 否则数周不刷的账号会被误报「逾期」。
-                let overdue = overdue_from_expiry(account, cfg, now)?;
-                return Some(json!({
-                    "account": index + 1,
-                    "accountKey": crate::modules::notifications::keepalive_account_dedupe_key(account),
-                    "hours": overdue_hours,
-                    "thresholdHours": overdue.threshold_ms / HOUR_MS,
-                    "remainingHours": overdue.remaining_hours,
-                    "expired": overdue.expired,
-                    "level": overdue.level,
-                }));
-            }
-            if overdue_hours.is_some_and(|hours| hours < warning_hours) {
-                return None;
-            }
-            Some(json!({
-                "account": index + 1,
-                "accountKey": crate::modules::notifications::keepalive_account_dedupe_key(account),
-                "hours": overdue_hours,
-                "thresholdHours": warning_hours,
-            }))
-        })
+        .filter_map(|(index, account)| overdue_row(account, index + 1, cfg, now))
         .collect()
 }
 
@@ -601,34 +679,169 @@ mod tests {
         );
     }
 
+    /// Q9：提醒判据统一为「到期」，`only_when_due` 只决定「`expiresAt` 缺失时能不能退化」。
     #[test]
-    fn overdue_accounts_switch_source_when_only_when_due_is_on() {
+    fn overdue_accounts_always_judge_by_expiry() {
         let accounts = vec![
             healthy_account(NOW),
-            // 临期账号：剩余 2 天。`refreshedAt` 放在 30 天前，寿命足够长，
-            // 有效阈值才会落到 `keepalive_days` 的 7 天（比例兜底不生效，见上一条用例）。
+            // 临期账号：剩余 2 天。
             json!({"id": "acc-near", "expiresAt": NOW + 2 * DAY_MS, "refreshedAt": NOW - 30 * DAY_MS}),
+            // `expiresAt` 不可用的历史账号：只能退化到旧闲置判据。
+            json!({"id": "acc-no-expiry", "refreshedAt": NOW - 25 * HOUR_MS}),
         ];
 
-        // 出厂口径：闲置维度仍在——63 小时与 720 小时都 > 24 小时阈值，两个账号都算「逾期」。
-        let legacy = keepalive_overdue_accounts(&accounts, &cfg_with(json!({})), NOW);
-        assert_eq!(legacy.len(), 2, "{legacy:?}");
-        assert_eq!(legacy[0]["hours"], json!(63));
-        assert_eq!(legacy[0]["thresholdHours"], json!(24));
+        // 出厂口径（`keepalive_only_when_due` 缺省 false）：健康账号**不再**被报
+        // （旧判据会报「已 63 小时未续期」，这正是 Q9 的误报来源）。
+        let by_default = keepalive_overdue_accounts(&accounts, &cfg_with(json!({})), NOW);
+        assert_eq!(by_default.len(), 2, "{by_default:?}");
+        assert_eq!(by_default[0]["account"], json!(2));
+        assert_eq!(by_default[0]["criterion"], json!("expiry"));
+        assert_eq!(by_default[0]["level"], json!("danger"));
+        assert_eq!(by_default[0]["remainingHours"], json!(48));
+        assert_eq!(by_default[1]["account"], json!(3));
+        assert_eq!(by_default[1]["criterion"], json!("idle"));
+        assert_eq!(by_default[1]["hours"], json!(25));
+        assert_eq!(by_default[1]["thresholdHours"], json!(24));
 
-        // 开启「仅在临期时续期」：只剩真正临期的那个，且带剩余的到期信息。
-        // 健康账号不报（剩余 609 小时 ≥ 阈值 168 小时），这正是 Q9 要消掉的误报。
-        let by_expiry = keepalive_overdue_accounts(
+        // 开启「仅在临期时续期」：闲置维度不参与续期，兜底也不再报它。
+        let only_due = keepalive_overdue_accounts(
             &accounts,
             &cfg_with(json!({"keepalive_only_when_due": true})),
             NOW,
         );
-        assert_eq!(by_expiry.len(), 1, "{by_expiry:?}");
-        assert_eq!(by_expiry[0]["account"], json!(2));
-        assert_eq!(by_expiry[0]["remainingHours"], json!(48));
-        assert_eq!(by_expiry[0]["thresholdHours"], json!(168));
-        assert_eq!(by_expiry[0]["expired"], json!(false));
-        assert_eq!(by_expiry[0]["level"], json!("danger"));
+        assert_eq!(only_due.len(), 1, "{only_due:?}");
+        assert_eq!(only_due[0]["account"], json!(2));
+        assert_eq!(only_due[0]["criterion"], json!("expiry"));
+        assert_eq!(only_due[0]["thresholdHours"], json!(168));
+        assert_eq!(only_due[0]["expired"], json!(false));
+    }
+
+    /// Q9 验收矩阵：core 的结论必须与前端 `keepalive-overdue-chip.test.ts` 逐条一致。
+    ///
+    /// 这张表就是「卡片与托盘同一输入得同一结论」的证据：托盘（`overdueAccounts`）与卡片
+    /// （`keepaliveOverdueChip`）读的是同一条规则，用例一一对应。
+    #[test]
+    fn overdue_levels_match_the_card_matrix() {
+        let cfg = cfg_with(json!({}));
+        // 剩 609 小时（灰太狼那个现场，约 25 天）：不报。
+        assert_eq!(overdue_from_expiry(&healthy_account(NOW), &cfg, NOW), None);
+
+        // 剩 6 天：warning（≥3 天、<7 天）。
+        let six = overdue_from_expiry(
+            &json!({"id": "d6", "expiresAt": NOW + 6 * DAY_MS}),
+            &cfg,
+            NOW,
+        )
+        .expect("剩 6 天必须报");
+        assert_eq!(
+            (six.level, six.expired, six.remaining_hours),
+            ("warning", false, 144)
+        );
+        assert_eq!(six.threshold_ms, 7 * DAY_MS);
+
+        // 剩 2 天：danger（固定的 3 天线）。
+        let two = overdue_from_expiry(
+            &json!({"id": "d2", "expiresAt": NOW + 2 * DAY_MS}),
+            &cfg,
+            NOW,
+        )
+        .expect("剩 2 天必须报");
+        assert_eq!(
+            (two.level, two.expired, two.remaining_hours),
+            ("danger", false, 48)
+        );
+
+        // 已过期 2 天：danger + expired，剩余小时为负（绝不夹到 0）。
+        let gone = overdue_from_expiry(
+            &json!({"id": "gone", "expiresAt": NOW - 2 * DAY_MS}),
+            &cfg,
+            NOW,
+        )
+        .expect("已过期必须报");
+        assert!(gone.expired);
+        assert_eq!((gone.level, gone.remaining_hours), ("danger", -48));
+
+        // 边界：正好 7 天（= 阈值）不报；正好 3 天是 warning 而不是 danger。
+        assert_eq!(
+            overdue_from_expiry(
+                &json!({"id": "e7", "expiresAt": NOW + 7 * DAY_MS}),
+                &cfg,
+                NOW
+            ),
+            None
+        );
+        assert_eq!(
+            overdue_from_expiry(
+                &json!({"id": "e3", "expiresAt": NOW + 3 * DAY_MS}),
+                &cfg,
+                NOW
+            )
+            .map(|overdue| overdue.level),
+            Some("warning")
+        );
+
+        // 阈值跟着设置走：`keepalive_days = 14` 时剩 10 天也要报。
+        let wide = cfg_with(json!({"keepalive_days": 14}));
+        assert_eq!(
+            overdue_from_expiry(
+                &json!({"id": "d10", "expiresAt": NOW + 10 * DAY_MS}),
+                &wide,
+                NOW
+            )
+            .map(|overdue| overdue.level),
+            Some("warning")
+        );
+
+        // 短令牌（寿命只有 8 天）**不影响**提醒阈值：判据是 `keepalive_days`，
+        // 不是「寿命 25%」的刷新阈值，否则卡片与托盘立刻各说一套。
+        let short_lived = json!({
+            "id": "short",
+            "expiresAt": NOW + 6 * DAY_MS,
+            "refreshedAt": NOW - 2 * DAY_MS,
+        });
+        assert_eq!(
+            overdue_from_expiry(&short_lived, &cfg, NOW).map(|overdue| overdue.level),
+            Some("warning")
+        );
+
+        // 用户关闭后台保活（`keepalive_days = 0`）：一律不报。
+        let off = cfg_with(json!({"keepalive_days": 0}));
+        assert_eq!(
+            overdue_from_expiry(&json!({"id": "x", "expiresAt": NOW - DAY_MS}), &off, NOW),
+            None
+        );
+    }
+
+    /// Q9：`expiresAt` 缺失时退化到旧判据（兜底），且**不造 NaN / 不造第二套算法**。
+    #[test]
+    fn overdue_rows_fall_back_to_idle_without_new_false_positives() {
+        let cfg = cfg_with(json!({}));
+        // 连 `refreshedAt` / `createdAt` 都没有：旧行为就是「续期时间未知」也提醒，
+        // 兜底保留它，但 `hours` 必须是 `null`（不是 0、不是 NaN 的替身）。
+        let rows = keepalive_overdue_accounts(&[json!({"id": "unknown"})], &cfg, NOW);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["criterion"], json!("idle"));
+        assert!(rows[0]["hours"].is_null());
+        assert!(rows[0]["remainingHours"].is_null());
+
+        // 有到期时间、且不临期：即使闲置很久也不报（这是与旧行为的唯一差异）。
+        let healthy = json!({
+            "id": "healthy",
+            "expiresAt": NOW + 25 * DAY_MS,
+            "refreshedAt": NOW - 63 * HOUR_MS,
+        });
+        assert!(keepalive_overdue_accounts(&[healthy], &cfg, NOW).is_empty());
+
+        // 已有到期时间且已过期：不得再落到闲置兜底分支（优先级：到期判据先判先赢）。
+        let expired = json!({
+            "id": "expired",
+            "expiresAt": NOW - 2 * DAY_MS,
+            "refreshedAt": NOW - HOUR_MS,
+        });
+        let rows = keepalive_overdue_accounts(&[expired], &cfg, NOW);
+        assert_eq!(rows[0]["criterion"], json!("expiry"));
+        assert_eq!(rows[0]["expired"], json!(true));
+        assert_eq!(rows[0]["level"], json!("danger"));
     }
 
     /// Q5：保活排除名单是**独立**的一份，只认稳定账号 id。

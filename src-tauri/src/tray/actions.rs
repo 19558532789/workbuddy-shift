@@ -390,11 +390,36 @@ pub(crate) fn notify_keepalive_overdue<R: Runtime>(app: &AppHandle<R>, summary: 
         return;
     };
     let previous = KEEPALIVE_OVERDUE_COUNT.swap(accounts.len(), Ordering::AcqRel);
-    if previous != accounts.len()
+    let changed = previous != accounts.len();
+    if changed
         && crate::update_service::snapshot().phase != UpdatePhase::Downloading
         && !CHECKIN_BUSY.load(Ordering::Acquire)
     {
         reset_tray_tooltip(app);
+    }
+    // Q9：托盘**不判定**账号是否临期，只消费 core 交给它的行（`keepalive_overdue_accounts`
+    // → `overdue_from_expiry`）。这里把判据现场写进日志，一是排查时能一眼看出托盘看到的
+    // 剩余小时数与卡片一致，二是「卡片不报、托盘还报」这类分歧一旦复发，日志里直接能看到
+    // 托盘手上到底是哪一条判据（`criterion` / `level`）。
+    // 只在提醒数量变化时记一行：保活每 15 分钟一轮，逐轮记录会把日志刷满。
+    if changed && !accounts.is_empty() {
+        let rows: Vec<Value> = accounts
+            .iter()
+            .map(|row| {
+                serde_json::json!({
+                    "account": row.get("account"),
+                    "criterion": row.get("criterion"),
+                    "level": row.get("level"),
+                    "remainingHours": row.get("remainingHours"),
+                    "expired": row.get("expired"),
+                })
+            })
+            .collect();
+        error_log::record(
+            "backend",
+            "托盘逾期提醒",
+            &serde_json::json!({ "count": accounts.len(), "accounts": rows }).to_string(),
+        );
     }
     for body in crate::modules::notifications::record_keepalive_overdue(accounts) {
         notify_user(

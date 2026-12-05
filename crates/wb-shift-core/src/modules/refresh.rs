@@ -148,7 +148,73 @@ use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod keepalive;
+/// Q9：「这个账号是否已临期」的唯一判据，供宿主（托盘）复用。
+///
+/// `keepalive` 模块本身是私有的，这里只把判据与它的结论类型导出去：托盘需要「同一输入得
+/// 同一结论」，但它不该看见保活内部的抖动 / 分片 / 轮次实现。
+pub use keepalive::policy::{overdue_from_expiry, Overdue};
 pub use keepalive::{run_keepalive_cycle, run_keepalive_now, KEEPALIVE_INTERVAL};
+
+/// 后台保活状态的**只读**快照（Q15）：设置页「保活与续期」卡的「后台保活状态」区块。
+///
+/// 两个宿主（Tauri `get_keepalive_state` 与 `GET /api/keepalive/state`）返回**同一个结构**，
+/// 形状由本结构体的 serde 名称唯一决定 —— 不在宿主各写一份逐字段映射（那正是
+/// 「桌面端有 `lastCycle`、网页版没有」这类漂移的来源）。
+///
+/// # 它是只读的，而且必须一直只读
+///
+/// 前端会按 60 秒轮询这个接口。任何「顺手跑一轮」「顺手补一条状态」的实现都会污染
+/// `lastCycle` 这个**观察信号**本身，也会把真正的后台轮次挤到下一轮（Q6 的
+/// 「上一轮刚跑过」窗口）。数据来源只有 `keepalive-state.json` 与一个进程内原子量。
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeepaliveStateSnapshot {
+    /// 上一轮记录；`null` = 暂无轮次记录（状态文件不存在 / 损坏 / 从未跑过）。
+    pub last_cycle: Option<KeepaliveCycleSnapshot>,
+    /// 待重试账号数（上一轮失败、等下一轮再试的条目数）。
+    pub retries: usize,
+    /// 上一轮是否由**本进程**写入。`false` 且 [`Self::last_cycle`] 很新 = 由另一进程运行
+    /// （WebUI / Docker 在跑、桌面端没开），**不是**「没在保活」。
+    pub running_in_this_process: bool,
+    /// 扫描间隔（毫秒）。前端用它算「2 × 间隔」的健康阈值，不写死 15 分钟：
+    /// 唯一的数字来源是 `crate::modules::config::KEEPALIVE_SCAN_INTERVAL`。
+    pub scan_interval_ms: i64,
+}
+
+/// 一轮保活的可观察结果（Q15 的三行状态里「当前进程 / 轮次健康」两行都用它）。
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeepaliveCycleSnapshot {
+    /// 本轮开始的时刻（epoch 毫秒）。
+    pub started_at: i64,
+    /// 本轮结束的时刻（epoch 毫秒）；`<= 0` = 没有完成时间，前端不得据此算「多久没跑」。
+    pub finished_at: i64,
+    /// 本轮实际续期成功的账号数。
+    pub processed: usize,
+    /// 本轮耗时（毫秒）。
+    pub elapsed_ms: i64,
+    /// 距「现在」多久（毫秒）。在 core 里**饱和减 + 未来值 clamp 到 0**：
+    /// 前端可能在另一台机器上打开 WebUI，浏览器时钟与服务端差几分钟，两侧各算一次
+    /// 就会得出「已 X 小时未运行」这种假警告。
+    pub age_ms: i64,
+}
+
+/// 后台保活状态（只读）。命令名 = ROUTES key = `GET /api/keepalive/state`。
+pub fn get_keepalive_state() -> KeepaliveStateSnapshot {
+    let snapshot = keepalive::retry::snapshot(&crate::modules::config::store_dir(), now_ms());
+    KeepaliveStateSnapshot {
+        last_cycle: snapshot.has_cycle.then_some(KeepaliveCycleSnapshot {
+            started_at: snapshot.started_at,
+            finished_at: snapshot.finished_at,
+            processed: snapshot.processed,
+            elapsed_ms: snapshot.elapsed_ms,
+            age_ms: snapshot.age_ms,
+        }),
+        retries: snapshot.retries,
+        running_in_this_process: snapshot.running_in_this_process,
+        scan_interval_ms: snapshot.scan_interval_ms,
+    }
+}
 
 static RELOGIN_SWEEP_RUNNING: AtomicBool = AtomicBool::new(false);
 static UNAUTHORIZED_REFRESH_TIMES: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();

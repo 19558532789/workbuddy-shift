@@ -258,6 +258,9 @@ export function AccountStatusChips({
     }
   }
 
+  // Q9：判据与文案都由 `keepaliveOverdueChip` 决定（到期为主、缺 `expiresAt` 才退化到闲置）；
+  // 颜色跟着分级走：`danger`（<3 天 / 已过期）用红，`warning`（<keepalive_days）用黄。
+  // 卡片这一段**不得**再自己算时间差，否则又会出现「卡片与托盘各说一套」。
   const keepaliveOverdue = keepaliveOverdueChip(account, keepaliveConfig, now);
   if (keepaliveOverdue) {
     chips.push({
@@ -265,7 +268,11 @@ export function AccountStatusChips({
       priority: STATUS_PRIORITY.keepaliveOverdue,
       detail: keepaliveOverdue.label,
       node: (
-        <Badge variant="warning" className={chipClass} title={keepaliveOverdue.hint}>
+        <Badge
+          variant={keepaliveOverdue.level === "danger" ? "danger" : "warning"}
+          className={chipClass}
+          title={keepaliveOverdue.hint}
+        >
           {keepaliveOverdue.label}
         </Badge>
       ),
