@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, ArrowUpDown, Columns3, RefreshCw, Rows3, RotateCw, Sparkles } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, Columns3, KeyRound, RefreshCw, Rows3, Sparkles } from "lucide-react";
 
 import { DemoAction } from "@/components/demo-action";
 import { Badge } from "@/components/ui/badge";
@@ -258,6 +258,18 @@ export function AccountListToolbar({
               </TooltipContent>
             </Tooltip>
           )}
+          {/*
+            手动续期（Q12）。
+
+            两个改动都为了「别点错」：
+            1. 文案从「全部续期」收成「续期」——「全部」在档位页上是不成立的承诺（页面只
+               展示一个档位的账号），写得越满越容易被理解成「连另一个档位也一起刷」；
+            2. 图标从 `RotateCw` 换成 `KeyRound`——`RotateCw` 与右边「刷新积分」的
+               `RefreshCw` 是两个几乎一样的环形箭头，并排放时只能靠读字分辨，而这两个
+               动作的后果差了一个量级（续期会轮换并写回凭据，刷新只读积分）。
+
+            点击**不发请求**：只开二次确认框（`KeepaliveNowConfirm`），请求只挂在「开始」上。
+          */}
           <Tooltip>
             <TooltipTrigger asChild>
               <span>
@@ -268,11 +280,11 @@ export function AccountListToolbar({
                     className="h-9 gap-1.5 rounded-lg px-2"
                     disabled={keepaliveDisabled || keepaliveBusy || busy}
                     onClick={onKeepaliveNow}
-                    aria-label={keepaliveBusy ? "全部续期：正在运行" : "全部续期"}
+                    aria-label={keepaliveBusy ? "续期：正在运行" : "续期（逐个写回账号库）"}
                     aria-busy={keepaliveBusy || undefined}
                   >
-                    <RotateCw className={keepaliveBusy ? "animate-spin" : undefined} />
-                    <span>{keepaliveBusy ? "续期中…" : "全部续期"}</span>
+                    <KeyRound className={keepaliveBusy ? "animate-pulse" : undefined} />
+                    <span>{keepaliveBusy ? "续期中…" : "续期"}</span>
                   </Button>
                 </DemoAction>
               </span>
@@ -282,22 +294,28 @@ export function AccountListToolbar({
                 ? "演示模式下不可操作"
                 : keepaliveDisabled
                   ? "当前没有可续期账号"
-                  : "串行续期所有可处理账号，已需重登的账号会跳过"}
+                  : "逐个续期可处理账号（会先弹确认框），已需重登的账号会跳过"}
             </TooltipContent>
           </Tooltip>
+          {/*
+            刷新积分（Q12）：以前是纯图标按钮，`RefreshCw` 与左边续期的环形箭头撞脸，
+            用户点错就把「读积分」当成了「换凭据」。补上文案后两个动作靠文字区分；
+            完整的动作说明（含「仅在签到时间段内签到」）仍留在 tooltip 与 `aria-label` 里。
+          */}
           <Tooltip>
             <TooltipTrigger asChild>
               <span>
                 <DemoAction>
                   <Button
                     variant="ghost"
-                    size="icon"
-                    className="size-9 rounded-lg"
+                    size="sm"
+                    className="h-9 gap-1.5 rounded-lg px-2"
                     disabled={refreshDisabled || busy}
                     onClick={onRefresh}
                     aria-label={refreshLabel}
                   >
                     <RefreshCw className={busy ? "animate-spin" : undefined} />
+                    <span className="hidden sm:inline">刷新积分</span>
                   </Button>
                 </DemoAction>
               </span>

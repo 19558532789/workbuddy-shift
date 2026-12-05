@@ -10,6 +10,7 @@ import { AccountsGrid } from "./components/accounts-grid";
 import { AccountListToolbar } from "./components/account-list-toolbar";
 import { CliSetupAlert } from "./components/cli-setup-alert";
 import { DailyActivityPanel } from "./components/daily-activity-panel";
+import { KeepaliveNowConfirm } from "./components/keepalive-now-confirm";
 import { NoWorkbuddyVariant } from "./components/no-workbuddy-variant";
 import { dailyActivityVisible } from "./daily-activity";
 import { useAccountsPage } from "./hooks/use-accounts-page";
@@ -98,7 +99,7 @@ export default function AccountsPage() {
               refreshLabel={page.refreshCreditsLabel}
               keepaliveBusy={keepaliveNow.running}
               keepaliveDisabled={page.accounts.length === 0}
-              onKeepaliveNow={() => void keepaliveNow.run()}
+              onKeepaliveNow={keepaliveNow.request}
               demoMode={page.demoMode}
               onRefresh={() => void page.onRefreshCredits()}
               sort={page.sort}
@@ -113,6 +114,11 @@ export default function AccountsPage() {
             {dailyActivityAvailable && (
               <DailyActivityPanel accounts={page.accounts} controller={dailyActivity} />
             )}
+            {/*
+              手动续期：按钮只开确认框，请求只挂在「开始」上（误点等于整库凭据轮换）。
+              确认框常驻渲染、开关由控制器持有，避免「关掉按钮就丢掉半开的确认框」。
+            */}
+            <KeepaliveNowConfirm accounts={page.accounts} controller={keepaliveNow} />
             <AccountsGrid page={page} keepaliveConfig={keepalive.config} />
           </section>
         </>
