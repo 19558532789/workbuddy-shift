@@ -1,11 +1,13 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { BrowserRouter, HashRouter, Navigate, NavLink, Outlet, Route, Routes } from "react-router-dom";
-import { Database, Link2, Loader2, MessagesSquare, Settings, Sparkles, TriangleAlert, User, X } from "lucide-react";
+import { Database, LayoutGrid, Link2, Loader2, MessagesSquare, Settings, Sparkles, TriangleAlert, User, X } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 import * as api from "@/lib/api";
 // 路由级分包：统计页带图表库（recharts 约 380 KB），不该跟着首屏加载。
 const AccountsPage = lazy(() => import("@/pages/accounts"));
+// 账号总览（Q29）：一张表覆盖全部账号的四组只读指标，与账号页共用 store，单独分包。
+const OverviewPage = lazy(() => import("@/pages/overview"));
 const SessionsPage = lazy(() => import("@/pages/sessions"));
 const CreditStatsPage = lazy(() => import("@/pages/credit-stats"));
 const TokenStatsPage = lazy(() => import("@/pages/token-stats"));
@@ -204,6 +206,18 @@ function Layout() {
               <User className="size-4" />
               <span className="max-sm:sr-only">账号管理</span>
             </NavLink>
+            {/*
+              账号总览（Q29）：紧跟在「账号管理」之后——两者是同一份账号库的两种视图
+              （卡片逐张看 / 表格横向比），放在一起才符合「先账号、再总览」的扫读顺序。
+            */}
+            <NavLink
+              to="/overview"
+              title="账号总览"
+              className={({ isActive }) => sidebarNavItemClass(isActive)}
+            >
+              <LayoutGrid className="size-4" />
+              <span className="max-sm:sr-only">账号总览</span>
+            </NavLink>
             {sessionsNavEnabled && (
               <NavLink
                 to="/sessions"
@@ -298,6 +312,7 @@ export default function App() {
           <Routes>
           <Route element={<Layout />}>
             <Route path="/" element={<AccountsPage />} />
+            <Route path="/overview" element={<OverviewPage />} />
             <Route path="/sessions" element={<SessionsPage />} />
             <Route path="/credit-stats" element={<CreditStatsPage />} />
             <Route path="/token-stats" element={<TokenStatsPage />} />

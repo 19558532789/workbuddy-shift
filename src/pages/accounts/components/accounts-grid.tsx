@@ -116,8 +116,11 @@ export function AccountsGrid({
       {/* 不要给这个网格加 items-start：它会覆盖 Grid 默认的 stretch，让同排卡片因内容长度不同而
           高低参差。卡片内部 article 是 flex-col、内容区是 flex-1，会自动吸收差额、footer 自动贴底对齐。 */}
       {orderedAccounts.map((account) => (
+        /* 锚点容器（Q29）：账号总览页点一行会跳到 `/?focus=<id>`，账号页按这个 id 滚动定位。
+           包一层 div 而不是给 AccountCard 加 prop：卡片结构不动，`[&>article]:flex-1` 保证
+           article 仍撑满整格（同排卡片高度一致，与改造前一致）。 */
+        <div key={account.id} id={`account-${account.id}`} className="flex min-w-0 scroll-mt-8 [&>article]:flex-1">
         <AccountCard
-          key={account.id}
           account={account}
           compact={compact}
           onDelete={page.onDelete}
@@ -175,6 +178,7 @@ export function AccountsGrid({
             ) : undefined
           }
         />
+        </div>
       ))}
       </div>
     </>
