@@ -53,6 +53,15 @@ pub const KEEPALIVE_JITTER_MAX_MS_DEFAULT: i64 = 3_000;
 /// 保活抖动字段的合法上限（毫秒）：设置包与配置文件都可能带越界值，使用处统一收敛。
 pub const KEEPALIVE_JITTER_MS_MAX: i64 = 10_000;
 
+/// 保活**独立**排除名单的字段名（Q5）：`keepalive_excluded_account_ids`。
+///
+/// 与签到的 `excluded_account_ids` **刻意不共用**一份名单：老用户关掉签到参与资格的账号
+/// 可能正是他最在意的那个（签到关掉但登录要保住）。复用会让升级瞬间把那些账号的保活
+/// 一起停掉，而停保活的代价是掉登录——这种「悄悄改变既有用户行为」的迁移不能接受。
+///
+/// 名单里的键与签到那份同口径：只认**稳定账号 id**（`account.id`），不认昵称 / 邮箱。
+pub const KEEPALIVE_EXCLUDED_ACCOUNT_IDS_FIELD: &str = "keepalive_excluded_account_ids";
+
 /// 默认签到配置。旧时间窗口字段仅为配置文件兼容保留，调度不再读取。
 ///
 /// `enabled` 默认关闭：全新安装需用户在设置页显式开启；已有用户在
@@ -74,6 +83,7 @@ pub(crate) fn checkin_config_with_enabled(enabled: bool) -> Value {
     json!({
         "enabled": enabled,
         "excluded_account_ids": [],
+        KEEPALIVE_EXCLUDED_ACCOUNT_IDS_FIELD: [],
         "checkin_start": "",
         "checkin_end": "",
         "start_hour": 6,
@@ -108,6 +118,24 @@ pub fn parse_clock(raw: &str) -> Option<(u32, u32)> {
     Some((hour, minute))
 }
 
+/// 名单字段归一化：只保留非空字符串并保持首次出现的顺序去重。
+///
+/// 字段缺失或类型不是数组时**保持 `merged` 原值**（沿用其它字段的「缺失 / 非法即不动」
+/// 约定）；签到的 `excluded_account_ids` 与保活的 `keepalive_excluded_account_ids`
+/// 共用这一份实现，两份名单的去重 / 过滤规则因此不可能漂移。
+pub(crate) fn apply_id_list(merged: &mut Value, input: &Value, field: &str) {
+    let Some(ids) = input.get(field).and_then(Value::as_array) else {
+        return;
+    };
+    let mut seen = HashSet::new();
+    let ids: Vec<&str> = ids
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|id| !id.trim().is_empty() && seen.insert(*id))
+        .collect();
+    merged[field] = json!(ids);
+}
+
 /// 把 `input` 中的已知字段覆盖到 `merged`；缺失 / 非法字段保持 `merged` 原值。
 pub(crate) fn apply_checkin_config(merged: &mut Value, input: &Value) {
     let Some(map) = input.as_object() else {
@@ -117,15 +145,10 @@ pub(crate) fn apply_checkin_config(merged: &mut Value, input: &Value) {
         merged["enabled"] = json!(enabled);
     }
     // 仅用稳定账号 id 排除自动签到；忽略无效项并去重，旧配置默认全部参与。
-    if let Some(ids) = map.get("excluded_account_ids").and_then(Value::as_array) {
-        let mut seen = HashSet::new();
-        let ids: Vec<&str> = ids
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|id| !id.trim().is_empty() && seen.insert(*id))
-            .collect();
-        merged["excluded_account_ids"] = json!(ids);
-    }
+    apply_id_list(merged, input, "excluded_account_ids");
+    // Q5：保活有自己的一份排除名单，**不**与签到共用（见 `KEEPALIVE_EXCLUDED_ACCOUNT_IDS_FIELD`
+    // 的注释）。归一化规则与签到那份逐字一致：忽略非字符串 / 空白项并去重。
+    apply_id_list(merged, input, KEEPALIVE_EXCLUDED_ACCOUNT_IDS_FIELD);
     for key in [
         "start_hour",
         "end_hour",

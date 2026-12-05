@@ -164,6 +164,25 @@ pub(in crate::modules::refresh) fn keepalive_user_disabled(cfg: &Value) -> bool 
     days <= 0 && policy_version >= 2
 }
 
+/// 账号是否在**保活独立排除名单**里（Q5）。
+///
+/// 只认稳定账号 id（`account.id`），与签到的 `auto_checkin_excluded` 同一口径：
+/// 昵称与邮箱都可改，用它们当排除键会在改名之后静默失效——用户关掉的账号又被悄悄刷新，
+/// 而保活的代价是凭据轮换，这里宁可「认不出就参与」也不要「认错人」。
+///
+/// 字段刻意是 `keepalive_excluded_account_ids` 而不是复用签到的 `excluded_account_ids`：
+/// 复用会让升级瞬间把「签到关掉但登录要保住」的账号一起停保活（见
+/// [`crate::modules::config::KEEPALIVE_EXCLUDED_ACCOUNT_IDS_FIELD`] 的注释）。
+///
+/// 纯函数：判定与 IO 无关，`keepalive_skip_reason` 与单测共用这一份实现。
+pub(crate) fn keepalive_account_excluded(account: &Value, cfg: &Value) -> bool {
+    account.get("id").and_then(Value::as_str).is_some_and(|id| {
+        cfg.get(crate::modules::config::KEEPALIVE_EXCLUDED_ACCOUNT_IDS_FIELD)
+            .and_then(Value::as_array)
+            .is_some_and(|ids| ids.iter().any(|value| value.as_str() == Some(id)))
+    })
+}
+
 pub(in crate::modules::refresh) fn keepalive_idle_threshold_ms(cfg: &Value) -> i64 {
     let hours = cfg
         .get("keepalive_max_idle_hours")
@@ -610,6 +629,56 @@ mod tests {
         assert_eq!(by_expiry[0]["thresholdHours"], json!(168));
         assert_eq!(by_expiry[0]["expired"], json!(false));
         assert_eq!(by_expiry[0]["level"], json!("danger"));
+    }
+
+    /// Q5：保活排除名单是**独立**的一份，只认稳定账号 id。
+    ///
+    /// 三条约束一起锁住：
+    /// 1. 命中 → `true`，未命中 → `false`（缺字段 / 空名单 / 非数组都不算排除）；
+    /// 2. 只按 `account.id` 比：昵称与邮箱命中同一文本**不得**排除该账号（否则改名即失效）；
+    /// 3. 与签到的 `excluded_account_ids` 完全无关：把它填满也不会排除任何账号。
+    #[test]
+    fn keepalive_excluded_list_is_independent_and_id_only() {
+        let cfg = cfg_with(json!({
+            "keepalive_excluded_account_ids": ["acc-a", "acc-b"],
+        }));
+        assert!(keepalive_account_excluded(
+            &json!({"id": "acc-a", "email": "a@example.com"}),
+            &cfg
+        ));
+        assert!(keepalive_account_excluded(&json!({"id": "acc-b"}), &cfg));
+        assert!(!keepalive_account_excluded(&json!({"id": "acc-c"}), &cfg));
+
+        // 昵称 / 邮箱与名单里的 id 同文本：不排除（名单存的是 id，不是展示名）。
+        assert!(!keepalive_account_excluded(
+            &json!({"id": "acc-x", "email": "acc-a", "remark": "acc-a"}),
+            &cfg
+        ));
+        // 没有稳定 id（历史脏数据）：不排除，宁可多刷一轮也不误停一个账号。
+        assert!(!keepalive_account_excluded(
+            &json!({"email": "acc-a"}),
+            &cfg
+        ));
+
+        // 缺字段 / 空名单 / 非数组 / 数组里混了非字符串：都不排除。
+        for host_cfg in [
+            json!({}),
+            json!({"keepalive_excluded_account_ids": []}),
+            json!({"keepalive_excluded_account_ids": "acc-a"}),
+            json!({"keepalive_excluded_account_ids": [null, 7]}),
+        ] {
+            assert!(
+                !keepalive_account_excluded(&json!({"id": "acc-a"}), &host_cfg),
+                "不该排除：{host_cfg}"
+            );
+        }
+
+        // 签到那份名单填满也不影响保活判定（两份名单刻意不共用）。
+        let checkin_only = cfg_with(json!({"excluded_account_ids": ["acc-a"]}));
+        assert!(!keepalive_account_excluded(
+            &json!({"id": "acc-a"}),
+            &checkin_only
+        ));
     }
 
     #[test]

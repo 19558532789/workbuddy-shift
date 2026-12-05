@@ -365,7 +365,7 @@
         // Q24：清标记写的是显式 `null`（不是删键），`null` 与缺键在全部读侧等价。这里按
         // 「不带真值」断言，把「删键 vs 写空值」这个实现细节从契约里拿掉。
         assert!(
-            updated2.get("needs_relogin").map_or(true, serde_json::Value::is_null),
+            updated2.get("needs_relogin").is_none_or(serde_json::Value::is_null),
             "401 刷新成功后标记必须清掉：{updated2}"
         );
         let calls2 = crate::modules::locks::recover(&rec2).clone();

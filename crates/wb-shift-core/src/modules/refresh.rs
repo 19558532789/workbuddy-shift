@@ -2926,7 +2926,7 @@ mod tests {
     /// 落盘后的记录里不应再有 `null`（`inherit_local_fields` 收尾会摘掉），
     /// 因此同一个断言对「内存里刚清过」与「从账号库读回来」两种形态都成立。
     fn marker_gone(account: &Value, key: &str) -> bool {
-        account.get(key).map_or(true, Value::is_null)
+        account.get(key).is_none_or(Value::is_null)
     }
 
     /// 六个标记字段全部消失（清标记的唯一判据，供多条用例复用）。

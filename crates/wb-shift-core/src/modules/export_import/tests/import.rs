@@ -246,7 +246,7 @@
 
         for key in account::RELOGIN_STATE_FIELDS {
             assert!(
-                accounts[0].get(key).map_or(true, Value::is_null),
+                accounts[0].get(key).is_none_or(Value::is_null),
                 "导入新凭据后 `{key}` 必须消失（既不能继承、也不能留 null 哨兵）：{}",
                 accounts[0]
             );

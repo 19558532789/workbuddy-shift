@@ -38,9 +38,9 @@ pub(super) mod policy;
 mod retry;
 pub use crate::modules::config::KEEPALIVE_SCAN_INTERVAL;
 use policy::{
-    fnv1a_64, keepalive_account_delay_ms, keepalive_is_due, keepalive_overdue_accounts,
-    keepalive_seed, keepalive_shard_key, keepalive_should_process, keepalive_user_disabled,
-    keepalive_wait,
+    fnv1a_64, keepalive_account_delay_ms, keepalive_account_excluded, keepalive_is_due,
+    keepalive_overdue_accounts, keepalive_seed, keepalive_shard_key, keepalive_should_process,
+    keepalive_user_disabled, keepalive_wait,
 };
 use retry::{CycleMark, KeepaliveState, RetryLedger};
 
@@ -135,6 +135,15 @@ fn keepalive_skip_reason(
 ) -> Option<&'static str> {
     if !manual && keepalive_user_disabled(cfg) {
         Some("user_disabled")
+    } else if keepalive_account_excluded(account, cfg) {
+        // Q5：排除是用户对这个账号的**显式意图**，手动轮次也遵守（与「关闭保活」不同：
+        // 那个是全局开关，用户点「立即保活」就是要求绕过它一次）。账号卡片上的单账号
+        // 「立即续期」走的是另一条路径（`refresh_account_token`），不经过这里，因此永远
+        // 不受本名单限制——用户点某个账号就是显式要求续它。
+        //
+        // 放在 `at_rest` / `revoked` 之前：被排除的账号本轮不会被碰，报「临时解密副本」
+        // 之类的中间态只会让用户以为「再等等就会续」，而实际上它永远不会。
+        Some("excluded")
     } else if is_at_rest_temp(account) {
         Some("at_rest")
     } else if has_relogin_marker(account) {
@@ -530,5 +539,92 @@ mod tests {
         report.record(&json!({"id": "b"}), 2, Conclusion::Skipped("not_due"));
         assert_eq!(report.requests, 0, "跳过不产生请求");
         assert_eq!(report.candidates, 0);
+    }
+
+    /// Q5：被排除的账号在**后台与手动**两个轮次里都是 `excluded`，且不会发请求。
+    ///
+    /// 三条边界一起锁住：
+    /// 1. 后台轮次：排除优先于 `not_due` / `shard`（被排除的账号本来可能「该续」）；
+    /// 2. 手动轮次：`manual` 会绕过全局「关闭保活」，但**不绕过排除名单**；
+    /// 3. 未排除的账号不受影响：同一个 `cfg` 下它是候选，不给「排除」以外的跳过原因。
+    ///
+    /// 单测只调纯判定（`keepalive_skip_reason`），不跑轮次：`run_keepalive_cycle_at` 会读真实
+    /// 账号库与数据目录，单测不允许碰（沙箱只在集成用例里搭）。
+    #[test]
+    fn excluded_accounts_skip_in_both_background_and_manual_rounds() {
+        let now = 1_765_000_000_000_i64;
+        let hour = 3_600_000_i64;
+        // 一个「现在就到期」的账号：不被排除时两个轮次都该处理。
+        let account = json!({
+            "id": "acc-excluded",
+            "expiresAt": now + hour,
+            "refreshedAt": now - 30 * 24 * hour,
+            "refresh_token": "rt-excluded",
+        });
+        let free = json!({"id": "acc-free", "refresh_token": "rt-free"});
+        let base = json!({
+            "keepalive_days": 7,
+            "keepalive_max_idle_hours": 12,
+            "keepalive_shard_days": 7,
+            "keepalive_policy_version": 3,
+            "keepalive_excluded_account_ids": [],
+        });
+
+        // 未被排除的对照：后台与手动两个轮次都是候选（不给任何跳过原因）。
+        assert_eq!(
+            keepalive_skip_reason(&account, &base, now, false, false),
+            None,
+            "排除名单为空时不得凭空跳过"
+        );
+        assert_eq!(
+            keepalive_skip_reason(&account, &base, now, true, false),
+            None
+        );
+
+        let mut excluded_cfg = base.clone();
+        excluded_cfg["keepalive_excluded_account_ids"] = json!(["acc-other", "acc-excluded"]);
+        // 后台轮次：命中排除名单（优先于到期 / 闲置 / 分片的结论）。
+        assert_eq!(
+            keepalive_skip_reason(&account, &excluded_cfg, now, false, false),
+            Some("excluded")
+        );
+        // 手动轮次（「立即保活」）同样命中：排除是用户显式意图，manual 不绕过。
+        assert_eq!(
+            keepalive_skip_reason(&account, &excluded_cfg, now, true, false),
+            Some("excluded")
+        );
+        // 重试表里的账号也照样被排除：到点重试不等于用户改主意。
+        assert_eq!(
+            keepalive_skip_reason(&account, &excluded_cfg, now, false, true),
+            Some("excluded")
+        );
+
+        // 全局「关闭保活」仍被 manual 绕过（沿用现状），但排除名单不被绕过：
+        // 同一份关闭配置下，manual 对未排除账号返回 None、对排除账号仍返回 excluded。
+        let mut disabled = base.clone();
+        disabled["keepalive_days"] = json!(0);
+        assert_eq!(
+            keepalive_skip_reason(&free, &disabled, now, false, false),
+            Some("user_disabled")
+        );
+        assert_eq!(
+            keepalive_skip_reason(&free, &disabled, now, true, false),
+            None,
+            "手动轮次必须继续绕过全局关闭"
+        );
+        disabled["keepalive_excluded_account_ids"] = json!(["acc-excluded"]);
+        assert_eq!(
+            keepalive_skip_reason(&account, &disabled, now, true, false),
+            Some("excluded"),
+            "关闭 + 排除时，manual 仍要遵守排除名单"
+        );
+
+        // 签到名单与本名单无关：填满签到那份不影响保活判定。
+        let mut checkin_only = base.clone();
+        checkin_only["excluded_account_ids"] = json!(["acc-excluded"]);
+        assert_eq!(
+            keepalive_skip_reason(&account, &checkin_only, now, false, false),
+            None
+        );
     }
 }
