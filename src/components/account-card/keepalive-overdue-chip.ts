@@ -110,10 +110,11 @@ export function keepaliveOverdueChip(
 
   // 2）退化：`expiresAt` 不可用时才用旧的闲置判据，且必须是「闲置维度仍在生效」的配置。
   if (config.keepalive_only_when_due) return null;
-  const lastRenewedAt =
-    isUsableTimestamp(account.refreshedAt) ? account.refreshedAt : account.createdAt;
+  // **不再用 `createdAt` 兜底**（R14 线上：信封账号 expiresAt 为空、refreshedAt 又从未被推进，
+  // 兜底到创建时间后显示「已 408 小时未续期」，实际那是账号年龄，不是没续期的时长）。
+  // 没有续期时间就只说「续期时间未知」，不编造小时数。
+  const lastRenewedAt = account.refreshedAt;
   if (!isUsableTimestamp(lastRenewedAt)) {
-    // 旧行为就是「续期时间未知」也给一条提示；兜底保留它，但不编造小时数。
     return {
       label: "续期时间未知",
       hint: KEEPALIVE_OVERDUE_HINT,

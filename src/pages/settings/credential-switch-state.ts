@@ -170,7 +170,7 @@ export function probeDescription(cfg: CredentialConfig): string {
   const version = cfg.platformProbeVersion ? `（客户端 ${cfg.platformProbeVersion}）` : "";
   switch (cfg.platformProbe) {
     case "ok":
-      return `已在本机验证通过${version}。客户端升级后会重新验证一次。${scope}`;
+      return `已在本机验证通过${version}。客户端升级后会重新验证一次。仅对客户端当前登录的那个账号生效——切换账号后需在客户端切回该账号。${scope}`;
     case "failed":
       return `本机当前验证未通过${version}，不会反复重试；客户端升级后会自动再验一次。${scope}`;
     default:

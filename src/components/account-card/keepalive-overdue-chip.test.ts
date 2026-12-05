@@ -173,6 +173,19 @@ describe("keepaliveOverdueChip 退化判据（expiresAt 缺失）", () => {
     expect(chip?.label).not.toContain("NaN");
   });
 
+  it("never derives idle hours from createdAt (R14 线上：信封账号显示 408 小时)", () => {
+    // 现场：信封凭据 → expiresAt 为空；kept_plaintext 不推进 refreshedAt → 为 null；
+    // createdAt 是 17 天前。旧实现兜底 createdAt，于是显示「已 408 小时未续期」，
+    // 而那只是账号年龄。现在必须只说「续期时间未知」，不得编造小时数。
+    const chip = keepaliveOverdueChip(
+      account({ refreshedAt: null, createdAt: NOW - 17 * DAY }),
+      config(),
+      NOW,
+    );
+    expect(chip).toMatchObject({ label: "续期时间未知", level: "warning" });
+    expect(chip?.label).not.toMatch(/408|小时未续期/);
+  });
+
   it("does not fall back when only-when-due is on", () => {
     // 开启「仅在临期时续期」后闲置维度不参与续期：拿它提醒只会变成噪音
     // （与 core 的 `overdue_row` 同一分支）。
