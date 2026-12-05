@@ -151,6 +151,8 @@ async fn travel_request_with_account(
             working_account = refreshed;
             if !revoked {
                 resp = send_travel_request(&working_account, &url, hop, method, body).await;
+                // 刷新换来新凭据、重试仍 401/403 ⇒ 拒绝来自网关而非凭据过期（断路器上锁）。
+                crate::modules::refresh::note_gateway_rejection(&working_account, hop, None, &resp);
             }
         }
     }

@@ -20,6 +20,13 @@ use crate::modules::session_link::{try_lock_file, FileLock, LockError};
 pub const NOTIFICATION_LIMIT: usize = 100;
 pub const KEEPALIVE_NOTIFICATION_TITLE: &str = "账号续期提醒";
 pub const KEEPALIVE_NOTIFICATION_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+/// 「请求被网关拒绝」提示的标题（与保活提醒分开，避免两条结论互相覆盖）。
+pub const GATEWAY_REJECTION_NOTIFICATION_TITLE: &str = "账号请求被网关拒绝";
+/// 同账号的同一条网关拒绝提示只记一次的时间窗：与断路器冷却保持一致（6 小时）。
+pub const GATEWAY_REJECTION_NOTIFICATION_WINDOW_MS: i64 = 6 * 60 * 60 * 1000;
+/// 网关拒绝提示的固定正文（不含邮箱 / 昵称 / 令牌，只说结论与处置）。
+pub const GATEWAY_REJECTION_NOTIFICATION_BODY: &str =
+    "非登录失效，已暂停该账号 401 触发的自动续期 6 小时";
 /// 存档格式版本；读到其它版本视为不可用（保留原文件，不覆盖）。
 pub const NOTIFICATION_VERSION: u32 = 1;
 /// 标题/描述的长度上限（按字符截断，避免一条异常提示把存档撑爆）。
@@ -53,6 +60,9 @@ struct NotificationStore {
     /// 展示存档清空或超过 100 条时，仍保留 24 小时防重。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     keepalive_notified_at: BTreeMap<String, i64>,
+    /// 网关拒绝提示的去重时间（按账号身份的摘要键，6 小时窗口）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    gateway_rejected_at: BTreeMap<String, i64>,
 }
 
 impl Default for NotificationStore {
@@ -61,6 +71,7 @@ impl Default for NotificationStore {
             version: NOTIFICATION_VERSION,
             items: Vec::new(),
             keepalive_notified_at: BTreeMap::new(),
+            gateway_rejected_at: BTreeMap::new(),
         }
     }
 }
@@ -224,6 +235,55 @@ pub fn record_keepalive_overdue(overdue_accounts: &[serde_json::Value]) -> Vec<S
     }
 }
 
+/// 记录一条「请求被网关拒绝」提示（同账号 [`GATEWAY_REJECTION_NOTIFICATION_WINDOW_MS`] 内去重）。
+///
+/// 与 [`record_keepalive_overdue_at`] 同一套写法：去重时间与提示**同批落盘**，因此进程重启
+/// 后仍能判断「这条已经说过了」，不会每次启动都再提醒一遍。
+///
+/// 去重键用 [`keepalive_account_dedupe_key`]（账号身份的摘要前缀），落盘内容不含邮箱、
+/// 昵称、账号 ID 或任何令牌。返回 `Ok(true)` 表示本次真的新增了一条提示。
+pub fn record_gateway_rejection_at(
+    root: &Path,
+    account: &serde_json::Value,
+    now: i64,
+) -> Result<bool, String> {
+    let Some(account_key) = keepalive_account_dedupe_key(account) else {
+        return Ok(false);
+    };
+    let _process_guard = crate::modules::locks::guard(&STORE_WRITE_LOCK, "通知存档写入")?;
+    let _file_guard = acquire_store_lock(root)?;
+    let mut store = load_at(root)?;
+    store
+        .gateway_rejected_at
+        .retain(|_, at| now.saturating_sub(*at) < GATEWAY_REJECTION_NOTIFICATION_WINDOW_MS);
+    if store.gateway_rejected_at.contains_key(&account_key) {
+        return Ok(false);
+    }
+    store.gateway_rejected_at.insert(account_key, now);
+    append_entry(
+        &mut store,
+        NotificationEntry {
+            level: "warning".to_string(),
+            title: GATEWAY_REJECTION_NOTIFICATION_TITLE.to_string(),
+            description: Some(GATEWAY_REJECTION_NOTIFICATION_BODY.to_string()),
+            at: now,
+        },
+    );
+    write_store_at(root, &store)?;
+    Ok(true)
+}
+
+/// 生产入口：记录一条「请求被网关拒绝」提示；写入失败只留日志，不影响断路器。
+pub fn record_gateway_rejection(account: &serde_json::Value) -> bool {
+    match record_gateway_rejection_at(&store_dir(), account, now_ms()) {
+        Ok(recorded) => recorded,
+        Err(error) => {
+            crate::modules::error_log::record("backend", "网关拒绝提示存档失败", &error);
+            false
+        }
+    }
+}
+
 /// 读取最近的通知（新的在前）。
 pub fn list_at(root: &Path) -> Result<Vec<NotificationEntry>, String> {
     let mut items = load_at(root)?.items;
@@ -315,6 +375,46 @@ mod tests {
             .unwrap()
             .len(),
             1
+        );
+    }
+
+    /// 网关拒绝提示：同账号 6 小时内只记一条，换账号或过期后重新记。
+    #[test]
+    fn gateway_rejection_notification_is_deduplicated_per_account_for_six_hours() {
+        let temp = TempDir::new("gateway_rejection_dedupe");
+        let account_a = serde_json::json!({"id": "fixture-gateway-a", "uid": "uid-a"});
+        let account_b = serde_json::json!({"id": "fixture-gateway-b", "uid": "uid-b"});
+        let now = 2_000_000;
+
+        assert!(record_gateway_rejection_at(&temp.0, &account_a, now).unwrap());
+        // 存档清空后仍不得重发（去重时间与提示同批落盘）。
+        clear_at(&temp.0).unwrap();
+        assert!(!record_gateway_rejection_at(
+            &temp.0,
+            &account_a,
+            now + GATEWAY_REJECTION_NOTIFICATION_WINDOW_MS - 1
+        )
+        .unwrap());
+        assert!(record_gateway_rejection_at(&temp.0, &account_b, now + 1).unwrap());
+        assert!(record_gateway_rejection_at(
+            &temp.0,
+            &account_a,
+            now + GATEWAY_REJECTION_NOTIFICATION_WINDOW_MS
+        )
+        .unwrap());
+
+        let items = list_at(&temp.0).unwrap();
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert!(items.iter().all(|item| {
+            item.title == GATEWAY_REJECTION_NOTIFICATION_TITLE
+                && item.description.as_deref() == Some(GATEWAY_REJECTION_NOTIFICATION_BODY)
+                && item.level == "warning"
+        }));
+        assert!(
+            !serde_json::to_string(&items)
+                .unwrap()
+                .contains("fixture-gateway"),
+            "存档不得含账号 ID / 邮箱 / 令牌"
         );
     }
 

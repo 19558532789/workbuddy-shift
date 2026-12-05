@@ -87,6 +87,31 @@
 //! 每个决策点都往 [`crate::modules::credential_events`] 记一条（action 与 `refresh_outcome`
 //! 同名，同账号同 action 60s 节流）。诊断包读那 200 条环形日志；桌面 App 没有控制台，
 //! 只靠 `eprintln!` 等于不留痕。
+//!
+//! # 8. 网关拒绝断路器（跨轮 401 不再被刷成每轮一次）
+//!
+//! 10 分钟节流（[`UNAUTHORIZED_REFRESH_COOLDOWN`]）只能把「每轮 401 刷一次」压成
+//! 「每 10 分钟一次」；旅行链路的重试周期是 30 分钟，于是「本轮 401 → 强刷一次」仍然
+//! 每轮都成立（≈48 次/天）。根因不是刷得频繁，而是**把「刷新成功后重试仍然 401」当成
+//! 了鉴权失效**：刷新已经换来新 token，重试还被拒，说明拒绝来自网关 / Origin / 风控，
+//! 而不是凭据过期。继续刷就是持续轮换 refresh token，把账号真正刷死。
+//!
+//! 因此新增一条独立断路器（[`UNAUTHORIZED_GATEWAY_REJECTION_COOLDOWN`]，6 小时）：
+//!
+//! 1. [`refresh_after_unauthorized`] 每完成一次由 401 触发的刷新，就在**内存**里留一份
+//!    候选快照（trigger / 结论 / prev-new 的 jti 前 8 位）；
+//! 2. 调用方用新凭据重试原请求后调用 [`note_gateway_rejection`]；重试仍 401/403 且候选
+//!    结论是 `refreshed` / `persist_failed` ⇒ 上锁，写 `gateway_rejected` 审计与一条
+//!    6 小时内去重的通知；
+//! 3. 冷却期内 [`should_retry_refresh_on_unauthorized`] 返回 `false`、
+//!    [`begin_unauthorized_refresh`] 返回 `None`：travel / credits / checkin 的 401 都
+//!    不再触发刷新；
+//! 4. 结论是 `revoked` 时**不**上锁（那是真要重登，走既有 `needs_relogin` 路径）。
+//!
+//! 断路器状态**只在内存**：进程重启后丢失可接受（代价是重启后再试一次），刻意不写
+//! `accounts.json`——那会与保活/切号的写入互相覆盖，也会把可逆的临时结论固化成账号数据。
+//! 复核（[`spawn_verify_relogin`]）**不受**断路器约束：它是给带 `needs_relogin` 标记的账号
+//! 做的定时探测，不是 401 触发的踢刷；把它一起掐掉会让账号失去唯一的自愈路径。
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -120,8 +145,44 @@ pub use keepalive::{run_keepalive_cycle, run_keepalive_now, KEEPALIVE_INTERVAL};
 
 static RELOGIN_SWEEP_RUNNING: AtomicBool = AtomicBool::new(false);
 static UNAUTHORIZED_REFRESH_TIMES: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+/// 「网关拒绝」断路器状态：账号身份 → 上锁时刻。
+///
+/// **只在内存**：进程重启后丢失是可接受的代价——重启只是让该账号再试一次 401 刷新，
+/// 不会造成轮换风暴。刻意**不**写 `accounts.json`：那会与保活/切号的写入互相覆盖，
+/// 而且会把「网关拒绝」这个可逆的临时结论固化成账号数据。
+static UNAUTHORIZED_GATEWAY_REJECTIONS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+/// 「一次由 401 触发的刷新刚拿到新凭据」的候选快照：账号身份 → 快照。
+///
+/// 用于在「用新凭据重试仍然 401/403」时把审计行补全（trigger / prev-new jti 配对）。
+/// 与断路器同样**只在内存**，并且只活 [`UNAUTHORIZED_REFRESH_COOLDOWN`]。
+static UNAUTHORIZED_REFRESH_CANDIDATES: OnceLock<
+    Mutex<HashMap<String, GatewayRejectionCandidate>>,
+> = OnceLock::new();
 
 const UNAUTHORIZED_REFRESH_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+
+/// 「网关拒绝」断路器冷却：6 小时。
+///
+/// 与 [`UNAUTHORIZED_REFRESH_COOLDOWN`] **是两件事**，不要合并：
+/// - 前者是「同账号 10 分钟内只允许一次 401 强刷」的节流；
+/// - 后者是「刷新成功、重试仍 401/403 ⇒ 拒绝来自网关而非凭据过期」的断路器。
+///
+/// 只靠 10 分钟节流时，旅行 30 分钟一轮的 401 仍然每轮都能刷一次（≈48 次/天），
+/// 持续轮换正是把账号刷死的机制。断路器把这种形态压到「6 小时一次探测」。
+const UNAUTHORIZED_GATEWAY_REJECTION_COOLDOWN: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// 单测可拨动的时间源（生产不编译）：让「跨轮 401」用例不必真的 sleep 30 分钟。
+#[cfg(test)]
+static UNAUTHORIZED_CLOCK_OVERRIDE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// 401 刷新节流与网关拒绝断路器共用的时间源。
+fn unauthorized_now() -> Instant {
+    #[cfg(test)]
+    if let Some(at) = *crate::modules::locks::recover(&UNAUTHORIZED_CLOCK_OVERRIDE) {
+        return at;
+    }
+    Instant::now()
+}
 
 /// 单测里「本进程一共真正发出过多少次刷新请求」的计数器（生产不编译）。
 ///
@@ -157,6 +218,40 @@ impl RefreshUrlOverrideForTest {
 impl Drop for RefreshUrlOverrideForTest {
     fn drop(&mut self) {
         crate::modules::locks::recover(&REFRESH_URL_OVERRIDE).take();
+    }
+}
+
+/// 单测用的「可拨动时钟」：让「4 轮 × 30 分钟跨轮 401」用例不必真的等 30 分钟。
+///
+/// 只影响 401 刷新节流与网关拒绝断路器共用的时间源 [`unauthorized_now`]；生产的
+/// `now_ms()`（时间戳、审计）仍是真实时间，因此不会把假时间写进任何落盘数据。
+#[cfg(test)]
+pub(crate) struct UnauthorizedClockForTest {
+    previous: Option<Instant>,
+}
+
+#[cfg(test)]
+impl UnauthorizedClockForTest {
+    /// 从 `base` 开始接管时间源。
+    pub(crate) fn set(base: Instant) -> Self {
+        let mut guard = crate::modules::locks::recover(&UNAUTHORIZED_CLOCK_OVERRIDE);
+        let previous = guard.replace(base);
+        Self { previous }
+    }
+
+    /// 把当前（被接管的）时间往前拨 `by`。
+    pub(crate) fn advance(&self, by: Duration) {
+        let mut guard = crate::modules::locks::recover(&UNAUTHORIZED_CLOCK_OVERRIDE);
+        if let Some(at) = *guard {
+            *guard = Some(at + by);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for UnauthorizedClockForTest {
+    fn drop(&mut self) {
+        *crate::modules::locks::recover(&UNAUTHORIZED_CLOCK_OVERRIDE) = self.previous;
     }
 }
 
@@ -211,9 +306,15 @@ pub fn refresh_outcome(account: &Value) -> Option<&str> {
 }
 
 /// 获取一次 401 后刷新机会；同账号的强制刷新在 10 分钟内只允许一个进行。
+///
+/// 网关拒绝断路器上锁期间**直接返回 `None`**：既不占预约、也不刷新。这是「不再每轮
+/// 401 都轮换一次令牌」的硬闸门，任何来源（travel / credits / checkin）都走它。
 pub fn begin_unauthorized_refresh(account: &Value) -> Option<String> {
     let account_id = account_identity(account)?;
-    let now = Instant::now();
+    let now = unauthorized_now();
+    if gateway_rejection_active_for(&account_id, now) {
+        return None;
+    }
     let reservations = UNAUTHORIZED_REFRESH_TIMES.get_or_init(|| Mutex::new(HashMap::new()));
     let mut reservations = crate::modules::locks::guard(reservations, "401 刷新节流").ok()?;
     if !reserve_unauthorized_refresh(&mut reservations, &account_id, now) {
@@ -258,9 +359,191 @@ pub async fn refresh_after_unauthorized(account: Value, trigger: RefreshTrigger)
         return None;
     }
     let reservation = begin_unauthorized_refresh(&account)?;
-    let refreshed = refresh_account_token_with_trigger(account, trigger).await;
+    let started = unauthorized_now();
+    let (refreshed, audit) = refresh_account_token_collect_audit(account, trigger).await;
     finish_unauthorized_refresh(&reservation, &refreshed);
+    // 记下这一轮的结论，供「用新凭据重试仍然 401/403」时补全审计与断路器判定。
+    remember_gateway_rejection_candidate(&refreshed, trigger, started, audit);
     Some(refreshed)
+}
+
+// ---------------------------------------------------------------------------
+// 网关拒绝断路器（跨轮 401 强刷的硬闸门）
+// ---------------------------------------------------------------------------
+
+/// 一次「由 401 触发」的刷新结果快照。
+struct GatewayRejectionCandidate {
+    /// 本轮刷新的触发来源（写进 `gateway_rejected` 审计行）。
+    trigger: RefreshTrigger,
+    /// 本轮刷新的结论：只有 `refreshed` / `persist_failed` 才允许上锁。
+    outcome: RefreshAuditOutcome,
+    previous_rt_jti: Option<String>,
+    new_rt_jti: Option<String>,
+    started: Instant,
+}
+
+fn gateway_rejections() -> &'static Mutex<HashMap<String, Instant>> {
+    UNAUTHORIZED_GATEWAY_REJECTIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn gateway_rejection_candidates() -> &'static Mutex<HashMap<String, GatewayRejectionCandidate>> {
+    UNAUTHORIZED_REFRESH_CANDIDATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 该账号此刻是否被「网关拒绝」断路器锁住（冷却期内不再因 401 刷新）。
+///
+/// 对外公开是给诊断/编排用的只读查询；真正的拦截在
+/// [`should_retry_refresh_on_unauthorized`] 与 [`begin_unauthorized_refresh`]。
+pub fn gateway_rejection_active(account: &Value) -> bool {
+    match account_identity(account) {
+        Some(identity) => gateway_rejection_active_for(&identity, unauthorized_now()),
+        None => false,
+    }
+}
+
+fn gateway_rejection_active_for(identity: &str, now: Instant) -> bool {
+    let mut armed = crate::modules::locks::recover(gateway_rejections());
+    armed.retain(|_, at| {
+        now.checked_duration_since(*at)
+            .is_some_and(|elapsed| elapsed < UNAUTHORIZED_GATEWAY_REJECTION_COOLDOWN)
+    });
+    armed.contains_key(identity)
+}
+
+/// 上锁；返回 `false` 表示**已经锁着**（此时不重复写审计、不重复提醒）。
+fn arm_gateway_rejection(identity: &str, now: Instant) -> bool {
+    let mut armed = crate::modules::locks::recover(gateway_rejections());
+    armed.retain(|_, at| {
+        now.checked_duration_since(*at)
+            .is_some_and(|elapsed| elapsed < UNAUTHORIZED_GATEWAY_REJECTION_COOLDOWN)
+    });
+    if armed.contains_key(identity) {
+        return false;
+    }
+    armed.insert(identity.to_string(), now);
+    true
+}
+
+fn remember_gateway_rejection_candidate(
+    account: &Value,
+    trigger: RefreshTrigger,
+    started: Instant,
+    audit: RefreshRequestAudit,
+) {
+    let (Some(identity), Some(outcome)) = (account_identity(account), audit.outcome) else {
+        return;
+    };
+    let mut candidates = crate::modules::locks::recover(gateway_rejection_candidates());
+    candidates.retain(|_, candidate| {
+        started
+            .checked_duration_since(candidate.started)
+            .is_some_and(|elapsed| elapsed < UNAUTHORIZED_REFRESH_COOLDOWN)
+    });
+    candidates.insert(
+        identity,
+        GatewayRejectionCandidate {
+            trigger,
+            outcome,
+            previous_rt_jti: audit.previous_rt_jti,
+            new_rt_jti: audit.new_rt_jti,
+            started,
+        },
+    );
+}
+
+/// 取出并作废该账号的候选快照（一轮 401 只允许上锁一次）。
+fn take_gateway_rejection_candidate(identity: &str) -> Option<GatewayRejectionCandidate> {
+    let now = unauthorized_now();
+    let mut candidates = crate::modules::locks::recover(gateway_rejection_candidates());
+    candidates.retain(|_, candidate| {
+        now.checked_duration_since(candidate.started)
+            .is_some_and(|elapsed| elapsed < UNAUTHORIZED_REFRESH_COOLDOWN)
+    });
+    candidates.remove(identity)
+}
+
+/// 取这次拒绝的 HTTP 状态：优先传输层状态，其次结构化失败对象里的 `httpStatus`，
+/// 最后才是业务码（网关的 401/403 在 JSON 里就是 HTTP 状态）。
+fn rejection_status(http_status: Option<u16>, response: &Value) -> Option<u16> {
+    http_status
+        .or_else(|| {
+            response
+                .get(crate::modules::config::HTTP_STATUS_FIELD)
+                .and_then(Value::as_u64)
+                .and_then(|value| u16::try_from(value).ok())
+        })
+        .or_else(|| {
+            response
+                .get("code")
+                .and_then(Value::as_u64)
+                .and_then(|value| u16::try_from(value).ok())
+                .filter(|status| matches!(status, 401 | 403))
+        })
+}
+
+/// 记录「刷新成功后用新凭据重试，仍然被 401/403 拒绝」→ 判定为**网关拒绝**并上锁。
+///
+/// 判据（三条同时成立才上锁）：
+/// 1. 本轮确实有一次**由 401 触发**的刷新（[`refresh_after_unauthorized`] 留下候选）；
+/// 2. 那次刷新的结果是 `refreshed` / `persist_failed`（**换到了新凭据**）。`revoked` 走既有的
+///    `needs_relogin` 路径，**不**上锁；
+/// 3. 重试原请求拿到的是 401/403。
+///
+/// 为什么这三条等于「网关拒绝」：刷新已经换来一代新令牌，重试仍被拒，说明拒绝来自网关 /
+/// Origin / 风控，而不是凭据过期。继续刷新只会持续轮换 refresh token，把账号真正刷死。
+///
+/// 上锁时写一条 `gateway_rejected` 审计（含 trigger / hop / 重试状态 / jti 前 8 位）与一条
+/// 6 小时内去重的通知；**不**写 `needs_relogin`、**不**改 `accounts.json` 任何字段——避免与
+/// 保活成功路径互相覆盖。
+///
+/// `hop` 走审计行的可选 `hop` 字段，**不**另写 error.log：error.log 的
+/// `source=… hop=… http_status=…` 行是「逐个请求跳」的取证行，两者混在一起会让按行计数的
+/// 判据（如 `three_consecutive_401s` 用例）失真。
+pub(crate) fn note_gateway_rejection(
+    account: &Value,
+    hop: &str,
+    http_status: Option<u16>,
+    response: &Value,
+) -> bool {
+    let status = rejection_status(http_status, response);
+    if !matches!(status, Some(401 | 403)) {
+        return false;
+    }
+    let Some(identity) = account_identity(account) else {
+        return false;
+    };
+    let Some(candidate) = take_gateway_rejection_candidate(&identity) else {
+        return false;
+    };
+    if !matches!(
+        candidate.outcome,
+        RefreshAuditOutcome::Refreshed | RefreshAuditOutcome::PersistFailed
+    ) {
+        return false;
+    }
+    let now = unauthorized_now();
+    if !arm_gateway_rejection(&identity, now) {
+        return false;
+    }
+    let status = status.unwrap_or_default();
+    refresh_audit::record(
+        account,
+        RefreshAuditFields {
+            trigger: candidate.trigger,
+            outcome: RefreshAuditOutcome::GatewayRejected,
+            http_status: Some(status),
+            hop: Some(hop.to_string()),
+            previous_rt_jti: candidate.previous_rt_jti,
+            new_rt_jti: candidate.new_rt_jti,
+            elapsed_ms: now
+                .checked_duration_since(candidate.started)
+                .map_or(0, |elapsed| {
+                    elapsed.as_millis().min(u128::from(u64::MAX)) as u64
+                }),
+        },
+    );
+    crate::modules::notifications::record_gateway_rejection(account);
+    true
 }
 
 pub fn refresh_result_is_revoked(result: &Value) -> bool {
@@ -1646,6 +1929,21 @@ pub async fn refresh_account_token(account: Value) -> Value {
 }
 
 pub async fn refresh_account_token_with_trigger(account: Value, trigger: RefreshTrigger) -> Value {
+    refresh_account_token_collect_audit(account, trigger)
+        .await
+        .0
+}
+
+/// 刷新一次，并把本次请求的审计要素一起交回给调用方。
+///
+/// 拆出这一层是为了让 [`refresh_after_unauthorized`] 拿到 `prevRtJti` / `newRtJti` 与
+/// 结论：断路器上锁时要在 `gateway_rejected` 审计行里补齐令牌代次配对，而那两个值
+/// 只在刷新内部算得出来。对外契约（返回值与原 `refresh_account_token_with_trigger`
+/// 逐字一致）由上层包装保持。
+async fn refresh_account_token_collect_audit(
+    account: Value,
+    trigger: RefreshTrigger,
+) -> (Value, RefreshRequestAudit) {
     let started = Instant::now();
     let mut audit = RefreshRequestAudit::default();
     let fresh = refresh_account_token_inner(account, &mut audit).await;
@@ -1662,13 +1960,14 @@ pub async fn refresh_account_token_with_trigger(account: Value, trigger: Refresh
                 trigger,
                 outcome,
                 http_status: audit.http_status,
-                previous_rt_jti: audit.previous_rt_jti,
-                new_rt_jti: audit.new_rt_jti,
+                hop: None,
+                previous_rt_jti: audit.previous_rt_jti.clone(),
+                new_rt_jti: audit.new_rt_jti.clone(),
                 elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
             },
         );
     }
-    fresh
+    (fresh, audit)
 }
 
 /// 只有实际请求结果可产生 refreshed 审计行。并发对账采用本地代次时不会凭空多一条请求。
@@ -2236,10 +2535,12 @@ pub async fn ensure_fresh_token_with_trigger(
 
 /// 401 未授权后是否允许再打一次刷新接口做重试（纯只读守卫，供调用方共享）。
 ///
-/// 覆盖三类「不应继续用 refresh token 重试」的场景：
+/// 覆盖四类「不应继续用 refresh token 重试」的场景：
 /// - `__at_rest` 临时副本 / 加密信封 / 缺少 `refresh_token`；
 /// - 调用方手里的记录或盘上最新记录已成加密信封；
-/// - 调用方手里的记录或盘上最新记录带 `needs_relogin` 且仍在退避冷却窗口内。
+/// - 调用方手里的记录或盘上最新记录带 `needs_relogin` 且仍在退避冷却窗口内；
+/// - **该账号的网关拒绝断路器已上锁**（6 小时内不再因 401 刷新，见
+///   [`note_gateway_rejection`]）。
 pub(crate) fn should_retry_refresh_on_unauthorized(account: &Value) -> bool {
     if is_at_rest_temp(account) || has_envelope_credential(account) {
         return false;
@@ -2250,6 +2551,11 @@ pub(crate) fn should_retry_refresh_on_unauthorized(account: &Value) -> bool {
         .unwrap_or("")
         .is_empty()
     {
+        return false;
+    }
+    // 断路器只判断「刷新成功、重试仍被拒」这一种形态，与凭据是否过期无关，
+    // 因此必须独立于下面的 `needs_relogin` 冷却检查。
+    if gateway_rejection_active(account) {
         return false;
     }
     let now = now_ms();
@@ -5538,6 +5844,276 @@ mod tests {
             "acc-1",
             start + UNAUTHORIZED_REFRESH_COOLDOWN
         ));
+    }
+
+    // -----------------------------------------------------------------------
+    // 网关拒绝断路器：跨轮 401 不再被「每轮强刷一次」
+    // -----------------------------------------------------------------------
+
+    /// 合成一条带 jti 的 refresh token（只为让审计行的 jti 前 8 位可断言，不是真令牌）。
+    fn synthetic_rt(jti: &str) -> String {
+        use base64::Engine;
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(json!({"jti": jti}).to_string());
+        format!("e30.{claims}.{}", uuid::Uuid::new_v4().simple())
+    }
+
+    /// 一个刷新成功的 200 响应（服务端轮换 RT）。
+    fn refresh_success_payload(access_token: &str, refresh_token: &str) -> Value {
+        json!({"code": 0, "data": {
+            "accessToken": access_token,
+            "refreshToken": refresh_token,
+            "expiresIn": 7200,
+            "refreshExpiresIn": 172800,
+        }})
+    }
+
+    /// 重试（用新凭据）后仍被拒的那个响应 —— 401/403 的形态与网关返回一致。
+    fn unauthorized_rejection(code: i64) -> Value {
+        json!({"code": code, "message": "unauthorized"})
+    }
+
+    fn audit_rows() -> Vec<Value> {
+        let path = crate::modules::config::store_dir()
+            .join(crate::modules::refresh_audit::REFRESH_AUDIT_FILE_NAME);
+        match std::fs::read_to_string(path) {
+            Ok(text) => text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| serde_json::from_str(line).expect("解析脱敏刷新审计"))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// 核心验收：同一账号 4 轮、每轮间隔 30 分钟、每轮请求都 401 ——
+    /// 总刷新次数必须是 **1**；第 5 轮（6 小时后）才允许再来一次。
+    #[tokio::test]
+    async fn gateway_rejection_breaker_stops_cross_round_refresh() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let id = "acc-gateway-401-rounds";
+        let account = refresh_fixture(id, "AT-gw-1", &synthetic_rt("gwold001"));
+        seed_accounts(&account);
+
+        let replies = [
+            refresh_success_payload("AT-gw-2", &synthetic_rt("gwnew002")),
+            refresh_success_payload("AT-gw-3", &synthetic_rt("gwnew003")),
+        ];
+        let (url, served, server) =
+            spawn_mock_refresh_server(replies.into_iter().map(|body| (200, body)).collect(), 0)
+                .await;
+        let _url_override = RefreshUrlOverrideGuard::set(id, url);
+        let clock = UnauthorizedClockForTest::set(Instant::now());
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        let rejection = unauthorized_rejection(401);
+
+        // 第 1 轮：允许刷新；刷新成功但重试仍 401 ⇒ 上锁。
+        let current = crate::modules::account::find_account(id).expect("读取沙箱账号");
+        let refreshed = refresh_after_unauthorized(current, RefreshTrigger::Travel)
+            .await
+            .expect("第 1 轮应允许一次 401 强刷");
+        assert!(
+            note_gateway_rejection(&refreshed, "status", Some(401), &rejection),
+            "刷新成功但重试仍 401 必须上锁"
+        );
+        assert!(gateway_rejection_active(&refreshed));
+        let refreshes_after_first = REFRESH_HTTP_CALLS.load(Ordering::SeqCst) - calls_before;
+        assert_eq!(refreshes_after_first, 1, "第 1 轮只刷一次");
+
+        // 第 2–4 轮：每轮间隔 30 分钟，全部 401，但都不再触发刷新。
+        for round in 2..=4 {
+            clock.advance(Duration::from_secs(30 * 60));
+            let current = crate::modules::account::find_account(id).expect("读取沙箱账号");
+            assert!(
+                !should_retry_refresh_on_unauthorized(&current),
+                "第 {round} 轮：冷却期内 401 不得再触发刷新"
+            );
+            assert!(
+                begin_unauthorized_refresh(&current).is_none(),
+                "第 {round} 轮：冷却期内不占预约、不刷新"
+            );
+            assert!(
+                refresh_after_unauthorized(current, RefreshTrigger::Travel)
+                    .await
+                    .is_none(),
+                "第 {round} 轮：冷却期内 401 强刷必须被掐死"
+            );
+        }
+        let refreshes_after_four_rounds = REFRESH_HTTP_CALLS.load(Ordering::SeqCst) - calls_before;
+        assert_eq!(
+            refreshes_after_four_rounds, 1,
+            "4 轮 × 30 分钟跨轮 401 只允许 1 次刷新（旧实现是 4 次）"
+        );
+
+        // 第 5 轮：6 小时后冷却到期，允许再来一次新的尝试。
+        clock.advance(Duration::from_secs(6 * 3600 - 90 * 60));
+        let current = crate::modules::account::find_account(id).expect("读取沙箱账号");
+        assert!(
+            should_retry_refresh_on_unauthorized(&current),
+            "冷却到期后必须允许新的尝试"
+        );
+        assert!(
+            refresh_after_unauthorized(current, RefreshTrigger::Travel)
+                .await
+                .is_some(),
+            "第 5 轮（6 小时后）应允许再刷一次"
+        );
+        let refreshes_after_fifth = REFRESH_HTTP_CALLS.load(Ordering::SeqCst) - calls_before;
+        assert_eq!(refreshes_after_fifth, 2, "第 5 轮后累计刷新 2 次");
+        server.abort();
+        assert_eq!(served.load(Ordering::SeqCst), 2);
+
+        // 审计：出现 gateway_rejected，且 hop / 重试状态 / jti 配对都正确。
+        let rows = audit_rows();
+        let rejected = rows
+            .iter()
+            .find(|row| row["outcome"] == "gateway_rejected")
+            .unwrap_or_else(|| panic!("审计里必须出现 outcome=gateway_rejected：{rows:?}"));
+        assert_eq!(rejected["trigger"], "travel", "{rejected}");
+        assert_eq!(rejected["hop"], "status", "{rejected}");
+        assert_eq!(rejected["httpStatus"], 401, "{rejected}");
+        assert_eq!(rejected["prevRtJti"], "gwold001", "{rejected}");
+        assert_eq!(rejected["newRtJti"], "gwnew002", "{rejected}");
+        assert!(rejected.get("refreshToken").is_none(), "{rejected}");
+        // 通知：同一账号 6 小时内只发一条。
+        let notices = crate::modules::notifications::list_at(&crate::modules::config::store_dir())
+            .expect("读取沙箱通知存档");
+        let gateway_notices = notices
+            .iter()
+            .filter(|notice| {
+                notice.title == crate::modules::notifications::GATEWAY_REJECTION_NOTIFICATION_TITLE
+            })
+            .count();
+        assert_eq!(gateway_notices, 1, "{notices:?}");
+        println!(
+            "rounds=5 interval_min=30 forced_refresh_requests={refreshes_after_fifth} \
+             refreshes_before_6h={refreshes_after_four_rounds} gateway_rejected_audit=1 notices=1"
+        );
+    }
+
+    /// 刷新返回 revoked（真要重登）时**不得**上锁，也不得写通知。
+    #[tokio::test]
+    async fn revoked_refresh_does_not_arm_gateway_breaker() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let id = "acc-gateway-revoked";
+        let account = refresh_fixture(id, "AT-rev-1", &synthetic_rt("rev00001"));
+        seed_accounts(&account);
+
+        let (url, served, server) = spawn_mock_refresh_server(
+            vec![(401, json!({"code": 12153, "message": "invalid_grant"}))],
+            0,
+        )
+        .await;
+        let _url_override = RefreshUrlOverrideGuard::set(id, url);
+        let _clock = UnauthorizedClockForTest::set(Instant::now());
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+
+        let current = crate::modules::account::find_account(id).expect("读取沙箱账号");
+        let refreshed = refresh_after_unauthorized(current, RefreshTrigger::Credits)
+            .await
+            .expect("revoked 也是真的发过一次刷新");
+        server.abort();
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        assert_eq!(REFRESH_HTTP_CALLS.load(Ordering::SeqCst) - calls_before, 1);
+        assert!(
+            refresh_result_is_revoked(&refreshed),
+            "本用例要的是 revoked 结论：{refreshed}"
+        );
+
+        // 即便调用方再报一次「重试仍 401」，也不得上锁。
+        assert!(
+            !note_gateway_rejection(
+                &refreshed,
+                "summary",
+                Some(401),
+                &unauthorized_rejection(401)
+            ),
+            "revoked 不得上锁（那是真要重登）"
+        );
+        assert!(
+            !gateway_rejection_active(&refreshed),
+            "revoked 之后断路器必须保持未上锁"
+        );
+        let notices = crate::modules::notifications::list_at(&crate::modules::config::store_dir())
+            .expect("读取沙箱通知存档");
+        assert!(
+            notices.iter().all(|notice| {
+                notice.title != crate::modules::notifications::GATEWAY_REJECTION_NOTIFICATION_TITLE
+            }),
+            "revoked 不得写网关拒绝通知：{notices:?}"
+        );
+        assert!(
+            !audit_rows()
+                .iter()
+                .any(|row| row["outcome"] == "gateway_rejected"),
+            "revoked 不得写 gateway_rejected 审计"
+        );
+        println!("revoked_refresh_requests=1 breaker_armed=false gateway_notices=0");
+    }
+
+    /// 一个账号上锁不影响另一个账号的 401 刷新（断路器是**按账号**的）。
+    #[tokio::test]
+    async fn gateway_breaker_allows_other_accounts() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let locked_id = "acc-gateway-locked";
+        let free_id = "acc-gateway-free";
+        let locked = refresh_fixture(locked_id, "AT-lock-1", &synthetic_rt("lock0001"));
+        let free = refresh_fixture(free_id, "AT-free-1", &synthetic_rt("free0001"));
+        crate::modules::account::save_accounts(&[locked.clone(), free.clone()])
+            .expect("写入两个沙箱账号");
+
+        let replies = [
+            refresh_success_payload("AT-lock-2", &synthetic_rt("lock0002")),
+            refresh_success_payload("AT-free-2", &synthetic_rt("free0002")),
+        ];
+        let (url, served, server) =
+            spawn_mock_refresh_server(replies.into_iter().map(|body| (200, body)).collect(), 0)
+                .await;
+        let _url_override = RefreshUrlOverrideGuard::set("*", url);
+        let _clock = UnauthorizedClockForTest::set(Instant::now());
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        let rejection = unauthorized_rejection(401);
+
+        // 账号 A：刷新成功但重试仍 401 ⇒ 上锁。
+        let refreshed = refresh_after_unauthorized(locked.clone(), RefreshTrigger::Travel)
+            .await
+            .expect("A 首次应允许刷新");
+        assert!(note_gateway_rejection(
+            &refreshed,
+            "status",
+            Some(401),
+            &rejection
+        ));
+        assert!(gateway_rejection_active(&refreshed));
+
+        // 账号 B：不受 A 的锁影响。
+        let current = crate::modules::account::find_account(free_id).expect("读取沙箱账号 B");
+        assert!(
+            should_retry_refresh_on_unauthorized(&current),
+            "B 不应被 A 的断路器拦住"
+        );
+        assert!(
+            refresh_after_unauthorized(current, RefreshTrigger::Credits)
+                .await
+                .is_some(),
+            "B 的 401 仍应允许刷新一次"
+        );
+
+        // 回头再确认 A 仍被锁着。
+        let locked_now = crate::modules::account::find_account(locked_id).expect("读取沙箱账号 A");
+        assert!(gateway_rejection_active(&locked_now));
+        assert!(!should_retry_refresh_on_unauthorized(&locked_now));
+        server.abort();
+        assert_eq!(
+            REFRESH_HTTP_CALLS.load(Ordering::SeqCst) - calls_before,
+            2,
+            "A、B 各刷一次"
+        );
+        assert_eq!(served.load(Ordering::SeqCst), 2);
+        println!("locked_account_blocked=true other_account_refreshed=true refresh_requests=2");
     }
 
     // -----------------------------------------------------------------------

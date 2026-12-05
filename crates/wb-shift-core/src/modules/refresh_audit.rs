@@ -5,9 +5,15 @@
 //!
 //! 排查判据：
 //! - 同账号 5 分钟内两条 refreshed 的非空 prevRtJti 相同，记为疑似复用重放；
-//! - refreshed 后 30 分钟内出现 revoked，记为疑似高频轮换触发吊销。
+//! - refreshed 后 30 分钟内出现 revoked，记为疑似高频轮换触发吊销；
+//! - `gateway_rejected` 的判据是「刷新**成功换到新凭据**、用新凭据重试原请求仍然
+//!   401/403」：拒绝来自网关 / Origin / 风控，而**不是**凭据过期。这一档出现说明
+//!   该账号的自动续期已被断路器暂停，继续刷只会持续轮换把账号刷死。
 //!
-//! 这两种模式是线索，不单独证明上游吊销原因。
+//! 这三条模式是线索，不单独证明上游吊销原因。
+//!
+//! `hop` 字段只在 `gateway_rejected` 行出现（标识被拒绝的那一跳），其余档位一律省略，
+//! 因此既有 8 字段契约对其它行逐字不变。
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -59,6 +65,8 @@ pub enum RefreshAuditOutcome {
     PersistFailed,
     SkippedLock,
     SkippedEnvelope,
+    /// 刷新成功但重试仍被 401/403 拒绝：判定为网关拒绝，断路器已暂停该账号的自动续期。
+    GatewayRejected,
 }
 
 impl RefreshAuditOutcome {
@@ -70,6 +78,7 @@ impl RefreshAuditOutcome {
             Self::PersistFailed => "persist_failed",
             Self::SkippedLock => "skipped_lock",
             Self::SkippedEnvelope => "skipped_envelope",
+            Self::GatewayRejected => "gateway_rejected",
         }
     }
 }
@@ -79,6 +88,8 @@ pub struct RefreshAuditFields {
     pub trigger: RefreshTrigger,
     pub outcome: RefreshAuditOutcome,
     pub http_status: Option<u16>,
+    /// 被拒绝的那一跳；只有 `gateway_rejected` 会带上它（其余档位保持 8 字段契约）。
+    pub hop: Option<String>,
     pub previous_rt_jti: Option<String>,
     pub new_rt_jti: Option<String>,
     pub elapsed_ms: u64,
@@ -93,6 +104,9 @@ pub struct RefreshAuditEntry {
     pub outcome: String,
     #[serde(rename = "httpStatus")]
     pub http_status: Option<u16>,
+    /// 受控枚举（`config` / `status` / `summary` / …），只在 `gateway_rejected` 行落盘。
+    #[serde(rename = "hop", skip_serializing_if = "Option::is_none")]
+    pub hop: Option<String>,
     #[serde(rename = "prevRtJti")]
     pub previous_rt_jti: Option<String>,
     #[serde(rename = "newRtJti")]
@@ -108,6 +122,7 @@ pub fn record(account: &Value, fields: RefreshAuditFields) {
         trigger: fields.trigger.as_str().to_string(),
         outcome: fields.outcome.as_str().to_string(),
         http_status: fields.http_status,
+        hop: fields.hop,
         previous_rt_jti: fields.previous_rt_jti,
         new_rt_jti: fields.new_rt_jti,
         elapsed_ms: fields.elapsed_ms,
@@ -269,6 +284,7 @@ mod tests {
             trigger: "travel".to_string(),
             outcome: "refreshed".to_string(),
             http_status: Some(200),
+            hop: None,
             previous_rt_jti: Some("prev0001".to_string()),
             new_rt_jti: Some("next0002".to_string()),
             elapsed_ms: 120,
@@ -284,6 +300,34 @@ mod tests {
         assert_eq!(value["newRtJti"], json!("next0002"));
         assert!(value.get("email").is_none());
         assert!(value.get("refreshToken").is_none());
+    }
+
+    /// `gateway_rejected` 行带 `hop`，但不改变其它档位的 8 字段契约。
+    #[test]
+    fn gateway_rejected_row_carries_hop_without_touching_other_rows() {
+        let mut rejected = entry(10);
+        rejected.outcome = "gateway_rejected".to_string();
+        rejected.http_status = Some(401);
+        rejected.hop = Some("status".to_string());
+        let value = serde_json::to_value(&rejected).expect("序列化 gateway_rejected 行");
+        assert_eq!(value["outcome"], json!("gateway_rejected"));
+        assert_eq!(value["hop"], json!("status"));
+        assert_eq!(value["httpStatus"], json!(401));
+        assert_eq!(value["prevRtJti"], json!("prev0001"));
+        assert_eq!(value["newRtJti"], json!("next0002"));
+        assert_eq!(value.as_object().expect("审计对象").len(), 9);
+        assert!(value.get("refreshToken").is_none());
+        assert!(value.get("email").is_none());
+
+        // 其它档位仍然逐字保持原来的 8 个字段（`hop` 不落盘）。
+        assert_eq!(
+            serde_json::to_value(entry(11))
+                .expect("序列化 refreshed 行")
+                .as_object()
+                .expect("审计对象")
+                .len(),
+            8
+        );
     }
 
     #[test]

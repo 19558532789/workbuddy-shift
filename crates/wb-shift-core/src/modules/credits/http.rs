@@ -260,6 +260,13 @@ async fn authenticated_request(
             working_account = refreshed;
             if !crate::modules::refresh::refresh_result_is_revoked(&working_account) {
                 resp = send_req(&working_account, url, method, body.as_ref(), res_hdrs).await;
+                // 刷新换来新凭据、重试仍 401/403 ⇒ 拒绝来自网关而非凭据过期（断路器上锁）。
+                crate::modules::refresh::note_gateway_rejection(
+                    &working_account,
+                    credits_hop(url),
+                    None,
+                    &resp,
+                );
             }
         }
     }
@@ -398,7 +405,15 @@ async fn retry_new_response_if_unauthorized(
     body: Value,
 ) -> Value {
     if is_unauthorized(&response) {
-        post_with_fallback(account, paths, body).await
+        let retried = post_with_fallback(account, paths, body).await;
+        // 刷新换来新凭据、重试仍 401/403 ⇒ 拒绝来自网关而非凭据过期（断路器上锁）。
+        crate::modules::refresh::note_gateway_rejection(
+            account,
+            paths.first().map_or("other", |path| credits_hop(path)),
+            None,
+            &retried,
+        );
+        retried
     } else {
         response
     }
@@ -522,6 +537,13 @@ pub(super) async fn fetch_legacy_credit(
             working_account = refreshed;
             if !crate::modules::refresh::refresh_result_is_revoked(&working_account) {
                 response = fetch_legacy_user_resource(&working_account).await;
+                // 刷新换来新凭据、重试仍 401/403 ⇒ 拒绝来自网关而非凭据过期（断路器上锁）。
+                crate::modules::refresh::note_gateway_rejection(
+                    &working_account,
+                    credits_hop(USER_RESOURCE_SUFFIX),
+                    None,
+                    &response,
+                );
             }
         }
     }
