@@ -1,7 +1,9 @@
 import { useCallback, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 
 import * as api from "@/lib/api";
+import { clientPathSettingsHref, clientPathSlotFor } from "@/lib/client-paths";
 import { DEMO_UNAVAILABLE_MESSAGE } from "@/lib/demo-mode";
 import type { OpenClientKind, WbVariant } from "@/lib/types";
 import { variantAppName, variantCodebuddyIdeName } from "@/lib/variant";
@@ -83,6 +85,7 @@ export function useClientOpen({
   refreshCodebuddyCnIdeStatus,
   refreshCodebuddyCliStatus,
 }: UseClientOpenOptions): ClientOpenActions {
+  const navigate = useNavigate();
   const [openingKinds, setOpeningKinds] = useState<OpeningKinds>(EMPTY_OPENING_KINDS);
   /** 同一 tick 内的幂等守卫：state 更新是异步的，连点会漏过 `openingKinds` 判断。 */
   const openingRef = useRef<OpeningKinds>(EMPTY_OPENING_KINDS);
@@ -165,12 +168,22 @@ export function useClientOpen({
           void refreshClientForKind(kind);
         }, REFRESH_AFTER_OPEN_MS);
       } catch (error) {
-        toast.error("打开失败", { description: api.asError(error) });
+        // issue #74 / T13：启动失败的提示里带「选择安装位置」，直达设置页「客户端路径」
+        // 并落到对应档位那一行——用户看到的错误原文（含尝试路径）保持不变，
+        // 只是多了一条不用自己翻设置的出路。CLI 没有可指定的安装位置，按钮落到整张卡。
+        const slot = clientPathSlotFor(kind, variant);
+        toast.error("打开失败", {
+          description: api.asError(error),
+          action: {
+            label: "选择安装位置",
+            onClick: () => navigate(clientPathSettingsHref(slot)),
+          },
+        });
       } finally {
         end(kind);
       }
     },
-    [begin, end, onRefreshClient, refreshClientForKind, variant],
+    [begin, end, navigate, onRefreshClient, refreshClientForKind, variant],
   );
 
   return { openingKinds, onOpenClient, onRefreshClient };
