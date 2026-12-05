@@ -84,7 +84,8 @@ fn print_usage() {
 /// 限额 hook 信号每秒轮询一次、启动时后台默认接入。
 fn spawn_background_loops() {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(refresh::KEEPALIVE_INTERVAL);
+        // 扫描间隔只在 `config::KEEPALIVE_SCAN_INTERVAL` 定义一次（与桌面端宿主同源）。
+        let mut interval = tokio::time::interval(config::KEEPALIVE_SCAN_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         loop {
@@ -101,6 +102,20 @@ fn spawn_background_loops() {
         loop {
             tokio::time::sleep(checkin::next_cycle_delay()).await;
             let _ = checkin::run_checkin_cycle(checkin::CheckinCycleMode::PeriodicRecovery).await;
+        }
+    });
+
+    // 兜底复核（R14 T25）：每 6 小时扫一轮「已标记但未确认」的账号。
+    // 启动后先等 60 秒再跑首轮：避开启动瞬间的保活/签到/旅行并发，也让用户先看到界面。
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let mut interval = tokio::time::interval(refresh::RELOGIN_VERIFY_SWEEP_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // 第一拍立即返回；先消费掉，否则启动时会连扫两轮（实测 58ms 内两条日志）。
+        interval.tick().await;
+        loop {
+            let _ = refresh::run_relogin_verify_sweep().await;
+            interval.tick().await;
         }
     });
 

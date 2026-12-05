@@ -23,7 +23,7 @@ import type {
 } from "@/lib/types";
 
 import { chipClass } from "./chip-class";
-import { credentialChipState, RELOGIN_RECOVERY_HINT } from "./credential-state";
+import { credentialChipState, reloginChipState } from "./credential-state";
 import { keepaliveOverdueChip } from "./keepalive-overdue-chip";
 import { refreshFailureChip } from "./refresh-failure-chip";
 import {
@@ -240,25 +240,27 @@ export function AccountStatusChips({
     });
   } else {
     // `credentialKind` 缺省（旧后端 / 旧快照）与 `plain` / `missing` 都走这里：行为与改造前一致。
-    const reloginLabel = account.needsRelogin
-      ? "需重新登录"
-      : typeof account.expiresAt === "number" && account.expiresAt < Date.now()
-        ? "Token 已过期"
-        : null;
-    if (reloginLabel) {
+    // Q24：文案与 hover 说明改由 `reloginChipState` 派生 —— 「已确认吊销」与「未确认」必须
+    // 说得不一样：前者后台已经不会再重试一次（刷新 / 复核 / 重试入队三处闸门同源），
+    // 用户看到同一句「需重新登录」根本分不出「等一下会自愈」和「等多久都不会好」。
+    const relogin = reloginChipState(account, now);
+    if (relogin) {
       chips.push({
         key: "relogin",
         priority: STATUS_PRIORITY.relogin,
-        detail: reloginLabel,
+        detail: relogin.label,
         node: (
-          <Badge variant="warning" className={chipClass} title={RELOGIN_RECOVERY_HINT}>
-            {reloginLabel}
+          <Badge variant="warning" className={chipClass} title={relogin.hint}>
+            {relogin.label}
           </Badge>
         ),
       });
     }
   }
 
+  // Q9：判据与文案都由 `keepaliveOverdueChip` 决定（到期为主、缺 `expiresAt` 才退化到闲置）；
+  // 颜色跟着分级走：`danger`（<3 天 / 已过期）用红，`warning`（<keepalive_days）用黄。
+  // 卡片这一段**不得**再自己算时间差，否则又会出现「卡片与托盘各说一套」。
   const keepaliveOverdue = keepaliveOverdueChip(account, keepaliveConfig, now);
   if (keepaliveOverdue) {
     chips.push({
@@ -266,7 +268,11 @@ export function AccountStatusChips({
       priority: STATUS_PRIORITY.keepaliveOverdue,
       detail: keepaliveOverdue.label,
       node: (
-        <Badge variant="warning" className={chipClass} title={keepaliveOverdue.hint}>
+        <Badge
+          variant={keepaliveOverdue.level === "danger" ? "danger" : "warning"}
+          className={chipClass}
+          title={keepaliveOverdue.hint}
+        >
           {keepaliveOverdue.label}
         </Badge>
       ),

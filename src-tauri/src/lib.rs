@@ -123,7 +123,9 @@ fn spawn_background_loops(app: tauri::AppHandle) {
 
     let keepalive_app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(modules::refresh::KEEPALIVE_INTERVAL);
+        // 扫描间隔只在 `config::KEEPALIVE_SCAN_INTERVAL` 定义一次：core 的重复轮次窗口
+        // 与这里、以及 server 的循环必须同源，否则「刚跑过」的窗口与真实节奏对不上。
+        let mut interval = tokio::time::interval(modules::config::KEEPALIVE_SCAN_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         loop {
@@ -135,6 +137,20 @@ fn spawn_background_loops(app: tauri::AppHandle) {
             #[cfg(not(desktop))]
             let _ = result;
             notify_codebuddy_cli_updated(&keepalive_app);
+            interval.tick().await;
+        }
+    });
+
+    // 兜底复核（R14 T25）：每 6 小时扫一轮「已标记但未确认」的账号。
+    // 与 server 同一条 core 实现；启动后先等 60 秒，避开启动瞬间的保活/签到/旅行并发。
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let mut interval = tokio::time::interval(modules::refresh::RELOGIN_VERIFY_SWEEP_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // 第一拍立即返回；先消费掉，否则启动时会连扫两轮。
+        interval.tick().await;
+        loop {
+            let _ = modules::refresh::run_relogin_verify_sweep().await;
             interval.tick().await;
         }
     });
@@ -266,6 +282,10 @@ pub fn run() {
             commands::get_status,
             commands::dev_environment,
             commands::get_accounts,
+            // issue #74 / T12：客户端安装位置（手动指定 + 解析链）。
+            commands::get_client_paths,
+            commands::save_client_path,
+            commands::reset_client_path,
             commands::get_codebuddy_cli_status,
             commands::open_client,
             commands::install_codebuddy_cli_helper,
@@ -316,6 +336,7 @@ pub fn run() {
             commands::session_sync_cross,
             commands::list_session_groups,
             commands::get_session_group,
+            commands::get_group_divergence_diff,
             commands::preview_session_group_pair,
             commands::sync_session_group_pair,
             commands::sync_session_group_unify,
@@ -361,6 +382,10 @@ pub fn run() {
             commands::save_auto_travel_config,
             commands::refresh_account_token,
             commands::run_keepalive_now,
+            // Q15：后台保活状态（只读）。与 `GET /api/keepalive/state` 同源同形。
+            commands::get_keepalive_state,
+            // R14 T01：总览页手动/后台续期记录（只读）。与 `GET /api/refresh-activity` 同源。
+            commands::get_refresh_activity,
             commands::storage_scan,
             commands::storage_sessions,
             commands::storage_clean,

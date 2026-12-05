@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import * as api from "@/lib/api";
 import { displayName } from "@/lib/account-display";
 import { type PersistedPreferenceOptions, usePersistedPreferenceState } from "@/lib/persisted-preference";
+import { refreshResultToast } from "@/lib/refresh-result";
 import { toolEntryEnabled, useSupportedTools } from "@/lib/supported-tools";
 import type { AccountMeta, WbVariant } from "@/lib/types";
+import type { OAuthLoggedInReport } from "@/components/oauth-login-dialog";
 import {
   accountVariant,
   variantLabel,
@@ -14,7 +16,9 @@ import {
 } from "@/lib/variant";
 import { useAccountsStore } from "@/stores/accounts";
 
-import { DEFAULT_SORT, nextSortState, parseSort, serializeSort, sortAccounts, type SortKey, type SortState } from "../ordering";
+import { applyFrozenOrder, DEFAULT_SORT, isCreditReadyDependent, nextSortState, parseSort, serializeSort, shouldFreezeOrder, sortAccounts, type SortKey, type SortState } from "../ordering";
+import { refreshAfterCredentialWrite, refreshWroteCredentials } from "../credential-refresh";
+import { applyOAuthLoginSuccess } from "../oauth-login-success";
 import { useClientOpen } from "./use-client-open";
 import { useCredentialConfig } from "./use-credential-config";
 import { fetchTodayCheckinMap } from "../signals/fetch-maps";
@@ -62,6 +66,7 @@ export function useAccountsPage() {
     refreshingCredits,
     ensureCredits,
     refreshCredits,
+    forgetCreditFailure,
   } = useAccountsStore();
   const [oauthOpen, setOauthOpen] = useState(false);
   /**
@@ -171,7 +176,7 @@ export function useAccountsPage() {
     void ensureCredits(visibleAccounts.map((account) => account.id));
   }, [visibleAccounts, ensureCredits]);
 
-  /** 刷新按钮文案：国际版没有签到接口，只刷新积分。 */
+  /** 刷新按钮的可访问名：国内版会顺带签到，国际版没有签到接口只刷新积分。 */
   const refreshCreditsLabel = checkinAvailable
     ? "刷新全部账号积分并签到（仅在签到时间段内签到；忽略已关闭自动签到的账号）"
     : "刷新全部账号积分";
@@ -219,6 +224,55 @@ export function useAccountsPage() {
     setDeleteTarget(account);
   }
 
+  /**
+   * 登录成功（凭据已写回）后的账号页收尾（Q27）。
+   *
+   * `OAuthLoginDialog` 的两条路径（添加账号 / 原位重登）都回调这里，原因见
+   * {@link applyOAuthLoginSuccess}：卡片上的「需重新登录」、续期时间、上一代凭据的积分
+   * 失败记录全都来自账号库快照，不重读就会停在旧快照上，用户得手动点一次全量刷新。
+   *
+   * 刻意只复用 `fetchAll`（`get_accounts` + `get_status`）：**不**走 `onRefreshCredits`
+   * ——那条路径会连带签到与整库积分强刷，与「刚登录完」没有因果关系。
+   */
+  /**
+   * 「凭据写回后要补的刷新」的唯一装配点（Q27）。
+   *
+   * 两个入口共享同一份依赖：重登成功回调（`onOAuthLoggedIn`）与单账号「立即续期」成功
+   * （`onRefresh`）。实现本体在 `../credential-refresh`，这里只是把页面既有的入口接上：
+   * - `reloadAccounts` = `fetchAll`（`get_accounts` + `get_status`，页面原有的加载入口）；
+   * - `refreshAccountCredits` = `refreshCredits([id])`（`onCheckin` 用的同一条链路，
+   *   只刷这一个账号、不碰签到）；
+   * - `forgetCreditFailure` = store 里「丢掉上一代凭据的失败记录」。
+   */
+  const credentialRefreshEffects = useMemo(
+    () => ({
+      reloadAccounts: fetchAll,
+      refreshAccountCredits: (accountId: string) => refreshCredits([accountId]),
+      forgetCreditFailure,
+    }),
+    [fetchAll, refreshCredits, forgetCreditFailure],
+  );
+
+  /**
+   * 登录成功（凭据已写回）后的账号页收尾（Q27）。
+   *
+   * `OAuthLoginDialog` 的两条路径（添加账号 / 原位重登）都回调这里，原因见
+   * {@link applyOAuthLoginSuccess}：卡片上的「需重新登录」、续期时间、上一代凭据的积分
+   * 失败记录全都来自账号库快照，不重读就会停在旧快照上，用户得手动点一次全量刷新。
+   *
+   * 刷新复用 `credentialRefreshEffects`：**不**走 `onRefreshCredits`
+   * ——那条路径会连带签到与整库积分强刷，与「刚登录完」没有因果关系。
+   */
+  const onOAuthLoggedIn = useCallback(
+    (report: OAuthLoggedInReport) =>
+      applyOAuthLoginSuccess(report, {
+        ...credentialRefreshEffects,
+        closeRelogin: () => setReloginTarget(null),
+        notify: (notice) => toast[notice.level](notice.title, { description: notice.description }),
+      }),
+    [credentialRefreshEffects],
+  );
+
   async function confirmDelete() {
     if (!deleteTarget) return;
     const target = deleteTarget;
@@ -257,27 +311,29 @@ export function useAccountsPage() {
 
   async function onRefresh(account: AccountMeta) {
     try {
+      // Q8：单账号「立即续期」。结果提示的判定全部收敛在 `refreshResultToast`
+      // （纯函数，单测逐支断言）：这里只负责调用与刷新列表。
+      //
+      // 关键点：`refreshOutcome` 为 `kept_plaintext` / `skipped_encrypted` 时后端**一个请求
+      // 都没发、一个时间戳都没推进**，绝不能落进成功分支（那正是 Q9 第 4 条的假成功）。
       const res = await api.refreshAccountToken(account.id);
-      const label = displayName(account);
-      if (res.needsRelogin) {
-        toast.error("Token 刷新失败", {
-          description: `${label}：需重新登录${res.needsReloginReason ? `（${res.needsReloginReason}）` : ""}`,
-        });
-      } else if (res.refreshSkipped) {
-        // 抢不到凭据写入锁时 core 直接放弃刷新（issue #202）：既没打接口也没写盘，
-        // 绝不能报「已刷新」，否则用户以为令牌已续期，实际一个字节都没变。
-        toast.warning("稍后重试（未写入任何凭据）", {
-          description: res.refreshSkippedReason,
-        });
-        // 列表照旧刷新（诊断字段可能变化），但到此为止，绝不落进成功提示。
-        void fetchAll();
-        return;
+      const notice = refreshResultToast(account, res);
+      toast[notice.level](notice.title, { description: notice.description });
+      /*
+        Q27：真的换到新凭据时，光重读账号库还不够——这个账号的积分也要复查一次。
+        上一代凭据留下的 401（「登录状态异常，需要重新登录」）`retryable = false`，
+        自动重试永远不会来，不在这里补一发就会一直挂在卡片上，直到用户手动点全量刷新。
+
+        凭据**没换**的形态（`kept_plaintext` / `skipped_encrypted` / 抢不到锁 / 落盘失败…）
+        只重读元数据：拿旧 token 去查积分只会再吃一次 401，白白多一条失败记录。
+      */
+      if (refreshWroteCredentials(res)) {
+        await refreshAfterCredentialWrite(account.id, credentialRefreshEffects);
       } else {
-        toast.success("Token 已刷新", { description: label });
+        void fetchAll();
       }
-      void fetchAll();
     } catch (e) {
-      toast.error("Token 刷新失败", { description: api.asError(e) });
+      toast.error("续期失败", { description: api.asError(e) });
     }
   }
 
@@ -288,7 +344,13 @@ export function useAccountsPage() {
     const ids = visibleAccounts.map((account) => account.id);
     let summary = "";
     let notify = toast.success;
-    let title = "积分到期情况已刷新";
+    let title = checkinAvailable ? "已签到并刷新" : "积分已刷新";
+    // 积分刷新**立刻发起、不等签到**：签到整轮可能跑几十秒（逐账号打接口 + 401 重试），
+    // 串行等它跑完再发积分请求，卡片会先整页无反应、最后才一起变（`credit-section.tsx`
+    // 的逐张回显只在 `refreshCredits` 开始之后才生效）。并行发起后，卡片先回来的先换。
+    // 提前挂空 catch：签到分支若提前抛错，不能让这条 Promise 变成 unhandled rejection。
+    const creditsRun = refreshCredits(ids);
+    creditsRun.catch(() => {});
     try {
       if (checkinAvailable) {
         try {
@@ -328,13 +390,20 @@ export function useAccountsPage() {
           if (Object.keys(next).length > 0) {
             setCheckinMap((prev) => ({ ...prev, ...next }));
           }
+          // 签到**成功**会改积分：上面那轮并行刷新可能在签到落账前就回来了，
+          // 这里只补刷真正签到成功的账号（`already` / 失败 / 跳过都不改积分）。
+          // 乱序由 `claimCreditRequest` 兜住：更晚发起的这次会让先前那轮响应直接作废。
+          const checkedIn = entries
+            .filter((e) => e.result === "success")
+            .map((e) => e.accountId);
+          if (checkedIn.length > 0) await refreshCredits(checkedIn);
         } catch (e) {
           notify = toast.error;
           title = "积分已刷新，签到出现错误";
           summary = api.asError(e);
         }
       }
-      await refreshCredits(ids);
+      await creditsRun;
       if (autoTravelEnabled) await loadTravelMap(ids);
       notify(title, { description: summary || undefined });
     } finally {
@@ -409,7 +478,7 @@ export function useAccountsPage() {
    * 「最近更新」用的是 `creditUpdatedAtMap`（卡片右下「18:33 更新」的同一时间戳），
    * 「额度恢复时间」用的是限额台账里尚未恢复的最近 `resetAt`。
    */
-  const { ordered: orderedAccounts, priorityAccountId } = useMemo(
+  const sorted = useMemo(
     () =>
       sortAccounts(visibleAccounts, sort, {
         creditMap,
@@ -419,6 +488,32 @@ export function useAccountsPage() {
       }),
     [visibleAccounts, sort, creditMap, creditLoadingMap, creditUpdatedAtMap, rateLimitMap],
   );
+
+  /**
+   * 刷新期间冻结卡片顺序，避免点「刷新」的瞬间整页跳回后端顺序。
+   *
+   * 判据与重排都在 `./ordering` 的纯函数里（`shouldFreezeOrder` / `applyFrozenOrder`），
+   * 这里只负责记住「上一次就绪时的顺序」并在就绪时更新它。
+   */
+  const frozenOrderRef = useRef<string[] | null>(null);
+  const orderedAccounts = useMemo(() => {
+    const currentIds = visibleAccounts.map((account) => account.id);
+    if (sorted.ready) {
+      frozenOrderRef.current = sorted.ordered.map((account) => account.id);
+      return sorted.ordered;
+    }
+    // 不依赖积分就绪的维度（名称 / 最近更新 / 最后使用…）本来就稳定：清掉快照，
+    // 免得用户切回积分类维度时拿到一个陈旧顺序。
+    if (!isCreditReadyDependent(sort.key)) {
+      frozenOrderRef.current = null;
+      return sorted.ordered;
+    }
+    if (!shouldFreezeOrder(sorted.ready, sort.key, frozenOrderRef.current, currentIds)) {
+      return sorted.ordered;
+    }
+    return applyFrozenOrder(visibleAccounts, frozenOrderRef.current ?? []) ?? sorted.ordered;
+  }, [sorted, sort.key, visibleAccounts]);
+  const priorityAccountId = sorted.priorityAccountId;
 
   return {
     // 账号库与档位
@@ -510,11 +605,23 @@ export function useAccountsPage() {
     // 动作
     onExported,
     onImported,
+    /**
+     * 登录成功回调（Q27）：`OAuthLoginDialog` 的 `onLoggedIn` 直接接它。
+     * 页面不再需要用户手动点全量刷新来同步重登后的卡片状态。
+     */
+    onOAuthLoggedIn,
     onDelete,
     confirmDelete,
     onCheckin,
     onRefresh,
     onRefreshCredits,
+    /**
+     * 单账号积分刷新（Q18）：账号信息弹窗的「刷新积分」快捷动作。
+     *
+     * 只刷这一个账号、不触发签到，走的是与卡片同一条 `refreshCredits` 链路；
+     * 弹窗不自己调 `api.*`，避免出现第二套加载/失败处理。
+     */
+    onRefreshAccountCredits: (account: AccountMeta) => refreshCredits([account.id]),
     onSwitchCodebuddyCli,
     confirmSwitchCodebuddyCli,
     onSwitchCodebuddyCnIde,

@@ -222,7 +222,7 @@ fn build_binding<T>(
     PreviewBinding {
         variant: group.variant,
         group_id: group.id.clone(),
-        group_fingerprint: session_link::group_fingerprint(group),
+        group_fingerprint: session_link::group_structure_fingerprint(group),
         source,
         target,
         baseline_ref: session_link::find_pair_base(

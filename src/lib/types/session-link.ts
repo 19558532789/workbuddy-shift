@@ -285,8 +285,49 @@ export interface SessionGroupDetail extends SessionGroupSummary {
   addTargets: AccountMeta[];
   divergence?: {
     commonMemberIds: string[];
+    /**
+     * 共同旧版的条数（比较口径，与「是不是共同旧版的前缀」同一个口径）。
+     *
+     * 只在已判定分歧的组上下发；正常组**没有** `divergence` 键，载荷零增长。
+     * 老后端没有该字段：缺省按「未知条数」处理，前端不显示条数那一句。
+     */
+    commonLines?: number | null;
     branches: string[][];
+    /**
+     * 与 `branches` **按下标一一对应**：每条独立分支比共同旧版多几条。
+     *
+     * 为什么是平行数组而不是把 `branches` 换成对象数组：`branches` 是既有稳定契约
+     * （`string[][]`，详情、演示数据都按字符串数组消费），改形状属于契约迁移；
+     * 平行数组既能给出条数，又不会让老消费方拿到不同结构。缺省 = 老后端。
+     */
+    branchExtraLines?: number[];
   };
+}
+
+/**
+ * 一个成员相对「共同旧版」多出的记录（`get_group_divergence_diff`，issue #75）。
+ *
+ * 只读快照：条数来自组详情同一次判定，`records` 是**按需**重读正文得到的逐条内容。
+ * `records` 最多 20 条、每条 500 字，超出时 `truncated` 为真；共同旧版本人恒为 0 条。
+ */
+export interface SessionGroupDivergenceDiff {
+  client: SessionGroupClient;
+  groupId: string;
+  memberId: string;
+  /** 该成员是否就是共同旧版（此时没有任何「多出的记录」）。 */
+  isCommonBase: boolean;
+  /** 该成员所在分支的下标；共同旧版为 `null`。 */
+  branchIndex: number | null;
+  /** 共同旧版的条数（比较口径）。 */
+  commonLines: number;
+  /** 本份比共同旧版多几条。 */
+  extraLines: number;
+  /** 多出的记录；没有逐条可展开时为空数组（原因见 `reason`）。 */
+  records: { speaker: string; text: string }[];
+  /** 是否因为条数 / 单条字数上限被截断。 */
+  truncated: boolean;
+  /** 逐条记录不可用的原因（例如该客户端正文按消息分文件存放）。 */
+  reason?: string;
 }
 
 export interface SessionGroupPairPreview {

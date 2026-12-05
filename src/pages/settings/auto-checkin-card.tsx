@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { CircleCheck, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { Accordion } from "@/components/ui/accordion";
@@ -14,16 +14,184 @@ import type {
   CheckinLog,
 } from "@/lib/types";
 
-import { cn } from "@/lib/utils";
 import { accountVariant, variantSupportsCheckin, variantSupportsTravel } from "@/lib/variant";
 import { DemoAction } from "@/components/demo-action";
 import { KeepaliveNotices } from "@/components/keepalive-notices";
 import { useAccountsStore } from "@/stores/accounts";
 import { AutoTravelRow } from "./auto-travel-row";
-import { CHECKIN_NUMBER_FIELDS, CheckinNumberKey, checkinWindowIssue, formatTime, logLabel } from "./helpers";
-import { AccordionSettingsRow, INSET_PANEL, NumberSettingRow, PANEL_ROW, SettingsFieldRow, SettingsGroup } from "./rows";
-import { RestoreDefaultsRow, stripDefaults } from "./restore-defaults";
-import { useConfigAutosave } from "./use-config-autosave";
+import {
+  CHECKIN_NUMBER_FIELDS,
+  CHECKIN_SIGNIN_DEFAULT_KEYS,
+  CheckinNumberKey,
+  checkinWindowIssue,
+  formatTime,
+  logLabel,
+  pickCheckinDefaults,
+} from "./helpers";
+import { AccordionSettingsRow, INSET_PANEL, PANEL_ROW, SettingsFieldRow, SettingsGroup } from "./rows";
+import { RestoreDefaultsRow } from "./restore-defaults";
+import { useConfigAutosave, type ConfigAutosaveController } from "./use-config-autosave";
+
+/**
+ * 签到 / 保活共用配置的控制器。
+ *
+ * `reload` 是共享版新增的一项：一键签到后要重读落盘配置，而读取动作现在挂在
+ * `CheckinConfigScope` 上，卡片只能通过它触发。
+ */
+export interface CheckinConfigController extends ConfigAutosaveController<CheckinNumberKey, CheckinConfig> {
+  /** 重新读取落盘配置（一键签到后刷新）。 */
+  reload: () => Promise<void>;
+}
+
+const CheckinConfigContext = createContext<CheckinConfigController | null>(null);
+
+/**
+ * 「自动签到」与「保活与续期」两张卡共用的配置控制器（Q2 拆卡的前置条件）。
+ *
+ * # 为什么必须是**一个**控制器
+ *
+ * `api.saveAutoCheckinConfig` 是**整份配置写回**：`useConfigAutosave` 每次提交的都是
+ * `{ ...savedRef.current, ...edits }`，而 `savedRef` 是**该控制器实例**最近一次确认落盘的
+ * 快照。两张卡各自 `useConfigAutosave` 就会出现两份快照：A 卡把保活阈值从 5 改成 90 落盘后，
+ * B 卡手里仍是 `keepalive_days: 5` 的旧快照，下一次改续期间隔时用它拼整份配置提交，
+ * 90 被静默覆盖回 5，两边还都弹「已保存」。
+ *
+ * 因此控制器提升到两张卡的**共同祖先**（设置页主体），两张卡只消费同一份
+ * draft / saved / 提交链。保活卡拿不到控制器时直接抛错，而不是默默退化成独立实例。
+ */
+export function CheckinConfigScope({ children }: { children: ReactNode }) {
+  const autosave = useConfigAutosave<CheckinNumberKey, CheckinConfig>({
+    save: api.saveAutoCheckinConfig,
+    saveErrorMessage: "自动签到设置保存失败",
+    numberFields: CHECKIN_NUMBER_FIELDS,
+    enabledSuccessTitles: { on: "自动签到已开启", off: "自动签到已关闭" },
+    /**
+     * 落盘回包**不含 `defaults`**（那是 `get_*_config` 的增量字段，`save_*` 只回配置本体）。
+     *
+     * 不保留它的话，用户改完任何一个参数（哪怕只改一个数字）之后：`cfg.defaults` 变
+     * `undefined` → 本卡与保活卡的字段级 ↺ 全部消失、「恢复默认」按钮变成禁用，直到下次
+     * 重挂载才回来。这与自动轮换卡（`auto-rotate-card.tsx` 的同名字段）是同一个坑，
+     * 处理方式保持一致：配置本体仍以回读值为准（失败回滚语义不变），只把 `defaults` 续上。
+     */
+    mergeAdopted: (saved, draft) => {
+      const base = { ...saved, defaults: saved.defaults ?? draft?.defaults };
+      // 落盘值回填显示：保留半填 / 非法时间段草稿，那是刻意不落盘的本地状态。
+      return draft && checkinWindowIssue(draft.checkin_start, draft.checkin_end) !== null
+        ? { ...base, checkin_start: draft.checkin_start, checkin_end: draft.checkin_end }
+        : base;
+    },
+  });
+  /**
+   * 读一次落盘配置。
+   *
+   * 与拆卡前一致：只在挂载时读一次，之后靠 `reload()` / 事件驱动的重挂载刷新。
+   * 读取挂在 Scope 而不是卡上，是因为搜索会把其中一张卡过滤掉——用户搜「续期」时
+   * 只剩保活卡，配置也必须能加载出来。
+   */
+  async function loadConfig() {
+    try {
+      autosave.initialize(await api.getAutoCheckinConfig());
+    } catch (e) {
+      toast.error("自动签到配置加载失败", { description: api.asError(e) });
+    }
+  }
+
+  useEffect(() => {
+    void loadConfig();
+  }, []);
+
+  const controller: CheckinConfigController = {
+    ...autosave,
+    reload: loadConfig,
+  };
+  return <CheckinConfigContext.Provider value={controller}>{children}</CheckinConfigContext.Provider>;
+}
+
+/**
+ * 取共享的签到 / 保活配置控制器。
+ *
+ * 缺少 `CheckinConfigScope` 时立刻抛错：静默返回一个独立控制器等于把
+ * 「两张卡互相覆盖配置」的缺陷放回来，而那种覆盖在界面上完全看不出来。
+ */
+export function useCheckinConfig(): CheckinConfigController {
+  const controller = useContext(CheckinConfigContext);
+  if (!controller) {
+    throw new Error("缺少 CheckinConfigScope：自动签到与保活卡必须在同一次 CheckinConfigScope 内渲染");
+  }
+  return controller;
+}
+
+export interface AccountToggleListProps {
+  /** 逐账号开关只列出本卡适用的账号（签到卡已按档位过滤，保活卡是全量）。 */
+  accounts: readonly AccountMeta[];
+  /** 已排除的账号 id 集合：开关**开** = 参与。 */
+  excludedIds: ReadonlySet<string>;
+  /** 名单为空时的一句话（两张卡的空态原因不同，文案由调用方给）。 */
+  emptyText: string;
+  /** 行内状态词：被排除时显示（两张卡各用「已关闭」/「已排除」，与折叠行的计数同词）。 */
+  excludedLabel: string;
+  /** 无障碍标签后缀：`${账号名}${ariaSuffix}`。 */
+  ariaSuffix: string;
+  /** 切换一个账号的参与资格（调用方负责落盘）。 */
+  onToggle: (account: AccountMeta, allowed: boolean) => void;
+}
+
+/**
+ * 逐账号参与开关列表（「自动签到」与「保活与续期」两张卡共用）。
+ *
+ * 为什么抽成组件：两张卡的列表**行为完全相同**（一行一个开关、切换即落盘、行内带
+ * 「已关闭 / 已排除」状态），只有名单来源、过滤规则与文案不同。抄两份的话，
+ * 下一次改行高或无障碍标签就要改两处，而漏改的那一处没有任何门禁能发现
+ * （渲染门禁只比对**行标题**，不看列表内部结构）。
+ *
+ * 只导出组件、不导出判定逻辑：名单与落盘仍由各自卡片持有（两份名单刻意独立，
+ * 见 `keepalive-card.tsx` 的说明）。
+ */
+export function AccountToggleList({
+  accounts,
+  excludedIds,
+  emptyText,
+  excludedLabel,
+  ariaSuffix,
+  onToggle,
+}: AccountToggleListProps) {
+  if (accounts.length === 0) {
+    return <p className="py-2 text-xs text-muted-foreground">{emptyText}</p>;
+  }
+  return (
+    <>
+      {accounts.map((account) => {
+        const name = displayName(account);
+        const participating = !excludedIds.has(account.id);
+        return (
+          <div
+            key={account.id}
+            className="flex min-w-0 items-center justify-between gap-3 border-b border-border/50 py-2.5 last:border-b-0"
+          >
+            <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
+              <span className="min-w-0 truncate text-xs leading-4" title={name}>
+                {name}
+              </span>
+              {/* 行内状态：与折叠行的计数用同一个词，避免两套说法。 */}
+              {!participating && (
+                <span className="shrink-0 text-[10px] leading-4 text-muted-foreground">
+                  {excludedLabel}
+                </span>
+              )}
+            </span>
+            <DemoAction>
+              <Switch
+                checked={participating}
+                onCheckedChange={(allowed) => onToggle(account, allowed)}
+                aria-label={`${name}${ariaSuffix}`}
+              />
+            </DemoAction>
+          </div>
+        );
+      })}
+    </>
+  );
+}
 
 /** 自动签到配置 + 一键签到 + 日志（含自动旅行行）。 */
 export function AutoCheckinCard() {
@@ -31,17 +199,7 @@ export function AutoCheckinCard() {
   const variant = useAccountsStore((s) => s.variant);
   const accounts = useAccountsStore((s) => s.accounts);
   const fetchAll = useAccountsStore((s) => s.fetchAll);
-  const autosave = useConfigAutosave<CheckinNumberKey, CheckinConfig>({
-    save: api.saveAutoCheckinConfig,
-    saveErrorMessage: "自动签到设置保存失败",
-    numberFields: CHECKIN_NUMBER_FIELDS,
-    enabledSuccessTitles: { on: "自动签到已开启", off: "自动签到已关闭" },
-    // 落盘值回填显示：保留半填 / 非法时间段草稿，那是刻意不落盘的本地状态。
-    mergeAdopted: (saved, draft) =>
-      draft && checkinWindowIssue(draft.checkin_start, draft.checkin_end) !== null
-        ? { ...saved, checkin_start: draft.checkin_start, checkin_end: draft.checkin_end }
-        : saved,
-  });
+  const autosave = useCheckinConfig();
   const { cfg } = autosave;
   /**
    * 手风琴展开的面板：参数区 / 逐账号开关 / 签到日志。
@@ -53,10 +211,6 @@ export function AutoCheckinCard() {
   const [logs, setLogs] = useState<CheckinLog[] | null>(null);
   const [logsError, setLogsError] = useState("");
   const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    void loadConfig();
-  }, []);
 
   // 账号列表来自全局 store：为空时补拉一次（只取状态与账号，不拉积分）。
   useEffect(() => {
@@ -72,14 +226,6 @@ export function AutoCheckinCard() {
       cancelled = true;
     };
   }, [logsOpen]);
-
-  async function loadConfig() {
-    try {
-      autosave.initialize(await api.getAutoCheckinConfig());
-    } catch (e) {
-      toast.error("自动签到配置加载失败", { description: api.asError(e) });
-    }
-  }
 
   /**
    * 时间段：先只改本地显示；仅「两端都填且 start < end」或「两端都清空」才落盘。
@@ -105,14 +251,16 @@ export function AutoCheckinCard() {
   /**
    * 「恢复默认」：参数取自后端回包里的 `defaults`，前端不硬编码任何默认值。
    *
-   * 走同一条落盘链（`updateDraft` 即时回显 + `enqueueSave` 串行提交），
-   * 因此恢复默认与手改参数的回滚、失败提示行为完全一致。
+   * 只回填**本卡负责**的字段（签到时间段 + 参与名单）：保活参数搬到了「保活与续期」卡，
+   * 若这里整份回填，签到卡里的按钮会顺手改掉保活阈值——正是 Q2 要消除的混淆。
+   * 提交仍走同一条落盘链（`updateDraft` 即时回显 + `enqueueSave` 串行提交），
+   * 因此回滚、失败提示行为与手改参数完全一致。
    */
   function restoreDefaults() {
-    const defaults = cfg?.defaults;
-    if (!defaults) return;
-    const patch = stripDefaults(defaults);
-    autosave.updateDraft(patch);
+    const current = autosave.draft();
+    const patch = pickCheckinDefaults(cfg?.defaults, CHECKIN_SIGNIN_DEFAULT_KEYS);
+    if (!current || Object.keys(patch).length === 0) return;
+    autosave.updateDraft({ ...current, ...patch });
     autosave.enqueueSave(patch, { title: "已恢复默认参数" });
   }
 
@@ -167,7 +315,7 @@ export function AutoCheckinCard() {
       if (allFailed) toast.error(text);
       else if (allSkippedOrUnavailable) toast.info(text);
       else toast.success(text);
-      void loadConfig();
+      void autosave.reload();
       if (logsOpen) void loadLogs();
     } catch (e) {
       toast.error("签到失败", { description: api.asError(e) });
@@ -214,7 +362,7 @@ export function AutoCheckinCard() {
               <AccordionSettingsRow
                 value="params"
                 label="启用自动签到"
-                description="为允许自动签到的账号核验状态并补签；可在下方按账号关闭"
+                description="为允许自动签到的账号核验状态并补签；可在下方按账号关闭。关闭本开关不影响后台保活。"
                 actions={
                   <>
                     <DemoAction>
@@ -283,38 +431,11 @@ export function AutoCheckinCard() {
                     </div>
                   </SettingsFieldRow>
 
-                  <NumberSettingRow
-                    className={PANEL_ROW}
-                    id="ac-keep"
-                    spec={CHECKIN_NUMBER_FIELDS.keepalive_days}
-                    description="到期前天数；0 表示关闭后台保活"
-                    value={autosave.numDraft.keepalive_days ?? String(cfg.keepalive_days)}
-                    onChange={(text) => autosave.onNumberChange("keepalive_days", text)}
-                    onCommit={(raw) => autosave.onNumberCommit("keepalive_days", raw)}
-                  />
-                  <NumberSettingRow
-                    className={PANEL_ROW}
-                    id="ac-keep-idle"
-                    spec={CHECKIN_NUMBER_FIELDS.keepalive_max_idle_hours}
-                    description="小时；到期临近或超过此闲置时长时续期"
-                    value={autosave.numDraft.keepalive_max_idle_hours ?? String(cfg.keepalive_max_idle_hours)}
-                    onChange={(text) => autosave.onNumberChange("keepalive_max_idle_hours", text)}
-                    onCommit={(raw) => autosave.onNumberCommit("keepalive_max_idle_hours", raw)}
-                  />
-                  <p className="px-3 pb-2 text-xs leading-4 text-muted-foreground">
-                    桌面端和 WebUI 服务启动时检查续期，之后每小时检查一次。同一账号库的保活轮次共用文件锁。
-                  </p>
-                  <NumberSettingRow
-                    className={cn(PANEL_ROW, "border-b-0")}
-                    id="ac-lazy"
-                    spec={CHECKIN_NUMBER_FIELDS.lazy_refresh_hours}
-                    description="小时"
-                    value={autosave.numDraft.lazy_refresh_hours ?? String(cfg.lazy_refresh_hours)}
-                    onChange={(text) => autosave.onNumberChange("lazy_refresh_hours", text)}
-                    onCommit={(raw) => autosave.onNumberCommit("lazy_refresh_hours", raw)}
-                  />
+                  {/* 保活阈值 / 续期间隔 / 惰性刷新三行与「启动时检查一次，之后按配置的
+                      检查间隔运行」的说明已迁到「保活与续期」卡（Q2）：它们由保活阈值单独
+                      控制，与「启用自动签到」开关无关，同卡并列会被当成签到总开关的一部分。 */}
                   <RestoreDefaultsRow
-                    description="把签到时间段、保活阈值、惰性刷新与参与名单恢复为出厂默认。"
+                    description="把签到时间段与参与名单恢复为出厂默认（保活参数在「保活与续期」卡里恢复）。"
                     disabled={autosave.saving || !cfg.defaults}
                     onRestore={restoreDefaults}
                   />
@@ -328,7 +449,7 @@ export function AutoCheckinCard() {
               <AccordionSettingsRow
                 value="excluded"
                 label="参与自动签到的账号"
-                description="关闭后，后台轮次、刷新积分与全部立即签到都会跳过该账号；仍可在账号卡片进行单账号手动签到。"
+                description="关闭后，后台轮次、刷新积分与全部立即签到都会跳过该账号；仍可在账号卡片进行单账号手动签到。本名单只影响签到，与「参与保活的账号」无关。"
                 actions={
                   excludedCount > 0 ? (
                     <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
@@ -338,45 +459,20 @@ export function AutoCheckinCard() {
                 }
               >
                 <div className={INSET_PANEL}>
-                  {checkinAccounts.length === 0 ? (
-                    <p className="py-2 text-xs text-muted-foreground">
-                      {accounts.length === 0
+                  <AccountToggleList
+                    accounts={checkinAccounts}
+                    excludedIds={excludedIds}
+                    excludedLabel="已关闭"
+                    ariaSuffix="参与自动签到"
+                    emptyText={
+                      accounts.length === 0
                         ? "尚未添加账号，添加后可按账号选择是否参与自动签到"
                         : intlOnlyCount > 0
                           ? `没有可参与自动签到的账号：其中 ${intlOnlyCount} 个国际版账号不支持自动签到`
-                          : "没有可参与自动签到的账号"}
-                    </p>
-                  ) : (
-                    checkinAccounts.map((account) => {
-                      const name = displayName(account);
-                      const participating = !excludedIds.has(account.id);
-                      return (
-                        <div
-                          key={account.id}
-                          className="flex min-w-0 items-center justify-between gap-3 border-b border-border/50 py-2.5 last:border-b-0"
-                        >
-                          <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
-                            <span className="min-w-0 truncate text-xs leading-4" title={name}>
-                              {name}
-                            </span>
-                            {/* 行内状态：与折叠行的「已关闭 N 个」用同一个词，避免两套说法。 */}
-                            {!participating && (
-                              <span className="shrink-0 text-[10px] leading-4 text-muted-foreground">
-                                已关闭
-                              </span>
-                            )}
-                          </span>
-                          <DemoAction>
-                            <Switch
-                              checked={participating}
-                              onCheckedChange={(allowed) => onAutoCheckinChange(account, allowed)}
-                              aria-label={`${name}参与自动签到`}
-                            />
-                          </DemoAction>
-                        </div>
-                      );
-                    })
-                  )}
+                          : "没有可参与自动签到的账号"
+                    }
+                    onToggle={onAutoCheckinChange}
+                  />
                 </div>
               </AccordionSettingsRow>
             </>

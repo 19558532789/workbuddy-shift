@@ -1,10 +1,19 @@
+/**
+ * Q9 验收矩阵：卡片徽标与 core（`overdue_from_expiry` / `keepalive_overdue_accounts`）、
+ * 托盘（`src-tauri/src/tray/tests/misc.rs`）**逐条同表**。
+ *
+ * 三处对同一输入必须给出同一结论：剩 25 天不报 / 剩 6 天 warning / 剩 2 天 danger /
+ * 已过期 danger / `expiresAt` 缺失退化且不出现 NaN / `keepalive_days <= 0` 不报。
+ */
 import { describe, expect, it } from "vitest";
 
 import type { AccountMeta, CheckinConfig } from "@/lib/types";
 
-import { keepaliveOverdueChip } from "./keepalive-overdue-chip";
+import { KEEPALIVE_OVERDUE_HINT, keepaliveOverdueChip } from "./keepalive-overdue-chip";
 
 const NOW = 1_800_000_000_000;
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
 
 function account(patch: Partial<AccountMeta> = {}): AccountMeta {
   return {
@@ -15,7 +24,7 @@ function account(patch: Partial<AccountMeta> = {}): AccountMeta {
     enterpriseName: null,
     expiresAt: null,
     refreshExpiresAt: null,
-    refreshedAt: NOW - 25 * 3_600_000,
+    refreshedAt: NOW - 25 * HOUR,
     createdAt: null,
     needsRelogin: false,
     needsReloginReason: null,
@@ -30,58 +39,170 @@ function config(patch: Partial<CheckinConfig> = {}): CheckinConfig {
     checkin_end: "",
     keepalive_days: 7,
     keepalive_max_idle_hours: 12,
+    keepalive_shard_days: 7,
+    keepalive_only_when_due: false,
     lazy_refresh_hours: 24,
     ...patch,
   };
 }
 
-describe("keepaliveOverdueChip", () => {
-  it("shows overdue age after twice the idle interval", () => {
-    expect(keepaliveOverdueChip(account(), config(), NOW)?.label).toBe("已 25 小时未续期");
-  });
-
-  it("clears the warning when the account is renewed", () => {
-    expect(
-      keepaliveOverdueChip(account({ refreshedAt: NOW - 3_600_000 }), config(), NOW),
-    ).toBeNull();
-  });
-
-  it("does not duplicate the needs-relogin warning", () => {
+describe("keepaliveOverdueChip 到期判据（Q9）", () => {
+  it("does not flag a healthy account that only the official client renewed", () => {
+    // 灰太狼那个现场：剩 609 小时（约 25 天）、本工具 63 小时没续期。
+    // 旧判据会说「已 63 小时未续期」，到期判据一个字都不说。
     expect(
       keepaliveOverdueChip(
-        account({ needsRelogin: true, needsReloginReason: "revoked" }),
+        account({ expiresAt: NOW + 609 * HOUR, refreshedAt: NOW - 63 * HOUR }),
         config(),
         NOW,
       ),
     ).toBeNull();
   });
 
-  it("uses at least a six-hour warning threshold", () => {
-    const chip = keepaliveOverdueChip(
-      account({ refreshedAt: NOW - 5 * 3_600_000 }),
-      config({ keepalive_max_idle_hours: 1 }),
-      NOW,
-    );
-    expect(chip).toBeNull();
+  it("flags six days remaining as a warning", () => {
+    expect(keepaliveOverdueChip(account({ expiresAt: NOW + 6 * DAY }), config(), NOW)).toEqual({
+      label: "还剩 6 天到期",
+      hint: KEEPALIVE_OVERDUE_HINT,
+      level: "warning",
+      criterion: "expiry",
+    });
+  });
+
+  it("flags two days remaining as a danger", () => {
+    expect(keepaliveOverdueChip(account({ expiresAt: NOW + 2 * DAY }), config(), NOW)).toEqual({
+      label: "还剩 2 天到期",
+      hint: KEEPALIVE_OVERDUE_HINT,
+      level: "danger",
+      criterion: "expiry",
+    });
+  });
+
+  it("flags an expired account as a danger with the elapsed time", () => {
+    const chip = keepaliveOverdueChip(account({ expiresAt: NOW - 2 * DAY }), config(), NOW);
+    expect(chip?.label).toBe("已过期 2 天");
+    expect(chip?.level).toBe("danger");
+    expect(chip?.criterion).toBe("expiry");
+  });
+
+  it("keeps the 7-day and 3-day boundaries on the same side as core", () => {
+    // 正好 7 天 = 阈值 → 不报；正好 3 天 → warning（danger 是「不足 3 天」）。
+    expect(keepaliveOverdueChip(account({ expiresAt: NOW + 7 * DAY }), config(), NOW)).toBeNull();
+    expect(
+      keepaliveOverdueChip(account({ expiresAt: NOW + 3 * DAY }), config(), NOW)?.level,
+    ).toBe("warning");
+    // 不足 48 小时按小时表达（与 Q10 弹窗同一个取整口径）。
+    expect(
+      keepaliveOverdueChip(account({ expiresAt: NOW + 36 * HOUR }), config(), NOW)?.label,
+    ).toBe("还剩 36 小时到期");
+  });
+
+  it("follows the configured threshold instead of a hardcoded week", () => {
+    // keepalive_days = 14：剩 10 天也要提示（仍是 warning，不到 3 天）。
+    expect(
+      keepaliveOverdueChip(account({ expiresAt: NOW + 10 * DAY }), config({ keepalive_days: 14 }), NOW),
+    ).toMatchObject({ label: "还剩 10 天到期", level: "warning" });
+  });
+
+  it("never reports while background keepalive is disabled", () => {
+    expect(keepaliveOverdueChip(account(), config({ keepalive_days: 0 }), NOW)).toBeNull();
     expect(
       keepaliveOverdueChip(
-        account({ refreshedAt: NOW - 6 * 3_600_000 }),
+        account({ expiresAt: NOW - 2 * DAY }),
+        config({ keepalive_days: 0 }),
+        NOW,
+      ),
+    ).toBeNull();
+  });
+
+  it("does not duplicate the needs-relogin warning", () => {
+    expect(
+      keepaliveOverdueChip(
+        account({ needsRelogin: true, needsReloginReason: "revoked", expiresAt: NOW - DAY }),
+        config(),
+        NOW,
+      ),
+    ).toBeNull();
+  });
+});
+
+describe("keepaliveOverdueChip 退化判据（expiresAt 缺失）", () => {
+  it("falls back to the idle criterion with the same text as before", () => {
+    expect(keepaliveOverdueChip(account(), config(), NOW)).toEqual({
+      label: "已 25 小时未续期",
+      hint: KEEPALIVE_OVERDUE_HINT,
+      level: "warning",
+      criterion: "idle",
+    });
+  });
+
+  it("clears the fallback warning when the account was just renewed", () => {
+    expect(
+      keepaliveOverdueChip(account({ refreshedAt: NOW - HOUR }), config(), NOW),
+    ).toBeNull();
+  });
+
+  it("uses at least a six-hour idle threshold (legacy floor)", () => {
+    expect(
+      keepaliveOverdueChip(
+        account({ refreshedAt: NOW - 5 * HOUR }),
         config({ keepalive_max_idle_hours: 1 }),
         NOW,
-      )?.hint,
-    ).toContain("6 小时预警阈值");
-  });
-
-  it("does not warn while background keepalive is disabled", () => {
-    expect(keepaliveOverdueChip(account(), config({ keepalive_days: 0 }), NOW)).toBeNull();
-  });
-
-  it("flags missing renewal timestamps as unknown", () => {
+      ),
+    ).toBeNull();
     expect(
-      keepaliveOverdueChip(account({ refreshedAt: null, createdAt: null }), config(), NOW),
-    ).toEqual({
+      keepaliveOverdueChip(
+        account({ refreshedAt: NOW - 6 * HOUR }),
+        config({ keepalive_max_idle_hours: 1 }),
+        NOW,
+      )?.label,
+    ).toBe("已 6 小时未续期");
+  });
+
+  it("flags missing renewal timestamps as unknown without producing NaN", () => {
+    const chip = keepaliveOverdueChip(
+      account({ refreshedAt: null, createdAt: null }),
+      config(),
+      NOW,
+    );
+    expect(chip).toEqual({
       label: "续期时间未知",
-      hint: "账号续期时间不可用，超过 24 小时预警阈值后可能被上游回收。",
+      hint: KEEPALIVE_OVERDUE_HINT,
+      level: "warning",
+      criterion: "idle",
     });
+    expect(chip?.label).not.toContain("NaN");
+  });
+
+  it("never derives idle hours from createdAt (R14 线上：信封账号显示 408 小时)", () => {
+    // 现场：信封凭据 → expiresAt 为空；kept_plaintext 不推进 refreshedAt → 为 null；
+    // createdAt 是 17 天前。旧实现兜底 createdAt，于是显示「已 408 小时未续期」，
+    // 而那只是账号年龄。现在必须只说「续期时间未知」，不得编造小时数。
+    const chip = keepaliveOverdueChip(
+      account({ refreshedAt: null, createdAt: NOW - 17 * DAY }),
+      config(),
+      NOW,
+    );
+    expect(chip).toMatchObject({ label: "续期时间未知", level: "warning" });
+    expect(chip?.label).not.toMatch(/408|小时未续期/);
+  });
+
+  it("does not fall back when only-when-due is on", () => {
+    // 开启「仅在临期时续期」后闲置维度不参与续期：拿它提醒只会变成噪音
+    // （与 core 的 `overdue_row` 同一分支）。
+    expect(
+      keepaliveOverdueChip(account(), config({ keepalive_only_when_due: true }), NOW),
+    ).toBeNull();
+    // 到期路径不受这个开关影响。
+    expect(
+      keepaliveOverdueChip(
+        account({ expiresAt: NOW + 2 * DAY, refreshedAt: NOW - 63 * HOUR }),
+        config({ keepalive_only_when_due: true }),
+        NOW,
+      )?.level,
+    ).toBe("danger");
+  });
+
+  it("stays silent without a usable clock", () => {
+    expect(keepaliveOverdueChip(account({ expiresAt: NOW + 2 * DAY }), config(), NaN)).toBeNull();
   });
 });

@@ -99,20 +99,47 @@ export interface AccountMeta {
   needsRelogin: boolean;
   needsReloginReason: string | null;
   /**
-   * 凭据形态（R6-02）：见 `CredentialKind`。**可选**——旧后端与历史快照都没有该字段，
-   * 缺省（`undefined`）按「形态未知」处理，卡片行为与改造前完全一致（不报错、不空白）。
+   * `needsRelogin` 是「已确认吊销」还是「未确认」（Q24 收口）。
    *
-   * 信封账号（`envelope`）不再显示「需重新登录」：它没坏，只是本工具读不到明文。
+   * 后端只在 `needs_relogin` 为真且原因是**确定性**那两种之一（服务端 12153 /
+   * `invalid_grant` 的吊销前缀，或缺 refresh token 且确实没有明文 RT）时给 `true`。
+   * 判据与刷新侧「停止自动重试」的那个闸门同源（core 的
+   * `account::has_confirmed_revocation`），所以卡片说「已确认吊销」时，后台确实一次都不会
+   * 再拿这张废票去重放。
+   *
+   * **可选**：旧后端与历史快照没有该字段，缺省按「未确认」处理 —— 卡片仍显示原来的
+   * 「需重新登录」，行为与改造前完全一致。
    */
-  credentialKind?: CredentialKind;
+  needsReloginConfirmed?: boolean;
   /**
-   * 本次刷新「被跳过」的机器可读标记（issue #202）；只有真的跳过时才出现。
+   * 本次刷新「被跳过」的机器可读标记（issue #202 / Q7）；只有真的跳过时才出现。
    *
    * 当前唯一取值 `credential_lock_busy`：抢不到 `locks/credentials.lock` 时 core 直接放弃，
    * **一个字都没写**（既不是成功，也不是账号失效）。只在「刷新令牌」入口的响应里下发，
    * 账号库与列表接口都不带这个字段，所以是可选字段。
    */
   refreshSkipped?: string;
+  /**
+   * 本次刷新**实际走了哪条路径**（Q8）：取值来自 core 的诊断词表。
+   *
+   * 只有「立即续期」的响应会带它（列表 / 账号库都没有），所以是可选字段。前端必须靠它
+   * 区分「真刷新」与「一条请求都没发、也没推进任何时间戳」的两支：
+   *
+   * - `refreshed`：真的打接口并写回（成功与否看 `needsRelogin` / `refreshFailureReason`）；
+   * - `kept_plaintext` / `skipped_encrypted`：账号由官方客户端续期，本次**没发请求、
+   *   没改账号库**（→ 提示「无需手动刷新」，绝不能报成功）；
+   * - `persist_failed`：拿到新凭据但账号库写不进去（→ 不能说成功）；
+   * - `skipped_live_unreadable` / `skipped_credential_lock`：本次没刷新；
+   * - `adopted`：采用了官方客户端刚写入的凭据，没发请求。
+   */
+  refreshOutcome?: string;
+  /**
+   * 凭据形态（R6-02）：见 `CredentialKind`。**可选**——旧后端与历史快照都没有该字段，
+   * 缺省（`undefined`）按「形态未知」处理，卡片行为与改造前完全一致（不报错、不空白）。
+   *
+   * 信封账号（`envelope`）不再显示「需重新登录」：它没坏，只是本工具读不到明文。
+   */
+  credentialKind?: CredentialKind;
   /**
    * 上面那次跳过的用户可读原因，可直接展示给用户（已包含「未写入任何凭据」的说明）。
    * 与 `refreshSkipped` 成对出现；未跳过时两者都缺省。
@@ -158,7 +185,21 @@ export interface AppStatus {
     nickname: string | null;
     email: string | null;
   } | null;
+  /**
+   * 上次成功解析到的应用路径；**只读缓存**（issue #73 / T14）。
+   *
+   * 状态接口不再为了回答这个问题去跑探测链（起 PowerShell 查注册表、扫各盘符），
+   * 所以这里可能是空串——「装没装」请看 [`AppStatus.installed`]。
+   * 给「打开客户端」用的真实路径仍由后端在打开时解析。
+   */
   appPath: string;
+  /**
+   * 这台机器上是否装了本档位的 WorkBuddy（后端一次 `stat` 得出，毫秒级）。
+   *
+   * 判据 = 缓存/手动路径存在，或默认安装路径存在。旧后端不返回该字段，
+   * 前端按 `undefined` 处理并回退到 `appPath` 是否为空（见 `tool-status.tsx`）。
+   */
+  installed?: boolean;
   version: string;
   /** 上述字段所属档位；缺省按国内版处理。 */
   variant?: WbVariant;
@@ -211,12 +252,45 @@ export interface ImportPreviewAccount {
   foreignEncrypted?: boolean;
 }
 
+/**
+ * 单个账号的导入探活结论（Q25）。
+ *
+ * - `valid`：只读接口返回 200，凭据可用；
+ * - `invalid`：返回 401，凭据已被消耗/吊销，**需要重新登录**；
+ * - `unknown`：403 / 其它状态码 / 网络失败 / 超时 / 未探活（信封凭据）——**不等于失效**。
+ */
+export type ImportProbeStatus = "valid" | "invalid" | "unknown";
+
+/** 导入结果里的逐账号探活条目（脱敏：不含 token）。 */
+export interface ImportProbeResult {
+  /** 文件内索引，与预览里的 `index` 同源。 */
+  index: number;
+  /** 账号 id（备份自带时才有）。 */
+  accountId: string | null;
+  uid: string | null;
+  nickname: string | null;
+  email: string | null;
+  status: ImportProbeStatus;
+  /** 传输层状态码；未发出请求或网络失败时为 null。 */
+  httpStatus: number | null;
+  /** 可读原因（`unknown` 时必填，说明为什么不判定）。 */
+  reason: string | null;
+}
+
 /** 导入结果计数。 */
 export interface ImportResult {
   ok: boolean;
   imported: number;
   skipped: number;
   overwritten: number;
+  /**
+   * 逐账号探活结论（Q25；T23 起加密导入也带）。
+   *
+   * **可选**：跳过探活或旧后端都不会带这个字段，缺失时按「未探活」处理，
+   * 不要当成「全部有效」。探活结论只做提示，不影响 `imported` / `skipped`。
+   * 两个导入入口（`importAccounts` / `importAccountsEncrypted`）形状与口径完全一致。
+   */
+  probes?: ImportProbeResult[];
 }
 
 /**

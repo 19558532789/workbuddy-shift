@@ -2,13 +2,18 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
   DEFAULT_CREDIT_BAR_PALETTE,
+  DEFAULT_URGENT_WINDOW_DAYS,
   CreditBarPalettePreference,
   URGENT_WINDOW_MS,
+  URGENT_WINDOW_OPTIONS,
   creditBarTone,
   creditBarTones,
   getCreditBarPalette,
+  getUrgentWindowDays,
   isUrgentExpiry,
   setCreditBarPalette,
+  setUrgentWindowDays,
+  urgentWindowMs,
 } from "@/lib/credit-bar-palette";
 import type { CreditResource } from "@/lib/types";
 
@@ -153,3 +158,81 @@ describe("积分条三档配色", () => {
     expect(isUrgentExpiry(resource(Number.NaN), NOW)).toBe(false);
   });
 });
+
+/**
+ * 紧急窗口偏好（Q21）：1 / 3 / 7 天，默认 1 天（= 改造前写死的 24 小时）。
+ *
+ * 三条断言各守一件事：默认窗口与改造前一致（老用户行为不变）、档位真的改变判定边界、
+ * 非法值回默认（否则手改坏了会让所有包都变红或永远不红）。
+ */
+describe("紧急窗口偏好", () => {
+  const store = new Map<string, string>();
+  const originalLocalStorage = globalThis.localStorage;
+  const originalWindow = globalThis.window;
+  const STORAGE_KEY = "workbuddy-shift.credit.urgent-window-days";
+
+  const fakeLocalStorage = {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, val: string) => {
+      store.set(key, String(val));
+    },
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+    clear: () => store.clear(),
+    get length() {
+      return store.size;
+    },
+    key: (index: number) => Array.from(store.keys())[index] ?? null,
+  };
+
+  beforeEach(() => {
+    store.clear();
+    Object.defineProperty(globalThis, "localStorage", { value: fakeLocalStorage, writable: true, configurable: true });
+    Object.defineProperty(globalThis, "window", { value: new EventTarget(), writable: true, configurable: true });
+  });
+
+  afterEach(() => {
+    store.clear();
+    Object.defineProperty(globalThis, "localStorage", { value: originalLocalStorage, writable: true, configurable: true });
+    Object.defineProperty(globalThis, "window", { value: originalWindow, writable: true, configurable: true });
+  });
+
+  it("默认 1 天：与改造前写死的 24 小时完全等价", () => {
+    expect(DEFAULT_URGENT_WINDOW_DAYS).toBe(1);
+    expect(URGENT_WINDOW_OPTIONS).toEqual([1, 3, 7]);
+    expect(getUrgentWindowDays()).toBe(1);
+    expect(urgentWindowMs()).toBe(URGENT_WINDOW_MS);
+    expect(urgentWindowMs()).toBe(24 * HOUR);
+  });
+
+  it("选 3 天后 3 天内到期变红，以前不红的 2 天档现在红了", () => {
+    const tones = creditBarTones("traffic");
+    expect(isUrgentExpiry(resource(NOW + 2 * 24 * HOUR), NOW)).toBe(false);
+    setUrgentWindowDays(3);
+    expect(getUrgentWindowDays()).toBe(3);
+    expect(isUrgentExpiry(resource(NOW + 2 * 24 * HOUR), NOW)).toBe(true);
+    expect(creditBarTone(resource(NOW + 2 * 24 * HOUR), tones, NOW)).toBe(tones.expired);
+    // 边界：恰好 3 天算紧急，多 1 秒就不算（与改造前「恰好满窗口算紧急」一致）。
+    expect(isUrgentExpiry(resource(NOW + 3 * 24 * HOUR), NOW)).toBe(true);
+    expect(isUrgentExpiry(resource(NOW + 3 * 24 * HOUR + 1000), NOW)).toBe(false);
+  });
+
+  it("选 7 天后 7 天内到期变红；非法值回默认 1 天", () => {
+    setUrgentWindowDays(7);
+    expect(isUrgentExpiry(resource(NOW + 6 * 24 * HOUR), NOW)).toBe(true);
+    for (const invalid of ["0", "2", "30", "7d", "", "ALL"]) {
+      store.set(STORAGE_KEY, invalid);
+      expect(getUrgentWindowDays()).toBe(1);
+    }
+  });
+
+  it("显式传入 windowMs 时不受偏好影响（纯函数调用方可控）", () => {
+    setUrgentWindowDays(7);
+    expect(isUrgentExpiry(resource(NOW + 2 * 24 * HOUR), NOW, 24 * HOUR)).toBe(false);
+    expect(creditBarTone(resource(NOW + 2 * 24 * HOUR), creditBarTones("theme"), NOW, 24 * HOUR)).toBe(
+      creditBarTones("theme").normal,
+    );
+  });
+});
+

@@ -6,6 +6,7 @@
 // Windows 映像名/路径辅助在非 Windows 上只供单测使用。
 #![cfg_attr(not(target_os = "windows"), allow(dead_code, unused_imports))]
 
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 // macOS 的 app 路径解析收敛在本模块内（`macos_workbuddy_app_path_*`），不再回引 auth_file。
@@ -76,6 +77,14 @@ pub use self::windows::windows_default_app_path;
 pub(crate) use self::windows::windows_tasklist_image_rows;
 #[cfg(target_os = "windows")]
 pub use self::windows::windows_workbuddy_exe_path;
+#[cfg(target_os = "windows")]
+pub use self::windows::{windows_cached_workbuddy_app_path, windows_default_app_path_installed};
+// 客户端安装位置（issue #74 / T12）：手动指定 + 解析链 + 立即生效写入。
+// 两个宿主都无条件调用，因此不按平台收窄；非 Windows 上解析链回落到各自模块。
+pub use self::windows::{
+    client_paths_overview, reset_client_path, set_client_path, ClientPathSource,
+    MANUAL_STALE_MESSAGE, MANUAL_UNUSABLE_MESSAGE,
+};
 // 行结构在非 Windows 上也参与解析单测，必须无条件导出。
 pub(crate) use self::windows::WindowsProcessRow;
 // 关进程前的自我保护（fail-closed）：三条 CodeBuddy 关闭路径与 WorkBuddy 共用同一份判定。
@@ -323,6 +332,63 @@ pub(crate) fn is_crashpad_helper_name(name: &str) -> bool {
     image_name_from_path_str(name)
         .to_ascii_lowercase()
         .contains("crashpad_handler")
+}
+
+/// 状态接口用的「WorkBuddy 应用路径」：**只读缓存，绝不触发探测**（issue #73 / T14）。
+///
+/// 为什么要单独一条入口：`auth_file::workbuddy_app_path` 会走完整探测链——起 PowerShell
+/// 问注册表（秒级）、按进程路径取 exe、扫各盘符常见目录。页头每几秒查一次状态，每条查询
+/// 都把这条链跑一遍，用户看到的就是「5 分钟里几十个 PowerShell 进程」。
+/// 这里只做 `stat`：
+/// - 手动指定（`client_paths.json`，T12）优先：用户明确指认的路径最权威；
+/// - 否则读上次成功解析到的缓存文件（`workbuddy_exe.json`）；
+/// - 都没有就返回 `None`：状态接口因此报空 `appPath`，由 `installed` 与显式「重新检测」
+///   （`open_client` / `client_paths` 仍走完整探测链）补齐。
+///
+/// **不能拿它当启动路径**：`launcher` / 切换账号/ 诊断要的是「现在真实存在的路径」，
+/// 继续用 `auth_file::workbuddy_app_path`（会探测并在命中时刷新缓存）。
+pub fn cached_workbuddy_app_path(variant: WbVariant) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        self::windows::windows_cached_workbuddy_app_path(variant)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // macOS 的自动解析会跑 `mdfind` / `pgrep`：同样只留给显式动作。
+        if let Some(manual) = crate::modules::config::manual_workbuddy_path(variant) {
+            return Some(manual);
+        }
+        crate::modules::config::load_workbuddy_exe_cache(variant)
+            .filter(|cached| self::macos::is_app_bundle(cached))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Some(manual) = crate::modules::config::manual_workbuddy_path(variant) {
+            return Some(manual);
+        }
+        let default = variant.linux_app_path();
+        default.is_file().then_some(default)
+    }
+}
+
+/// 默认安装路径是否存在（`stat` 一次，毫秒级），状态接口的 `installed` 用它兜底。
+///
+/// 「默认路径」是各平台最常见的那一处（Windows `%LOCALAPPDATA%\Programs\<Name>\<Name>.exe`、
+/// macOS `/Applications/<Name>.app`、Linux 约定路径）。装在自定义目录的机器上这里会是
+/// `false`，但缓存命中时状态接口的 `installed` 仍为真——两者取或，见 `api_status`。
+pub fn default_app_path_installed(variant: WbVariant) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        self::windows::windows_default_app_path_installed(variant)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        variant.macos_default_app_path().exists()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        variant.linux_app_path().is_file()
+    }
 }
 
 /// WorkBuddy 是否在运行（按档位判定，两档位互不命中）。Windows 的 tasklist 假阴性兜底见 `windows_workbuddy_running`（tasklist 优先，仅未命中时才起 PowerShell，3s 预算，失败即回落）。

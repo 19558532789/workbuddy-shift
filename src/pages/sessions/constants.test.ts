@@ -2,7 +2,92 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { SessionGroupClient } from "@/lib/types";
 
-import { CLIENTS, readSessionClientPreference, persistSessionClient, visibleClients } from "./constants";
+import {
+  CLIENTS,
+  DEFAULT_SESSION_PAGE_SIZE,
+  PAGE_SIZE,
+  SESSION_PAGE_SIZE_OPTIONS,
+  readSessionClientPreference,
+  readSessionPageSize,
+  persistSessionClient,
+  setSessionPageSize,
+  visibleClients,
+} from "./constants";
+
+/**
+ * 会话每页偏好（Q21）：8 / 16 / 24 / 全部。
+ *
+ * 与客户端偏好同一套断言口径：缺省回默认、非法值回默认、读写原文一致、写入广播事件。
+ * 键名是跨版本契约（改名 = 用户的「每页 24 条」被静默丢弃），所以单独钉死。
+ */
+describe("会话每页偏好（readSessionPageSize / setSessionPageSize）", () => {
+  const store = new Map<string, string>();
+  const originalLocalStorage = globalThis.localStorage;
+  const originalWindow = globalThis.window;
+  const STORAGE_KEY = "workbuddy-shift.sessions.page-size";
+  const EVENT_NAME = "workbuddy-shift:sessions-page-size-changed";
+
+  const fakeLocalStorage = {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, val: string) => {
+      store.set(key, String(val));
+    },
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+    clear: () => store.clear(),
+    get length() {
+      return store.size;
+    },
+    key: (index: number) => Array.from(store.keys())[index] ?? null,
+  };
+
+  beforeEach(() => {
+    store.clear();
+    Object.defineProperty(globalThis, "localStorage", { value: fakeLocalStorage, writable: true, configurable: true });
+    Object.defineProperty(globalThis, "window", { value: new EventTarget(), writable: true, configurable: true });
+  });
+
+  afterEach(() => {
+    store.clear();
+    Object.defineProperty(globalThis, "localStorage", { value: originalLocalStorage, writable: true, configurable: true });
+    Object.defineProperty(globalThis, "window", { value: originalWindow, writable: true, configurable: true });
+  });
+
+  it("选项是 8 / 16 / 24 / 全部，默认 8 条（= 改造前写死的值）", () => {
+    expect(SESSION_PAGE_SIZE_OPTIONS).toEqual([8, 16, 24, "all"]);
+    expect(DEFAULT_SESSION_PAGE_SIZE).toBe(8);
+    expect(DEFAULT_SESSION_PAGE_SIZE).toBe(PAGE_SIZE);
+    expect(readSessionPageSize()).toBe(8);
+  });
+
+  it("四个合法档位都能原样读回", () => {
+    for (const size of SESSION_PAGE_SIZE_OPTIONS) {
+      store.set(STORAGE_KEY, String(size));
+      expect(readSessionPageSize()).toBe(size);
+    }
+  });
+
+  it("非法值一律回退 8 条（不让一个怪值把列表切成上百页）", () => {
+    for (const invalid of ["1", "0", "50", "ALL", "all ", "", "{}", "null", "-8", "8.5"]) {
+      store.set(STORAGE_KEY, invalid);
+      expect(readSessionPageSize()).toBe(8);
+    }
+  });
+
+  it("setSessionPageSize 落盘原文并通知同页订阅者", () => {
+    const handler = vi.fn();
+    globalThis.window.addEventListener(EVENT_NAME, handler);
+    try {
+      setSessionPageSize("all");
+      expect(store.get(STORAGE_KEY)).toBe("all");
+      expect(readSessionPageSize()).toBe("all");
+      expect(handler).toHaveBeenCalledTimes(1);
+    } finally {
+      globalThis.window.removeEventListener(EVENT_NAME, handler);
+    }
+  });
+});
 
 /**
  * 会话页「记住上次选的客户端」（P-01 合入的 PR #32）单测。

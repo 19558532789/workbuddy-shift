@@ -8,6 +8,7 @@ use axum::Json;
 
 use crate::api::*;
 use serde_json::Value;
+use wb_shift_core::modules::variant::WbVariant;
 use wb_shift_core::modules::*;
 
 pub(crate) async fn api_credits(Json(body): Json<Value>) -> Response {
@@ -143,15 +144,46 @@ pub(crate) async fn api_refresh_token(Json(body): Json<Value>) -> Response {
     json_ok(refresh::refresh_result_meta(&fresh))
 }
 
-/// POST /api/keepalive/run —— 手动串行续期所有可处理账号。
-pub(crate) async fn api_run_keepalive_now() -> Response {
+/// POST /api/keepalive/run —— 手动串行续期可处理账号。
+///
+/// `variant` 是**可选作用范围**（Q19），与 Tauri 命令 `run_keepalive_now` 参数同形：
+/// - 不传 / `null` / 空串 = 全量账号库（旧调用方行为不变，后台轮次也走这条）；
+/// - `cn` / `ai` = 只续该档位，供账号页「续期当前档位（N）」使用。
+///
+/// body 允许缺失（`Option<Json<..>>`）：改造前这个端点是**无请求体**的 POST，
+/// 老客户端仍会这么调。非法档位一律 400，不静默回落国内版。
+///
+/// 响应体是 core `refresh::run_keepalive_now` 的 **JSON 原样透传**（不投影、不裁剪）：
+/// Q7 的 `reason` / `runningSinceMs` / `runningForMs` / `lockError` 与 Tauri 命令
+/// `run_keepalive_now` 逐字段同形，加字段不需要动这一层。
+pub(crate) async fn api_run_keepalive_now(body: Option<Json<KeepaliveRunRequest>>) -> Response {
+    let scope = match keepalive_scope(
+        body.as_ref()
+            .and_then(|Json(request)| request.variant.as_deref()),
+    ) {
+        Ok(scope) => scope,
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
     // 浏览器断开也继续落盘，避免在上游已轮换、账号库尚未更新时取消刷新。
-    match tokio::spawn(refresh::run_keepalive_now()).await {
+    match tokio::spawn(refresh::run_keepalive_now(scope)).await {
         Ok(summary) => json_ok(summary),
         Err(error) => json_err(
             format!("续期任务中断：{error}"),
             StatusCode::INTERNAL_SERVER_ERROR,
         ),
+    }
+}
+
+/// 把请求体里的档位字符串解析成 core 的作用范围。
+///
+/// 缺省 / 空串 → `None`（全量）。文案与 Tauri 侧 `keepalive_scope`
+/// （`src-tauri/src/commands/stats.rs`）**逐字一致**，措辞同 `WbVariant::parse_submitted`。
+fn keepalive_scope(raw: Option<&str>) -> Result<Option<WbVariant>, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(value) => WbVariant::parse_strict(value)
+            .map(Some)
+            .ok_or_else(|| format!("未知的档位：{value}（只接受 cn / ai）")),
     }
 }
 

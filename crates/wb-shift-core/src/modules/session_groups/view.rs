@@ -457,19 +457,22 @@ pub(super) fn ide_flavor(variant: WbVariant) -> codebuddy_ide_session::IdeFlavor
     }
 }
 
-pub(super) fn group_payload(
+/// 装配一个组的成员视图并按稳定顺序排好（账号 id → uid → 成员 id）。
+///
+/// 抽成独立函数是因为**组详情**与**分歧差异**（[`divergence_diff_at`]）必须用同一份装配：
+/// 两处各自读一遍正文时，分支索引与「多出几条」就可能来自两次不同的读取（文件在两次之间
+/// 被客户端改写过），用户会看到「分支 2 · 多 3 条」点开却是另一份内容。
+pub(super) fn member_views(
     context: &PayloadContext<'_>,
     group: &LinkGroup,
     accounts: &[Value],
     cache: &mut HashMap<(String, String), Arc<Vec<Value>>>,
-    include_detail: bool,
-) -> Value {
+) -> Vec<MemberView> {
     let PayloadContext {
         client,
-        scope,
-        paths,
         member_paths,
         project_index,
+        ..
     } = *context;
     let root = client.data_root();
     let spec = client.store_spec();
@@ -532,13 +535,34 @@ pub(super) fn group_payload(
             .then_with(|| left.member.uid.cmp(&right.member.uid))
             .then_with(|| left.member.member_id.cmp(&right.member.member_id))
     });
+    views
+}
 
-    let active = views
+/// `active` 成员在 [`member_views`] 结果里的下标（顺序与视图一致）。
+pub(super) fn active_indices(views: &[MemberView]) -> Vec<usize> {
+    views
         .iter()
         .enumerate()
         .filter(|(_, view)| view.member.state == MemberState::Active)
         .map(|(index, _)| index)
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+pub(super) fn group_payload(
+    context: &PayloadContext<'_>,
+    group: &LinkGroup,
+    accounts: &[Value],
+    cache: &mut HashMap<(String, String), Arc<Vec<Value>>>,
+    include_detail: bool,
+) -> Value {
+    let PayloadContext {
+        client,
+        scope,
+        paths,
+        ..
+    } = *context;
+    let mut views = member_views(context, group, accounts, cache);
+    let active = active_indices(&views);
     let mut matrix: HashMap<(usize, usize), (SyncVerdict, String)> = HashMap::new();
     // 基线备忘：组矩阵是 `active × active`，一对成员被正反各读一次，且多个成员对常共享
     // 同一份基线文件（本机真实库 6118 次查询只对应 1085 份文件）。备忘只活到本组装配结束，
@@ -647,11 +671,8 @@ pub(super) fn group_payload(
         result["contentRepairs"] = repairs;
     }
     if include_detail {
-        if let Some(divergence) = divergence {
-            result["divergence"] = json!({
-                "commonMemberIds": divergence.common.iter().map(|&index| &views[index].member.member_id).collect::<Vec<_>>(),
-                "branches": divergence.branches.iter().map(|branch| branch.iter().map(|&index| &views[index].member.member_id).collect::<Vec<_>>()).collect::<Vec<_>>(),
-            });
+        if let Some(divergence) = &divergence {
+            result["divergence"] = divergence_payload(&views, divergence);
         }
         let member_payloads = views.iter().map(|view| {
             let mut payload = json!({
@@ -689,6 +710,245 @@ pub(super) fn group_payload(
         result["addTargets"] = json!(target_options);
     }
     result
+}
+
+/// 一个成员正文的「比较口径行数」（= 逐行记录数）。
+///
+/// 与 [`common_base_branches`] 用的是同一份 `comparable_line_digests`：条数必须与「是不是
+/// 共同旧版的前缀」同一口径，否则会出现「共同旧版 12 条，分支却显示多 0 条」这种自相矛盾的
+/// 展示（比较口径会把「末条 assistant 归一」算成同一条，存储口径不会）。
+pub(super) fn comparable_line_count(content: &ContentState) -> Option<usize> {
+    match content {
+        ContentState::Ready(snapshot) => Some(snapshot.normalized.comparable_line_digests.len()),
+        _ => None,
+    }
+}
+
+/// 组级分歧载荷：共同旧版的成员与行数，以及每条独立分支的成员与「比共同旧版多几行」。
+///
+/// 只在 [`common_base_branches`] 已判定分歧时调用（见 [`group_payload`]），因此**正常组的
+/// 载荷零增长**：根本没有 `divergence` 键，也就没有 `commonLines` / `branchExtraLines`。
+///
+/// `branchExtraLines` 与 `branches` **按下标一一对应**：`branches` 是稳定契约里的
+/// `string[][]`（前端、演示数据与既有序列化都按「字符串数组的数组」消费），把它改成对象数组
+/// 属于契约迁移，不在本次范围内；新增一个平行数组既能给出条数，又不改变既有形状。
+fn divergence_payload(views: &[MemberView], divergence: &CommonBaseBranches) -> Value {
+    let common_lines = divergence
+        .common
+        .first()
+        .and_then(|&index| comparable_line_count(&views[index].content));
+    let branch_extra_lines = divergence
+        .branches
+        .iter()
+        .map(|branch| {
+            let lines = branch
+                .first()
+                .and_then(|&index| comparable_line_count(&views[index].content));
+            match (lines, common_lines) {
+                (Some(lines), Some(common)) => lines.saturating_sub(common),
+                _ => 0,
+            }
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "commonMemberIds": divergence.common.iter().map(|&index| &views[index].member.member_id).collect::<Vec<_>>(),
+        "commonLines": common_lines,
+        "branches": divergence.branches.iter().map(|branch| branch.iter().map(|&index| &views[index].member.member_id).collect::<Vec<_>>()).collect::<Vec<_>>(),
+        "branchExtraLines": branch_extra_lines,
+    })
+}
+
+/// 某成员相对共同旧版多出的记录（`get_group_divergence_diff` 的只读实现）。
+///
+/// 入参是 `client` / `variantScope`（与其它组命令同形）+ `groupId` + `memberId`。
+/// 只读：不写任何文件、不发网络请求、不改缓存以外的状态；差异条数直接来自
+/// [`common_base_branches`] 认定的分支（与组徽标同一个判定），不做第二套口径。
+pub fn divergence_diff(
+    client: SessionClient,
+    scope: Option<WbVariant>,
+    group_id: &str,
+    member_id: &str,
+) -> Result<Value, String> {
+    divergence_diff_at(
+        &client.store_paths(),
+        &SessionPaths::for_variant,
+        client,
+        scope,
+        group_id,
+        member_id,
+    )
+}
+
+/// [`divergence_diff`] 的显式路径版本（用例注入临时数据根，与 [`detail_at`] 同一套做法）。
+pub(crate) fn divergence_diff_at(
+    paths: &SessionPaths,
+    member_paths: MemberPaths<'_>,
+    client: SessionClient,
+    scope: Option<WbVariant>,
+    group_id: &str,
+    member_id: &str,
+) -> Result<Value, String> {
+    client.validate_scope(scope)?;
+    let store = match session_link::load_store(paths) {
+        StoreState::Ready(store) => store,
+        StoreState::Missing => return Err("会话关联组不存在".to_string()),
+        StoreState::Unavailable(reason) => {
+            return Err(super::maintenance::store_unavailable_reason(&reason));
+        }
+    };
+    let group = store
+        .groups
+        .iter()
+        .find(|group| group.id == group_id && group_is_in_scope(client, scope, group))
+        .ok_or_else(|| "会话关联组不存在或不属于当前客户端".to_string())?;
+    let accounts = account::load_accounts_at(&account::accounts_file_in(&paths.store_root));
+    let project_index = build_project_index(client, &[group], member_paths);
+    let context = PayloadContext {
+        client,
+        scope,
+        paths,
+        member_paths,
+        project_index: &project_index,
+    };
+    let mut cache = HashMap::new();
+    let views = member_views(&context, group, &accounts, &mut cache);
+    let active = active_indices(&views);
+    let divergence = common_base_branches(&views, &active)
+        .ok_or_else(|| "该组没有可解释的内容分支".to_string())?;
+    let index = views
+        .iter()
+        .position(|view| view.member.member_id == member_id)
+        .ok_or_else(|| "该成员不属于这个会话组".to_string())?;
+    let is_common = divergence.common.contains(&index);
+    let branch_index = divergence
+        .branches
+        .iter()
+        .position(|branch| branch.contains(&index));
+    if !is_common && branch_index.is_none() {
+        return Err("该成员不在该组的内容分支里（可能已失效或已被替代）".to_string());
+    }
+    let common_lines = divergence
+        .common
+        .first()
+        .and_then(|&index| comparable_line_count(&views[index].content))
+        .unwrap_or(0);
+    let member_lines = comparable_line_count(&views[index].content).unwrap_or(common_lines);
+    let extra_lines = if is_common {
+        0
+    } else {
+        member_lines.saturating_sub(common_lines)
+    };
+    let mut records = Vec::new();
+    let mut truncated = false;
+    // 只有独立分支才有「多出的记录」：共同旧版本人一条都不多，直接返回空列表，
+    // 前端据此显示「本份多 0 条」而不是去展开一份空差异。
+    let mut unsupported_reason: Option<String> = None;
+    if !is_common {
+        match diff_text(&context, group, &views[index].member) {
+            Some(text) => {
+                match graph::extra_records(&text, common_lines, member_lines) {
+                    Some((extra, cut)) => {
+                        records = extra;
+                        truncated = cut;
+                    }
+                    // 行数与比较口径对不上（正文在这次读取与上面那次之间被改写，或客户端把
+                    // 多条记录塞进一行）：条数照常给出，但不逐条展开——宁可少说，也不拿
+                    // 错位的行渲染成「多出来的记录」。
+                    None => {
+                        unsupported_reason =
+                            Some("正文逐行口径不一致，暂时无法逐条展开".to_string())
+                    }
+                }
+            }
+            None => unsupported_reason = Some(diff_unavailable_reason(client)),
+        }
+    }
+    let mut result = json!({
+        "client": client.as_str(),
+        "groupId": group_id,
+        "memberId": member_id,
+        "isCommonBase": is_common,
+        "branchIndex": branch_index,
+        "commonLines": common_lines,
+        "extraLines": extra_lines,
+        "records": records,
+        "truncated": truncated,
+    });
+    if let Some(reason) = unsupported_reason {
+        result["reason"] = Value::String(reason);
+    }
+    Ok(result)
+}
+
+/// 差异逐条展开不可用时的原因文案（按客户端说明「为什么没有逐条」）。
+fn diff_unavailable_reason(client: SessionClient) -> String {
+    match client {
+        SessionClient::Workbuddy => "正文读取失败，暂时无法逐条展开".to_string(),
+        _ => "该客户端的会话正文按消息分文件存放，暂不支持逐条展开；差异条数仍然可读".to_string(),
+    }
+}
+
+/// 只为「分歧差异」重读一次成员正文全文（只读、不写盘、不进列表缓存）。
+///
+/// 为什么必须重读：列表/详情用的 [`super::graph::read_list_snapshot`] 会把 `text` 清空，
+/// 只留下摘要与条数（上百个组 × MB 级正文不可能常驻内存）。而差异展开要的正是被清掉的
+/// 那几行原文，因此这里按**与判定同一套遮蔽口径**重读一次，且不写入缓存——写缓存会把
+/// 全文留下，等于把刚省下的内存又花回去。
+fn diff_text(
+    context: &PayloadContext<'_>,
+    group: &LinkGroup,
+    member: &LinkMember,
+) -> Option<String> {
+    let PayloadContext {
+        client,
+        member_paths,
+        project_index,
+        ..
+    } = *context;
+    let mask = GroupMask::of(group);
+    let state = match client {
+        SessionClient::Workbuddy => {
+            let variant = session_link::member_variant(group, member);
+            let paths = member_paths(variant);
+            let path = project_body_path(project_index, &paths, variant, &member.session_id)?;
+            session_link::read_content_snapshot_masking_diag(
+                &path,
+                &member.session_id,
+                mask.ids(),
+                session_link::ReadPolicy::Strict,
+            )
+            .0
+        }
+        SessionClient::CodebuddyIde | SessionClient::VscodeExt | SessionClient::Jetbrains => {
+            if client == SessionClient::CodebuddyIde {
+                if let Some((_, _, _, state)) = codebuddy_ide_session::member_snapshot(member) {
+                    return ready_text(state);
+                }
+            }
+            let root = client.data_root();
+            let spec = client.store_spec();
+            match (root.as_ref(), spec) {
+                (Some(root), Some(spec)) => vscode_session_sync::session_location_and_content(
+                    spec,
+                    root,
+                    &member.uid,
+                    &member.session_id,
+                )
+                .map(|location| location.content)
+                .unwrap_or(ContentState::Missing),
+                _ => ContentState::Unavailable("未找到客户端会话数据目录".to_string()),
+            }
+        }
+    };
+    ready_text(state)
+}
+
+/// 正文快照里的全文（不可读 / 缺失时 `None`）。
+fn ready_text(state: ContentState) -> Option<String> {
+    match state {
+        ContentState::Ready(snapshot) if !snapshot.text.is_empty() => Some(snapshot.text),
+        _ => None,
+    }
 }
 
 /// 成员正文路径：优先用本次装配开头扫好的 [`ProjectIndexMap`]（O(1) 查表）。
@@ -1215,6 +1475,20 @@ mod tests {
                 group_id,
             )
             .expect("组详情应可读")
+        }
+
+        /// 走生产同一条只读链路（`divergence_diff_at` 只把数据根换成临时目录）。
+        fn diff(&self, group_id: &str, member_id: &str) -> Result<Value, String> {
+            let paths = self.paths.clone();
+            let resolve = move |_: WbVariant| paths.clone();
+            divergence_diff_at(
+                &self.paths,
+                &resolve,
+                SessionClient::Workbuddy,
+                None,
+                group_id,
+                member_id,
+            )
         }
     }
 
@@ -1836,6 +2110,257 @@ mod tests {
             .to_string();
         assert_eq!(excerpt.chars().count(), 120, "摘要应截到约 120 字");
         assert!(excerpt.chars().all(|ch| ch == '会'), "截断不得破坏字符边界");
+    }
+
+    // -----------------------------------------------------------------------
+    // 会话分歧（issue #75 / T06 / T07）
+    // -----------------------------------------------------------------------
+
+    /// 三条记录的共同旧版 + 两条各自追加的独立分支（**3 成员两支**的标准现场）。
+    ///
+    /// 返回 `(sandbox, 组 id)`：成员顺序按账号 id 排序后是 `m-common` / `m-a` / `m-b`。
+    fn sandbox_with_two_branches(name: &str) -> Sandbox {
+        let sandbox = Sandbox::new(name);
+        sandbox.create_sessions_table();
+        let common = vec![
+            r#"{"type":"user","text":"共同的问题"}"#.to_string(),
+            r#"{"type":"message","role":"assistant","text":"共同的回答"}"#.to_string(),
+            r#"{"type":"user","text":"共同追问"}"#.to_string(),
+        ];
+        let mut branch_a = common.clone();
+        branch_a.push(r#"{"type":"message","role":"assistant","text":"A 的独家回答"}"#.to_string());
+        let mut branch_b = common.clone();
+        branch_b.push(r#"{"type":"user","text":"B 的独家问题"}"#.to_string());
+        branch_b.push(r#"{"type":"message","role":"assistant","text":"B 的独家回答"}"#.to_string());
+        for (_member_id, uid, session_id, lines) in [
+            ("m-common", "uid-common", "session-common", &common),
+            ("m-a", "uid-a", "session-a", &branch_a),
+            ("m-b", "uid-b", "session-b", &branch_b),
+        ] {
+            sandbox.add_session_row(session_id, uid, 1000);
+            sandbox.write_body(session_id, lines);
+        }
+        sandbox.seed_group(
+            "g-1",
+            vec![
+                member("m-common", "uid-common", "session-common"),
+                member("m-a", "uid-a", "session-a"),
+                member("m-b", "uid-b", "session-b"),
+            ],
+        );
+        sandbox
+    }
+
+    /// 组详情必须给出「共同旧版几条、每条分支多几条」：这是成员行上「本份多 3 条」的来源。
+    #[test]
+    fn divergence_payload_reports_common_and_branch_line_counts() {
+        let sandbox = sandbox_with_two_branches("divergence-counts");
+        let detail = sandbox.detail("g-1");
+        let divergence = &detail["divergence"];
+        assert_eq!(
+            divergence["commonLines"].as_u64(),
+            Some(3),
+            "共同旧版应为 3 条：{detail}"
+        );
+        assert_eq!(
+            divergence["commonMemberIds"]
+                .as_array()
+                .map(|ids| ids.iter().filter_map(Value::as_str).collect::<Vec<_>>()),
+            Some(vec!["m-common"]),
+            "共同旧版成员必须只有 m-common：{detail}"
+        );
+        assert_eq!(
+            divergence["branches"].as_array().map(Vec::len),
+            Some(2),
+            "应有两条独立分支：{detail}"
+        );
+        // 排序后分支顺序 = 账号 id 顺序：m-a（+1）在前、m-b（+2）在后。
+        assert_eq!(
+            divergence["branchExtraLines"]
+                .as_array()
+                .map(|items| items.iter().filter_map(Value::as_u64).collect::<Vec<_>>()),
+            Some(vec![1, 2]),
+            "分支多出的条数必须按 `branches` 的下标一一对应：{detail}"
+        );
+        assert_eq!(detail["summaryStatus"].as_str(), Some("diverge"));
+    }
+
+    /// 正常组（内容一致 / 仅落后）的载荷零增长：没有 `divergence` 键，也就没有条数字段。
+    ///
+    /// 用**序列化后的整段文本**断言，而不是只查一个键：载荷体积的担忧是「多下发字段」，
+    /// 只有序列化结果能证明这一点。
+    #[test]
+    fn healthy_group_payload_has_no_divergence_payload() {
+        let sandbox = Sandbox::new("divergence-absent");
+        sandbox.create_sessions_table();
+        let lines = vec![
+            r#"{"type":"user","text":"同一个问题"}"#.to_string(),
+            r#"{"type":"message","role":"assistant","text":"同一个回答"}"#.to_string(),
+        ];
+        for (_member_id, uid, session_id) in
+            [("m-a", "uid-a", "session-a"), ("m-b", "uid-b", "session-b")]
+        {
+            sandbox.add_session_row(session_id, uid, 1000);
+            sandbox.write_body(session_id, &lines);
+        }
+        sandbox.seed_group(
+            "g-1",
+            vec![
+                member("m-a", "uid-a", "session-a"),
+                member("m-b", "uid-b", "session-b"),
+            ],
+        );
+
+        let detail = sandbox.detail("g-1");
+        assert_eq!(detail["summaryStatus"].as_str(), Some("latest"));
+        let serialized = serde_json::to_string(&detail).expect("组详情应可序列化");
+        for key in ["divergence", "commonLines", "branchExtraLines"] {
+            assert!(
+                !serialized.contains(key),
+                "正常组载荷不应出现 `{key}`（零增长）：{serialized}"
+            );
+        }
+    }
+
+    /// 分支成员：返回的是「共同旧版之后」的那几条记录，`{speaker,text}` 形状。
+    #[test]
+    fn divergence_diff_lists_only_the_branch_extra_records() {
+        let sandbox = sandbox_with_two_branches("diff-branch");
+        let diff = sandbox.diff("g-1", "m-b").expect("分歧差异应可读");
+        assert_eq!(diff["isCommonBase"].as_bool(), Some(false));
+        assert_eq!(diff["commonLines"].as_u64(), Some(3));
+        assert_eq!(diff["extraLines"].as_u64(), Some(2));
+        assert_eq!(diff["truncated"].as_bool(), Some(false));
+        let records = diff["records"].as_array().expect("records 必须是数组");
+        assert_eq!(records.len(), 2, "只有分支追加的两条：{diff}");
+        assert_eq!(records[0]["speaker"].as_str(), Some("用户"));
+        assert_eq!(records[0]["text"].as_str(), Some("B 的独家问题"));
+        assert_eq!(records[1]["speaker"].as_str(), Some("助手"));
+        assert_eq!(records[1]["text"].as_str(), Some("B 的独家回答"));
+    }
+
+    /// 共同旧版本人没有「多出的记录」：条数为 0、列表为空，前端据此显示「共同旧版」。
+    #[test]
+    fn divergence_diff_is_empty_for_the_common_version() {
+        let sandbox = sandbox_with_two_branches("diff-common");
+        let diff = sandbox
+            .diff("g-1", "m-common")
+            .expect("共同旧版的差异应可读");
+        assert_eq!(diff["isCommonBase"].as_bool(), Some(true));
+        assert_eq!(diff["commonLines"].as_u64(), Some(3));
+        assert_eq!(diff["extraLines"].as_u64(), Some(0));
+        assert_eq!(diff["records"].as_array().map(Vec::len), Some(0));
+        assert_eq!(diff["branchIndex"], Value::Null);
+    }
+
+    /// 上限：最多 20 条、每条 500 字，超出部分截断并标 `truncated`。
+    #[test]
+    fn divergence_diff_truncates_records_and_long_text() {
+        let sandbox = Sandbox::new("diff-truncated");
+        sandbox.create_sessions_table();
+        let common = vec![r#"{"type":"user","text":"共同旧版"}"#.to_string()];
+        // 第 1 条超过 500 字，随后再追加 24 条，合计 25 条（> 20）。
+        let mut branch = common.clone();
+        branch.push(format!(
+            r#"{{"type":"user","text":"{}"}}"#,
+            "长".repeat(crate::modules::session_groups::graph::DIFF_MAX_CHARS + 40)
+        ));
+        for index in 0..24 {
+            branch.push(format!(
+                r#"{{"type":"message","role":"assistant","text":"第 {index} 条追加"}}"#
+            ));
+        }
+        // 第三个成员必须构成另一条独立分支，否则识别不出「共同旧版 + 两条分支」。
+        let other = vec![
+            r#"{"type":"user","text":"共同旧版"}"#.to_string(),
+            r#"{"type":"user","text":"另一条分支"}"#.to_string(),
+        ];
+        for (_member_id, uid, session_id, lines) in [
+            ("m-common", "uid-common", "session-common", &common),
+            ("m-a", "uid-a", "session-a", &branch),
+            ("m-b", "uid-b", "session-b", &other),
+        ] {
+            sandbox.add_session_row(session_id, uid, 1000);
+            sandbox.write_body(session_id, lines);
+        }
+        sandbox.seed_group(
+            "g-1",
+            vec![
+                member("m-common", "uid-common", "session-common"),
+                member("m-a", "uid-a", "session-a"),
+                member("m-b", "uid-b", "session-b"),
+            ],
+        );
+
+        let diff = sandbox.diff("g-1", "m-a").expect("分歧差异应可读");
+        assert_eq!(diff["extraLines"].as_u64(), Some(25));
+        let records = diff["records"].as_array().expect("records 必须是数组");
+        assert_eq!(
+            records.len(),
+            crate::modules::session_groups::graph::DIFF_MAX_RECORDS,
+            "条数必须截到上限：{diff}"
+        );
+        assert_eq!(
+            records[0]["text"].as_str().map(|text| text.chars().count()),
+            Some(crate::modules::session_groups::graph::DIFF_MAX_CHARS),
+            "单条文字必须截到上限"
+        );
+        assert_eq!(diff["truncated"].as_bool(), Some(true));
+    }
+
+    /// 成员不属于该组（错 id / 已失效成员）必须报错，不能返回别的成员的内容。
+    #[test]
+    fn divergence_diff_rejects_members_outside_the_group() {
+        let sandbox = sandbox_with_two_branches("diff-outsider");
+        let unknown = sandbox
+            .diff("g-1", "m-not-here")
+            .expect_err("不属于该组的成员必须报错");
+        assert!(unknown.contains("不属于这个会话组"), "{unknown}");
+
+        // 组里混入已失效成员时，`common_base_branches` 整组不认（它只解释「全部成员都活跃」
+        // 的共同旧版 + 独立分支），差异接口必须如实报「没有可解释的分支」，
+        // 而不是把失效成员算成一条分支再返回一份编出来的差异。
+        let mut stale = member("m-stale", "uid-stale", "session-stale");
+        stale.state = MemberState::Stale;
+        sandbox.seed_group(
+            "g-2",
+            vec![
+                member("m-common", "uid-common", "session-common"),
+                member("m-a", "uid-a", "session-a"),
+                member("m-b", "uid-b", "session-b"),
+                stale,
+            ],
+        );
+        let stale_error = sandbox
+            .diff("g-2", "m-stale")
+            .expect_err("失效成员不构成分支，必须报错");
+        assert!(
+            stale_error.contains("没有可解释的内容分支"),
+            "{stale_error}"
+        );
+    }
+
+    /// 没有分歧的组：没有可解释的分支，差异接口必须明确报错而不是编一条空差异。
+    #[test]
+    fn divergence_diff_requires_a_divergent_group() {
+        let sandbox = Sandbox::new("diff-not-divergent");
+        sandbox.create_sessions_table();
+        let lines = vec![r#"{"type":"user","text":"同一个问题"}"#.to_string()];
+        for (_member_id, uid, session_id) in
+            [("m-a", "uid-a", "session-a"), ("m-b", "uid-b", "session-b")]
+        {
+            sandbox.add_session_row(session_id, uid, 1000);
+            sandbox.write_body(session_id, &lines);
+        }
+        sandbox.seed_group(
+            "g-1",
+            vec![
+                member("m-a", "uid-a", "session-a"),
+                member("m-b", "uid-b", "session-b"),
+            ],
+        );
+        let error = sandbox.diff("g-1", "m-a").expect_err("无分歧组必须报错");
+        assert!(error.contains("没有可解释的内容分支"), "{error}");
     }
 }
 

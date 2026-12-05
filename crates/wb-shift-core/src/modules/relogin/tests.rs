@@ -297,6 +297,81 @@ fn same_account_relogin_replaces_credentials_and_clears_markers() {
     );
 }
 
+/// Q27：重登成功必须把 `refreshedAt` 推到**本次登录时刻**，与续期成功路径同一语义。
+///
+/// 只清 `needs_relogin*` 而不动 `refreshedAt` 的后果，就是用户实测的那句「已 66 小时未续期」：
+/// 卡片按上一代凭据的旧时间戳算徽标，刚登录完也显示成很久没续期，用户只能再点一次全量刷新
+/// （那条路径会真的续期一次、顺带把时间戳推上去）。
+///
+/// 注入的 `now` 让断言可钉：写盘记录与返回给前端的 meta 必须是**同一个**时刻，
+/// 旧的 `refreshedAt` 一个字节都不能残留。
+#[test]
+fn relogin_stamps_refreshed_at_with_the_injected_now() {
+    let store = SandboxStore::new();
+    let mut stale = existing_account();
+    // 上一代凭据的续期时刻（66 小时前的量级），必须被覆盖。
+    stale["refreshedAt"] = json!(1_600_000_000_000i64);
+    store.seed(&json!([stale]));
+    let path = store.accounts_path();
+    let now = 1_799_999_000_000i64;
+
+    let record = apply_relogin_at_with_now(&path, "id-a", &collected_same_account(), now)
+        .expect("同账号必须写回");
+
+    // ① 写盘记录的时间戳是本次登录时刻，不是旧值。
+    let saved = store.account("id-a");
+    assert_eq!(
+        saved["refreshedAt"],
+        json!(now),
+        "重登成功后 refreshedAt 必须是本次登录时刻（否则卡片继续显示「已 N 小时未续期」）"
+    );
+    assert_ne!(saved["refreshedAt"], json!(1_600_000_000_000i64));
+
+    // ② 返回给前端的 meta 与写盘记录同一时刻（前端据它重算徽标）。
+    assert_eq!(record["refreshedAt"], json!(now));
+    let meta = account_meta(&record);
+    assert_eq!(meta["refreshedAt"], json!(now));
+    assert_eq!(meta["needsRelogin"], false);
+
+    // ③ 认证状态字段仍然全部清空（本次改动不得把它们写回来）。
+    for key in CLEARED_FIELDS {
+        assert!(
+            saved.get(key).is_none(),
+            "写回成功后必须删键清除 {key}，实际仍存在：{:?}",
+            saved.get(key)
+        );
+        assert!(
+            meta.get(key).is_none(),
+            "meta 不得再带 {key}：{:?}",
+            meta.get(key)
+        );
+    }
+    assert!(
+        meta.get("refreshFailureReason").is_none(),
+        "清掉 refresh_failed_* 后 meta 不得再带失败原因"
+    );
+
+    // ④ 凭据仍是这一代的（时间戳更新不得影响凭据替换）。
+    assert_eq!(saved["access_token"], "new-access");
+    assert_eq!(saved["credentialSource"], "oauth");
+}
+
+/// 重登路径也适用：没有旧 `refreshedAt` 的记录（老账号库）同样补上这一字段。
+#[test]
+fn relogin_adds_refreshed_at_when_the_record_never_had_one() {
+    let (store, path) = store_with_single_account();
+    let now = 1_799_999_500_000i64;
+    assert!(
+        store.account("id-a").get("refreshedAt").is_none(),
+        "用例前提：初始记录没有 refreshedAt"
+    );
+
+    apply_relogin_at_with_now(&path, "id-a", &collected_same_account(), now)
+        .expect("同账号必须写回");
+
+    assert_eq!(store.account("id-a")["refreshedAt"], json!(now));
+}
+
 /// 按 uid 定位（与 `account::find_account` 同口径）：脚本 / 诊断入口传 uid 也能命中同一条。
 #[test]
 fn target_may_be_located_by_uid() {

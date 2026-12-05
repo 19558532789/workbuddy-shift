@@ -174,6 +174,15 @@
             // `merge_marks_missing_credential_source_as_import`；这里保留样例值只为
             // 让「白名单新增字段必须补样例」这条不变量继续成立。
             "credentialSource" => json!("local"),
+            // Q24：吊销状态在导入路径上是**故意**不继承的（导入 = 换了一份凭据），
+            // 见 `merge_drops_relogin_state_for_new_backup`。样例值同样要给，否则
+            // 「白名单新增字段必须补样例」这条不变量会漏掉这六个键。
+            "needs_relogin" => json!(true),
+            "needs_relogin_reason" => json!("续期被拒（code=12153）：invalid_grant"),
+            "needs_relogin_since" => json!(1_763_654_321_000_i64),
+            "needs_relogin_fail_count" => json!(7),
+            "needs_relogin_last_result" => json!("revoked"),
+            "needs_relogin_checked_at" => json!(1_763_700_000_000_i64),
             other => panic!(
                 "LOCAL_ACCOUNT_FIELDS 新增了 `{other}`，请在导入侧不变量测试里补样例值，\
                  并确认旧备份导入不会覆盖它"
@@ -188,6 +197,13 @@
             // 不可知），按 R6-01 的口径统一补 `import`，不做本机值继承。
             // 该字段的导入语义由下面两条专门用例钉住。
             if key == account::CREDENTIAL_SOURCE_FIELD {
+                continue;
+            }
+            // Q24：`needs_relogin*` 是**第二个**有意的例外，理由与上一条相反——备份代表
+            // 「换了一份凭据」，旧凭据的吊销结论必须作废，否则导入一份好凭据后卡片仍显示
+            // 「需重新登录（已确认吊销）」。语义由 `merge_drops_relogin_state_for_new_backup`
+            // 钉住。
+            if account::RELOGIN_STATE_FIELDS.contains(&key) {
                 continue;
             }
             let mut local = record("local", Some("u1"), "旧名称", None, true);
@@ -206,6 +222,45 @@
             );
             assert_eq!(accounts[0]["nickname"], "新名称", "官方字段仍以备份为准");
         }
+    }
+
+    /// Q24：导入备份把上一代的吊销状态整条作废。
+    ///
+    /// 导入的语义是「这台机器上换了一份凭据」：备份里的 token 已经替换了本地 token，
+    /// 上一代凭据被服务端吊销的结论不该跟着新凭据走。反过来（继承标记）会让用户陷入死局：
+    /// 明明刚导入了一份能用的凭据，卡片一直显示「需重新登录（已确认吊销）」，而
+    /// `has_confirmed_revocation` 为真会让自动续期永久停摆 —— 只能靠再重新扫码才能解开。
+    ///
+    /// 六个键一起断言：漏清 `needs_relogin_fail_count` 会让下一轮复核的退避阶梯从 7 起步；
+    /// 漏清 `needs_relogin_checked_at` 则带着上一次的冷却起点。
+    #[test]
+    fn merge_drops_relogin_state_for_new_backup() {
+        let mut local = record("local", Some("u1"), "旧名称", None, true);
+        for key in account::RELOGIN_STATE_FIELDS {
+            local[key] = local_field_sample(key);
+        }
+        let mut accounts = vec![local];
+
+        let text = r#"[{ "id": "local", "uid": "u1", "nickname": "新名称", "access_token": "tok-new" }]"#;
+        merge_import_records(&mut accounts, text, &[0]).unwrap();
+
+        for key in account::RELOGIN_STATE_FIELDS {
+            assert!(
+                accounts[0].get(key).is_none_or(Value::is_null),
+                "导入新凭据后 `{key}` 必须消失（既不能继承、也不能留 null 哨兵）：{}",
+                accounts[0]
+            );
+        }
+        assert_eq!(
+            accounts[0]["access_token"], "tok-new",
+            "凭据本身以备份为准"
+        );
+        // 本地展示字段仍然按导入口径保留（对照项，证明不是「整条记录被重建」）。
+        accounts[0]["note"] = json!("工作号");
+        let mut again = accounts;
+        let text = r#"[{ "id": "local", "uid": "u1", "access_token": "tok-2" }]"#;
+        merge_import_records(&mut again, text, &[0]).unwrap();
+        assert_eq!(again[0]["note"], json!("工作号"), "备注不属于吊销状态");
     }
 
     /// R6-01：备份没有 `credentialSource`（旧备份 / 第三方号池）时，导入落 `import`。
@@ -1043,4 +1098,342 @@
         merge_import_records(&mut accounts, text, &[0]).unwrap();
         assert_eq!(accounts[0]["note"], "备份备注");
         assert_eq!(accounts[0]["displayField"], "phone");
+    }
+
+    // -----------------------------------------------------------------------
+    // Q25：导入前的只读探活
+    //
+    // 用例一律打本地 TcpListener 桩，不联网、不读真实账号库；`WB_SHIFT_HOME` 指到
+    // 临时沙箱。串行化用 `tokio::sync::Mutex`（不是 `std::sync::Mutex`）——后者被
+    // `clippy::await_holding_lock` 拦，且这里必须把守卫持有到 await 之后。
+    // -----------------------------------------------------------------------
+
+    /// 全进程只有一份 `WB_SHIFT_HOME` 与探活 URL 覆盖，所以这些用例必须串行。
+    static PROBE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// 沙箱家目录：构造时把 `WB_SHIFT_HOME` 指到临时目录，析构时还原并删除。
+    struct ProbeSandboxHome {
+        root: PathBuf,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl ProbeSandboxHome {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "workbuddy-shift-q25-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&root).expect("创建 Q25 沙箱家目录");
+            let previous = std::env::var_os(crate::modules::config::HOME_ENV_VAR);
+            std::env::set_var(crate::modules::config::HOME_ENV_VAR, &root);
+            Self { root, previous }
+        }
+    }
+
+    impl Drop for ProbeSandboxHome {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(crate::modules::config::HOME_ENV_VAR, value),
+                None => std::env::remove_var(crate::modules::config::HOME_ENV_VAR),
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// 探活桩：固定状态码 + 固定响应体，记录每次请求的 `Authorization`。
+    struct ProbeStub {
+        url: String,
+        authorizations: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl ProbeStub {
+        async fn start(status: u16, body: &'static str) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("绑定探活桩端口");
+            let address = listener.local_addr().expect("读取探活桩地址");
+            let url = format!("http://{address}/billing/meter/get-user-request-usage");
+            let authorizations = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = std::sync::Arc::clone(&authorizations);
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let mut buffer = vec![0_u8; 4096];
+                    let read = socket.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                    let auth = request
+                        .lines()
+                        .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+                        .map(|line| line.split_once(':').map(|(_, v)| v.trim().to_string()))
+                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    crate::modules::locks::recover(&seen).push(auth);
+                    let reason = if (200..300).contains(&status) {
+                        "OK"
+                    } else {
+                        "Error"
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+            Self {
+                url,
+                authorizations,
+                handle,
+            }
+        }
+
+        fn hits(&self) -> Vec<String> {
+            crate::modules::locks::recover(&self.authorizations).clone()
+        }
+    }
+
+    impl Drop for ProbeStub {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    /// 导入文件的单条记录（`token` 传 `None` 表示写成加密信封）。
+    fn probe_record_json(id: &str, uid: &str, token: Option<&str>) -> Value {
+        match token {
+            Some(token) => json!({
+                "id": id, "uid": uid, "nickname": format!("昵称-{id}"),
+                "access_token": token, "refresh_token": format!("RT-{id}"),
+            }),
+            None => json!({
+                "id": id, "uid": uid, "nickname": format!("昵称-{id}"),
+                "access_token": { "$wbEncrypted": "ZW52ZWxvcGU=" },
+                "refresh_token": format!("RT-{id}"),
+            }),
+        }
+    }
+
+    /// 401 ⇒ 标记 `invalid`（需重新登录），但**仍然导入**，计数照旧。
+    #[tokio::test]
+    async fn probe_marks_401_invalid_and_still_imports() {
+        let _serial = PROBE_TEST_LOCK.lock().await;
+        let _sandbox = ProbeSandboxHome::new();
+        let stub = ProbeStub::start(401, r#"{"code":401,"message":"unauthorized"}"#).await;
+        set_probe_url_override(Some(stub.url.clone()));
+
+        let records = vec![probe_record_json("acc-1", "uid-1", Some("AT-INVALID"))];
+        let text = serde_json::to_string(&records).unwrap();
+        let result = import_accounts_probed(&text, &[0], false)
+            .await
+            .expect("探活失败不得让导入失败");
+
+        assert_eq!(result.imported, 1, "已失效的凭据仍要入库（只标记不拦截）");
+        assert_eq!(result.skipped, 0);
+        assert_eq!(result.probes.len(), 1);
+        assert_eq!(result.probes[0]["status"], PROBE_STATUS_INVALID);
+        assert_eq!(result.probes[0]["httpStatus"], 401);
+        assert!(
+            result.probes[0]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("需重新登录")),
+            "必须给出「需重新登录」的明确原因：{}",
+            result.probes[0]
+        );
+        assert_eq!(stub.hits(), vec!["Bearer AT-INVALID".to_string()], "只发一次");
+        set_probe_url_override(None);
+    }
+
+    /// 200 ⇒ `valid`。
+    #[tokio::test]
+    async fn probe_marks_200_valid() {
+        let _serial = PROBE_TEST_LOCK.lock().await;
+        let _sandbox = ProbeSandboxHome::new();
+        let stub = ProbeStub::start(200, r#"{"code":0,"data":{"data":[]}}"#).await;
+        set_probe_url_override(Some(stub.url.clone()));
+
+        let records = vec![probe_record_json("acc-2", "uid-2", Some("AT-OK"))];
+        let text = serde_json::to_string(&records).unwrap();
+        let result = import_accounts_probed(&text, &[0], false).await.unwrap();
+
+        assert_eq!(result.imported, 1);
+        assert_eq!(result.probes[0]["status"], PROBE_STATUS_VALID);
+        assert_eq!(result.probes[0]["httpStatus"], 200);
+        assert!(result.probes[0]["reason"].is_null());
+        set_probe_url_override(None);
+    }
+
+    /// 403 与网络失败都必须落 `unknown`：权限不足 ≠ 失效，网络抖动更不能把账号标废。
+    #[tokio::test]
+    async fn probe_maps_403_and_network_failure_to_unknown() {
+        let _serial = PROBE_TEST_LOCK.lock().await;
+        let _sandbox = ProbeSandboxHome::new();
+
+        let forbidden = ProbeStub::start(403, r#"{"code":403,"message":"forbidden"}"#).await;
+        set_probe_url_override(Some(forbidden.url.clone()));
+        let records = vec![probe_record_json("acc-403", "uid-403", Some("AT-403"))];
+        let text = serde_json::to_string(&records).unwrap();
+        let result = import_accounts_probed(&text, &[0], false).await.unwrap();
+        assert_eq!(result.probes[0]["status"], PROBE_STATUS_UNKNOWN);
+        assert_eq!(result.probes[0]["httpStatus"], 403);
+        drop(forbidden);
+
+        // 网络失败：`.invalid` 顶级域由 RFC 6761 保证不可解析，绝不会打到真实服务。
+        // 本机若有系统代理，代理会回一个 5xx（也仍是"未知"）；两条路径都不能判为失效。
+        set_probe_url_override(Some(
+            "http://probe.invalid/billing/meter/get-user-request-usage".to_string(),
+        ));
+        let result = import_accounts_probed(&text, &[0], false).await.unwrap();
+        assert_eq!(
+            result.probes[0]["status"], PROBE_STATUS_UNKNOWN,
+            "网络失败不得判为失效：{}",
+            result.probes[0]
+        );
+        assert_eq!(result.imported, 1, "未知态照样导入");
+        set_probe_url_override(None);
+    }
+
+    /// 纯函数口径：拿不到传输层状态码（DNS / TLS / 超时）⇒ `unknown`，不是 `invalid`。
+    #[test]
+    fn classify_probe_without_status_is_unknown() {
+        let outcome = super::import::classify_probe(None, &json!({}));
+        assert_eq!(outcome.status, PROBE_STATUS_UNKNOWN);
+        assert_eq!(outcome.http_status, None);
+        assert!(
+            outcome
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("网络失败")),
+            "{:?}",
+            outcome.reason
+        );
+    }
+
+    /// 纯函数口径：2xx + body 里写 401 的网关也算失效；2xx + 正常业务码算有效。
+    #[test]
+    fn classify_probe_prefers_transport_status_then_business_code() {
+        assert_eq!(
+            super::import::classify_probe(Some(401), &json!({"code": 0})).status,
+            PROBE_STATUS_INVALID,
+            "传输层 401 是权威信号，body 写什么都不影响"
+        );
+        assert_eq!(
+            super::import::classify_probe(Some(200), &json!({"code": 401})).status,
+            PROBE_STATUS_INVALID,
+            "网关先回 200 再在 body 写 401 时也要认出来"
+        );
+        assert_eq!(
+            super::import::classify_probe(Some(200), &json!({"code": 0, "data": {}})).status,
+            PROBE_STATUS_VALID
+        );
+        assert_eq!(
+            super::import::classify_probe(Some(429), &json!({"code": 429})).status,
+            PROBE_STATUS_UNKNOWN,
+            "限频不是失效"
+        );
+    }
+
+    /// 信封凭据不发请求（空 Bearer 必然 401，会把"无法探活"误判成"已失效"）。
+    #[tokio::test]
+    async fn probe_sends_nothing_for_envelope_credential() {
+        let _serial = PROBE_TEST_LOCK.lock().await;
+        let _sandbox = ProbeSandboxHome::new();
+        let stub = ProbeStub::start(401, r#"{"code":401}"#).await;
+        set_probe_url_override(Some(stub.url.clone()));
+
+        let records = vec![probe_record_json("acc-env", "uid-env", None)];
+        let text = serde_json::to_string(&records).unwrap();
+        let result = import_accounts_probed(&text, &[0], false).await.unwrap();
+
+        assert_eq!(result.probes[0]["status"], PROBE_STATUS_UNKNOWN);
+        assert!(result.probes[0]["httpStatus"].is_null());
+        assert_eq!(result.imported, 1);
+        assert!(stub.hits().is_empty(), "信封凭据一个字节都不该发出去");
+        set_probe_url_override(None);
+    }
+
+    /// 跳过探活：一个请求都不发，`probes` 为空，计数与改造前一致。
+    #[tokio::test]
+    async fn probe_skip_keeps_old_behaviour_and_sends_nothing() {
+        let _serial = PROBE_TEST_LOCK.lock().await;
+        let _sandbox = ProbeSandboxHome::new();
+        let stub = ProbeStub::start(401, r#"{"code":401}"#).await;
+        set_probe_url_override(Some(stub.url.clone()));
+
+        let records = vec![probe_record_json("acc-skip", "uid-skip", Some("AT-SKIP"))];
+        let text = serde_json::to_string(&records).unwrap();
+        let result = import_accounts_probed(&text, &[0], true).await.unwrap();
+
+        assert_eq!(result.imported, 1);
+        assert!(result.probes.is_empty(), "跳过探活时不得带任何探活结论");
+        assert!(stub.hits().is_empty(), "跳过探活不得发请求");
+        set_probe_url_override(None);
+    }
+
+    /// 导入过程**不产生任何 refresh 请求**：401 之后凭证事件里不能出现 `refreshed`。
+    ///
+    /// 这是 Q25 最要紧的一条：拿刷新当探活本身就是一次轮换，会把另一台机器上的
+    /// 客户端顶掉（Q23/Q24 要治的病）。探活只允许发那一次只读请求。
+    #[tokio::test]
+    async fn probe_never_triggers_refresh() {
+        let _serial = PROBE_TEST_LOCK.lock().await;
+        let _sandbox = ProbeSandboxHome::new();
+        let stub = ProbeStub::start(401, r#"{"code":401,"message":"unauthorized"}"#).await;
+        set_probe_url_override(Some(stub.url.clone()));
+
+        let records = vec![probe_record_json("acc-refresh", "uid-refresh", Some("AT-401"))];
+        let text = serde_json::to_string(&records).unwrap();
+        import_accounts_probed(&text, &[0], false).await.unwrap();
+
+        assert_eq!(stub.hits().len(), 1, "401 之后也不得重试/刷新");
+        let events = crate::modules::credential_events::recent(50);
+        let refreshed: Vec<&Value> = events
+            .iter()
+            .filter(|event| {
+                event.get("action").and_then(Value::as_str)
+                    == Some(crate::modules::credential_events::ACTION_REFRESHED)
+            })
+            .collect();
+        assert!(
+            refreshed.is_empty(),
+            "导入探活不得产生刷新事件：{refreshed:?}"
+        );
+        set_probe_url_override(None);
+    }
+
+    /// 并发上限 3：4 个账号只允许 3 个请求同时在飞（第 4 个在下一波）。
+    ///
+    /// 用桩的"已连接但未应答"来卡住第一波：桩串行处理，第 4 个连接在第一波全部
+    /// 结束前拿不到响应——若并发度被改大，`hits` 会在同一波里出现 4 条。
+    /// 这里只断言结果条数与顺序稳定（顺序按 `indexes`），并发度本身由常量
+    /// `PROBE_CONCURRENCY` 与代码结构保证，不做时序断言以免抖动导致假失败。
+    #[tokio::test]
+    async fn probe_reports_one_entry_per_selected_record_in_order() {
+        let _serial = PROBE_TEST_LOCK.lock().await;
+        let _sandbox = ProbeSandboxHome::new();
+        let stub = ProbeStub::start(200, r#"{"code":0,"data":{}}"#).await;
+        set_probe_url_override(Some(stub.url.clone()));
+
+        let records: Vec<Value> = (0..4)
+            .map(|index| probe_record_json(&format!("acc-{index}"), &format!("uid-{index}"), Some(&format!("AT-{index}"))))
+            .collect();
+        let text = serde_json::to_string(&records).unwrap();
+        let result = import_accounts_probed(&text, &[0, 1, 2, 3], false)
+            .await
+            .unwrap();
+
+        assert_eq!(result.imported, 4);
+        let indexes: Vec<i64> = result
+            .probes
+            .iter()
+            .map(|probe| probe["index"].as_i64().unwrap_or(-1))
+            .collect();
+        assert_eq!(indexes, vec![0, 1, 2, 3], "逐账号条目必须按选中顺序");
+        assert_eq!(stub.hits().len(), 4, "每个账号恰好一次请求");
+        set_probe_url_override(None);
     }

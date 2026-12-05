@@ -14,10 +14,35 @@ import type {
 
 import { cn } from "@/lib/utils";
 import { DemoAction } from "@/components/demo-action";
-import { ROTATE_NUMBER_FIELDS, RotateNumberKey, formatTime } from "./helpers";
+import {
+  ROTATE_NUMBER_FIELDS,
+  RotateNumberKey,
+  defaultChanges,
+  formatTime,
+  type DefaultFieldSpec,
+} from "./helpers";
 import { AccordionSettingsRow, INSET_PANEL, NumberSettingRow, PANEL_ROW, SettingsGroup } from "./rows";
 import { RestoreDefaultsRow, stripDefaults } from "./restore-defaults";
 import { useConfigAutosave } from "./use-config-autosave";
+
+/**
+ * 本卡负责的「恢复默认」字段（Q22 卡片级确认要逐条列出）。
+ *
+ * 顺序与卡内行顺序一致：确认框读起来就是「从上到下这几行会变」。
+ * 只列本卡真正写回的键（`enabled` + 五个数字），凭据 / 日志 / 状态不在这里。
+ *
+ * R14 T22（2026-12-06）：`active_guard_minutes` 从 UI 下线（不再渲染、不再进本清单）。
+ * 配置字段本身、保存白名单与设置包字段全部保留——旧配置包仍能导入，前端只是不再提供
+ * 这个旋钮；`defaults` 里的该字段仍随整份配置回填（恢复默认照旧把它写回出厂值）。
+ */
+const ROTATE_DEFAULT_FIELDS = [
+  { key: "enabled", label: "启用自动轮换" },
+  { key: "check_interval_minutes", label: "检查间隔" },
+  { key: "cooldown_minutes", label: "切换冷却" },
+  { key: "min_gap_hours", label: "到期差异阈值" },
+  { key: "min_urgency_hours", label: "到期紧迫阈值" },
+  { key: "min_remaining_credits", label: "最小剩余积分" },
+] as const satisfies readonly DefaultFieldSpec[];
 
 /** 自动轮换配置（CodeBuddy CLI）+ 手动检查 + 日志。 */
 export function AutoRotateCard() {
@@ -26,6 +51,14 @@ export function AutoRotateCard() {
     saveErrorMessage: "自动轮换设置保存失败",
     numberFields: ROTATE_NUMBER_FIELDS,
     enabledSuccessTitles: { on: "自动轮换已开启", off: "自动轮换已关闭" },
+    /**
+     * 落盘回包**不含 `defaults`**（那是 `get_*_config` 的增量字段，`save_*` 只回配置本体）。
+     *
+     * 不做这一层合并时，用户改一个数字后卡片就丢了 `defaults`：字段级 ↺ 全部消失、
+     * 「恢复默认」按钮变成禁用（Q22 验收里「每个数字参数旁有 ↺」会在第一次编辑后失效）。
+     * 这里保留上一份 `defaults`，配置本体仍以回读值为准（失败回滚语义不变）。
+     */
+    mergeAdopted: (saved, draft) => ({ ...saved, defaults: saved.defaults ?? draft?.defaults }),
   });
   const { cfg } = autosave;
   const [status, setStatus] = useState<RotateStatus | null>(null);
@@ -177,7 +210,9 @@ export function AutoRotateCard() {
                   description="分钟"
                   value={autosave.numDraft.check_interval_minutes ?? String(cfg.check_interval_minutes)}
                   onChange={(text) => autosave.onNumberChange("check_interval_minutes", text)}
-                  onCommit={(raw) => autosave.onNumberCommit("check_interval_minutes", raw)}
+                  onCommit={(raw, successTitle) => autosave.onNumberCommit("check_interval_minutes", raw, successTitle)}
+                  defaultValue={cfg.defaults?.check_interval_minutes}
+                  disabled={autosave.saving}
                 />
                 <NumberSettingRow
                   className={PANEL_ROW}
@@ -186,7 +221,9 @@ export function AutoRotateCard() {
                   description="分钟"
                   value={autosave.numDraft.cooldown_minutes ?? String(cfg.cooldown_minutes)}
                   onChange={(text) => autosave.onNumberChange("cooldown_minutes", text)}
-                  onCommit={(raw) => autosave.onNumberCommit("cooldown_minutes", raw)}
+                  onCommit={(raw, successTitle) => autosave.onNumberCommit("cooldown_minutes", raw, successTitle)}
+                  defaultValue={cfg.defaults?.cooldown_minutes}
+                  disabled={autosave.saving}
                 />
                 <NumberSettingRow
                   className={PANEL_ROW}
@@ -195,7 +232,9 @@ export function AutoRotateCard() {
                   description="小时"
                   value={autosave.numDraft.min_gap_hours ?? String(cfg.min_gap_hours)}
                   onChange={(text) => autosave.onNumberChange("min_gap_hours", text)}
-                  onCommit={(raw) => autosave.onNumberCommit("min_gap_hours", raw)}
+                  onCommit={(raw, successTitle) => autosave.onNumberCommit("min_gap_hours", raw, successTitle)}
+                  defaultValue={cfg.defaults?.min_gap_hours}
+                  disabled={autosave.saving}
                 />
                 <NumberSettingRow
                   className={PANEL_ROW}
@@ -204,7 +243,9 @@ export function AutoRotateCard() {
                   description="小时"
                   value={autosave.numDraft.min_urgency_hours ?? String(cfg.min_urgency_hours)}
                   onChange={(text) => autosave.onNumberChange("min_urgency_hours", text)}
-                  onCommit={(raw) => autosave.onNumberCommit("min_urgency_hours", raw)}
+                  onCommit={(raw, successTitle) => autosave.onNumberCommit("min_urgency_hours", raw, successTitle)}
+                  defaultValue={cfg.defaults?.min_urgency_hours}
+                  disabled={autosave.saving}
                 />
                 <NumberSettingRow
                   className={cn(PANEL_ROW, "border-b-0")}
@@ -213,8 +254,16 @@ export function AutoRotateCard() {
                   description="低于此值时不切换"
                   value={autosave.numDraft.min_remaining_credits ?? String(cfg.min_remaining_credits)}
                   onChange={(text) => autosave.onNumberChange("min_remaining_credits", text)}
-                  onCommit={(raw) => autosave.onNumberCommit("min_remaining_credits", raw)}
+                  onCommit={(raw, successTitle) => autosave.onNumberCommit("min_remaining_credits", raw, successTitle)}
+                  defaultValue={cfg.defaults?.min_remaining_credits}
+                  disabled={autosave.saving}
                 />
+                {/*
+                  R14 T22（2026-12-06）：`active_guard_minutes` 的输入框已下线。
+                  字段本身仍留在配置、保存白名单与设置包里（导出设置包照样带它、旧包照样能导入），
+                  设置页只是不再提供这个旋钮——容器 / WebUI 形态下「客户端活跃」恒为未运行，
+                  摆出来只会让用户以为调它能影响切号时机。
+                */}
                 <p className="pt-1 text-[13px] leading-5 text-muted-foreground">
                   切换时机：目标账号剩余到期时间少于「紧迫阈值」且比当前账号早超过「差异阈值」，且目标剩余积分不低于「最小剩余积分」。检测到有 CodeBuddy CLI 会话在运行时，本次轮换会跳过并在当日最多提示 5 次；重启 CLI 后新账号才会生效。
                 </p>
@@ -222,6 +271,7 @@ export function AutoRotateCard() {
                   description="把检查间隔、切换冷却与各阈值恢复为出厂默认。"
                   disabled={autosave.saving || !cfg.defaults}
                   onRestore={restoreDefaults}
+                  changes={defaultChanges(ROTATE_DEFAULT_FIELDS, cfg, cfg.defaults)}
                 />
               </div>
             </AccordionSettingsRow>

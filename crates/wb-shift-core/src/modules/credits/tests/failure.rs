@@ -362,7 +362,12 @@
         tokio::task::yield_now().await;
         assert_eq!(resp2["code"], 0);
         assert_eq!(updated2["access_token"], "AT2");
-        assert!(updated2.get("needs_relogin").is_none());
+        // Q24：清标记写的是显式 `null`（不是删键），`null` 与缺键在全部读侧等价。这里按
+        // 「不带真值」断言，把「删键 vs 写空值」这个实现细节从契约里拿掉。
+        assert!(
+            updated2.get("needs_relogin").is_none_or(serde_json::Value::is_null),
+            "401 刷新成功后标记必须清掉：{updated2}"
+        );
         let calls2 = crate::modules::locks::recover(&rec2).clone();
         assert_eq!(calls2.len(), 2);
         assert_eq!(calls2[0].auth.as_deref(), Some("Bearer AT1"));

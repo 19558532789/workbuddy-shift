@@ -2,6 +2,7 @@
 
 use super::parsing::*;
 use super::processes::*;
+use super::shortcuts::{is_absolute_windows_path, windows_shortcut_exe_candidates};
 use super::*;
 
 pub(super) fn windows_path(parts: &[&str]) -> PathBuf {
@@ -79,6 +80,34 @@ pub(super) fn is_workbuddy_exe_file_name(path: &Path, variant: WbVariant) -> boo
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| image_name_from_path_str(&path.to_string_lossy()).to_string());
     is_workbuddy_image_name(&owned, variant)
+}
+
+/// 卸载项 `InstallLocation`（安装目录）→ 候选 exe 路径（纯函数，issue #74 / T11）。
+///
+/// 为什么不直接让 PowerShell 拼：`InstallLocation` 是**目录**，拼装规则必须和缓存校验
+/// 用同一份映像名（`WorkBuddy` / `WorkBuddyAI`），且要能单测「带引号 / 带尾分隔符 /
+/// 相对路径 / 空值」这些真实脏数据。脚本只负责把目录原样打印出来（`IL|` 前缀），
+/// 拼装留在这里。
+///
+/// 只接受**绝对路径**：注册表里偶尔会写相对路径（安装器缺陷），拼出来的东西在当前
+/// 工作目录下可能正好存在同名目录，那不是用户装的客户端。
+pub(super) fn install_location_exe_candidates(location: &str, variant: WbVariant) -> Vec<PathBuf> {
+    let raw = location.trim().trim_matches('"').trim();
+    if raw.is_empty() || !is_absolute_windows_path(raw) {
+        return Vec::new();
+    }
+    let base = raw.trim_end_matches(['\\', '/']);
+    if base.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for name in windows_exe_names(variant) {
+        let candidate = PathBuf::from(format!("{base}\\{}", name.trim()));
+        if !out.iter().any(|existing| existing == &candidate) {
+            out.push(candidate);
+        }
+    }
+    out
 }
 
 #[cfg(target_os = "windows")]
@@ -254,7 +283,9 @@ foreach ($hive in $unHives) {
     if ($icon) { $out += [string]$icon }
     $loc = $_.GetValue('InstallLocation')
     if ($loc) {
-      foreach ($e in @(__APP_EXE_NAMES__)) { $out += [string](Join-Path $loc $e) }
+      # 只打印目录本身（`IL|` 前缀），拼 `<dir>\<Name>.exe` 交给 Rust 侧纯函数：
+      # 拼装规则必须与缓存校验共用同一份映像名，写在脚本里就没法单测脏数据。
+      $out += ('IL|' + [string]$loc)
     }
   }
 }
@@ -283,21 +314,98 @@ pub(super) fn windows_registry_exe_candidates(variant: WbVariant) -> Vec<PathBuf
     parse_windows_registry_path_lines(&stdout, variant)
 }
 
+/// 这条命中来自探测链的哪一级（`client_paths` 接口原样回给前端展示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientPathSource {
+    /// 用户在设置页手动指定（且通过校验）。
+    Manual,
+    /// 运行中进程的可执行文件路径。
+    Process,
+    /// 上次成功解析到的缓存。
+    Cache,
+    /// 注册表（App Paths / Uninstall 的 DisplayIcon 或 InstallLocation）。
+    Registry,
+    /// 开始菜单 / 桌面的 `.lnk`。
+    Shortcut,
+    /// LOCALAPPDATA / Program Files / 各盘符常见目录扫描。
+    Scan,
+    /// 由客户端自己的模块解析（macOS `.app`、IDE 两档位、Linux）。
+    Auto,
+}
+
+impl ClientPathSource {
+    /// 稳定状态码（前端据此显示「来源：快捷方式」这类标签）。
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Process => "process",
+            Self::Cache => "cache",
+            Self::Registry => "registry",
+            Self::Shortcut => "shortcut",
+            Self::Scan => "scan",
+            Self::Auto => "auto",
+        }
+    }
+}
+
 /// Windows：动态查找 WorkBuddy 可执行文件路径。
 ///
-/// 顺序：运行中进程 Path → 上次成功路径缓存 → 注册表 App Paths / Uninstall
-/// （含 WOW6432Node、DisplayIcon）→ LOCALAPPDATA/Program Files 与各盘符常见目录。
+/// 顺序：**手动指定** → 运行中进程 Path → 上次成功路径缓存 → 注册表 App Paths / Uninstall
+/// （含 WOW6432Node、DisplayIcon、InstallLocation）→ 开始菜单 / 桌面快捷方式
+/// → LOCALAPPDATA/Program Files 与各盘符常见目录。
 /// 命中且文件存在则写入缓存；缓存指向丢失文件则丢弃。
+///
+/// **手动指定为什么排第一**（issue #74 / T12）：它是用户**明确指认**的路径，比任何
+/// 猜测都权威；只有它失效（文件已删除）时才静默回退到后面几级，让「客户端被卸载」
+/// 不会把整个流程卡死。
+///
+/// **快捷方式为什么排在注册表之后、目录扫描之前**：它比目录扫描可靠（用户点过的图标
+/// 就是真实路径），但注册表条目更权威（安装器自己写的）；两者都拿不到时，目录扫描只能
+/// 靠「常见目录名」猜。新增来源全部**静默跳过失败**，既有四级顺序的结果不变。
 #[cfg(target_os = "windows")]
-pub fn windows_workbuddy_exe_path(variant: WbVariant) -> Option<PathBuf> {
+pub fn windows_workbuddy_exe_path_with_source(
+    variant: WbVariant,
+) -> Option<(PathBuf, ClientPathSource)> {
+    if let Some(manual) = config::manual_workbuddy_path(variant) {
+        persist_workbuddy_exe(&manual, variant);
+        return Some((manual, ClientPathSource::Manual));
+    }
+
+    // 失败负缓存（issue #73 / T14）：窗口内直接回答「没找到」，不起 PowerShell、
+    // 不扫盘。手动指定在上面已经处理过——它是一次 stat，不受窗口限制（用户刚指认的
+    // 路径必须立刻生效，`client_paths::set_client_path` 也依赖这一点）。
+    if probe_cache::failure_window_active_for(variant) {
+        return None;
+    }
+
+    let found = windows_workbuddy_probe_chain(variant);
+    match found {
+        Some(hit) => {
+            // 探测成功就清掉失败时间戳：留着它只会让下一次「刚失败过」的判断被旧记录污染。
+            probe_cache::clear_probe_failure(variant);
+            Some(hit)
+        }
+        None => {
+            probe_cache::record_probe_failure(variant);
+            None
+        }
+    }
+}
+
+/// 完整探测链：运行中进程 → 缓存 → 注册表 → 快捷方式 → 常见目录扫描。
+///
+/// 与 [`windows_workbuddy_exe_path_with_source`] 拆开是 T14 的要求：入口负责手动指定与
+/// 失败负缓存，这里只回答「探测本身找到了什么」，两者的日志/落盘副作用互不牵连。
+#[cfg(target_os = "windows")]
+fn windows_workbuddy_probe_chain(variant: WbVariant) -> Option<(PathBuf, ClientPathSource)> {
     if let Some(p) = windows_running_workbuddy_exe(variant) {
         persist_workbuddy_exe(&p, variant);
-        return Some(p);
+        return Some((p, ClientPathSource::Process));
     }
 
     if let Some(cached) = config::load_workbuddy_exe_cache(variant) {
         if is_existing_workbuddy_exe(&cached, variant) {
-            return Some(cached);
+            return Some((cached, ClientPathSource::Cache));
         }
         config::clear_workbuddy_exe_cache(variant);
     }
@@ -305,7 +413,15 @@ pub fn windows_workbuddy_exe_path(variant: WbVariant) -> Option<PathBuf> {
     for p in windows_registry_exe_candidates(variant) {
         if is_existing_workbuddy_exe(&p, variant) {
             persist_workbuddy_exe(&p, variant);
-            return Some(p);
+            return Some((p, ClientPathSource::Registry));
+        }
+    }
+
+    // 开始菜单 / 桌面快捷方式：注册表没有条目的绿色版、便携版机器靠这一档。
+    for p in windows_shortcut_exe_candidates(variant) {
+        if is_existing_workbuddy_exe(&p, variant) {
+            persist_workbuddy_exe(&p, variant);
+            return Some((p, ClientPathSource::Shortcut));
         }
     }
 
@@ -325,10 +441,36 @@ pub fn windows_workbuddy_exe_path(variant: WbVariant) -> Option<PathBuf> {
     for p in candidates {
         if is_existing_workbuddy_exe(&p, variant) {
             persist_workbuddy_exe(&p, variant);
-            return Some(p);
+            return Some((p, ClientPathSource::Scan));
         }
     }
     None
+}
+
+/// 只读缓存的应用路径：**不触发任何探测**（状态接口每几秒调用一次）。
+///
+/// 顺序：手动指定（校验通过，见 `config::manual_workbuddy_path`）→ 上次成功路径缓存。
+/// 两处都只做 `stat`，毫秒级；都没有就返回 `None`——状态接口据此报 `appPath: ""`，
+/// 由 `installed` 与「点击重新检测」补齐，不在这里偷偷起 PowerShell。
+#[cfg(target_os = "windows")]
+pub fn windows_cached_workbuddy_app_path(variant: WbVariant) -> Option<PathBuf> {
+    if let Some(manual) = config::manual_workbuddy_path(variant) {
+        return Some(manual);
+    }
+    config::load_workbuddy_exe_cache(variant)
+        .filter(|cached| is_existing_workbuddy_exe(cached, variant))
+}
+
+/// 默认安装路径是否存在（`stat` 一次，毫秒级）。
+#[cfg(target_os = "windows")]
+pub fn windows_default_app_path_installed(variant: WbVariant) -> bool {
+    windows_default_app_path(variant).is_file()
+}
+
+/// 只要路径、不要来源的旧入口（账号页 / 切号 / 启动都走它）。
+#[cfg(target_os = "windows")]
+pub fn windows_workbuddy_exe_path(variant: WbVariant) -> Option<PathBuf> {
+    windows_workbuddy_exe_path_with_source(variant).map(|(path, _)| path)
 }
 
 /// Windows 默认安装路径（探测全失败时的回落，供启动失败文案写出尝试路径）。

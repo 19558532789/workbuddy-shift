@@ -22,14 +22,89 @@ import type { AccountMeta, CredentialConfig } from "@/lib/types";
  */
 
 /**
- * 「删除该账号后重新 OAuth 扫码」——账号真的失效时**唯一**的恢复路径（R6-05 / R6-02 共用）。
+ * 「在账号菜单里点「重新登录」」——账号真的失效时**唯一**的恢复路径（R6-05 / R6-02 共用）。
+ *
+ * R14 T21：原位重登（R13 T1.4）上线后，恢复路径不再是「删号重扫」——那会让用户丢掉
+ * 备注、标记与最近切号记录。账号卡片菜单里就有「重新登录」，写原位入口才和界面对得上。
  *
  * 只在这一处定义：失效提示、凭据 chip 的三种加密说明都要提它，各写一遍必然漂移。
  */
-export const OAUTH_RELOGIN_RECOVERY = "删除该账号后重新 OAuth 扫码";
+export const OAUTH_RELOGIN_RECOVERY = "在账号菜单里点「重新登录」";
 
 /** 「需重新登录 / Token 已过期」chip 的 hover 说明（R6-05）。 */
 export const RELOGIN_RECOVERY_HINT = `若客户端仍可正常使用，请${OAUTH_RELOGIN_RECOVERY}`;
+
+/** 未确认的失效标记文案（改造前逐字一致，不新增任何词）。 */
+export const RELOGIN_LABEL = "需重新登录";
+
+/**
+ * 已确认吊销的文案（Q24 收口）。
+ *
+ * 「已确认吊销」这四个字是**有据可依**的：后端只在 `needsReloginConfirmed` 为真时给它，
+ * 而该标记来自服务端 12153 / `invalid_grant` 的确定性结论 —— 后台确实一次都不会再拿这张
+ * 废票去重放（刷新、复核、重试入队三处闸门都看同一个判据）。它替用户回答了「为什么它一直
+ * 挂在卡片上却从来没变好」：不是还在重试，是修不好了，只能重新登录。
+ *
+ * 括号里而不是逗号后：chip 宽度有限，括号让「需重新登录」这个已知词排在前面，窄卡上被
+ * 截断时读者仍能看懂主干。
+ */
+export const RELOGIN_CONFIRMED_LABEL = "需重新登录（已确认吊销）";
+
+/** Token 过期（还没到「需重新登录」）时的文案。 */
+export const TOKEN_EXPIRED_LABEL = "Token 已过期";
+
+/**
+ * 已确认吊销的 hover 说明：**明确指出不会再自动重试**。
+ *
+ * 与未确认那档的说明必须不同，否则用户看不出「等一下可能会好」和「等多久都不会好」的
+ * 区别 —— 这正是 Q24 之前卡片说不清的地方：「需重新登录」挂了三天，用户以为是网络问题。
+ */
+export const RELOGIN_CONFIRMED_HINT = `服务端已判该账号的登录状态失效，本工具已停止自动续期与重试（不会再试一次）；只有重新登录能恢复。若客户端仍可正常使用，请${OAUTH_RELOGIN_RECOVERY}`;
+
+/** `reloginChipState` 的三种结论；`label` 由它唯一决定，便于单测逐个钉住。 */
+export type ReloginChipReason = "confirmed-revoked" | "unconfirmed" | "expired";
+
+export interface ReloginChipState {
+  label: typeof RELOGIN_CONFIRMED_LABEL | typeof RELOGIN_LABEL | typeof TOKEN_EXPIRED_LABEL;
+  hint: string;
+  reason: ReloginChipReason;
+}
+
+/**
+ * 「需重新登录 / Token 已过期」chip 的状态派生（Q24）；该 chip 不该出现时返回 `null`。
+ *
+ * 判定顺序与理由：
+ *
+ * 1. `needsRelogin && needsReloginConfirmed` → 「需重新登录（已确认吊销）」；
+ * 2. `needsRelogin` 但未确认 → 「需重新登录」（改造前行为，保留一次自愈机会的那一档）；
+ * 3. 尚未到「需重新登录」但 `expiresAt` 已过 → 「Token 已过期」；
+ * 4. 其余 → `null`（不渲染）。
+ *
+ * `needsReloginConfirmed` 缺省（旧后端 / 旧快照）按 `false` 处理：**不能**退化成「带标记
+ * 就是已确认吊销」，那会让老宿主的账号白白少掉一次自动自愈的机会。
+ */
+export function reloginChipState(
+  account: AccountMeta,
+  now: number,
+): ReloginChipState | null {
+  if (account.needsRelogin) {
+    return account.needsReloginConfirmed === true
+      ? {
+          label: RELOGIN_CONFIRMED_LABEL,
+          hint: RELOGIN_CONFIRMED_HINT,
+          reason: "confirmed-revoked",
+        }
+      : { label: RELOGIN_LABEL, hint: RELOGIN_RECOVERY_HINT, reason: "unconfirmed" };
+  }
+  if (typeof account.expiresAt === "number" && account.expiresAt < now) {
+    return {
+      label: TOKEN_EXPIRED_LABEL,
+      hint: RELOGIN_RECOVERY_HINT,
+      reason: "expired",
+    };
+  }
+  return null;
+}
 
 /** 信封（加密）凭据账号的 chip 文案（R6-02）：读不到明文时用它。 */
 export const ENCRYPTED_CREDENTIAL_LABEL = "凭据已加密";

@@ -147,7 +147,7 @@ function HeaderActions({
         {/* 全站唯一的 hero CTA：渐变 + 内侧高光只在这里出现。 */}
         <Button variant="brand" className="h-9 px-3.5" onClick={onAdd}>
           {variant === "ai" ? <ExternalLink /> : <QrCode />}
-          {variant === "ai" ? "OAuth 登录" : "OAuth 扫码添加"}
+          {"OAuth 登录"}
         </Button>
       </DemoAction>
       <AccountBackupActions

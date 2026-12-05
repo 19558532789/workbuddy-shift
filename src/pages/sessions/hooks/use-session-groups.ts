@@ -9,7 +9,7 @@ import {
 } from "@/lib/persisted-preference";
 import type { SessionGroupClient, SessionGroupSummary, WbVariant } from "@/lib/types";
 
-import { groupListCache } from "../constants";
+import { groupListCache, useSessionPageSizeState, type SessionPageSize } from "../constants";
 import {
   filterAndSortGroups,
   groupByProject,
@@ -103,6 +103,8 @@ export interface SessionGroupsController {
   setQuery: (value: string) => void;
   groupMode: SessionGroupMode;
   setGroupMode: (value: SessionGroupMode) => void;
+  /** 每页条目数（设置 → 外观与交互 → 会话每页；`"all"` = 不分页）。 */
+  pageSize: SessionPageSize;
   page: number;
   setPage: (value: number) => void;
   /** 状态筛选 + 搜索之后、分页之前的全部会话组（计数与排序口径都以它为准）。 */
@@ -161,6 +163,8 @@ export function useSessionGroups(
   const [sortOrder, setSortOrder] = usePersistedPreferenceState(SORT_ORDER_PREFERENCE);
   const [query, setQuery] = useState("");
   const [groupMode, setGroupMode] = usePersistedPreferenceState(GROUP_MODE_PREFERENCE);
+  // 每页条数（Q21）：只读订阅，写入由设置页负责；改完设置回列表即刻生效。
+  const [pageSize] = useSessionPageSizeState();
   const [page, setPage] = useState(1);
 
   const listRequestId = useRef(0);
@@ -297,16 +301,17 @@ export function useSessionGroups(
   const sections = useMemo(() => groupByProject(filteredGroups), [filteredGroups]);
 
   const grouped = groupMode === "project";
-  // 分页口径见 `paginateList`：平铺按条目、分组按节（节内条目全给）。
+  // 分页口径见 `paginateList`：平铺按条目、分组按节（节内条目全给），页大小来自偏好。
   const { pageCount, currentPage, visibleGroups, visibleSections, showPagination } = paginateList(
     filteredGroups,
     sections,
     grouped,
     page,
+    pageSize,
   );
 
-  // 筛选/搜索/分组/排序/客户端变化都回到第一页：留在第 3 页看空列表是最常见的困惑。
-  useEffect(() => { setPage(1); }, [statusFilter, sortOrder, query, groupMode, client, scope]);
+  // 筛选/搜索/分组/排序/页大小/客户端变化都回到第一页：留在第 3 页看空列表是最常见的困惑。
+  useEffect(() => { setPage(1); }, [statusFilter, sortOrder, query, groupMode, client, scope, pageSize]);
 
   return {
     groups,
@@ -326,6 +331,7 @@ export function useSessionGroups(
     setQuery,
     groupMode,
     setGroupMode,
+    pageSize,
     page,
     setPage,
     filteredGroups,

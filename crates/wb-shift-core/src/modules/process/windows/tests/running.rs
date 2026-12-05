@@ -200,3 +200,86 @@
             );
         }
     }
+
+    // ------------------------------------------------------------------
+    // Toolhelp32（issue #73 / T15）：不产生子进程的进程枚举
+    //
+    // 判定逻辑本身（映像名过滤、快照优先的决策）在 `toolhelp::tests` 里跨平台覆盖；
+    // 这一组只在 Windows 上跑，测的是「真的调 Win32 时」的耗时与行为。
+    // ------------------------------------------------------------------
+
+    /// 耗时对比：Toolhelp32 快照（新）vs `tasklist` 逐个映像名（旧），并断言单次判定 < 50ms。
+    ///
+    /// 这条用例同时是 T15 的取证入口：`cargo test ... -- --nocapture` 会打印实测毫秒数，
+    /// 直接落进证据 txt。**不依赖本机是否真的装了客户端**（快照与 tasklist 都不看命中）。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn toolhelp_snapshot_is_far_cheaper_than_tasklist_and_under_50ms() {
+        use std::time::Instant;
+
+        // 预热：首次调用含 kernel32 相关初始化，不能算进稳态耗时。
+        let warm = toolhelp::snapshot_image_rows().expect("Toolhelp32 快照必须可用");
+        assert!(!warm.is_empty(), "进程快照至少要包含本进程");
+
+        const ROUNDS: u32 = 3;
+        let started = Instant::now();
+        for _ in 0..ROUNDS {
+            let rows = toolhelp::snapshot_image_rows().expect("Toolhelp32 快照必须可用");
+            assert!(!rows.is_empty());
+        }
+        let toolhelp_ms = started.elapsed().as_secs_f64() * 1000.0 / f64::from(ROUNDS);
+
+        // 旧实现：对每个运行名各起一次 `tasklist`（国内版两个名字）。
+        let started = Instant::now();
+        for exe in windows_process_exe_names(WbVariant::Cn) {
+            let _ = windows_tasklist_image_rows(&exe);
+        }
+        let tasklist_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "[T15] 单次运行判定：Toolhelp32 {toolhelp_ms:.2} ms / tasklist（{} 个映像名）{tasklist_ms:.2} ms",
+            windows_process_exe_names(WbVariant::Cn).len()
+        );
+        assert!(
+            toolhelp_ms < 50.0,
+            "Toolhelp32 单次判定必须 < 50ms（实测 {toolhelp_ms:.2} ms）"
+        );
+        assert!(
+            toolhelp_ms < tasklist_ms,
+            "Toolhelp32（{toolhelp_ms:.2} ms）必须快于 tasklist（{tasklist_ms:.2} ms）"
+        );
+    }
+
+    /// 快照枚举在真机上认得出本进程自己（正向对照：不是「永远返回空表」的实现）。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn toolhelp_snapshot_contains_this_process() {
+        let rows = toolhelp::snapshot_image_rows().expect("Toolhelp32 快照必须可用");
+        let self_pid = std::process::id();
+        assert!(
+            rows.iter().any(|(pid, _)| *pid == self_pid),
+            "快照里必须有本进程 {self_pid}，否则后面所有过滤都建立在空表上"
+        );
+        // 过滤必须把本进程排除掉（映像名恰好是 WorkBuddy 时也不能算「客户端在跑」）。
+        assert!(
+            toolhelp::workbuddy_rows_from_images(&rows, WbVariant::Cn)
+                .iter()
+                .all(|row| row.pid != self_pid)
+        );
+    }
+
+    /// `QueryFullProcessImageNameW`：对**本进程**必须能取到路径（权限一定够），
+    /// 且路径指向一个真实存在的 exe。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn toolhelp_full_path_of_self_is_resolvable() {
+        let path = toolhelp::full_process_image_path(std::process::id())
+            .expect("取本进程完整路径必须成功");
+        assert!(path.is_file(), "取到的路径必须真实存在: {}", path.display());
+        assert_eq!(
+            path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase),
+            Some("exe".to_string())
+        );
+        // 不存在的 PID：返回 None 而不是 panic / 假路径。
+        assert!(toolhelp::full_process_image_path(u32::MAX).is_none());
+    }

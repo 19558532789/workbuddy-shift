@@ -14,6 +14,7 @@ import type { AppStatus, OpenClientKind, WbVariant } from "@/lib/types";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { variantAppName, variantCodebuddyIdeName, variantUsesIntlCodebuddyIde } from "@/lib/variant";
 import type { ClientStatusSnapshot } from "@/stores/accounts";
+import { workbuddyStatusInstalled } from "./hooks/use-client-open";
 
 interface ToolStatusMarksProps {
   variant: WbVariant;
@@ -128,9 +129,10 @@ export function ToolStatusMarks({
     ? jetbrains.activeAccountName || "未检测到"
     : "未接入";
 
-  // 「是否安装」判定：WorkBuddy 用 appPath 是否存在（非空字符串），IDE 用 installed，
-  // CLI 用后端新增的 installed（旧后端缺省 undefined → 视为未检测到，只重检不启动）。
-  const workbuddyInstalled = Boolean(status?.appPath && status.appPath.trim());
+  // 「是否安装」判定：WorkBuddy 优先用后端新加的 `installed`（一次 stat，issue #73 / T14），
+  // 旧后端不返回该字段时回退到「appPath 非空」；IDE 用 installed，CLI 也用 installed
+  // （缺省 undefined → 视为未检测到，只重检不启动）。
+  const workbuddyInstalled = workbuddyStatusInstalled(status);
   const workbuddyRunning = Boolean(status?.running);
   const ideInstalled = Boolean(codebuddyCnIde?.installed);
   const ideRunning = Boolean(codebuddyCnIde?.running);

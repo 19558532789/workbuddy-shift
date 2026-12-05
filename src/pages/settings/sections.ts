@@ -9,9 +9,23 @@
  *
  * `id` 是**稳定契约**：已有深链（`/settings#settings-startup`）与文档都引用它，
  * 改名等于让旧链接失效，所以新增节只能追加，不能重命名已发布的 id。
+ *
+ * # `rows` / `keywords` 的分工（Q3，2026-12-05 收紧）
+ *
+ * - `rows`：**稳定存在、有行标题的设置行**（开关 / 数字输入 / 选择器 / 路径展示行 /
+ *   折叠行标题），文字必须与卡片渲染的标题**逐字一致**。`index.test.ts` 有渲染门禁：
+ *   每个可见节的每条 `rows` 都必须是该卡渲染文本的子串，四种环境各跑一遍。
+ * - `keywords`：同义词、字段名、英文词，**以及全部按钮文案**。按钮（清空 / 检查更新 /
+ *   确认导入 / 重新预览 / 结束这次写入 / 打开日志位置 / 悬浮窗设置 …）不进 `rows`：
+ *   它们随平台与状态出现，进 `rows` 会让「行标题 = 渲染文字」这条规则无法自动校验。
+ *
+ * 收紧前有 14 处 `rows` 在页面上根本不存在（「同步预览」「预览分类」「稍后再看」等），
+ * 用户按索引里的词搜索会 0 命中，进而以为设置项被删了。
  */
 
 import * as api from "@/lib/api";
+import { CLIENT_PATH_ROWS } from "@/lib/client-paths";
+import { SUPPORTED_TOOLS } from "@/lib/supported-tools";
 
 /**
  * 五个固定分组；顺序即渲染顺序与目录顺序。
@@ -104,12 +118,43 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
   {
     // 「支持工具」控制的是**账号页的档位开关**（启用哪些客户端维度），与账号的关系比
     // 与主题/悬浮窗更近；从「通用」挪到这里，也让「通用」只剩真正的外观类设置。
+    //
+    // `rows` 直接由 `SUPPORTED_TOOLS` 派生（Q3）：这张卡的每一行就是 `SUPPORTED_TOOLS`
+    // 的一项，两处各写一份标题必然漂移——漂移后的症状是「搜『WorkBuddy 国际版』0 命中」
+    // （WorkBuddy 早已按档位拆成国内版 / 国际版两行，注册表却还写着「WorkBuddy」）。
+    // 派生之后新增 / 改名客户端只需要改 `SUPPORTED_TOOLS` 一处。
     id: "settings-tools",
     title: "支持工具",
     group: "account",
-    rows: ["WorkBuddy", "CodeBuddy IDE", "CodeBuddy CLI", "VS Code 插件", "JetBrains 插件"],
-    keywords: ["工具", "客户端", "入口", "隐藏", "灰度", "插件"],
+    rows: SUPPORTED_TOOLS.map((tool) => tool.label),
+    keywords: [
+      "工具", "客户端", "入口", "隐藏", "灰度", "插件",
+      // 旧索引词与用户口语：搜索必须仍能命中（Q3 表格第 1–3 行）。
+      "WorkBuddy", "VS Code 插件", "JetBrains 插件", "国际化", "国际版", "国内版",
+      "codebuddy", "vscode", "jetbrains", "intellij", "android studio",
+    ],
     availability: "always",
+  },
+  {
+    // issue #74 / T12：四类客户端的安装位置（手动指定 + 恢复自动检测）。
+    //
+    // 为什么排「支持工具」之后、`account` 组：两者都是「这个客户端在本机怎么用」——
+    // 上面那张卡管「用不用」，这张管「程序在哪」。`rows` 同样由行表派生
+    // （`CLIENT_PATH_ROWS`），卡片与索引不会各自写一份标签。
+    //
+    // `not-demo`：演示页没有后端，写盘与探测都不可用；整张卡不出现比「全是禁用按钮」清楚。
+    id: "settings-client-paths",
+    title: "客户端路径",
+    group: "account",
+    rows: CLIENT_PATH_ROWS.map((row) => row.label),
+    keywords: [
+      "客户端路径", "安装位置", "安装目录", "路径", "程序位置", "找不到客户端",
+      "绿色版", "便携版", "自定义目录", "手动指定", "自动检测",
+      // 按钮文案按分工进 keywords（出错时用户会照按钮名搜）。
+      "选择文件", "选择文件夹", "恢复自动检测", "仍要使用",
+      "workbuddy", "codebuddy", "exe", "app",
+    ],
+    availability: "not-demo",
   },
   {
     // 合并卡：原先「切号时同步归档」与「设置跨账号同步」是两张卡，都讲「切号时同步什么」，
@@ -121,15 +166,16 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
       "切换账号时默认勾选归档同步",
       "启用设置同步",
       "切号时自动同步",
-      "同步预览",
-      "备份与还原",
     ],
     keywords: [
-      // 前四个是全称（旧卡名）：合并后它们不再是 `title`，用户按记忆里的名字搜
+      // 前两个是全称（旧卡名）：合并后它们不再是 `title`，用户按记忆里的名字搜
       // （「设置跨账号同步」「切号时同步归档」）必须仍能命中这张合并卡。
       "切号时同步归档", "设置跨账号同步",
       "切号", "同步", "归档", "会话", "默认勾选", "设置", "跨账号", "主题",
       "工作区", "scoped", "备份", "还原",
+      // 按钮文案进 keywords（Q3）：页面上是「预览差异」「备份与还原」，不是旧索引里的
+      // 「同步预览」。实际文案与旧词都要能命中。
+      "同步预览", "预览差异", "预览", "差异", "备份与还原", "刷新备份",
     ],
     availability: "not-demo",
     segments: [
@@ -141,7 +187,7 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
       {
         id: "settings-sync",
         title: "",
-        rows: ["启用设置同步", "切号时自动同步", "同步预览", "备份与还原"],
+        rows: ["启用设置同步", "切号时自动同步"],
       },
     ],
   },
@@ -162,7 +208,14 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
     id: "settings-credential-permission",
     title: "凭据与权限",
     group: "account",
-    rows: ["只读解密", "写操作解密", "平台探测状态", "检测权限", "打开完全磁盘访问", "认证文件路径"],
+    // 行标题必须是卡片真实渲染的文案（Q3 表格第 5–8 行）：页面上是
+    // 「只读查询使用本机凭据」「写操作使用本机凭据」「本机客户端解密能力」，
+    // 不是索引里原来写的「只读解密 / 写操作解密 / 平台探测状态」。
+    //
+    // 「认证文件路径」不进 `rows`：那张卡只渲染**路径值本身**，没有行标题，
+    // 任何 `rows` 文字都不可能出现在渲染结果里（渲染门禁会立刻发现）。它连同三个
+    // 桌面按钮一起进 `keywords`，搜索命中不受影响。
+    rows: ["只读查询使用本机凭据", "写操作使用本机凭据", "本机客户端解密能力"],
     keywords: [
       // 旧卡名（合并前是独立节的 `title`）：按名字搜仍要命中这张合并卡。
       "权限检测",
@@ -181,34 +234,101 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
       "auth.json",
       "authFile",
       "排障",
+      // 旧索引词（Q3 表格第 5–8 行）：用户按它们搜索必须仍能命中。
+      "只读解密", "写操作解密", "平台探测状态", "认证文件路径",
+      // 按钮文案（Q3）：三个 macOS 授权按钮 + 跨平台的两个「显示」按钮，
+      // 之前完全没登记（搜「打开 App 管理」0 命中）。
+      "检测权限", "打开完全磁盘访问", "打开 App 管理",
+      "在 Finder 中显示", "在资源管理器中显示认证文件", "在文件管理器中显示认证文件",
+      "知道了", "立即检测",
     ],
     availability: "always",
     // 段标题留空：父标题已涵盖两者，再加小标题只是复述（层级精简的要求）。
     segments: [
-      { id: "settings-credential", title: "", rows: ["只读解密", "写操作解密", "平台探测状态"] },
-      { id: "settings-permission", title: "", rows: ["检测权限", "打开完全磁盘访问", "认证文件路径"] },
+      {
+        id: "settings-credential",
+        title: "",
+        rows: ["只读查询使用本机凭据", "写操作使用本机凭据", "本机客户端解密能力"],
+      },
+      // 权限段没有「有标题的设置行」：卡片渲染的是路径值 + 四个按钮，全部进 keywords。
+      { id: "settings-permission", title: "", rows: [] },
     ],
   },
   {
+    // 拆卡（Q2，2026-12-05）：保活阈值 / 续期间隔 / 惰性刷新三行原先塞在这张卡里，
+    // 与「启用自动签到」开关并列，被理解成「关掉签到就停了保活」。实际上
+    // `keepalive_user_disabled` 只看 `keepalive_days`、**不看** `enabled`，两者本来就解耦；
+    // 现在按事实拆成两张卡，`rows` / `keywords` 也按各自的范围收窄。
+    //
+    // `id` 仍是已发布深链契约（`/settings#settings-auto-checkin`），只追加不改名。
     id: "settings-auto-checkin",
     title: "自动签到",
     group: "automation",
     rows: [
       "启用自动签到",
       "签到时间段",
-      "保活阈值",
-      "惰性刷新",
       "参与自动签到的账号",
       "签到日志",
-      "派猫猫旅行",
     ],
-    keywords: ["签到", "保活", "令牌", "刷新", "积分", "旅行", "派猫猫", "恢复默认"],
+    // 保活 / 令牌 / 刷新 / 续期一律不在这里：搜「保活」只该命中「保活与续期」一张卡，
+    // 两张卡同时命中反而让用户以为它们仍是一件事。
+    keywords: [
+      "签到", "补签", "积分", "旅行", "派猫猫", "自动旅行",
+      // 行标题实际渲染成「启用自动旅行」，旧词「派猫猫旅行」只能留在 keywords 里兜底。
+      "派猫猫旅行",
+      // 按钮文案（Q3）：全部立即签到 / 清除。
+      "全部立即签到", "立即签到", "清除", "恢复默认",
+    ],
+    availability: "not-demo",
+  },
+  {
+    // Q2 新增（追加 id，不改任何已发布 id）。位置紧随「自动签到」：两者同属
+    // 「自动化」组，且用户在签到卡里看不到保活参数时会顺着往下找。
+    //
+    // Q1 在这张卡上补齐了主旋钮（档位 + 高级数字）、仅临期开关与分摊天数，
+    // Q5 又加了「参与保活的账号」名单——`rows` 与渲染行标题**逐字一致**，
+    // 顺序也照卡内顺序（`index.test.ts` 的渲染门禁会逐条比对）。
+    //
+    // `keywords` 覆盖用户可能输入的同义词与英文词；「续期」是 Q1 之后的主旋钮口径。
+    id: "settings-keepalive",
+    title: "保活与续期",
+    group: "automation",
+    rows: [
+      "保活频率",
+      "续期间隔",
+      "仅在临期时续期",
+      "保活阈值",
+      "分摊天数",
+      "惰性刷新",
+      "参与保活的账号",
+    ],
+    keywords: [
+      "续期",
+      "自动续期",
+      "续期间隔",
+      "间隔",
+      "频率",
+      "保活",
+      "令牌",
+      "闲置",
+      "分摊",
+      "refresh",
+      "keepalive",
+      "恢复默认",
+      // Q1 档位与 Q5 名单的口语写法（用户会按「关闭保活」「排除」「不参与」来搜）。
+      "关闭保活", "档位", "保守", "标准", "积极", "临期", "仅临期",
+      "排除", "不参与", "跳过",
+    ],
+    // 与签到卡一致：会读写真实账号配置，演示模式没有后端。
     availability: "not-demo",
   },
   {
     id: "settings-auto-rotate",
     title: "CodeBuddy CLI 自动轮换",
     group: "automation",
+    // R14 T22（2026-12-06）：「客户端活跃守卫」行从 UI 下线，`rows` 与 `keywords` 同步移除
+    // ——注册表里留着一个页面上不存在的行，就是 Q3 治过的那种「搜得到卡、找不到行」。
+    // 配置字段 `active_guard_minutes` 与设置包字段都保留（旧设置包仍能导入），只是没有入口。
     rows: [
       "启用自动轮换",
       "检查间隔",
@@ -218,21 +338,69 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
       "最小剩余积分",
       "轮换日志",
     ],
-    keywords: ["轮换", "切换", "cli", "到期", "积分", "恢复默认"],
+    keywords: [
+      "轮换", "切换", "cli", "到期", "积分", "恢复默认",
+      // 按钮文案（Q3）：「立即检查一次」。
+      "立即检查一次", "检查一次",
+    ],
     availability: "always",
   },
   {
     id: "settings-rate-limit",
     title: "限额监听",
     group: "automation",
+    // 「诊断信息（日志探针）」是折叠区里的按钮、且只在探针数据到达后渲染：按 Q3 的
+    // 分工进 keywords，不进 rows（行标题规则无法覆盖「随状态出现的按钮」）。
     rows: [
       "启用限额监听",
       "扫描 CodeBuddy IDE 日志",
       "跨客户端限额提示",
       "接入客户端 hook",
-      "诊断信息（日志探针）",
     ],
-    keywords: ["限额", "限流", "429", "hook", "日志", "跨客户端", "恢复默认"],
+    keywords: [
+      "限额", "限流", "429", "hook", "日志", "跨客户端", "恢复默认",
+      // 按钮文案（Q3）：接入 / 卸载 hook、诊断信息（日志探针）。
+      "接入 hook", "卸载 hook", "诊断信息", "日志探针", "探针",
+    ],
+    availability: "always",
+  },
+  {
+    // R14 T24（2026-12-06）：五项「请求节奏」偏好从「外观与交互」卡迁到这里独立成节。
+    //
+    // 为什么独立：并发数 / 抖动区间 / 刷新间隔 / 会话每页 / 紧急窗口讲的是
+    // 「请求发多快、多久发一次、一页看多少」，与主题、配色、悬浮窗这些「长什么样」的
+    // 外观设置不是一回事。混在一张卡里时，想调「刷慢一点」要在主题与悬浮窗之间找。
+    //
+    // 为什么 `always`：五项都只写 localStorage，没有后端、没有写盘，演示页与 WebUI
+    // 都可改并持久化（这也正是队列验收要求的「WebUI 下可见可改」）。
+    //
+    // 为什么 `group: "automation"`：它们决定自动化刷新与分页的节奏，与「限额监听」
+    // 「自动轮换」同组；放「通用」会和主题/悬浮窗重新挤在一起。
+    //
+    // `rows` 的顺序 = 卡内渲染顺序：刷新间隔是主旋钮，并发数与抖动是它的两个补丁
+    // （多久刷一次 → 一次刷几个 → 相邻两个之间隔多久），后两行分别是分页与到期口径。
+    // `keywords` 收全部口语与字段词（含旧「外观与交互」卡里那批词），搜索不能退化；
+    // 「外观与交互」卡里对应的 rows / keywords 已同步移除，不留重复入口。
+    id: "settings-request-rhythm",
+    title: "请求节奏",
+    group: "automation",
+    rows: [
+      "积分刷新间隔",
+      "批量刷新并发数",
+      "批量刷新抖动区间",
+      "会话每页",
+      "紧急窗口",
+    ],
+    keywords: [
+      "请求节奏", "节奏", "请求", "节流", "限速", "刷新",
+      // Q21 三项偏好的同义词 / 字段名（用户会按「多久刷一次」「一页几条」来搜）。
+      "紧急窗口", "紧急", "到期窗口", "红色", "一天", "三天", "七天",
+      "积分刷新", "刷新间隔", "自动刷新", "多久刷新", "关闭自动刷新", "refresh interval",
+      // Q20 并发池与抖动：口语（并发 / 抖动 / 频率 / 背靠背）与字段名都要能命中。
+      "批量刷新", "并发", "并发数", "并发池", "抖动", "抖动区间", "频率", "背靠背",
+      "concurrency", "jitter", "batch",
+      "会话每页", "每页", "分页", "页大小", "全部", "不分页", "page size",
+    ],
     availability: "always",
   },
   {
@@ -244,12 +412,15 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
     id: "settings-desktop-behavior",
     title: "外观与交互",
     group: "general",
+    // R14 T24（2026-12-06）：五项「请求节奏」偏好（积分刷新间隔 / 批量刷新并发数 /
+    // 批量刷新抖动区间 / 会话每页 / 紧急窗口）已迁到 `settings-request-rhythm`，
+    // 这里的 `rows` 与 `keywords` 同步收窄——同一设置不能有两个入口，注册表也不能
+    // 留着一个页面上不存在的行（Q3 的漂移门禁会立刻发现）。
     rows: [
       "主题",
       "积分条状态色",
       "显示关联会话菜单",
       "启用会话悬浮窗",
-      "悬浮窗设置",
       "开机时静默启动到托盘",
     ],
     keywords: [
@@ -273,13 +444,19 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
       "登录项",
       "托盘",
       "静默",
+      // 按钮文案（Q3）：「悬浮窗设置」是打开悬浮窗设置窗口的按钮，不是设置行。
+      "悬浮窗设置",
     ],
     // 取被合并项中**更严**的可见性：悬浮窗与开机启动是桌面专属，网页版不渲染，
     // 所以整张卡按 `desktop-or-demo` 走，避免网页版出现两个点不动的开关。
     availability: "desktop-or-demo",
     segments: [
-      { id: "settings-appearance", title: "", rows: ["主题", "积分条状态色", "显示关联会话菜单"] },
-      { id: "settings-companion", title: "", rows: ["启用会话悬浮窗", "悬浮窗设置"] },
+      {
+        id: "settings-appearance",
+        title: "",
+        rows: ["主题", "积分条状态色", "显示关联会话菜单"],
+      },
+      { id: "settings-companion", title: "", rows: ["启用会话悬浮窗"] },
       { id: "settings-startup", title: "", rows: ["开机时静默启动到托盘"] },
     ],
   },
@@ -288,16 +465,20 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
     id: "settings-logs",
     title: "日志与历史",
     group: "data",
-    rows: ["应用内提示存档", "清空", "打开日志位置"],
+    // 只有「应用内提示存档」是有标题的设置行（折叠行 + 开关）；
+    // 「清空」「打开日志位置」都是按钮，按 Q3 的分工进 keywords。
+    rows: ["应用内提示存档"],
     keywords: [
       // 「通知历史」「错误日志」是旧卡名（合并前各是一个节的 `title`）。
       "通知历史", "错误日志",
       "通知", "提示", "历史", "存档", "清空", "错误", "日志", "崩溃", "排障", "反馈",
+      // 按钮文案（Q3）。
+      "打开日志位置", "清空通知历史",
     ],
     availability: "always",
     segments: [
-      { id: "settings-notifications", title: "", rows: ["应用内提示存档", "清空"] },
-      { id: "settings-error-log", title: "", rows: ["打开日志位置"] },
+      { id: "settings-notifications", title: "", rows: ["应用内提示存档"] },
+      { id: "settings-error-log", title: "", rows: [] },
     ],
   },
   {
@@ -330,19 +511,25 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
     id: "settings-repair",
     title: "诊断与修复",
     group: "data",
-    rows: ["预览诊断包", "导出诊断包", "查看与结束"],
+    // 这张卡**全是动作**：预览诊断包 / 导出诊断包 / 修复同步记录 / 结束这次写入
+    // 都是按钮（Q3 收紧 `rows` 语义后不再进 rows），因此 `rows` 为空数组。
+    // 搜索靠 keywords 命中；渲染门禁对空数组天然成立。
+    rows: [],
     keywords: [
       // 旧卡名（合并前是独立节的 `title`）：按名字搜仍要命中这张合并卡。
       "未完成的写入",
       "诊断", "诊断包", "导出", "复制", "日志", "反馈", "报障", "issue", "排障", "脱敏",
       "support", "未完成", "写入", "同步失败", "恢复", "中断", "卡住", "pending", "recovery",
+      // 按钮文案（Q3）：页面上是「预览诊断包」「导出诊断包」「修复同步记录」
+      // 「结束这次写入」，不是旧索引里的「查看与结束」。
+      "预览诊断包", "导出诊断包", "修复同步记录", "结束这次写入", "查看与结束", "重新生成",
     ],
     // 诊断包本身 `always`，但未完成写入在演示模式下不渲染（没有后端）：
     // 合并后取更严的那一个，否则演示页会多出一条读不到数据的行。
     availability: "not-demo",
     segments: [
-      { id: "settings-diagnostics", title: "", rows: ["预览诊断包", "导出诊断包"] },
-      { id: "settings-pending-writes", title: "", rows: ["查看与结束"] },
+      { id: "settings-diagnostics", title: "", rows: [] },
+      { id: "settings-pending-writes", title: "", rows: [] },
     ],
   },
   {
@@ -352,7 +539,11 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
     id: "settings-legacy-import",
     title: "从旧版导入关联",
     group: "data",
-    rows: ["检测旧版关联记录", "预览分类", "确认导入", "稍后再看"],
+    // 同样是「全是动作」的卡：检测由挂载时自动发起（没有「检测旧版关联记录」这一行），
+    // 页面上是「重新预览」「确认导入」「导入不可恢复的历史进度」等按钮，
+    // 因此 `rows` 为空数组；Q3 表格第 14 行的「稍后再看」**页面上从来没有这个按钮**，
+    // 直接删除、不新增按钮。
+    rows: [],
     keywords: [
       "旧版",
       "迁移",
@@ -366,7 +557,36 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
       "import",
       "migration",
       "baseline",
+      // 按钮文案与实际渲染文字（Q3 表格第 12–14 行）：自动检测完成后显示的是
+      // 「发现旧版关联记录：N 组」，按钮是「重新预览」「确认导入」。
+      "检测旧版关联记录", "发现旧版关联记录", "正在检测旧版数据",
+      "预览分类", "重新预览", "确认导入", "导入不可恢复的历史进度",
     ],
+    availability: "not-demo",
+  },
+  {
+    // Q22 全局恢复：四份后端配置 + 9 项前端偏好一次回默认（Q20 的并发数与抖动区间也在其中）。
+    //
+    // 放在「数据与日志」组末尾：它是低频、破坏性的维护动作，与「诊断与修复」「从旧版导入」
+    // 同属「改坏了怎么办」这一类；放进「通用」会让它和日常配置挤在一起，更容易被误触。
+    //
+    // 这张卡**全是动作**（唯一入口是「恢复所有设置」按钮 + 一个确认框），按 Q3 的
+    // `rows` / `keywords` 分工不进 `rows`：按钮文案与范围说明一律进 `keywords`。
+    // 搜索命中靠节标题（「恢复所有设置」本身就在 `title` 里，`sectionMatches` 会命中）。
+    id: "settings-reset-all",
+    title: "恢复所有设置",
+    group: "data",
+    rows: [],
+    keywords: [
+      "恢复", "恢复默认", "恢复出厂", "重置", "全部恢复", "一键恢复", "清空设置",
+      "reset", "defaults", "restore", "全量",
+      // 范围词：用户可能直接搜某一项来确认「它会不会被重置」。
+      "自动签到", "派猫猫旅行", "自动轮换", "限额监听", "主题", "紧凑模式", "排序",
+      "积分条配色", "积分刷新间隔", "批量刷新并发数", "批量刷新抖动区间", "会话每页", "紧急窗口", "偏好",
+      // 按钮与确认框文案（Q3：按钮不进 rows）。
+      "恢复所有设置", "确认恢复所有设置", "备份",
+    ],
+    // 会写真实配置，且演示模式没有后端：与其它配置卡一致按 `not-demo` 隐藏。
     availability: "not-demo",
   },
   {
@@ -374,19 +594,23 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
     id: "settings-update-bundle",
     title: "更新与设置包",
     group: "system",
-    rows: ["当前版本", "启动时检查更新", "更新代理地址", "检查更新", "导出设置包", "导入设置包"],
+    // 「检查更新」是按钮（Q3）：进 keywords；「当前版本」渲染成一行「当前版本：v…」，
+    // 保留为 row（行标题规则要求它是渲染文字的子串，`当前版本` 满足）。
+    rows: ["当前版本", "启动时检查更新", "更新代理地址", "导出设置包", "导入设置包"],
     keywords: [
       // 「自动更新」是旧卡名（合并前是独立节的 `title`）。
       "自动更新",
       "更新", "升级", "版本", "github", "代理", "release",
       "导出", "导入", "备份", "恢复", "设置包", "迁移", "换机",
+      // 按钮文案（Q3）：「检查更新」「导出」「选择文件」。
+      "检查更新", "选择文件", "打开 GitHub Release",
     ],
     availability: "desktop-or-demo",
     segments: [
       {
         id: "settings-updates",
         title: "",
-        rows: ["当前版本", "启动时检查更新", "更新代理地址", "检查更新"],
+        rows: ["当前版本", "启动时检查更新", "更新代理地址"],
       },
       { id: "settings-bundle", title: "", rows: ["导出设置包", "导入设置包"] },
     ],

@@ -1,6 +1,7 @@
 //! 输出解析：tasklist CSV、PowerShell 进程行、注册表路径行与显示图标解析。
 
 use super::processes::*;
+use super::registry::install_location_exe_candidates;
 use super::*;
 
 /// 解析卸载项 DisplayIcon：去掉引号和可选的 `,0` 图标索引。
@@ -137,7 +138,20 @@ pub(super) fn filter_windows_workbuddy_rows(
 
 pub(super) fn parse_windows_registry_path_lines(stdout: &str, variant: WbVariant) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    let mut push = |path: PathBuf| {
+        if !out.iter().any(|existing| existing == &path) {
+            out.push(path);
+        }
+    };
     for line in stdout.lines() {
+        // `IL|<安装目录>`：卸载项的 InstallLocation（目录），拼 `<dir>\<Name>.exe`。
+        // 与 DisplayIcon 那种「已经是 exe」的行分开处理，避免把目录当成 exe 去校验文件名。
+        if let Some(location) = line.trim().strip_prefix("IL|") {
+            for candidate in install_location_exe_candidates(location, variant) {
+                push(candidate);
+            }
+            continue;
+        }
         let Some(parsed) = parse_windows_display_icon(line) else {
             continue;
         };
@@ -148,10 +162,7 @@ pub(super) fn parse_windows_registry_path_lines(stdout: &str, variant: WbVariant
         if !name.is_empty() && !is_workbuddy_image_name(name, variant) {
             continue;
         }
-        let pb = PathBuf::from(parsed);
-        if !out.iter().any(|e| e == &pb) {
-            out.push(pb);
-        }
+        push(PathBuf::from(parsed));
     }
     out
 }

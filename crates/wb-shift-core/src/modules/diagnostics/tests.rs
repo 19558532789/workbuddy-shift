@@ -214,7 +214,7 @@ fn report_snapshot_has_sections_and_no_secrets() {
 /// 分段顺序固定（便于 diff，也是与本项目 issue 模板对齐的契约）。
 #[test]
 fn sections_are_in_fixed_order() {
-    const EXPECTED: [&str; 14] = [
+    const EXPECTED: [&str; 15] = [
         "[时间]",
         "[环境]",
         "[WorkBuddy]",
@@ -222,6 +222,7 @@ fn sections_are_in_fixed_order() {
         "[客户端]",
         "[限额 hook]",
         "[会话关联]",
+        "[会话分歧摘要]",
         "[统计与自动化]",
         "[设置摘要]",
         "[凭据事件]",
@@ -922,4 +923,101 @@ fn report_prints_removed_dangling_baselines() {
         "诊断包缺少失效基线计数：\n{report}"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// R14 / #75：诊断包必须给「会话分歧」一组一行（脱敏组 id、成员数、共同 N 条、各分支多 M 条、判定）。
+#[test]
+fn divergence_section_lists_each_group_on_one_line() {
+    let (dir, log) = temp_log("divergence-rows");
+    let facts = ReportFacts {
+        divergence: facts::DivergenceFacts {
+            rows: vec![
+                facts::DivergenceRow {
+                    group: "3f2a1b9c…".to_string(),
+                    members: 3,
+                    common_lines: Some(12),
+                    branch_extra: vec![3, 5],
+                    verdict: "diverge".to_string(),
+                },
+                facts::DivergenceRow {
+                    group: "9c8b7a65…".to_string(),
+                    members: 4,
+                    common_lines: None,
+                    branch_extra: vec![2],
+                    verdict: "diverge".to_string(),
+                },
+            ],
+            skipped_groups: 2,
+        },
+        ..Default::default()
+    };
+    let report = build_report(&input(), &base_sources(log, facts));
+    assert!(
+        report.contains("3f2a1b9c… · 成员 3 · 共同 12 条 · 分支多 +3、+5 条 · 判定 diverge"),
+        "分歧组那一行的形状不对：\n{report}"
+    );
+    assert!(
+        report.contains("9c8b7a65… · 成员 4 · 共同 无法确认 · 分支多 +2 条 · 判定 diverge"),
+        "读不出共同条数时应写「无法确认」：\n{report}"
+    );
+    assert!(
+        report.contains("另有 2 个分歧组超出展开上限（20 个）"),
+        "超出上限的组必须计数而不是静默丢弃：\n{report}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// R14 / #75：没有分歧组时写「无」，但**不省略段落**——段落消失会让人以为报告版本太旧。
+#[test]
+fn divergence_section_says_none_without_omitting_title() {
+    let (dir, log) = temp_log("divergence-none");
+    let report = build_report(&input(), &base_sources(log, ReportFacts::default()));
+    let start = report
+        .find("[会话分歧摘要]")
+        .unwrap_or_else(|| panic!("没有分歧组时也不该省略段落：\n{report}"));
+    let next = report[start..]
+        .find("[统计与自动化]")
+        .unwrap_or_else(|| panic!("分段顺序被打乱：\n{report}"));
+    let section = &report[start..start + next];
+    assert!(
+        section.contains("  无"),
+        "无分歧组时该段应写「无」：\n{section}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// R14 / #75：只有真正判定分歧的组才有这一行；普通组的详情载荷没有 `divergence` 键。
+#[test]
+fn divergence_row_requires_a_divergence_payload() {
+    let plain = json!({
+        "groupId": "3f2a1b9c-1111-2222-3333-444455556666",
+        "summaryStatus": "latest",
+        "members": [],
+    });
+    assert!(
+        facts::divergence_row("3f2a1b9c-1111-2222-3333-444455556666", 3, &plain).is_none(),
+        "没有 divergence 键的组不该产出一行"
+    );
+
+    let divergent = json!({
+        "groupId": "3f2a1b9c-1111-2222-3333-444455556666",
+        "summaryStatus": "diverge",
+        "divergence": {
+            "commonMemberIds": ["m1", "m2"],
+            "commonLines": 12,
+            "branches": [["m3"], ["m4"]],
+            "branchExtraLines": [3, 5],
+        },
+    });
+    let row = facts::divergence_row("3f2a1b9c-1111-2222-3333-444455556666", 4, &divergent)
+        .expect("分歧组应产出一行");
+    assert_eq!(row.group, "3f2a1b9c…", "组 id 必须脱敏截断");
+    assert_eq!(row.members, 4);
+    assert_eq!(row.common_lines, Some(12));
+    assert_eq!(row.branch_extra, vec![3, 5]);
+    assert_eq!(row.verdict, "diverge");
+    assert!(
+        !row.group.contains("444455556666"),
+        "脱敏后不得留下完整组 id 的尾段"
+    );
 }

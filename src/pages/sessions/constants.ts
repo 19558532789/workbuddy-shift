@@ -2,6 +2,7 @@
 
 import {
   readPreference,
+  usePersistedPreferenceState,
   writePreference,
   type PersistedPreferenceOptions,
 } from "@/lib/persisted-preference";
@@ -11,7 +12,62 @@ import type {
   SessionGroupSummary,
 } from "@/lib/types";
 
+/**
+ * 会话列表每页条目数的可选档位（Q21）。
+ *
+ * `"all"` = 不分页：一次渲染全部命中条目，页面**不再渲染**底部分页条。
+ * 原本这个值是写死的 8，会话多的用户在 50+ 个组时要翻六七页。
+ */
+export type SessionPageSize = 8 | 16 | 24 | "all";
+
+/** 设置页下拉的选项顺序。 */
+export const SESSION_PAGE_SIZE_OPTIONS: readonly SessionPageSize[] = [8, 16, 24, "all"];
+
+/** 出厂默认每页 8 条（= 改造前写死的值，老用户体验不变）。 */
+export const DEFAULT_SESSION_PAGE_SIZE: SessionPageSize = 8;
+
+/**
+ * 默认每页条目数（既有导出，保持兼容）。
+ *
+ * 改造前它既是默认值又是唯一值；现在只作**默认值**，真正的页大小从偏好读
+ * （见 [`readSessionPageSize`]），别再拿它算分页。
+ */
 export const PAGE_SIZE = 8;
+
+/**
+ * 每页条数偏好：键 `workbuddy-shift.sessions.page-size`，值 `"8"` / `"16"` / `"24"` / `"all"`。
+ *
+ * `parse` 只认这四档：手改坏或存过别的数值时回退默认，避免出现一个「每页 1 条」
+ * 之类把列表切成上百页的怪值。
+ */
+export const SessionPageSizePreference: PersistedPreferenceOptions<SessionPageSize> = {
+  key: "workbuddy-shift.sessions.page-size",
+  fallback: DEFAULT_SESSION_PAGE_SIZE,
+  parse: (raw) => {
+    if (raw === "all") return "all";
+    if (raw === "8") return 8;
+    if (raw === "16") return 16;
+    if (raw === "24") return 24;
+    return null;
+  },
+  serialize: (value) => String(value),
+  eventName: "workbuddy-shift:sessions-page-size-changed",
+};
+
+/** 读取每页条数（存储不可用 / 损坏时回退默认 8）。 */
+export function readSessionPageSize(): SessionPageSize {
+  return readPreference(SessionPageSizePreference);
+}
+
+/** 写入每页条数并通知同页面订阅者（跨标签页走原生 storage 事件）。 */
+export function setSessionPageSize(size: SessionPageSize): void {
+  writePreference(SessionPageSizePreference, size);
+}
+
+/** 订阅每页条数并返回 `[当前值, 写入函数]`（设置页的下拉用）。 */
+export function useSessionPageSizeState(): [SessionPageSize, (size: SessionPageSize) => void] {
+  return usePersistedPreferenceState(SessionPageSizePreference);
+}
 
 /** 列表不超过该数量时隐藏底部分页条：一页装得下，去掉更清爽。 */
 export const PAGINATION_HIDE_MAX = 4;
@@ -24,6 +80,9 @@ export const PAGINATION_HIDE_MAX = 4;
  *   同一个项目会被切到两页上，节头只能显示「本页 N 个」，用户会以为这个项目只有几条；
  * - 一页 4 节在 1440 宽的 2 列网格里正好是 8 张卡（≈ 原 `PAGE_SIZE`），首屏高度不失控；
  * - 折叠起来以后一屏能看到多个项目，比「一个项目占满整页」更接近「按项目收拢」的目的。
+ *
+ * 默认值（每页 8 条）下它就是 4；用户在设置里改成 16 / 24 条时按同一比例放大
+ * （见 `list-view.ts` 的 `sectionsPerPage`），所以「每页条数」这一个旋钮同时管两种模式。
  */
 export const PROJECT_SECTIONS_PER_PAGE = 4;
 

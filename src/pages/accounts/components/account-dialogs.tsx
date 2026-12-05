@@ -1,3 +1,5 @@
+import { useRef } from "react";
+
 import { AccountInfoDialog } from "@/components/account-info-dialog";
 import { AccountMarkDialog } from "@/components/account-mark-dialog";
 import { CodebuddyIdeSwitchAccountDialog } from "@/components/codebuddy-ide-switch-account-dialog";
@@ -18,30 +20,74 @@ import {
 } from "@/components/ui/dialog";
 import { displayName } from "@/lib/account-display";
 import { accountVariant } from "@/lib/variant";
+import type { AccountMeta, CheckinConfig } from "@/lib/types";
 
 import type { AccountsPageController } from "../hooks/use-accounts-page";
 
 /**
  * 账号页的全部弹窗组合：新增/导入导出、切号（WorkBuddy / CodeBuddy IDE / VS Code / JetBrains）、
  * 账号信息、CLI 接入与删除确认。开关与动作统一来自账号页控制器。
+ *
+ * `keepaliveConfig` 与卡片网格同源（`useKeepaliveStatus`）：账号信息弹窗的续期状态三行
+ * 用同一份 `keepalive_days` 分级，不接受弹窗自己造的第二套阈值（Q10）。
  */
-export function AccountDialogs({ page }: { page: AccountsPageController }) {
+export function AccountDialogs({
+  page,
+  keepaliveConfig,
+}: {
+  page: AccountsPageController;
+  keepaliveConfig: CheckinConfig | null;
+}) {
+  /**
+   * 「账号信息」的目标账号：**每次渲染都从账号库里取最新那条**。
+   *
+   * `infoTarget` 是打开弹窗那一刻的状态对象；快捷动作（立即续期 / 刷新积分）与后台保活
+   * 都会改账号库，只认旧对象会让弹窗一直显示旧时间（Q18 风险项「成功后要就地刷新」）。
+   * 账号被删掉时 `find` 落空，回落到旧快照把退出动画播完。
+   */
+  const infoAccount = page.infoTarget
+    ? (page.accounts.find((account) => account.id === page.infoTarget?.id) ?? page.infoTarget)
+    : null;
+
+  /**
+   * 「重新登录」弹窗要渲染的目标账号（Q27）。
+   *
+   * 重登成功后页面会立刻清空 `page.reloginTarget`（卡片状态随即重读），弹窗进入关闭动画。
+   * 若这里直接跟着它走，那 200ms 里标题会先跳回「OAuth 扫码登录」、说明也换成「添加账号」
+   * 再消失——用户会以为自己点错了。记住最后一次非空目标，关闭动画期间文案保持不变；
+   * 重新打开时目标已换新，取值自然更新。
+   */
+  const reloginTargetRef = useRef<AccountMeta | null>(null);
+  if (page.reloginTarget) reloginTargetRef.current = page.reloginTarget;
+  const reloginAccount = page.reloginTarget ?? reloginTargetRef.current;
+
   return (
     <>
-      <OAuthLoginDialog open={page.oauthOpen} onOpenChange={page.setOauthOpen} variant={page.effectiveVariant ?? "cn"} />
+      <OAuthLoginDialog
+        open={page.oauthOpen}
+        onOpenChange={page.setOauthOpen}
+        variant={page.effectiveVariant ?? "cn"}
+        // 添加账号也要立刻重读账号库（Q27）：按 uid 合并时会覆盖已有记录，
+        // 页面上的卡片同样要换到新快照，不能等用户手动刷新。
+        onLoggedIn={page.onOAuthLoggedIn}
+      />
       {/*
         「重新登录」复用同一个 OAuth 弹窗（R13 T1.4）：同一个扫码 / 轮询体验，差别只在
         `reloginAccountId` —— 后端把采到的凭据写回这条记录，UID / 档位不一致时拒写并回错误。
         档位取**该账号自己的档位**（不是页面当前档位），否则卡片与登录档位会打架。
+
+        Q27：`onLoggedIn` 在「凭据已写回」那一刻回调，页面立即重读账号库、丢掉上一代凭据
+        的积分失败记录、收起弹窗并提示「已重新登录」——用户不再需要点一次全量刷新。
       */}
       <OAuthLoginDialog
         open={page.reloginTarget !== null}
         onOpenChange={(open) => {
           if (!open) page.setReloginTarget(null);
         }}
-        variant={page.reloginTarget ? accountVariant(page.reloginTarget) : (page.effectiveVariant ?? "cn")}
-        reloginAccountId={page.reloginTarget?.id}
-        reloginAccountName={page.reloginTarget ? displayName(page.reloginTarget) : undefined}
+        variant={reloginAccount ? accountVariant(reloginAccount) : (page.effectiveVariant ?? "cn")}
+        reloginAccountId={reloginAccount?.id}
+        reloginAccountName={reloginAccount ? displayName(reloginAccount) : undefined}
+        onLoggedIn={page.onOAuthLoggedIn}
       />
       <ExportAccountsDialog
         open={page.exportOpen}
@@ -72,7 +118,24 @@ export function AccountDialogs({ page }: { page: AccountsPageController }) {
         onOpenChange={(open) => {
           if (!open) page.setInfoTarget(null);
         }}
-        account={page.infoTarget}
+        account={infoAccount}
+        keepaliveConfig={keepaliveConfig}
+        credit={infoAccount ? page.creditMap[infoAccount.id] : undefined}
+        creditLoading={infoAccount ? page.creditLoadingMap[infoAccount.id] : undefined}
+        creditUpdatedAt={infoAccount ? page.creditUpdatedAtMap[infoAccount.id] : undefined}
+        todayCheckedIn={infoAccount ? page.checkinMap[infoAccount.id] : undefined}
+        // 旅行状态与卡片同一判据：该档位/开关没启用时传 undefined，弹窗如实写「未获取」。
+        travelStatus={
+          infoAccount && page.autoTravelEnabled ? page.travelMap[infoAccount.id] : undefined
+        }
+        // 快捷动作全部复用账号页 handler：结果提示与 `kept_plaintext` 分支不由弹窗另写一份。
+        onRefreshToken={page.onRefresh}
+        onRefreshCredits={page.onRefreshAccountCredits}
+        onRelogin={(account) => {
+          // 「重新登录」会打开扫码弹窗：先关掉信息弹窗，避免两个弹窗叠在一起。
+          page.setInfoTarget(null);
+          page.setReloginTarget(account);
+        }}
         onSaved={() => {
           void page.fetchAll();
         }}

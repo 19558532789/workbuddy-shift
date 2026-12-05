@@ -76,3 +76,18 @@ export async function openFileDialog(options: OpenDialogOptions): Promise<string
   const picked = await open({ ...options, multiple: false, directory: false });
   return typeof picked === "string" ? picked : null;
 }
+
+/**
+ * 系统打开对话框（单选**目录**）；用户取消时返回 null。
+ *
+ * 用于「选择安装目录」这种只拿到目录的场景（issue #74 / T12）：调用方自己拼出目录下的
+ * 程序名再交给后端校验，而不是让对话框按文件名猜。`filters` 在目录模式下不生效，
+ * 因此这里只接受 `title` / `defaultPath`，避免调用方误以为能把过滤条件带进来。
+ */
+export async function openDirectoryDialog(
+  options: Pick<OpenDialogOptions, "title" | "defaultPath"> = {},
+): Promise<string | null> {
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const picked = await open({ ...options, multiple: false, directory: true });
+  return typeof picked === "string" ? picked : null;
+}

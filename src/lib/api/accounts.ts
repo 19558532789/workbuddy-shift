@@ -85,7 +85,7 @@ export function updateAccountDisplay(
 }
 
 /**
- * 发起登录：国内版为扫码授权，国际版为浏览器 Web 登录授权；`variant` 缺省为国内版
+ * 发起登录：两档统一为 OAuth 登录授权；`variant` 缺省为国内版
  * （档位由后端记忆，轮询无需再传）。
  *
  * `reloginAccountId`（R13 T1.4）是**加法式**参数：不传时请求体与改造前逐字一致
@@ -125,8 +125,19 @@ export function previewImportAccounts(
   return call("preview_import_accounts", { fileText });
 }
 
-export function importAccounts(fileText: string, indexes: number[]): Promise<ImportResult> {
-  return call("import_accounts", { fileText, indexes });
+/**
+ * 按选中索引导入账号。
+ *
+ * Q25：后端默认在写库前对每个账号做一次只读探活（每个账号一次请求、绝不刷新），
+ * 结论在 `ImportResult.probes` 里逐账号返回，**不影响导入本身**。
+ * `skipProbe = true` 时行为与改造前逐字一致（离线导入 / 不想等探活）。
+ */
+export function importAccounts(
+  fileText: string,
+  indexes: number[],
+  skipProbe?: boolean,
+): Promise<ImportResult> {
+  return call("import_accounts", { fileText, indexes, skipProbe });
 }
 
 /**
@@ -143,9 +154,17 @@ export function exportAccountsEncrypted(path: string, password: string): Promise
  * 加密导入（issue #186）：解密备份文件并按「导入备份」的同一套合并语义写回账号库。
  *
  * 不需要预览勾选：加密导出导的就是整份账号集，导入时整份合入。
+ *
+ * T23：与 `importAccounts` 同口径——默认写库前对每个账号做一次只读探活（每账号一次请求、
+ * 绝不刷新），结论在 `ImportResult.probes` 里逐账号返回，**不影响导入本身**；
+ * `skipProbe = true` 时不发任何请求，行为与改造前逐字一致（离线导入）。
  */
-export function importAccountsEncrypted(path: string, password: string): Promise<ImportResult> {
-  return call("import_accounts_encrypted", { path, password });
+export function importAccountsEncrypted(
+  path: string,
+  password: string,
+  skipProbe?: boolean,
+): Promise<ImportResult> {
+  return call("import_accounts_encrypted", { path, password, skipProbe });
 }
 
 export function switchAccount(args: {

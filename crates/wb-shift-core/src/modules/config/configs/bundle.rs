@@ -149,16 +149,30 @@ impl FieldKind {
 }
 
 /// 每份配置的字段白名单（字段名与各 `save_*` 认可的键逐字一致）。
+///
+/// `checkin` 段里 `keepalive_shard_days` / `keepalive_only_when_due` /
+/// `keepalive_jitter_min_ms` / `keepalive_jitter_max_ms` 是 Q1/Q20 新增的用户偏好：
+/// 前两项此前只存在于配置文件、导出即丢（`pick_config` 只按白名单取值），后两项此前是
+/// 硬编码常量。四个都是**增量**字段，出厂值与改造前行为等价，老设置包缺字段时按默认值
+/// 补齐（见 [`field_is_optional`]），因此包版本保持 2、不升 3。
+///
+/// `keepalive_excluded_account_ids` 是 Q5 的保活独立排除名单（TextList）：
+/// 与签到的 `excluded_account_ids` **两份独立名单**，同为增量字段，缺字段落空名单。
 fn field_spec(key: &str) -> &'static [(&'static str, FieldKind)] {
     const CHECKIN: &[(&str, FieldKind)] = &[
         ("enabled", FieldKind::Bool),
         ("excluded_account_ids", FieldKind::TextList),
+        ("keepalive_excluded_account_ids", FieldKind::TextList),
         ("checkin_start", FieldKind::Text),
         ("checkin_end", FieldKind::Text),
         ("start_hour", FieldKind::Integer),
         ("end_hour", FieldKind::Integer),
         ("keepalive_days", FieldKind::Integer),
         ("keepalive_max_idle_hours", FieldKind::Integer),
+        ("keepalive_shard_days", FieldKind::Integer),
+        ("keepalive_only_when_due", FieldKind::Bool),
+        ("keepalive_jitter_min_ms", FieldKind::Integer),
+        ("keepalive_jitter_max_ms", FieldKind::Integer),
         ("lazy_refresh_hours", FieldKind::Integer),
     ];
     const TRAVEL: &[(&str, FieldKind)] = &[("enabled", FieldKind::Bool)];
@@ -274,6 +288,35 @@ fn normalized_for_write(key: &str, cfg: &Value, bundle_version: u64) -> Value {
     pick_config(key, cfg)
 }
 
+/// 允许「包里没有、导入时按默认值补齐」的字段。
+///
+/// # 为什么需要这份例外（AGENTS.md 第 9 节的四件事）
+///
+/// 1. **理由**：导入校验要求白名单字段齐全，而新增字段在老设置包里必然不存在。
+///    不豁免 == 所有存量设置包（用户手上那些文件）导出即废，属于破坏性回归；
+///    豁免即可让「包的字段集合」向前兼容，包版本保持 2 而不是升 3。
+/// 2. **影响**：老包里这几个字段缺失时落成出厂默认值（`keepalive_max_idle_hours: 12`、
+///    `keepalive_shard_days: 7`、`keepalive_only_when_due: false`、抖动 `500/3000`、
+///    保活排除名单为空），与改造前的行为完全等价，因此既不会让用户莫名关掉保活、
+///    也不会改变请求节奏。代价是「包里显式写了默认值」与「包里没这个字段」在导入后
+///    不可区分——这两者本来就应当等价。字段存在时类型仍按 [`field_spec`] 严格校验，
+///    不会被静默降级。
+/// 3. **后续计划**：长期保留。每新增一个 checkin 字段都必须在这里登记一次，
+///    否则老设置包全部导入失败（CI 的 `import_older_bundle_*` 用例与用户会同时发现）。
+/// 4. **登记位置**：本常量 + 本注释 + `docs/ARCHITECTURE.md` 的数据存储表
+///    （`auto_checkin_config.json` 一行）。
+fn field_is_optional(name: &str) -> bool {
+    matches!(
+        name,
+        "keepalive_max_idle_hours"
+            | "keepalive_shard_days"
+            | "keepalive_only_when_due"
+            | "keepalive_jitter_min_ms"
+            | "keepalive_jitter_max_ms"
+            | "keepalive_excluded_account_ids"
+    )
+}
+
 /// 校验单个配置对象：字段必须齐全且类型正确，未知字段一律拒绝。
 fn validate_config(key: &str, value: &Value) -> Result<Value, String> {
     let Some(map) = value.as_object() else {
@@ -281,7 +324,7 @@ fn validate_config(key: &str, value: &Value) -> Result<Value, String> {
     };
     let spec = field_spec(key);
     for (name, _) in spec {
-        if !map.contains_key(*name) && *name != "keepalive_max_idle_hours" {
+        if !map.contains_key(*name) && !field_is_optional(name) {
             return Err(format!(
                 "设置包里的 {key} 缺少字段 {name}（不完整的配置），已拒绝导入"
             ));
@@ -852,7 +895,213 @@ mod tests {
         assert_eq!(written["keepalive_max_idle_hours"], json!(12));
     }
 
-    /// 版本 2 的包**原样往返**：导出（0 = 关闭）→ 导入后仍是 0。
+    /// 老设置包（连 Q1/Q20/Q5 的新字段都没有）必须能导入，且新字段落为出厂默认。
+    ///
+    /// 这是「设置包版本保持 2、不升 3」的**唯一依据**：新字段全是增量的，缺字段豁免即可
+    /// 兼容。用例刻意从 [`checkin_payload`] 里逐个删掉新字段（而不是手写一份短对象），
+    /// 保证它和真实老包的形状一致——真实老包只缺这些字段，其它字段是齐的。
+    #[test]
+    fn import_older_bundle_without_new_keepalive_fields_uses_defaults() {
+        let paths = temp_paths("import-bundle-without-new-keepalive-fields");
+        let mut checkin = checkin_payload(7);
+        let map = checkin.as_object_mut().expect("checkin 配置对象");
+        for field in [
+            "keepalive_max_idle_hours",
+            "keepalive_shard_days",
+            "keepalive_only_when_due",
+            "keepalive_jitter_min_ms",
+            "keepalive_jitter_max_ms",
+            // Q5：老包里根本没有保活排除名单，导入后必须是空名单（= 全部参与保活）。
+            "keepalive_excluded_account_ids",
+        ] {
+            map.remove(field);
+        }
+        import_settings_bundle_at(
+            &paths,
+            &json!({ "version": 2, "configs": { "checkin": checkin } }),
+            1_700_000_000_000,
+        )
+        .expect("老设置包缺少新增字段时必须能导入");
+
+        let written: Value = serde_json::from_str(
+            &std::fs::read_to_string(&paths.checkin_config).expect("读取签到配置"),
+        )
+        .expect("解析签到配置");
+        assert_eq!(written["keepalive_max_idle_hours"], json!(12));
+        assert_eq!(
+            written["keepalive_shard_days"],
+            json!(KEEPALIVE_SHARD_DAYS_DEFAULT)
+        );
+        assert_eq!(written["keepalive_only_when_due"], json!(false));
+        assert_eq!(written["keepalive_jitter_min_ms"], json!(500));
+        assert_eq!(written["keepalive_jitter_max_ms"], json!(3_000));
+        // Q5：缺字段 → 空名单，且**不会**从签到的 `excluded_account_ids` 回填。
+        assert_eq!(written["keepalive_excluded_account_ids"], json!([]));
+        // 老字段照常沿用包里的值，不被默认值覆盖。
+        assert_eq!(written["keepalive_days"], json!(7));
+        assert_eq!(written["lazy_refresh_hours"], json!(12));
+    }
+
+    /// Q5：保活独立排除名单必须能进出设置包，且与签到那份名单互不影响。
+    ///
+    /// 这是「导出即丢」与「两份名单被悄悄合并」两个回归点的锁：
+    /// 导出只按白名单取值，漏登记就等于用户换机后名单清空（该账号又开始被保活刷新）。
+    #[test]
+    fn export_import_round_trip_keeps_keepalive_excluded_accounts() {
+        let source = temp_paths("roundtrip-keepalive-excluded-source");
+        std::fs::write(
+            &source.checkin_config,
+            serde_json::to_string_pretty(&merge_checkin_config(&json!({
+                "enabled": true,
+                "excluded_account_ids": ["acc-checkin-off"],
+                "keepalive_excluded_account_ids": ["acc-ka-off", "acc-ka-off-2"],
+            })))
+            .expect("序列化签到配置"),
+        )
+        .expect("写入签到配置");
+
+        let bundle = export_settings_bundle_at(&source, 1);
+        let exported = &bundle["configs"]["checkin"];
+        assert_eq!(
+            exported["keepalive_excluded_account_ids"],
+            json!(["acc-ka-off", "acc-ka-off-2"]),
+            "保活名单必须出现在导出文件里（否则导入回默认空名单 = 导出即丢）"
+        );
+        assert_eq!(exported["excluded_account_ids"], json!(["acc-checkin-off"]));
+
+        let target = temp_paths("roundtrip-keepalive-excluded-target");
+        import_settings_bundle_at(&target, &bundle, 2).expect("自己导出的包必须能导回");
+        let written: Value = serde_json::from_str(
+            &std::fs::read_to_string(&target.checkin_config).expect("读签到配置"),
+        )
+        .expect("解析签到配置");
+        assert_eq!(
+            written["keepalive_excluded_account_ids"],
+            json!(["acc-ka-off", "acc-ka-off-2"]),
+            "{written}"
+        );
+        assert_eq!(written["excluded_account_ids"], json!(["acc-checkin-off"]));
+    }
+
+    /// 包里的保活名单与保存路径走同一套归一化：去空、去重、忽略非字符串项。
+    ///
+    /// 注意两条**不同**的口径：导入校验（`field_spec`）要求 TextList 的每一项都是字符串，
+    /// 混入数字会让整包被拒；归一化（`apply_id_list`）负责丢掉空串 / 纯空白并去重。
+    #[test]
+    fn import_normalizes_keepalive_excluded_account_ids() {
+        let paths = temp_paths("import-normalized-keepalive-excluded");
+        let mut checkin = checkin_payload(7);
+        checkin["keepalive_excluded_account_ids"] = json!([" acc-a ", "acc-a", "", "  ", "acc-b"]);
+        import_settings_bundle_at(
+            &paths,
+            &json!({ "version": 2, "configs": { "checkin": checkin } }),
+            1,
+        )
+        .expect("空串 / 重复项不应导致整包拒绝");
+
+        let written: Value = serde_json::from_str(
+            &std::fs::read_to_string(&paths.checkin_config).expect("读签到配置"),
+        )
+        .expect("解析签到配置");
+        // `" acc-a "` 与 `"acc-a"` 是两个不同的字符串（保存路径只丢空白项、不 trim 值），
+        // 这里断言的是「空串 / 纯空白被丢掉，其余原样保留且去重」。
+        assert_eq!(
+            written["keepalive_excluded_account_ids"],
+            json!([" acc-a ", "acc-a", "acc-b"]),
+            "{written}"
+        );
+
+        // 非字符串项走的是**导入校验**（类型不符），整包拒绝且不落盘。
+        let mut invalid = checkin_payload(7);
+        invalid["keepalive_excluded_account_ids"] = json!(["acc-a", 7]);
+        let error = import_settings_bundle_at(
+            &paths,
+            &json!({ "version": 2, "configs": { "checkin": invalid } }),
+            2,
+        )
+        .expect_err("名单里混入非字符串必须被拒绝");
+        assert!(
+            error.contains("keepalive_excluded_account_ids"),
+            "错误文案要指出是哪个字段：{error}"
+        );
+        let after: Value = serde_json::from_str(
+            &std::fs::read_to_string(&paths.checkin_config).expect("读签到配置"),
+        )
+        .expect("解析签到配置");
+        assert_eq!(
+            after["keepalive_excluded_account_ids"],
+            json!([" acc-a ", "acc-a", "acc-b"]),
+            "被拒绝的导入不得改动已落盘的名单"
+        );
+    }
+
+    /// Q1/Q20 的四个新字段在「导出 → 新机导入」后保持原值（`keepalive_shard_days` 曾是
+    /// 导出即丢的字段，这条用例就是那个缺陷的回归锁）。
+    #[test]
+    fn export_import_round_trip_keeps_new_keepalive_preferences() {
+        let source = temp_paths("roundtrip-new-keepalive-source");
+        std::fs::write(
+            &source.checkin_config,
+            serde_json::to_string_pretty(&merge_checkin_config(&json!({
+                "keepalive_days": 7,
+                "keepalive_shard_days": 11,
+                "keepalive_only_when_due": true,
+                "keepalive_jitter_min_ms": 0,
+                "keepalive_jitter_max_ms": 2_000,
+            })))
+            .expect("序列化签到配置"),
+        )
+        .expect("写入签到配置");
+
+        let bundle = export_settings_bundle_at(&source, 1);
+        let exported = &bundle["configs"]["checkin"];
+        assert_eq!(exported["keepalive_shard_days"], json!(11));
+        assert_eq!(exported["keepalive_only_when_due"], json!(true));
+        assert_eq!(exported["keepalive_jitter_min_ms"], json!(0));
+        assert_eq!(exported["keepalive_jitter_max_ms"], json!(2_000));
+
+        let target = temp_paths("roundtrip-new-keepalive-target");
+        import_settings_bundle_at(&target, &bundle, 2).expect("自己导出的包必须能导回");
+        let written: Value = serde_json::from_str(
+            &std::fs::read_to_string(&target.checkin_config).expect("读签到配置"),
+        )
+        .expect("解析签到配置");
+        assert_eq!(written["keepalive_shard_days"], json!(11), "{written}");
+        assert_eq!(written["keepalive_only_when_due"], json!(true), "{written}");
+        assert_eq!(written["keepalive_jitter_min_ms"], json!(0), "{written}");
+        assert_eq!(
+            written["keepalive_jitter_max_ms"],
+            json!(2_000),
+            "{written}"
+        );
+    }
+
+    /// 抖动上下限写反的包：导入不失败，落盘时交换成有序区间（保存路径同一套收敛）。
+    #[test]
+    fn import_swaps_inverted_jitter_bounds() {
+        let paths = temp_paths("import-inverted-jitter");
+        let mut checkin = checkin_payload(7);
+        checkin["keepalive_jitter_min_ms"] = json!(3_000);
+        checkin["keepalive_jitter_max_ms"] = json!(500);
+        import_settings_bundle_at(
+            &paths,
+            &json!({ "version": 2, "configs": { "checkin": checkin } }),
+            1,
+        )
+        .expect("区间写反不应导致整包拒绝");
+
+        let written: Value = serde_json::from_str(
+            &std::fs::read_to_string(&paths.checkin_config).expect("读取签到配置"),
+        )
+        .expect("解析签到配置");
+        assert_eq!(written["keepalive_jitter_min_ms"], json!(500), "{written}");
+        assert_eq!(
+            written["keepalive_jitter_max_ms"],
+            json!(3_000),
+            "{written}"
+        );
+    }
+
     #[test]
     fn export_then_import_keeps_explicit_off_round_trip() {
         let source = temp_paths("roundtrip-v2-source");
@@ -897,11 +1146,12 @@ mod tests {
         // 缺失字段用默认值补齐，保证导出结果可以原样导回。
         assert_eq!(rotate.get("cooldown_minutes"), Some(&json!(120)));
 
-        // 内部字段（保活政策版本 / 分片天数）不得进导出文件：它们不在白名单里，
-        // 一旦被带出去，导入侧会按「未知字段」把整份设置包拒掉。
+        // 内部字段（保活政策版本）不得进导出文件：它不在白名单里，一旦被带出去，
+        // 导入侧会按「未知字段」把整份设置包拒掉；而把它加进白名单又会要求它成为必填。
+        // 用户偏好字段（分片天数）相反：Q1 修的就是「导出即丢」，因此必须出现在导出文件里。
         std::fs::write(
             &paths.checkin_config,
-            "{\"enabled\": true, \"keepalive_days\": 0, \"keepalive_policy_version\": 2, \"keepalive_shard_days\": 7}",
+            "{\"enabled\": true, \"keepalive_days\": 0, \"keepalive_policy_version\": 2, \"keepalive_shard_days\": 11}",
         )
         .expect("写入签到配置");
         let checkin_bundle = export_settings_bundle_at(&paths, 2);
@@ -909,7 +1159,7 @@ mod tests {
             .as_object()
             .expect("签到配置");
         assert_eq!(checkin.get("keepalive_policy_version"), None);
-        assert_eq!(checkin.get("keepalive_shard_days"), None);
+        assert_eq!(checkin.get("keepalive_shard_days"), Some(&json!(11)));
         // 白名单里的保活阈值照常导出（0 = 用户显式关闭）。
         assert_eq!(checkin.get("keepalive_days"), Some(&json!(0)));
     }

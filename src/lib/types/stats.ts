@@ -15,6 +15,26 @@ export interface CheckinConfig {
   end_hour?: number;
   keepalive_days: number;
   keepalive_max_idle_hours: number;
+  /**
+   * 分摊天数（1–30，出厂 7）：把「同一天集中到期」摊到多个分片日上（Q1）。
+   *
+   * 与 `keepalive_max_idle_hours` 是两个维度：只作用于「到期」维度，闲置到期不看分片。
+   */
+  keepalive_shard_days: number;
+  /**
+   * 「仅在临期时续期」（Q1，出厂 `false`）。
+   *
+   * `true` 时整个「闲置维度」（`keepalive_max_idle_hours`）失效，只在剩余有效期不足
+   * `keepalive_days` 时才续期。出厂关闭 = 升级后行为与改造前完全一致。
+   */
+  keepalive_only_when_due: boolean;
+  /**
+   * 保活**独立**排除名单（Q5）：不参与后台轮次与手动「续期」的账号 id。
+   *
+   * 与签到的 `excluded_account_ids` 是两份独立名单（刻意不共用）：复用会让升级瞬间把
+   * 「签到关掉但登录要保住」的账号一起停保活。账号卡片上的单账号「立即续期」不受它限制。
+   */
+  keepalive_excluded_account_ids?: string[];
   lazy_refresh_hours: number;
   /**
    * 出厂默认值（纯增量字段，来自 `get_*_config` 的回包）。

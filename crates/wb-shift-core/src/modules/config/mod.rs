@@ -18,6 +18,22 @@ pub use self::store::*;
 // 常量
 // ---------------------------------------------------------------------------
 
+use std::time::Duration;
+
+/// 后台保活扫描间隔（秒）：**唯一取值来源**。
+///
+/// 三处必须同源，任何一处各写一份数字都会让「上一轮刚跑过」的窗口与真实 tick 节奏对不上：
+/// 1. `src-tauri/src/lib.rs` 的桌面端宿主循环；
+/// 2. `crates/wb-shift-server/src/main.rs` 的 server 宿主循环；
+/// 3. core 里 [`crate::modules::refresh`] 保活的重复轮次窗口（间隔 × 0.8）。
+///
+/// 15 分钟是 Q1 定下的值（执行总纲附录 A）：用户把「续期间隔」调到下限 1 小时时，
+/// tick 粒度必须明显小于它，否则「设 1 小时实际要 1–2 小时才轮到」。
+pub const KEEPALIVE_SCAN_INTERVAL_SECS: u64 = 15 * 60;
+
+/// [`KEEPALIVE_SCAN_INTERVAL_SECS`] 的 `Duration` 形式（宿主 `tokio::time::interval` 直接用）。
+pub const KEEPALIVE_SCAN_INTERVAL: Duration = Duration::from_secs(KEEPALIVE_SCAN_INTERVAL_SECS);
+
 // 以下三个常量是「国内版」档位的取值来源（档位取值统一见 modules/variant.rs）；
 // 新增档位差异不要再新增同类常量。
 pub const WORKBUDDY_API_ENDPOINT: &str = "https://www.codebuddy.cn";

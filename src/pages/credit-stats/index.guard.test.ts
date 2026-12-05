@@ -75,7 +75,10 @@ describe("两边刷新互认", () => {
   )["../../stores/accounts.ts"];
 
   it("头部时间戳走合并函数，不再只认官方采集时刻", () => {
-    expect(SOURCE).toContain("resolveUpdatedAt({");
+    // R14 T27：合并函数升级为 `resolvePageUpdatedAt`（同时合并两个 collectedAt）；
+    // 断言意图不变——头部必须走纯函数，不得在 JSX 里自己取 `official.collectedAt`。
+    expect(SOURCE).toContain("resolvePageUpdatedAt({");
+    expect(SOURCE).toContain("statsOfficialCollectedAt: stats?.officialUsage?.collectedAt,");
     expect(SOURCE).toContain("accountCreditUpdatedAt: creditUpdatedAtMap,");
     expect(SOURCE).not.toContain("formatDateTime(official?.collectedAt ?? stats.generatedAt)");
     // 旧实现把 `generatedAt` 与采集时间同级取 max：一次普通重算就会把「刚更新」推到 now。
@@ -105,6 +108,44 @@ describe("两边刷新互认", () => {
     // `creditInflight` 只防同 id 并发；手动刷新 + 静默轮询仍可能两次都发出。
     expect(ACCOUNTS_SOURCE).toContain("claimCreditRequest(id)");
     expect(ACCOUNTS_SOURCE).toContain("if (!isLatestCreditRequest(id, seq)) return;");
+  });
+});
+
+/**
+ * 「静默轮询后积分页要认账」的源码级约束。
+ *
+ * 2026-12-04 PR #67 的教训：纯函数判据写对了、单测全绿，但页面拿
+ * `resolveUpdatedAt(...)`（已含账号侧时间）当基线去和账号侧比，判据恒为 false，
+ * effect 一次都没触发。这一组锁**接线形状**：基线必须是独立快照，且重投影前要失效缓存。
+ */
+describe("静默轮询后积分页认账（接线形状）", () => {
+  it("基线是独立快照 statsAsOfRef，不是 resolveUpdatedAt 的返回值", () => {
+    expect(SOURCE).toContain("const statsAsOfRef = useRef<number>(");
+    expect(SOURCE).toContain("shouldReprojectForAccountRefresh(creditUpdatedAtMap, statsAsOfRef.current)");
+    // 自比较的写法必须不存在：不能拿 updatedAt / resolveUpdatedAt 的结果当基线。
+    expect(SOURCE).not.toContain("shouldReprojectForAccountRefresh(creditUpdatedAtMap, updatedAt)");
+  });
+
+  it("命中判据后先失效统计缓存再重投影（否则 load(false) 又读回旧值）", () => {
+    const start = SOURCE.indexOf("shouldReprojectForAccountRefresh(creditUpdatedAtMap, statsAsOfRef.current)");
+    expect(start).toBeGreaterThan(-1);
+    const block = SOURCE.slice(start, start + 600);
+    expect(block).toContain("invalidateCreditStatisticsCache();");
+    expect(block).toContain("void load(false);");
+    // latch 先推进，避免重投影在途时反复触发。
+    expect(block).toContain("accountFreshnessRef.current = latest;");
+  });
+
+  it("每个 setStats 写入点都同步推进 statsAsOfRef（否则基线永久停在 0）", () => {
+    const writes = SOURCE.match(/setStats\(/g) ?? [];
+    const advances = SOURCE.match(/statsAsOfRef\.current = /g) ?? [];
+    // 4 个写入点：progressive commit / load 命中缓存 / load 取数 / loadWindow。
+    expect(writes.length).toBe(4);
+    expect(advances.length).toBe(writes.length);
+  });
+
+  it("命中缓存时基线取缓存写入时刻，而不是现在（否则永远判不出落后）", () => {
+    expect(SOURCE).toContain("readCreditStatisticsCacheAt() ?? Date.now()");
   });
 });
 

@@ -50,7 +50,11 @@ jobs:
       # 不传 --target，用 runner 原生 target——build.yml 的 mac-x64 是 arm runner 上
       # 交叉编译 x86_64，跑测试需要 Rosetta，不适用于本 job。
       - name: Run tests
-        run: cargo test -p wb-shift-core
+        # 串行跑：core 里有大量「全局状态」用例（WB_SHIFT_HOME 沙箱、凭据锁、
+        # REFRESH_HTTP_CALLS 计数、keepalive 轮次锁、本地端口 mock），并行时
+        # `run_keepalive_now` 会因另一条用例正持锁而返回空摘要，造成只在 CI 偶发的
+        # `manual_keepalive_...` 失败。本地门禁同样是 `--test-threads=1`。
+        run: cargo test -p wb-shift-core -- --test-threads=1
         env:
           # 注册表用例（App Paths / Uninstall 合成项）默认在开发机上跳过，避免污染作者
           # 自己的 HKCU；CI 的 windows runner 是一次性的，显式打开以保留这组覆盖。

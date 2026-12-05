@@ -7,6 +7,7 @@ import type {
   CreditExpiry,
   CreditStatistics,
   KeepaliveNowSummary,
+  KeepaliveStateSnapshot,
   TokenHistoryClearResult,
   TokenHistoryConfig,
   TokenStatistics,
@@ -239,8 +240,30 @@ export function refreshAccountToken(accountId: string): Promise<AccountMeta> {
   return call("refresh_account_token", { accountId });
 }
 
-export function runKeepaliveNow(): Promise<KeepaliveNowSummary> {
-  return call("run_keepalive_now");
+/**
+ * 手动串行续期（Q19）：`variant` 是**可选作用范围**。
+ *
+ * - 不传 = 全量账号库。改造前这个函数没有参数，旧调用方（含 WebUI 页面直接调的地方）
+ *   保持逐字不变 —— 请求体里一个字段都不多。
+ * - 传 `cn` / `ai` = 只续该档位，供账号页按钮「续期当前档位（N）」使用：手动续期是
+ *   界面动作，范围必须与用户看得见的列表一致。
+ *
+ * 这里**不能**用 `variantArgs()`：它按「国内版是缺省」省略参数，会把「只续国内版」
+ * 静默变成「续全部」。作用范围的缺省是「全量」，与 UI 的档位缺省是两件事。
+ */
+export function runKeepaliveNow(variant?: WbVariant): Promise<KeepaliveNowSummary> {
+  return call("run_keepalive_now", variant ? { variant } : undefined);
+}
+
+/**
+ * 后台保活状态（Q15，**只读**）。
+ *
+ * - 命令名 `get_keepalive_state` 与桌面 command、HTTP `GET /api/keepalive/state` 同源；
+ * - 不触发轮次、不发网络请求（后端只读 `keepalive-state.json`），设置页按 60 秒轮询安全；
+ * - 无状态文件时返回 `lastCycle: null`（不是错误），调用方显示「暂无轮次记录」。
+ */
+export function getKeepaliveState(): Promise<KeepaliveStateSnapshot> {
+  return call("get_keepalive_state");
 }
 
 /** 保存文本到指定路径（桌面：先弹保存对话框；只允许 .csv、≤16 MiB）。 */

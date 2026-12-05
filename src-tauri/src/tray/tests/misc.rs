@@ -225,6 +225,65 @@ fn keepalive_tooltip_reports_overdue_account_count() {
     );
 }
 
+/// Q9：托盘对「临期」的结论**只能**来自 core 的同一条纯函数。
+///
+/// 这张表与 `crates/wb-shift-core/src/modules/refresh/keepalive/policy.rs` 的
+/// `overdue_levels_match_the_card_matrix` 和前端 `keepalive-overdue-chip.test.ts` 逐条一致：
+/// 三处对同一输入给出同一结论（剩 25 天不报 / 剩 6 天 warning / 已过期 2 天 danger）。
+/// 托盘侧一旦有人自己按 `refreshedAt` 算一遍，这里会立刻变成两条结论。
+#[test]
+fn tray_keepalive_overdue_verdict_matches_the_card_matrix() {
+    const DAY_MS: i64 = 24 * 3600 * 1000;
+    let now = 1_800_000_000_000_i64;
+    let cfg = json!({
+        "keepalive_days": 7,
+        "keepalive_max_idle_hours": 12,
+        "keepalive_policy_version": 3,
+    });
+
+    let verdict = |account: &serde_json::Value| {
+        wb_shift_core::modules::refresh::overdue_from_expiry(account, &cfg, now)
+    };
+
+    // 剩 25 天（609 小时）且 63 小时没续期：一个字都不报（旧判据在这里误报）。
+    assert_eq!(
+        verdict(&json!({
+            "id": "acc-far",
+            "expiresAt": now + 609 * 3600 * 1000,
+            "refreshedAt": now - 63 * 3600 * 1000,
+        })),
+        None
+    );
+    // 剩 6 天：warning。
+    assert_eq!(
+        verdict(&json!({"id": "acc-warn", "expiresAt": now + 6 * DAY_MS})),
+        Some(wb_shift_core::modules::refresh::Overdue {
+            remaining_ms: 6 * DAY_MS,
+            remaining_hours: 144,
+            expired: false,
+            threshold_ms: 7 * DAY_MS,
+            level: "warning",
+        })
+    );
+    // 已过期 2 天：danger。
+    let gone =
+        verdict(&json!({"id": "acc-gone", "expiresAt": now - 2 * DAY_MS})).expect("已过期必须报");
+    assert!(gone.expired);
+    assert_eq!(gone.level, "danger");
+    assert_eq!(gone.remaining_hours, -48);
+
+    // 托盘 tooltip 只数「有几个」，数的是同一条判据给出的结论。
+    let rows = [
+        &json!({"id": "acc-warn", "expiresAt": now + 6 * DAY_MS}),
+        &json!({"id": "acc-gone", "expiresAt": now - 2 * DAY_MS}),
+    ];
+    let count = rows.iter().filter(|row| verdict(row).is_some()).count();
+    assert_eq!(
+        keepalive_tooltip_label(count).as_deref(),
+        Some("账号续期逾期 2 个")
+    );
+}
+
 #[test]
 fn tooltip_when_accounts_missing() {
     assert_eq!(format_checkin_tooltip(&json!({})), "没有可签到的账号");

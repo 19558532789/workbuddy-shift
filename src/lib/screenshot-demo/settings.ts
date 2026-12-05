@@ -3,6 +3,7 @@ import type {
   AutoRotateConfig,
   CheckinConfig,
   CheckinLog,
+  KeepaliveStateSnapshot,
   RateLimitHookStatus,
   RateLimitsPayload,
   RotateLog,
@@ -21,6 +22,9 @@ export const SETTINGS_DEMO_COMMANDS = [
   "get_checkin_status",
   "get_auto_checkin_config",
   "get_checkin_logs",
+  // Q15：后台保活状态（只读）。演示数据必须自洽：`lastCycle` 落在「刚跑过」的窗口里，
+  // 否则截图上的「轮次健康」会是一条假警告。
+  "get_keepalive_state",
   "get_travel_status",
   "get_rate_limits",
   "get_rate_limit_hook_status",
@@ -39,10 +43,14 @@ function checkinConfig(): CheckinConfig {
   return {
     enabled: true,
     excluded_account_ids: [],
+    // Q5：保活排除名单与签到那份**独立**，演示数据里给空名单（全部参与保活）。
+    keepalive_excluded_account_ids: [],
     checkin_start: "",
     checkin_end: "",
     keepalive_days: 7,
     keepalive_max_idle_hours: 12,
+    keepalive_shard_days: 7,
+    keepalive_only_when_due: false,
     lazy_refresh_hours: 12,
   };
 }
@@ -125,6 +133,29 @@ function rotateLogs(): RotateLog[] {
   ];
 }
 
+/**
+ * 后台保活状态（Q15）演示数据：上一轮 8 分钟前跑完、本轮由「本进程」写入。
+ *
+ * 刻意**不**写「已 X 小时未运行」那种告警态：截图里的「轮次健康」要展示正常态，
+ * 告警态的文案由 `src/pages/settings/keepalive-state.ts` 的单测覆盖。
+ */
+function keepaliveState(): KeepaliveStateSnapshot {
+  const ageMs = 8 * 60_000;
+  const finishedAt = Date.now() - ageMs;
+  return {
+    lastCycle: {
+      startedAt: finishedAt - 1_400,
+      finishedAt,
+      processed: 4,
+      elapsedMs: 1_400,
+      ageMs,
+    },
+    retries: 0,
+    runningInThisProcess: true,
+    scanIntervalMs: 15 * 60_000,
+  };
+}
+
 export function settingsDemoResponse(
   command: string,
   ctx: DemoContext,
@@ -146,6 +177,7 @@ export function settingsDemoResponse(
     case "get_github_config": return githubConfig;
     case "check_update": return { ok: true, current: "0.1.24", latest: "0.1.25", latestTag: "v0.1.25", hasUpdate: true, releaseName: "更新提示演示", releaseUrl: "https://github.com/magicapple123/workbuddy-shift/releases/tag/v0.1.25" };
     case "get_launch_at_login_enabled": return true;
+    case "get_keepalive_state": return keepaliveState();
     case "switch_progress": return { running: false, progress: null };
     default: return undefined;
   }

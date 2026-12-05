@@ -20,6 +20,8 @@ import { accountVariant, variantIsIntl, variantLabel } from "@/lib/variant";
 import type { SessionGroupClient, SessionGroupCurrentAccount, SessionGroupDetail, SessionGroupMemberDetail, SessionGroupUnifyPlan } from "@/lib/types";
 import { BLOCKED_POLICY_NOTICE, describeBlockedTargets, unifyConfirmBlocked } from "@/pages/sessions/blocked-target";
 import type { RebuildLinkRequest } from "@/pages/sessions/blocked-target";
+import { MemberDiffSection, useGroupMemberDiffs } from "@/pages/sessions/group-member-diff";
+import { divergenceCountsText, extraLinesOfMember, keptBranchesOf, unifyConfirmText, writtenMemberIds } from "@/pages/sessions/unify-scope";
 import "./session-group-detail.css";
 
 export interface GroupDetailPanelProps {
@@ -73,6 +75,8 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
   const [rebuildBusy, setRebuildBusy] = useState(false);
   const graphRef = useRef<HTMLDivElement>(null);
   const [connections, setConnections] = useState<GraphLine[]>([]);
+  // 「查看差异」按需拉取的逐条记录（issue #75 / T08），职责与请求见 `group-member-diff`。
+  const memberDiffs = useGroupMemberDiffs(detail);
   useLayoutEffect(() => {
     const graph = graphRef.current;
     if (!graph) return;
@@ -145,6 +149,14 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
   const confirmBlocked = unifyConfirmBlocked(blockedTargets);
   const changedTargets = props.unifyPlan?.targets.filter((target) => target.preview?.verdict !== "identical") ?? [];
   const overwrittenTargets = props.unifyPlan?.targets.filter((target) => target.preview?.availableModes.some((mode) => mode === "overwrite" || mode === "unifyOverwrite")) ?? [];
+  /**
+   * 确认框的「改谁 / 不改谁」（issue #75 / T09）：`syncCount` 是**真正会写入**的目标数
+   * （与执行侧挑模式的判据同一份，见 `writtenMemberIds`），`kept` 是本次不会覆盖、
+   * 且确实有独有记录的分支。两句都由纯函数拼（见 `unify-scope`）。
+   */
+  const keptBranches = props.unifyPlan && detail ? keptBranchesOf({ detail, plan: props.unifyPlan }) : [];
+  const syncCount = props.unifyPlan ? writtenMemberIds(props.unifyPlan).size : 0;
+  const unifyScopeCopy = unifyConfirmText({ syncCount, kept: keptBranches });
   const runningVariants = props.currentAccounts.flatMap((current) => current.running && current.variant ? [current.variant] : []);
   const restartVariants = runningVariants.filter((variant) => props.unifyPlan?.targets.some((target) => {
     if (target.preview?.verdict === "identical") return false;
@@ -283,6 +295,9 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
               const branchIndex = branchOf.get(member.memberId);
               const graphRole = divergence ? commonMemberIds.has(member.memberId) ? "common" : branchIndex != null ? "branch" : undefined : undefined;
               const commonCount = divergence?.commonMemberIds.length ?? Math.ceil(displayMembers.length / 2);
+              // 「共同 N 条 · 本份多 M 条」（issue #75 / T08）：条数与分支图同一个判定口径
+              // （`divergence.commonLines` / `branchExtraLines`），共同旧版本人是 0 条。
+              const extraLines = divergence ? extraLinesOfMember(detail!, member.memberId) : 0;
               return <li key={member.memberId} className="relationship-branch" style={{ gridColumn: index < commonCount ? 1 : 3, gridRow: index < commonCount ? index + 1 : index - commonCount + 1 }} data-session-member={member.memberId} data-link-state={member.linkState} data-graph-role={graphRole} data-branch-index={branchIndex}>
                   <article className={`relative min-w-0 rounded-lg border bg-card p-2.5 shadow-xs ${isActive ? "border-border" : "border-dashed border-border text-muted-foreground"}`}>
                     <div className="flex min-w-0 items-start justify-between gap-2">
@@ -303,6 +318,7 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
                     {/* 正文不可验证时把「文件在哪、坏在哪一行」直接摊在卡片上（issue #45）：
                         用户不必先展开详情，也不必回来问作者要路径。 */}
                     {member.contentDiagnostic && <SessionContentDiagnosticBlock diagnostic={member.contentDiagnostic} className="mt-1.5" />}
+                    {divergence && <p data-divergence-counts className="mt-1 text-[11px] leading-4 tabular-nums text-muted-foreground">{divergenceCountsText(divergence.commonLines, extraLines)}</p>}
                     <Collapsible className="mt-0.5">
                       <div className="flex flex-wrap items-center justify-between gap-x-2"><p className="text-[11px] text-muted-foreground">{formatDateTime(member.updatedAt, "更新时间未知")}</p><CollapsibleTrigger asChild><Button variant="ghost" size="sm" className="h-5 gap-0.5 px-0 text-[11px] text-primary">{member.canBeSource ? "查看内容" : "副本详情"}<ChevronDown className="size-3" /></Button></CollapsibleTrigger></div>
                       <CollapsibleContent className="space-y-1.5 py-1.5 text-[11px] leading-4 text-muted-foreground">
@@ -319,6 +335,10 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
                             </div>
                           ))}</> : <p>此副本暂无可展示的内容预览，请在对应客户端查看完整会话。</p>}
                         </div>}
+                        {/* 「查看差异」（issue #75 / T08）：只对**有独有记录的分支成员**出现，
+                            点了才向后端要逐条内容（`get_group_divergence_diff`，只读）。
+                            共同旧版成员没有「多出的记录」，因此不给入口。 */}
+                        {divergence && branchIndex != null && extraLines > 0 && <MemberDiffSection memberId={member.memberId} extraLines={extraLines} state={memberDiffs.states[member.memberId]} onToggle={memberDiffs.toggle} />}
                         <p className="break-words">{member.projectLabel || "未标记工作区"}</p><p className="break-words">{member.reason}</p>
                       </CollapsibleContent>
                     </Collapsible>
@@ -368,6 +388,11 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
             将这份会话内容统一到其他 {props.unifyPlan?.targets.length ?? 0} 个账号。内容相同的账号会跳过。
           </AlertDialogDescription>
         </AlertDialogHeader>
+        {/* 「本次会同步 N 份；不会覆盖「X」——它有 M 条独有记录」（issue #75 / T09）。
+            这句话是确认前**唯一**说明「改了谁、没改谁」的地方：判不出先后 / 暂时不可写的副本
+            本次不会动，用户必须知道，否则会以为统一之后所有账号都一样了。
+            不提供「强制覆盖」入口：覆盖别人的独有记录只能由用户先解除那边的问题再重来。 */}
+        {props.unifyPlan && <p data-unify-scope className="rounded-lg bg-warning-soft px-2.5 py-2 text-[11px] leading-4 text-warning-foreground">{unifyScopeCopy}</p>}
         {props.unifyPlan && commonMemberIds.has(props.unifyPlan.sourceMemberId) && <Alert variant="destructive" className="py-2.5">
           <TriangleAlert aria-hidden="true" />
           <AlertTitle className="text-xs leading-4">你选择的是共同旧版</AlertTitle>

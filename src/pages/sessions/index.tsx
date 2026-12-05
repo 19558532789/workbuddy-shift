@@ -30,7 +30,7 @@ import type { SessionGroupClient, WbVariant } from "@/lib/types";
 import * as api from "@/lib/api";
 import { useAccountsStore } from "@/stores/accounts";
 import { AddLinkedSessionDialog } from "./add-linked-session-dialog";
-import { PAGE_SIZE, persistSessionClient, readSessionClientPreference, visibleClients, type SessionClientEntry } from "./constants";
+import { persistSessionClient, readSessionClientPreference, visibleClients, type SessionClientEntry } from "./constants";
 import { useExplicitToolDisables } from "@/lib/supported-tools";
 import { ScanProgressHint } from "@/components/scan-progress-hint";
 
@@ -278,6 +278,14 @@ function SessionsPageContent({ clients }: { clients: SessionClientEntry[] }) {
   const refreshBusy = list.loading || list.refreshing || detail.detailLoading;
   /** 卡片网格列数：分组模式与平铺模式共用同一套断点。 */
   const gridColumns = contentWidth >= 600 ? "grid-cols-2" : "grid-cols-1";
+  /**
+   * 平铺模式一页的条目数：`"all"` 时退化成「当前命中条目数」。
+   *
+   * 选「全部」时分页条不渲染（`list.showPagination === false`），所以这里只是让
+   * 「显示 a–b」的算式不至于拿字符串参与乘法；页面不会再出现第二页。
+   */
+  const flatPageSize =
+    list.pageSize === "all" ? Math.max(1, list.filteredGroups.length) : list.pageSize;
 
   return (
     <div data-detail-mode={detailMode} className="mx-auto w-full max-w-[1180px] min-w-0 px-6 py-8 sm:px-8 sm:py-9">
@@ -397,7 +405,7 @@ function SessionsPageContent({ clients }: { clients: SessionClientEntry[] }) {
             <div className="mt-6 flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
               <span>{list.grouped
                 ? `显示 ${list.visibleSections.length} / 共 ${list.sections.length} 个项目 · 本页 ${list.visibleGroups.length} 个会话`
-                : `显示 ${(list.currentPage - 1) * PAGE_SIZE + 1}–${Math.min(list.currentPage * PAGE_SIZE, list.filteredGroups.length)}`}，共 {list.filteredGroups.length} 个会话</span>
+                : `显示 ${(list.currentPage - 1) * flatPageSize + 1}–${Math.min(list.currentPage * flatPageSize, list.filteredGroups.length)}`}，共 {list.filteredGroups.length} 个会话</span>
               <nav aria-label="会话分页" className="flex flex-wrap items-center gap-1.5">
                 <Button variant="outline" size="icon" className="size-8" aria-label="上一页" disabled={list.currentPage <= 1} onClick={() => list.setPage(list.currentPage - 1)}><ChevronLeft /></Button>
                 {pages.map((value, index) => <span key={value} className="flex items-center gap-1.5">{index > 0 && value - pages[index - 1] > 1 && <span>…</span>}<Button variant={value === list.currentPage ? "default" : "outline"} className={`size-8 p-0 ${value === list.currentPage ? "bg-brand text-brand-foreground hover:bg-brand/90" : ""}`} aria-label={`第 ${value} 页`} aria-current={value === list.currentPage ? "page" : undefined} onClick={() => list.setPage(value)}>{value}</Button></span>)}

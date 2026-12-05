@@ -159,11 +159,17 @@ pub(crate) struct ImportFileRequest {
 }
 
 /// `POST /api/import`。
+///
+/// `skip_probe`（camelCase `skipProbe`，Q25 新增，**可选**）：跳过导入前的只读探活。
+/// 缺失 / `false` = 探活（默认）；`true` = 离线导入，行为与改造前逐字一致。
+/// 字段名必须与 Tauri command `import_accounts` 的参数逐字对应
+/// （`scripts/check-api-contract.mjs` 会拦两侧漂移）。
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct ImportAccountsRequest {
     pub(crate) file_text: String,
     pub(crate) indexes: Vec<usize>,
+    pub(crate) skip_probe: Option<bool>,
 }
 
 /// `POST /api/accounts/export-encrypted`。
@@ -184,11 +190,20 @@ pub(crate) struct ExportAccountsEncryptedRequest {
 ///
 /// 字段与 [`ExportAccountsEncryptedRequest`] 同形（`path` 是待导入的信封文件），
 /// 必填理由同上。
+///
+/// `skip_probe`（camelCase `skipProbe`，T23 新增，**可选**）：跳过导入前的只读探活。
+/// 缺失 / `false` = 探活（默认，与 `POST /api/import` 同口径）；`true` = 离线导入，
+/// 行为与改造前逐字一致。字段名必须与 Tauri command `import_accounts_encrypted` 的
+/// 参数逐字对应（`scripts/check-api-contract.mjs` 会拦两侧漂移）。
+/// 单写 `#[serde(default)]` 而不是给整个结构体加 `default`：`path` / `password`
+/// 必须保持必填，缺字段仍要在边界得到 400。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ImportAccountsEncryptedRequest {
     pub(crate) path: String,
     pub(crate) password: String,
+    #[serde(default)]
+    pub(crate) skip_probe: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -304,6 +319,20 @@ pub(crate) struct SessionGroupRequest {
     pub(crate) client: String,
     pub(crate) variant_scope: Option<String>,
     pub(crate) group_id: String,
+}
+
+/// `POST /api/session-groups/divergence-diff`（issue #75 / T07）。
+///
+/// **只读**：返回某成员相对共同旧版多出的记录（`[{speaker,text}]`，最多 20 条 / 每条 500 字，
+/// 超出截断并标 `truncated`）。只解析参数、不写盘、不发网络请求。字段与 Tauri command
+/// `get_group_divergence_diff` 的参数逐字一致（`client` / `variantScope` / `groupId` / `memberId`）。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct SessionGroupMemberRequest {
+    pub(crate) client: String,
+    pub(crate) variant_scope: Option<String>,
+    pub(crate) group_id: String,
+    pub(crate) member_id: String,
 }
 
 /// `POST /api/session-groups/sync-safe`。
@@ -582,6 +611,23 @@ pub(crate) struct SettingsSyncRestoreRequest {
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct RefreshOfficialUsageRequest {}
 
+/// `POST /api/keepalive/run`（Q19）：手动续期的**可选**作用范围。
+///
+/// 只有一个可选字段，缺省 = 全量账号库（改造前这个端点没有请求体，老客户端仍会
+/// 不发字段直接调）。与 Tauri 命令 `run_keepalive_now` 的参数逐字一致
+/// （`scripts/check-api-contract.mjs` 会比对）。**后台** `run_keepalive_cycle`
+/// 不走这里，永远全量。
+///
+/// 响应**没有** DTO：与 Tauri 命令同源的 `Value` 原样透传，形状唯一由 core 决定
+/// （Q7 的 `reason` / `runningSinceMs` / `runningForMs` / `lockError` 就是这样同时到达
+/// 两个宿主的）。在这里另立一个结构体只会多一份会漂移的副本。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct KeepaliveRunRequest {
+    /// `cn` / `ai`；缺省或空串 = 全部档位。非法值由 handler 变成 400。
+    pub(crate) variant: Option<String>,
+}
+
 /// `POST /api/daily-activity/run`：无参数（账号由后端从账号库读取）。
 ///
 /// 空结构而不是 `Json<Value>`：手动触发的语义就是「对账号库里的全部账号跑一轮」，
@@ -662,4 +708,28 @@ pub(crate) struct CredentialSwitches {
     pub(crate) decrypt_read_only: Option<bool>,
     pub(crate) decrypt_write: Option<bool>,
     pub(crate) first_prompt_shown: Option<bool>,
+}
+
+// ---------------------------------------------------------------------------
+// 客户端安装位置（issue #74 / T12）
+// ---------------------------------------------------------------------------
+
+/// `POST /api/client-paths`（= Tauri `save_client_path`）。
+///
+/// 字段名与命令参数逐字一致（`slot` / `path` / `force`）。`force` 缺省 false：
+/// 文件名不像该客户端程序时**先不写盘**、回 `needsConfirm`，用户确认后前端再带
+/// `force: true` 重发——这样「误选了一个同名目录里的别的 exe」不会静默生效。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct SaveClientPathRequest {
+    pub(crate) slot: String,
+    pub(crate) path: String,
+    pub(crate) force: bool,
+}
+
+/// `POST /api/client-paths/reset`（= Tauri `reset_client_path`）。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct ResetClientPathRequest {
+    pub(crate) slot: String,
 }

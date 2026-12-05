@@ -160,22 +160,37 @@ export function dailyActivityCandidates(accounts: AccountMeta[]): AccountMeta[] 
 /**
  * 账号页是否该显示「每日活跃」这一整块（按钮 / 确认框 / 结果面板）。
  *
- * 两件事同时成立才算可用：
- * 1. 国际版档位是启用的（设置 → 支持工具里的 `workbuddyAi`）——关掉后这一整块 WorkBuddy
- *    功能都不该出现；
- * 2. 该档位下至少有一个凭据可用的账号。
+ * 三件事同时成立才算可用，**第一件是必要条件**：
+ * 1. **当前选中的档位是国际版**（`page.effectiveVariant === "ai"`）——这里是「用户眼前这一屏
+ *    是哪个档位」，不是「哪些档位被启用」。国内版界面没有每日活跃这个能力（国内版走签到），
+ *    整块都不该出现；
+ * 2. 国际版档位是启用的（设置 → 支持工具里的 `workbuddyAi`）——关掉后即使 `effectiveVariant`
+ *    因为历史状态回落到 `ai`，这一整块 WorkBuddy 功能也不该出现，留着当防御；
+ * 3. 库里有凭据可用的国际版账号（没有候选时按钮点了只能得到一屏「不支持」）。
  *
- * 为什么不能只看 `accounts`：账号库是全量的，关掉国际版开关后国际版账号仍在库里、只是
- * 不显示。只看库会让按钮留在屏幕上（2026-11-28 实测，截图里国内版 5 个账号仍有按钮）。
+ * **两个容易混的参数别写反（2026-12-05 的第三次收口就是踩了这个）**：
+ * - `accounts` 是**全量账号库**（`page.accounts`），不是当前档位过滤后的列表
+ *   （`page.visibleAccounts`）。结果面板要按 `accountId` 在全库里查显示名，所以这里也收全量；
+ * - `availableVariants` 只表示**哪些档位被启用**（设置页两个开关），与「当前选中哪个档位」无关。
+ *   只看它 + 库里有没有 ai 账号，会得到「国内版界面 + 国际版开关开着 + 库里有 ai 账号 → 按钮出现」
+ *   （Q11 实测），所以必须额外看 `currentVariant`。
+ *
+ * 只做**展示层**的收口：core 的 `run_one` 对国内版账号仍返回 `unsupported`，门禁不变。
  *
  * @param accounts 全量账号库（`page.accounts`）
  * @param availableVariants 当前启用的档位（`page.availableVariants`）
+ * @param currentVariant 当前选中的档位（`page.effectiveVariant`）；未定（`undefined`）按不展示处理
  */
 export function dailyActivityVisible(
   accounts: AccountMeta[],
   availableVariants: readonly WbVariant[],
+  currentVariant: WbVariant | undefined,
 ): boolean {
+  // 判据 1：当前界面档位。`undefined`（档位还没定 / 两个开关都关）一律不展示。
+  if (currentVariant !== "ai") return false;
+  // 判据 2：档位启用是防御——不该出现「开关关着但按钮在」的组合。
   if (!availableVariants.includes("ai")) return false;
+  // 判据 3：真的有能跑的账号。
   return accounts.some(
     (account) => accountVariant(account) === "ai" && accountSupportsDailyActivity(account),
   );

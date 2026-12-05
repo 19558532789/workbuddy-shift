@@ -1,5 +1,17 @@
 import { create } from "zustand";
 import * as api from "@/lib/api";
+import {
+  classifyCreditFailure,
+  creditRetryAt,
+  type CreditFailureKind,
+} from "@/lib/api/credit-failure";
+import {
+  createConcurrencyLimiter,
+  creditBatchJitterDelay,
+  creditBatchSleep,
+  getCreditBatchConcurrency,
+  getCreditBatchJitter,
+} from "@/lib/credit-batch";
 import { invalidateCreditStatisticsCache } from "@/lib/stats-cache";
 import { DEFAULT_VARIANT, normalizeVariant } from "@/lib/variant";
 import type {
@@ -15,6 +27,17 @@ import type {
 
 /** In-flight credit fetches, shared so a remount does not start a second round. */
 const creditInflight = new Set<string>();
+/**
+ * 全局在途积分请求的**并发池**（Q20）。
+ *
+ * 放在模块级而不是 `loadCredits` 里现造：手动刷新、静默轮询、失败退避重试三条入口都会
+ * 走到 `loadCredits`，池若每次新建，「3 并发」就变成「3 × 同时在跑的路数」——手动刷新
+ * 撞上定时轮询时峰值立刻翻倍。共用一份才是真正的峰值上限。
+ *
+ * 名额按需读偏好（`createConcurrencyLimiter` 每次取名额都调 `getCreditBatchConcurrency`）：
+ * 设置页把并发从 3 改成 1，已经在途的不打断，新排队立刻按新值走，不需要重载页面。
+ */
+const creditFetchLimiter = createConcurrencyLimiter(getCreditBatchConcurrency);
 /**
  * 每个账号「最近一次发起」的积分取数序号。
  *
@@ -58,6 +81,64 @@ async function fetchCreditExpiry(id: string): Promise<CreditExpiry> {
   }
 }
 
+/**
+ * 一个账号「本次失败」的完整记录（Q17）。
+ *
+ * 与 `creditMap`（只存**最后一次成功**结果）分开：失败不再抹掉上一次的余额数字，
+ * 卡片才能「数字还在、旁边多一条中文提示」。
+ */
+export interface CreditFailureState {
+  kind: CreditFailureKind;
+  /** 归类后的中文文案（直接上屏）。 */
+  message: string;
+  /** 原始错误串，只进 `title` / 诊断详情。 */
+  detail: string;
+  /** 最近一次失败时刻。 */
+  at: number;
+  /** 连续失败次数；成功或手动刷新后清零。 */
+  attempts: number;
+  /** 下一次自动重试的最早时刻；`0` 表示不再自动重试（如凭据失效）。 */
+  nextRetryAt: number;
+}
+
+/**
+ * 一次取数完成后的失败态（纯函数，供 store 与单测共用）。
+ *
+ * - 成功 → `undefined`（把失败记录清掉）；
+ * - 失败 → 累加 `attempts` 并按退避序列算出 `nextRetryAt`；
+ * - `resetBackoff`（用户手动刷新）先清零再计一次，等于「这次失败算第一次」。
+ */
+export function nextCreditFailure(
+  previous: CreditFailureState | undefined,
+  result: CreditExpiry,
+  now: number,
+  resetBackoff: boolean,
+  accountId: string,
+): CreditFailureState | undefined {
+  if (result.ok) return undefined;
+  const info = classifyCreditFailure(result.error ?? "积分查询失败");
+  const attempts = (resetBackoff ? 0 : previous?.attempts ?? 0) + 1;
+  return {
+    kind: info.kind,
+    message: info.message,
+    detail: info.detail,
+    at: now,
+    attempts,
+    nextRetryAt: info.retryable ? creditRetryAt(now, attempts, accountId) : 0,
+  };
+}
+
+/** 删掉一个键；键不存在时返回原对象，避免每次都产生新引用触发重渲染。 */
+function omitFailure(
+  map: Record<string, CreditFailureState>,
+  id: string,
+): Record<string, CreditFailureState> {
+  if (!(id in map)) return map;
+  const next = { ...map };
+  delete next[id];
+  return next;
+}
+
 /** 各客户端最近一次读到的状态（账号页顶栏徽标与卡片入口共用）。 */
 export interface ClientStatusSnapshot {
   codebuddyCli: CodeBuddyCliStatus | null;
@@ -90,10 +171,18 @@ interface AccountsState {
   clientStatus: ClientStatusSnapshot;
   loading: boolean;
   error: string | null;
+  /**
+   * 账号 id → **最后一次成功**的积分结果（Q17 起失败不再写这里）。
+   *
+   * 以前失败结果 `{ok:false,error}` 直接覆盖成功结果，一次网络抖动就把卡片整块数字
+   * 换成红色英文错误。现在失败只记在 `creditFailureMap`，旧数字继续可读。
+   */
   creditMap: Record<string, CreditExpiry>;
   creditLoadingMap: Record<string, boolean>;
-  /** 账号 id -> 最近一次积分查询完成时间（成功/失败都记录） */
+  /** 账号 id → 最近一次积分查询**成功**时间 */
   creditUpdatedAtMap: Record<string, number>;
+  /** 账号 id → 最近一次失败的归类结果与退避时刻（Q17）。 */
+  creditFailureMap: Record<string, CreditFailureState>;
   refreshingCredits: boolean;
   lastCreditRefreshAt: number;
   setVariant: (variant: WbVariant) => void;
@@ -102,10 +191,26 @@ interface AccountsState {
   fetchAll: () => Promise<void>;
   refreshStatus: (signal?: AbortSignal) => Promise<void>;
   deleteAccount: (id: string) => Promise<void>;
+  /**
+   * 丢掉一个账号的积分失败记录（Q27）。
+   *
+   * 用途唯一：重新登录成功后调用。`creditFailureMap[id]` 记的是**上一代凭据**的结论
+   * （401 / `login_expired` → 「登录状态异常，需要重新登录」，且 `nextRetryAt = 0` 表示
+   * 不再自动重试）。凭据已经换了，这条记录描述的对象不存在了——留着它，卡片会继续显示
+   * 那条红字，而清理它只有「用户手动点刷新并强制取数」一条路。
+   */
+  forgetCreditFailure: (id: string) => void;
   /** Fetch credits only for ids not already cached. */
   ensureCredits: (accountIds: string[]) => Promise<void>;
   /** Force-refresh credits. `silent` skips toolbar/card loading flicker (timer). */
   refreshCredits: (accountIds: string[], opts?: { silent?: boolean }) => Promise<void>;
+  /**
+   * 只重试「已到退避时刻」的失败账号（Q17）。
+   *
+   * 由账号页的短周期检查调用：窗口隐藏时检查本身不会跑，因此隐藏期间不重试。
+   * `now` 可注入，便于单测钉住退避边界。
+   */
+  retryFailedCredits: (now?: number) => Promise<void>;
   importLocal: () => Promise<AccountMeta>;
   reconcileAccounts: () => Promise<void>;
 }
@@ -120,6 +225,7 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
   creditMap: {},
   creditLoadingMap: {},
   creditUpdatedAtMap: {},
+  creditFailureMap: {},
   refreshingCredits: false,
   lastCreditRefreshAt: 0,
 
@@ -159,32 +265,55 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
     }
   },
 
-  async deleteAccount(id: string) {
+  async deleteAccount(id) {
     await api.deleteAccount(id);
     creditInflight.delete(id);
     // 让该账号的在途响应失效：账号都删了，迟到的响应不该再往 store 里写余额/时间戳。
     creditRequestSeq.delete(id);
-    const { creditMap, creditLoadingMap, creditUpdatedAtMap } = get();
+    const { creditMap, creditLoadingMap, creditUpdatedAtMap, creditFailureMap } = get();
     const nextCredits = { ...creditMap };
     const nextLoading = { ...creditLoadingMap };
     const nextUpdatedAt = { ...creditUpdatedAtMap };
+    const nextFailure = { ...creditFailureMap };
     delete nextCredits[id];
     delete nextLoading[id];
     delete nextUpdatedAt[id];
+    delete nextFailure[id];
     set({
       accounts: get().accounts.filter((a) => a.id !== id),
       creditMap: nextCredits,
       creditLoadingMap: nextLoading,
       creditUpdatedAtMap: nextUpdatedAt,
+      creditFailureMap: nextFailure,
     });
   },
 
   async ensureCredits(accountIds) {
-    await loadCredits(accountIds, false, false);
+    await loadCredits(accountIds, { force: false, silent: false });
+  },
+
+  forgetCreditFailure(id) {
+    const { creditFailureMap } = get();
+    // 键不存在时不产生新对象：调用方（登录成功回调）每次都会调，不能白白触发一次重渲染。
+    if (!(id in creditFailureMap)) return;
+    set({ creditFailureMap: omitFailure(creditFailureMap, id) });
   },
 
   async refreshCredits(accountIds, opts) {
-    await loadCredits(accountIds, true, opts?.silent === true);
+    const silent = opts?.silent === true;
+    // 用户主动刷新（非静默）重置退避：点了就要立刻重试，不能被上次的 30s/30m 挡住。
+    await loadCredits(accountIds, { force: true, silent, resetBackoff: !silent });
+  },
+
+  async retryFailedCredits(now = Date.now()) {
+    const { creditFailureMap } = get();
+    const due = Object.entries(creditFailureMap)
+      .filter(([id, failure]) => failure.nextRetryAt > 0 && failure.nextRetryAt <= now && !creditInflight.has(id))
+      .map(([id]) => id);
+    if (due.length === 0) return;
+    // 自动重试是静默的：不亮「刷新中」，也不清统计缓存，还不推进 `lastCreditRefreshAt`
+    // （否则会把「30 分钟一次的全量刷新」无限往后推）。
+    await loadCredits(due, { force: true, silent: true, touchLastRefresh: false });
   },
 
   async importLocal() {
@@ -200,14 +329,33 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
   },
 }));
 
-async function loadCredits(accountIds: string[], force: boolean, silent: boolean) {
+/** `loadCredits` 的调用口径（集中成对象，避免再往位置参数上挂第 4、5 个布尔）。 */
+interface LoadCreditOptions {
+  /** `true` = 无条件重取；`false` = 只补「既没有成功数据、也没有失败记录」的账号。 */
+  force: boolean;
+  /** `true` = 不点亮卡片/toolbar 的加载态（定时轮询与自动重试）。 */
+  silent: boolean;
+  /** 用户主动刷新：把该账号的退避次数清零后重新计。 */
+  resetBackoff?: boolean;
+  /** 是否推进 `lastCreditRefreshAt`（自动重试不该推进）。 */
+  touchLastRefresh?: boolean;
+}
+
+async function loadCredits(accountIds: string[], options: LoadCreditOptions) {
+  const { force, silent } = options;
   const ids = [...new Set(accountIds.filter(Boolean))];
   if (ids.length === 0) return;
 
   const state = useAccountsStore.getState();
   const toFetch = force
     ? ids
-    : ids.filter((id) => state.creditMap[id] === undefined && !creditInflight.has(id));
+    : ids.filter(
+        (id) =>
+          state.creditMap[id] === undefined &&
+          // 已有失败记录的账号交给退避重试，不在每次挂载时再补一发（避免与重试撞成双请求）。
+          state.creditFailureMap[id] === undefined &&
+          !creditInflight.has(id),
+      );
   if (toFetch.length === 0) return;
 
   for (const id of toFetch) creditInflight.add(id);
@@ -224,29 +372,57 @@ async function loadCredits(accountIds: string[], force: boolean, silent: boolean
 
   await Promise.all(
     toFetch.map(async (id) => {
+      // 序号在**认领入池**时就发放（与改造前一致：按调用顺序，而不是按实际落网顺序）。
+      // 因此并发池与抖动都不会改变「更晚发起优先」的语义——旧响应仍然照旧被丢弃。
       const seq = claimCreditRequest(id);
-      const result = await fetchCreditExpiry(id);
-      creditInflight.delete(id);
-      // 乱序保护：更晚发起的那次刷新已经认领了序号，本次响应已过期——连 `creditMap`
-      // 都不能覆盖（数据整体换了一份），直接丢弃。
-      if (!isLatestCreditRequest(id, seq)) return;
-      const finishedAt = Date.now();
-      useAccountsStore.setState((s) => ({
-        creditMap: { ...s.creditMap, [id]: result },
-        // 只有**成功**才推进「最近一次采集时间」：`creditUpdatedAtMap` 是积分页头部
-        // 「当前数据更新于」的候选来源，失败也写会把「上次失败尝试的时刻」冒充成数据
-        // 更新时间，而且一次失败会覆盖掉前一次成功的时间。
-        // 失败时**保留**上一次成功时间（不清空）：历史成功时间仍然可读。
-        creditUpdatedAtMap: result.ok
-          ? { ...s.creditUpdatedAtMap, [id]: finishedAt }
-          : s.creditUpdatedAtMap,
-        creditLoadingMap: silent ? s.creditLoadingMap : { ...s.creditLoadingMap, [id]: false },
-      }));
+      // 抖动在**每个请求发出前**单独采样、单独等待：只在批次开头等一次的话，批内那 3 个
+      // 仍然是同一瞬间齐发，峰值没被压下来（Q20 实测的正是这一点）。
+      // `0-0`（背靠背）时 `delayMs` 为 0，下面**不进 await**——请求在本拍就发出，
+      // 与改造前的 `Promise.all` 完全一致。
+      //
+      // 等待刻意放在**入池之前**：纯等待不占并发名额，否则「3 并发 × 每请求 400ms 抖动」
+      // 会把 50 个账号拖成 17 波 × 500ms ≈ 9s，抖动就从「打散落点」变成了「吞吐杀手」。
+      // 峰值仍由池兜住（同一瞬间真正在途的请求不超过偏好值）。
+      const delayMs = creditBatchJitterDelay(getCreditBatchJitter());
+      if (delayMs > 0) await creditBatchSleep(delayMs);
+      return creditFetchLimiter.run(async () => {
+        const result = await fetchCreditExpiry(id);
+        creditInflight.delete(id);
+        // 乱序保护：更晚发起的那次刷新已经认领了序号，本次响应已过期——连 `creditMap`
+        // 都不能覆盖（数据整体换了一份），直接丢弃。
+        if (!isLatestCreditRequest(id, seq)) return;
+        const finishedAt = Date.now();
+        useAccountsStore.setState((s) => {
+          const failure = nextCreditFailure(
+            s.creditFailureMap[id],
+            result,
+            finishedAt,
+            options.resetBackoff === true,
+            id,
+          );
+          return {
+            // 失败**不写** `creditMap`：那里只存最后一次成功结果，卡片才能继续显示旧数字。
+            creditMap: result.ok ? { ...s.creditMap, [id]: result } : s.creditMap,
+            // 只有**成功**才推进「最近一次采集时间」：`creditUpdatedAtMap` 是积分页头部
+            // 「当前数据更新于」的候选来源，失败也写会把「上次失败尝试的时刻」冒充成数据
+            // 更新时间，而且一次失败会覆盖掉前一次成功的时间。
+            // 失败时**保留**上一次成功时间（不清空）：历史成功时间仍然可读。
+            creditUpdatedAtMap: result.ok
+              ? { ...s.creditUpdatedAtMap, [id]: finishedAt }
+              : s.creditUpdatedAtMap,
+            // 失败态单独一张表：归类文案 + 连续次数 + 下次重试时刻（Q17）。
+            creditFailureMap: failure
+              ? { ...s.creditFailureMap, [id]: failure }
+              : omitFailure(s.creditFailureMap, id),
+            creditLoadingMap: silent ? s.creditLoadingMap : { ...s.creditLoadingMap, [id]: false },
+          };
+        });
+      });
     }),
   );
 
   useAccountsStore.setState((s) => ({
-    lastCreditRefreshAt: Date.now(),
+    lastCreditRefreshAt: options.touchLastRefresh === false ? s.lastCreditRefreshAt : Date.now(),
     refreshingCredits: silent ? s.refreshingCredits : force ? false : s.refreshingCredits,
   }));
   // 账号页刷新过的积分必须让积分统计页认账（`force` 即用户主动刷新，静默轮询不算

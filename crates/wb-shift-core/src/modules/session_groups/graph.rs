@@ -516,6 +516,66 @@ pub(super) fn common_base_branches(
     })
 }
 
+/// 差异条目上限（issue #75）：最多 20 条、每条 500 字，超出截断并标 `truncated`。
+///
+/// 为什么要有上限：一份分支可能多出上千条记录（用户在一个账号里连聊了半天），整段下发
+/// 会把详情弹窗的载荷推到 MB 级；用户真正要判断的是「多出来的那几条讲了什么」，
+/// 前 20 条足够做出「保留哪一份」的决定，其余由截断标记负责说明「还有更多」。
+pub(super) const DIFF_MAX_RECORDS: usize = 20;
+pub(super) const DIFF_MAX_CHARS: usize = 500;
+
+/// 从正文全文里取「共同旧版之后的记录」。
+///
+/// `skip` 是共同旧版的**比较口径行数**（与 [`super::view::comparable_line_count`] 同源），
+/// `expected_lines` 是目标成员自己的比较口径行数。两者与正文实际行数必须一致才展开：
+/// 不一致说明这次读到的是另一份内容（客户端在两次读取之间改写过），此时返回 `None`，
+/// 由调用方只报条数——错位地把别人的行渲染成「多出来的记录」比少说更糟。
+///
+/// 返回 `(records, truncated)`；`records` 每条形如 `{speaker,text}`。
+pub(super) fn extra_records(
+    text: &str,
+    skip: usize,
+    expected_lines: usize,
+) -> Option<(Vec<Value>, bool)> {
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    // 末尾换行不算记录（与 `normalize_jsonl_masking_with_latest` 同口径）。
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    if lines.len() != expected_lines {
+        return None;
+    }
+    let mut records: Vec<Value> = Vec::new();
+    let mut truncated = false;
+    for line in lines.iter().skip(skip) {
+        if records.len() >= DIFF_MAX_RECORDS {
+            truncated = true;
+            break;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(raw) = super::view::record_text(&record) else {
+            continue;
+        };
+        // 与详情预览同一套清理链：展开差异时不该出现 `<system-reminder>` 原文，
+        // 只有注入块 / 工具载荷的行也不该占一个条目。
+        let cleaned = excerpt_body(raw.trim());
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() || is_tool_payload(cleaned) {
+            continue;
+        }
+        if cleaned.chars().count() > DIFF_MAX_CHARS {
+            truncated = true;
+        }
+        records.push(json!({
+            "speaker": speaker_label(&record),
+            "text": cleaned.chars().take(DIFF_MAX_CHARS).collect::<String>(),
+        }));
+    }
+    Some((records, truncated))
+}
+
 /// Reduce pairwise decisions into stable member states and a group summary.
 ///
 /// `views` are already ordered by account key, UID, and member ID. The reducer is deliberately

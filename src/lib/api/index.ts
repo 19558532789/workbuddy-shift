@@ -7,14 +7,17 @@
 
 export * from "./core";
 export * from "./failure";
+export * from "./credit-failure";
 export * from "./diagnostics";
 export * from "./credential";
 export * from "./accounts";
 export * from "./automation";
 export * from "./clients";
+export * from "./client-paths";
 export * from "./daily-activity";
 export * from "./sessions";
 export * from "./stats";
+export * from "./refresh-activity";
 export * from "./storage";
 export * from "./settings-sync";
 export * from "./update";

@@ -17,6 +17,7 @@ import type { SyncToastReport } from "../notify";
 import { runBatchDelete } from "../batch-delete";
 import { attemptPrune, pruneFailureDescription, runPrune } from "../prune";
 import { restartPrecheckClient } from "../restart";
+import { remainingBranchesAfterUnify, remainingBranchesToast } from "../unify-scope";
 import { selectSyncAllCandidates } from "../sync-all";
 import type { SyncAllCandidateGroup, SyncAllCandidates } from "../sync-all";
 import type { SessionDetailController } from "./use-session-detail";
@@ -179,14 +180,19 @@ export function useSessionActions({
         }
         emitSyncToasts(combined);
       }
-      await detail.reloadSelectedGroup();
+      // 统一是**有方向的覆盖**：判不出先后 / 暂时不可写的副本不会被改动。动作结束后
+      // 用刷新后的详情再算一次「还剩哪些独立分支」，把它们如实说出来（issue #75 / T09）——
+      // 否则用户看到一部分账号一致、另一部分仍有独有记录，无法判断是没做完还是本就不该动。
+      const next = await detail.reloadSelectedGroup();
+      const remaining = next ? remainingBranchesAfterUnify(next, plan.sourceMemberId) : [];
+      const remainingCopy = remainingBranchesToast(remaining);
+      if (remainingCopy) toast.info(remainingCopy);
     } catch (error) {
       toast.error("统一会话内容失败", { description: api.asError(error) });
     } finally {
       setActionBusy(false);
     }
   }
-
   async function syncSafeBatch() {
     const currentDetail = detail.detail;
     if (!currentDetail?.safeSourceMemberId || actionBusy) return;

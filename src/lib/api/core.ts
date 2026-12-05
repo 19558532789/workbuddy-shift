@@ -13,6 +13,7 @@ import { failureFromResponse, structuredFailureOf } from "./failure";
 export const DEMO_READ_COMMANDS = new Set([
   "get_status", "get_accounts", "get_codebuddy_cli_status", "get_codebuddy_cn_ide_status", "get_codebuddy_ide_status", "get_vscode_ext_status", "get_jetbrains_status", "list_vscode_sessions", "list_codebuddy_ide_sessions", "list_codebuddy_intl_ide_sessions", "vscode_session_links_preview", "codebuddy_ide_session_links_preview", "codebuddy_intl_ide_session_links_preview", "list_account_sessions", "session_links_preview_cross", "list_session_groups", "get_session_group", "preview_session_group_pair", "get_checkin_status",
   "get_credit_expiry", "get_credit_statistics", "get_auto_checkin_config",
+  "get_keepalive_state",
   "get_token_statistics",
   "get_checkin_logs", "get_auto_rotate_config", "rotate_status", "get_rotate_logs",
   "get_github_config", "check_update", "get_launch_at_login_enabled", "switch_progress",
@@ -58,6 +59,11 @@ const ROUTES: Record<string, Route> = {
   get_accounts: { method: "GET", path: "/api/accounts" },
   get_codebuddy_cli_status: { method: "GET", path: "/api/codebuddy-cli/status" },
   open_client: { method: "POST", path: "/api/clients/open" },
+  // issue #74 / T12：客户端安装位置（手动指定 + 解析链）。GET 是整卡视图，
+  // 两条 POST 分别是「保存一行」与「恢复自动检测」，都只影响本机配置。
+  get_client_paths: { method: "GET", path: "/api/client-paths" },
+  save_client_path: { method: "POST", path: "/api/client-paths" },
+  reset_client_path: { method: "POST", path: "/api/client-paths/reset" },
   install_codebuddy_cli_helper: { method: "POST", path: "/api/codebuddy-cli/install-helper" },
   switch_codebuddy_cli_account: { method: "POST", path: "/api/codebuddy-cli/switch" },
   get_codebuddy_cn_ide_status: { method: "GET", path: "/api/codebuddy-cn-ide/status" },
@@ -108,6 +114,8 @@ const ROUTES: Record<string, Route> = {
   session_sync_cross: { method: "POST", path: "/api/session-sync/cross" },
   list_session_groups: { method: "POST", path: "/api/session-groups/list" },
   get_session_group: { method: "POST", path: "/api/session-groups/detail" },
+  // issue #75：某成员相对共同旧版多出的记录（只读，按需展开）。
+  get_group_divergence_diff: { method: "POST", path: "/api/session-groups/divergence-diff" },
   preview_session_group_pair: { method: "POST", path: "/api/session-groups/preview" },
   sync_session_group_pair: { method: "POST", path: "/api/session-groups/sync" },
   sync_session_group_unify: { method: "POST", path: "/api/session-groups/unify" },
@@ -169,6 +177,10 @@ const ROUTES: Record<string, Route> = {
   get_rotate_logs: { method: "GET", path: "/api/rotate/logs" },
   refresh_account_token: { method: "POST", path: "/api/refresh-token" },
   run_keepalive_now: { method: "POST", path: "/api/keepalive/run" },
+  // Q15：后台保活状态（**只读**）。设置页按 60 秒轮询，因此这条路由对应的 handler
+  // 不得触发轮次：桌面端 invoke 与网页版 fetch 回的是同一个 core 结构。
+  get_keepalive_state: { method: "GET", path: "/api/keepalive/state" },
+  get_refresh_activity: { method: "GET", path: "/api/refresh-activity" },
   get_github_config: { method: "GET", path: "/api/update/config" },
   save_github_config: { method: "POST", path: "/api/update/config" },
   check_update: { method: "GET", path: "/api/update/check" },

@@ -45,6 +45,7 @@ pub(crate) fn with_defaults(mut cfg: Value, defaults: Value) -> Value {
 mod automation;
 mod bundle;
 mod checkin;
+mod client_paths;
 mod credential;
 mod token_history;
 mod travel;
@@ -52,6 +53,12 @@ mod travel;
 pub use token_history::{
     default_token_history_config, keep_deleted_enabled, load_token_history_config,
     load_token_history_config_with_defaults, save_token_history_config,
+};
+// 客户端安装位置（issue #74 / T12）：四类客户端的手动指定，**仅本机**、不进设置包。
+pub(crate) use client_paths::mutable_client_path;
+pub use client_paths::{
+    client_path_at, load_client_paths, manual_workbuddy_path, save_client_path,
+    valid_manual_client_path, validate_client_path, ClientPathVerdict, ClientSlot,
 };
 pub(crate) use token_history::{
     load_token_history_config_at, load_token_history_config_with_defaults_at,
@@ -80,9 +87,10 @@ pub use bundle::{
 pub use checkin::{
     add_checkin_log, compact_checkin_logs, default_checkin_config, load_checkin_config,
     load_checkin_config_with_defaults, load_checkin_logs, parse_clock, save_checkin_config,
-    KEEPALIVE_DEFAULT_DAYS, KEEPALIVE_MAX_IDLE_HOURS_DEFAULT, KEEPALIVE_MAX_IDLE_HOURS_MAX,
-    KEEPALIVE_POLICY_VERSION, KEEPALIVE_POLICY_VERSION_FIELD, KEEPALIVE_SHARD_DAYS_DEFAULT,
-    KEEPALIVE_SHARD_DAYS_MAX,
+    KEEPALIVE_DEFAULT_DAYS, KEEPALIVE_EXCLUDED_ACCOUNT_IDS_FIELD, KEEPALIVE_JITTER_MAX_MS_DEFAULT,
+    KEEPALIVE_JITTER_MIN_MS_DEFAULT, KEEPALIVE_JITTER_MS_MAX, KEEPALIVE_MAX_IDLE_HOURS_DEFAULT,
+    KEEPALIVE_MAX_IDLE_HOURS_MAX, KEEPALIVE_ONLY_WHEN_DUE_DEFAULT, KEEPALIVE_POLICY_VERSION,
+    KEEPALIVE_POLICY_VERSION_FIELD, KEEPALIVE_SHARD_DAYS_DEFAULT, KEEPALIVE_SHARD_DAYS_MAX,
 };
 pub(crate) use credential::{
     load_credential_config_at, load_credential_config_at_with_defaults, save_credential_config_at,

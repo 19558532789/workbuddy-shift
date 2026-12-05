@@ -24,11 +24,18 @@ pub(crate) async fn api_status(RawQuery(query): RawQuery) -> Response {
             "email": account::display_value(&acct, "email"),
         })
     });
+    // issue #73 / T14：状态接口**不再触发探测**。`appPath` 只读缓存（手动指定 → 上次成功
+    // 路径），`installed` 用一次 `stat` 回答「这台机器上装没装」，两者都是毫秒级。
+    // 完整探测链（起 PowerShell 查注册表 / 扫盘）只留给显式动作：打开客户端、切换账号、
+    // 设置页「客户端路径」卡、以及用户点「重新检测」。
+    let app_path = process::cached_workbuddy_app_path(variant);
+    let installed = app_path.is_some() || process::default_app_path_installed(variant);
     json_ok(json!({
         "running": cached_workbuddy_running(variant),
         "authFile": variant.auth_file_path().to_string_lossy(),
         "current": current,
-        "appPath": auth_file::workbuddy_app_path(variant).to_string_lossy(),
+        "appPath": app_path.map(|path| path.to_string_lossy().to_string()).unwrap_or_default(),
+        "installed": installed,
         "version": update::APP_VERSION,
         "variant": variant.as_str(),
     }))
@@ -134,6 +141,10 @@ pub(crate) async fn api_preview_import(
     }
 }
 
+/// `POST /api/import` —— 按选中索引导入账号，返回计数与逐账号探活结论（Q25）。
+///
+/// 探活在 core 里完成（`import_accounts_probed`）：每个账号一次只读请求、绝不刷新、
+/// 失败/未知不阻止导入。这里只转发参数与整形响应，形状与 Tauri command 逐字一致。
 pub(crate) async fn api_import(
     body: Result<Json<ImportAccountsRequest>, JsonRejection>,
 ) -> Response {
@@ -141,12 +152,19 @@ pub(crate) async fn api_import(
         Ok(request) => request,
         Err(rejection) => return invalid_body(rejection),
     };
-    match export_import::import_accounts(&request.file_text, &request.indexes) {
+    match export_import::import_accounts_probed(
+        &request.file_text,
+        &request.indexes,
+        request.skip_probe.unwrap_or(false),
+    )
+    .await
+    {
         Ok(result) => json_ok(json!({
             "ok": true,
             "imported": result.imported,
             "skipped": result.skipped,
             "overwritten": result.overwritten,
+            "probes": result.probes,
         })),
         Err(e) => json_err(e, StatusCode::BAD_REQUEST),
     }
@@ -194,7 +212,16 @@ pub(crate) async fn api_export_accounts_encrypted(
 /// POST /api/accounts/import-encrypted —— 用口令解密备份文件并按既有合并语义导入。
 ///
 /// 口令同样先问 core 再看文件/账号库（7 位口令 + 不存在的路径必须报"至少 8 位"，
-/// 而不是"文件不存在"）；解密 + 合并 + 写回全在 `spawn_blocking` 里跑。
+/// 而不是"文件不存在"）。
+///
+/// **T23：三段式，线程位置是刻意的**（与 `POST /api/import` 的探活口径一致）：
+/// - 解密（PBKDF2 600000 次 + 文件读写）进 `spawn_blocking`：占住 tokio worker 会让
+///   同一进程的总览轮询、切换进度一起排队，前端表现为"导入时界面卡死"；
+/// - 探活在当前异步任务里跑（每账号恰好一次只读请求、绝不刷新、绝不重试）；
+/// - 合并写回再进 `spawn_blocking`，并在**那时**才重新读账号库——探活可能持续十几秒。
+///
+/// 解密失败返回 400 + 可读文案（账号库未改动），探活失败则逐账号落 `probes.unknown`；
+/// `skipProbe = true` 时不发请求、`probes` 为空数组，行为与改造前逐字一致。
 pub(crate) async fn api_import_accounts_encrypted(
     body: Result<Json<ImportAccountsEncryptedRequest>, JsonRejection>,
 ) -> Response {
@@ -207,16 +234,33 @@ pub(crate) async fn api_import_accounts_encrypted(
     }
     let path = request.path;
     let password = request.password;
-    let result = tokio::task::spawn_blocking(move || {
-        export_import::import_accounts_encrypted_at(&path, &password)
+    let skip_probe = request.skip_probe.unwrap_or(false);
+
+    let decrypted = match tokio::task::spawn_blocking(move || {
+        export_import::decrypt_backup_at(&path, &password)
     })
-    .await;
-    match result {
+    .await
+    {
+        Ok(Ok(backup)) => backup,
+        // 解密失败：整次导入中止，账号库一个字都没动。文案原样透传（含"至少 8 位"）。
+        Ok(Err(error)) => return json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => return json_err(error.to_string(), StatusCode::INTERNAL_SERVER_ERROR),
+    };
+
+    let probes = if skip_probe {
+        Vec::new()
+    } else {
+        export_import::probe_backup(&decrypted).await
+    };
+
+    match tokio::task::spawn_blocking(move || export_import::merge_backup(decrypted, probes)).await
+    {
         Ok(Ok(imported)) => json_ok(json!({
             "ok": true,
             "imported": imported.imported,
             "skipped": imported.skipped,
             "overwritten": imported.overwritten,
+            "probes": imported.probes,
         })),
         Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
         Err(error) => json_err(error.to_string(), StatusCode::INTERNAL_SERVER_ERROR),

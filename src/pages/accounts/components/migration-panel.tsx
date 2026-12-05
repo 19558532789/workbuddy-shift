@@ -50,7 +50,7 @@ export function AccountMigrationPanel({
             {/* 全站唯一的 hero CTA：渐变 + 内侧高光只在这里出现。 */}
             <Button variant="brand" className="h-10 px-4" onClick={onAdd}>
               {variant === "ai" ? <ExternalLink /> : <QrCode />}
-              {variant === "ai" ? "OAuth 登录" : "OAuth 扫码添加"}
+              {"OAuth 登录"}
             </Button>
           </DemoAction>
         </div>

@@ -1,6 +1,7 @@
 import { type ReactElement, type ReactNode } from "react";
-import { ChevronDown } from "lucide-react";
+import { ChevronDown, RotateCcw } from "lucide-react";
 import { AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -227,7 +228,21 @@ interface NumberSettingRowProps {
   description: ReactNode;
   value: string;
   onChange: (text: string) => void;
-  onCommit: (raw: string) => void;
+  /**
+   * 提交一次落盘。第二个参数是**这次提交专用的成功提示**（字段级恢复默认要用
+   * 「已恢复默认：X = N」而不是「X 已保存」）；不传时沿用卡的默认提示。
+   */
+  onCommit: (raw: string, successTitle?: string) => void;
+  /**
+   * 出厂默认值（Q22 字段级恢复）。
+   *
+   * **必须来自后端下发的 `defaults`**，前端不写第二份：两份默认值必然漂移，
+   * 漂移的后果是用户点「恢复默认」却得到既不是默认、也不是自己设置的中间值。
+   * 旧后端没有 `defaults` 时传 `undefined` → 不渲染 ↺（不是渲染一个点了没反应的按钮）。
+   */
+  defaultValue?: number;
+  /** 正在保存：恢复按钮跟着禁用，避免在途提交与恢复交错。 */
+  disabled?: boolean;
   /** 作为折叠区最后一行时传 border-b-0，避免与容器底部分隔线叠成双线。 */
   className?: string;
 }
@@ -236,6 +251,10 @@ interface NumberSettingRowProps {
  * 数字参数行：输入期间只改本地草稿文本，失焦 / 回车才提交。
  *
  * 用文本草稿而不是直接写回配置数值，才能区分「清空」与「0」，让空值在失焦时回退原值。
+ *
+ * Q22 字段级恢复：当前显示值与 `defaultValue` 不同时，右侧出现一个小 ↺。它只回填
+ * **这一个字段**（走同一条提交链，因此失败回滚、成功后 toast 与手改完全一致），
+ * 同卡其它字段不受影响；点击后草稿由提交链清空，输入框不会残留旧值。
  */
 export function NumberSettingRow({
   id,
@@ -244,8 +263,11 @@ export function NumberSettingRow({
   value,
   onChange,
   onCommit,
+  defaultValue,
+  disabled = false,
   className,
 }: NumberSettingRowProps) {
+  const restoreVisible = defaultValue !== undefined && value.trim() !== String(defaultValue);
   return (
     <SettingsFieldRow
       className={className}
@@ -254,19 +276,41 @@ export function NumberSettingRow({
       htmlFor={id}
       operational
     >
-      <Input
-        id={id}
-        className="w-full sm:w-48"
-        type="number"
-        min={spec.min}
-        max={spec.max}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        onBlur={(e) => onCommit(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") e.currentTarget.blur();
-        }}
-      />
+      <div className="flex w-full items-center justify-end gap-1.5 sm:w-auto">
+        <Input
+          id={id}
+          className="w-full sm:w-48"
+          type="number"
+          min={spec.min}
+          max={spec.max}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          onBlur={(e) => onCommit(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") e.currentTarget.blur();
+          }}
+        />
+        {restoreVisible ? (
+          <Button
+            type="button"
+            size="icon"
+            variant="ghost"
+            className="size-7 shrink-0 text-muted-foreground"
+            aria-label={`恢复 ${spec.label} 的默认值`}
+            title={`恢复默认：${spec.label} = ${defaultValue}`}
+            disabled={disabled}
+            onClick={() => {
+              const raw = String(defaultValue);
+              // 先清掉草稿文本再提交：否则输入框会继续显示旧草稿（Q22 风险第一条）。
+              onChange(raw);
+              onCommit(raw, `已恢复默认：${spec.label} = ${defaultValue}`);
+            }}
+          >
+            <RotateCcw className="size-3.5" />
+          </Button>
+        ) : null}
+      </div>
     </SettingsFieldRow>
   );
 }
+

@@ -27,8 +27,13 @@ export interface SessionDetailController {
   resetForOpen: () => void;
   /** 预检各目标副本并生成统一预览方案；busy 为调用方当前的动作忙状态。 */
   prepareUnify: (source: SessionGroupMemberDetail, busy: boolean) => Promise<void>;
-  /** 重新拉取当前选中组的详情与列表（动作成功后的统一刷新）。 */
-  reloadSelectedGroup: () => Promise<void>;
+  /**
+   * 重新拉取当前选中组的详情与列表（动作成功后的统一刷新）。
+   *
+   * 返回刷新后的详情（失败 / 上下文已切换时为 `null`）：动作链要在刷新**之后**补一句话
+   * （「仍有 1 个独立分支…未被修改」），而它只能从新详情里算出，不能拿动作前的旧值。
+   */
+  reloadSelectedGroup: () => Promise<SessionGroupDetail | null>;
 }
 
 interface Options {
@@ -167,10 +172,10 @@ export function useSessionDetail({
     });
   }
 
-  async function reloadSelectedGroup() {
+  async function reloadSelectedGroup(): Promise<SessionGroupDetail | null> {
     const key = detailKeyOf({ client, scope, selectedGroupId });
     // An operation may finish after the user selected another group/client.
-    if (detailKeyOf(contextRef.current) !== key || !selectedGroupId) return;
+    if (detailKeyOf(contextRef.current) !== key || !selectedGroupId) return null;
     const requestId = ++detailRequestId.current;
     setDetailLoading(true);
     setDetailError(null);
@@ -178,19 +183,21 @@ export function useSessionDetail({
     setUnifyPlan(null);
     setUnifyLoading(null);
     await reloadGroups();
-    if (detailKeyOf(contextRef.current) !== key) return;
-    if (!selectedGroupId) return;
+    if (detailKeyOf(contextRef.current) !== key) return null;
+    if (!selectedGroupId) return null;
     try {
       const next = await api.getSessionGroup(client, selectedGroupId, scope);
-      if (detailKeyOf(contextRef.current) !== key || detailRequestId.current !== requestId) return;
+      if (detailKeyOf(contextRef.current) !== key || detailRequestId.current !== requestId) return null;
       setDetail(next);
       setSourceMemberId(next.safeSourceMemberId ?? sourceMemberId);
       setAddTargetId(next.addTargets[0]?.id ?? "");
       previewRequestId.current += 1;
       setUnifyPlan(null);
       setUnifyLoading(null);
+      return next;
     } catch (error) {
       if (detailKeyOf(contextRef.current) === key && detailRequestId.current === requestId) setDetailError(api.asError(error));
+      return null;
     } finally {
       if (detailRequestId.current === requestId) setDetailLoading(false);
     }

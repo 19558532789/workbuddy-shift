@@ -532,9 +532,12 @@ fn member_state_string_contract() {
     }
 }
 
-/// 组指纹：成员身份/状态与配对基线引用参与，组内顺序无关；其它组的成员不影响它。
+/// 预览凭据绑定的**成员结构**指纹：成员身份/状态参与、组内顺序无关；
+/// 配对基线**不参与**（本 pair 的基线由 baseline_ref / digest / count 单独校验）。
+///
+/// R14 线上：绑定全组基线会让「一次统一同步的多个目标」里只有第一个成功，其余 previewStale。
 #[test]
-fn group_fingerprint_tracks_members_and_pair_bases() {
+fn group_structure_fingerprint_ignores_pair_bases_but_tracks_members() {
     let mut group = group_with_members(
         "g-1",
         vec![
@@ -543,24 +546,29 @@ fn group_fingerprint_tracks_members_and_pair_bases() {
         ],
     );
     set_pair_base(&mut group, "m-uid-a-sess-1", "m-uid-b-sess-b", "base-ab", 1);
-    let baseline = group_fingerprint(&group);
+    let baseline = group_structure_fingerprint(&group);
 
     // 顺序无关：同一集合换个书写顺序指纹不变。
     group.members.reverse();
-    assert_eq!(group_fingerprint(&group), baseline);
+    assert_eq!(group_structure_fingerprint(&group), baseline);
     group.members.reverse();
 
-    // 状态变化 / 新增成员 / 基线变化都会改变指纹。
+    // 状态变化 / 新增成员 / 换档位都会改变指纹。
     set_member_state(&mut group, "m-uid-b-sess-b", MemberState::Stale);
-    let stale = group_fingerprint(&group);
+    let stale = group_structure_fingerprint(&group);
     assert_ne!(stale, baseline);
     set_member_state(&mut group, "m-uid-b-sess-b", MemberState::Active);
-    assert_eq!(group_fingerprint(&group), baseline);
+    assert_eq!(group_structure_fingerprint(&group), baseline);
 
     let mut added = group.clone();
     add_active_member(&mut added, member("uid-c", "sess-c", MemberState::Active));
-    assert_ne!(group_fingerprint(&added), baseline, "新增成员必须改变指纹");
+    assert_ne!(
+        group_structure_fingerprint(&added),
+        baseline,
+        "新增成员必须改变指纹"
+    );
 
+    // **基线引用变化不改变**成员结构指纹：这正是批量统一能写完所有目标的前提。
     let mut rebased = group.clone();
     set_pair_base(
         &mut rebased,
@@ -569,15 +577,15 @@ fn group_fingerprint_tracks_members_and_pair_bases() {
         "base-ab2",
         1,
     );
-    assert_ne!(
-        group_fingerprint(&rebased),
+    assert_eq!(
+        group_structure_fingerprint(&rebased),
         baseline,
-        "基线引用变化必须改变指纹"
+        "配对基线不属于成员结构，不得让同批其它目标的预览失效"
     );
 
     let mut other_variant = group.clone();
     other_variant.variant = WbVariant::Ai;
-    assert_ne!(group_fingerprint(&other_variant), baseline);
+    assert_ne!(group_structure_fingerprint(&other_variant), baseline);
 }
 
 // -----------------------------------------------------------------------

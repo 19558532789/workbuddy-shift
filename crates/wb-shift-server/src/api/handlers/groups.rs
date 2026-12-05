@@ -61,6 +61,24 @@ pub(crate) async fn api_get_session_group(
     }
 }
 
+/// 某成员相对共同旧版多出的记录（issue #75 / T07）。**只读**：不改任何文件、不发网络请求。
+pub(crate) async fn api_get_group_divergence_diff(
+    body: Result<Json<SessionGroupMemberRequest>, JsonRejection>,
+) -> Response {
+    let request = match parse_body(body) {
+        Ok(request) => request,
+        Err(rejection) => return invalid_body(rejection),
+    };
+    let (client, scope) = match client_scope(&request.client, request.variant_scope.as_deref()) {
+        Ok(value) => value,
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
+    match session_groups::divergence_diff(client, scope, &request.group_id, &request.member_id) {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
 pub(crate) async fn api_preview_session_group_pair(
     body: Result<Json<SessionGroupPairPreviewRequest>, JsonRejection>,
 ) -> Response {

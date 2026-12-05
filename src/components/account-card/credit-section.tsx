@@ -1,16 +1,66 @@
 import { useState } from "react";
-import { ArrowRight, Clock3, Coins, Loader2, PackageOpen, Sparkles } from "lucide-react";
+import { ArrowRight, CircleAlert, Clock3, Coins, Loader2, PackageOpen, Sparkles } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { chipClass } from "./status-chips";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
+import { classifyCreditFailure } from "@/lib/api/credit-failure";
 import { creditResourceName } from "@/lib/credit-package-names";
 import { useCreditBarTones, creditBarTone } from "@/lib/credit-bar-palette";
 import { formatAmount, formatFullDateTime } from "@/lib/format";
+import { useAccountsStore, type CreditFailureState } from "@/stores/accounts";
 import type { AccountMeta, CreditExpiry, CreditResource } from "@/lib/types";
 
 import { expiryTextClass, formatCreditExpiry, formatCreditUpdatedAt, creditResources } from "./formatters";
+
+/**
+ * 卡片要渲染的失败态（Q17）。
+ *
+ * store 里的 {@link CreditFailureState} 与「只有原始错误串」的旧入参（`credit.ok === false`，
+ * 现在只有历史调用点还会传）都归一成这个形状，渲染分支只认一种。
+ */
+export interface CreditFailureView {
+  /** 归类后的中文文案。 */
+  message: string;
+  /** 原始错误串，只进 `title`。 */
+  detail: string;
+  /** 凭据类失败：用 danger 色并指向「重新登录」。 */
+  danger: boolean;
+  /** 是否还会自动重试（凭据失效不会再试）。 */
+  retrying: boolean;
+}
+
+/** 失败态 → 渲染视图。`failure` 优先，其次退回原始错误串的即时归类。 */
+export function creditFailureView(
+  failure: CreditFailureState | undefined,
+  credit: CreditExpiry | undefined,
+): CreditFailureView | undefined {
+  if (failure) {
+    return {
+      message: failure.message,
+      detail: failure.detail,
+      danger: failure.kind === "unauthorized",
+      retrying: failure.nextRetryAt > 0,
+    };
+  }
+  if (credit && !credit.ok && credit.error) {
+    const info = classifyCreditFailure(credit.error);
+    return { message: info.message, detail: info.detail, danger: info.kind === "unauthorized", retrying: info.retryable };
+  }
+  return undefined;
+}
+
+/**
+ * 有旧数据但本次刷新失败时的角落提示。
+ *
+ * 必须带「更新于 X」：旧数字可能已经放了 30 分钟，不写时刻会让用户以为是最新值。
+ */
+export function creditFailureHint(view: CreditFailureView, updatedAt?: number): string {
+  const at = updatedAt ? `更新于 ${formatCreditUpdatedAt(updatedAt)}` : "上次数据可能已过期";
+  return view.retrying ? `${at} · 本次刷新失败，正在重试` : `${at} · ${view.message}`;
+}
+
 interface AccountCreditSectionProps {
   account: AccountMeta;
   compact: boolean;
@@ -20,13 +70,47 @@ interface AccountCreditSectionProps {
   name: string;
 }
 
-export function AccountCreditSection({ account, compact, credit, creditLoading, creditUpdatedAt, name }: AccountCreditSectionProps) {
+/**
+ * 卡片积分区的**装配层**：只负责把「本账号的失败态」从 store 取出来。
+ *
+ * 失败态按 id 单独订阅（别的账号失败不会重渲染这张卡），渲染本身在
+ * {@link CreditSectionBody} 里——那里没有 store 依赖，SSR / 单测可以直接喂一个失败态。
+ */
+export function AccountCreditSection(props: AccountCreditSectionProps) {
+  const failure = useAccountsStore((state) => state.creditFailureMap[props.account.id]);
+  return <CreditSectionBody {...props} failure={failure} />;
+}
+
+/** {@link CreditSectionBody} 的入参：在装配层入参之上补一条已解析的失败态。 */
+interface CreditSectionBodyProps extends AccountCreditSectionProps {
+  /** 本账号最近一次失败（已在 store 归好档）；`undefined` = 当前没有失败记录。 */
+  failure?: CreditFailureState;
+}
+
+/**
+ * 积分区的渲染本体（纯展示，无 store 依赖）。
+ *
+ * 拆出来是**为了可测**：SSR 下 zustand 的 `getServerSnapshot` 取的是初始 state，
+ * `setState` 在 `renderToStaticMarkup` 里不可见，失败态只能由入参注入。
+ */
+export function CreditSectionBody({
+  account,
+  compact,
+  credit,
+  creditLoading,
+  creditUpdatedAt,
+  name,
+  failure,
+}: CreditSectionBodyProps) {
   const [resourcesOpen, setResourcesOpen] = useState(false);
   // 三态配色的唯一来源：默认主题蓝，可在「设置 → 外观」切成绿 / 橙 / 红。
   const tones = useCreditBarTones();
+  const failureView = creditFailureView(failure, credit);
+  // `creditMap` 现在只存成功结果，`credit.ok === false` 只可能来自历史入参（弹窗 / 测试）。
+  const hasData = credit?.ok === true;
   const resources = creditResources(credit);
   const visibleResources = resources.slice(0, 2);
-  const expiringAmount = credit?.ok ? credit.expiringSoonRemaining ?? 0 : 0;
+  const expiringAmount = hasData ? credit.expiringSoonRemaining ?? 0 : 0;
   const reloginReason = account.needsReloginReason?.trim();
   return (
     <>
@@ -45,15 +129,22 @@ export function AccountCreditSection({ account, compact, credit, creditLoading, 
           整页看起来像卡死。现在每个账号的响应回来就自己替换，互不等待。
           首次加载（无任何数据）仍保留骨架文案，那时没有可显示的旧值。
         */
-        creditLoading && !credit ? (
+        creditLoading && !hasData ? (
           <div className="flex items-center gap-2 py-3 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />积分查询中…</div>
-        ) : !credit ? (
-          <div className="py-3 text-sm text-muted-foreground">等待积分数据…</div>
-        ) : !credit.ok ? (
-          <div className="flex min-w-0 items-center gap-2 py-3 text-sm text-danger" title={credit.error}>
-            <Coins className="size-4 shrink-0" />
-            <span className="min-w-0 truncate">{credit.error || "积分查询失败"}</span>
-          </div>
+        ) : !credit || !credit.ok ? (
+          /* 首次加载就失败：给分级后的中文结论（不出现 reqwest 原文 / URL）。
+             原文只放在 `title` 里，需要排障的人仍能读到。 */
+          failureView ? (
+            <div
+              className={cn("flex min-w-0 items-start gap-2 py-3 text-sm", failureView.danger ? "text-danger" : "text-warning")}
+              title={failureView.detail}
+            >
+              <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+              <span className="min-w-0 break-words">{failureView.message}</span>
+            </div>
+          ) : (
+            <div className="py-3 text-sm text-muted-foreground">等待积分数据…</div>
+          )
         ) : (
           <>
             <div className="flex items-baseline gap-x-3 gap-y-1">
@@ -69,9 +160,21 @@ export function AccountCreditSection({ account, compact, credit, creditLoading, 
                     不放回整块骨架屏，那会把已经可读的数字遮掉。 */}
                 {creditLoading && <Loader2 className="size-3 animate-spin shrink-0" aria-label="正在刷新积分" />}
                 <Clock3 className="size-3.5 shrink-0" />
-                <span className="whitespace-nowrap tabular-nums">{creditUpdatedAt ? `${formatCreditUpdatedAt(creditUpdatedAt)} 更新` : "—"}</span>
+                {/* 本次刷新失败时把这个时间戳染成提示色：它旁边的数字已经不是最新的了。 */}
+                <span className={cn("whitespace-nowrap tabular-nums", failureView && (failureView.danger ? "text-danger" : "text-warning"))}>{creditUpdatedAt ? `${formatCreditUpdatedAt(creditUpdatedAt)} 更新` : "—"}</span>
               </div>
             </div>
+
+            {/* 有旧数据 + 本次失败：数字一个都不动，只在下面加一条轻量中文提示（非红色大块）。 */}
+            {failureView && (
+              <div
+                className={cn("mt-1.5 flex min-w-0 items-center gap-1.5 text-[11px]", failureView.danger ? "text-danger" : "text-warning")}
+                title={failureView.detail}
+              >
+                <CircleAlert className="size-3 shrink-0" aria-hidden="true" />
+                <span className="min-w-0 truncate">{creditFailureHint(failureView, creditUpdatedAt)}</span>
+              </div>
+            )}
 
             <div className={cn("flex items-center justify-between gap-2", compact ? "mt-3" : "mt-4")}>
               <span className="text-[11px] font-medium text-muted-foreground">近期到期</span>

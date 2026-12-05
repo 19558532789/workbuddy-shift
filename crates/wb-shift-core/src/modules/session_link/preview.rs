@@ -83,11 +83,16 @@ pub struct PreviewToken {
     pub binding: PreviewBinding,
 }
 
-/// 组结构指纹：成员（id/身份/状态）与配对基线引用，顺序无关。
+/// 预览凭据用的**成员结构**指纹：只含档位 / 组 id / 成员（id/uid/session/state），
+/// **不含** `pair_bases`。
 ///
-/// 组内任何成员替换或基线变化都会改变指纹，因此可用作预览凭据的「组版本」。
-/// 其它组的变化不会影响本指纹，避免同一次切换里的复制误伤无关组的预览。
-pub fn group_fingerprint(group: &LinkGroup) -> String {
+/// 为什么不再绑定「全组基线指纹」：一次「统一同步」会对同一来源、多个目标各生成一份
+/// 预览凭据。写第一个目标必然新增/更新它的配对基线；若凭据绑定了「全组基线」，第二个目标
+/// 的凭据会在第一份写完后立刻失效（线上现象：`synced` 只有 1 个、其余 `previewStale`）。
+/// 而「本 pair 的基线是否变了」已经由 `baseline_ref` / `baseline_total_digest` /
+/// `baseline_record_count` 三个字段逐项校验，全组基线对本 pair 的写入安全没有贡献。
+/// 成员集合/身份/状态变化仍会改变本指纹，预览依旧能发现「换了账号 / 成员被摘除」。
+pub fn group_structure_fingerprint(group: &LinkGroup) -> String {
     let mut members: Vec<String> = group
         .members
         .iter()
@@ -102,32 +107,14 @@ pub fn group_fingerprint(group: &LinkGroup) -> String {
         })
         .collect();
     members.sort();
-    let mut pairs: Vec<String> = group
-        .pair_bases
-        .iter()
-        .map(|pair| {
-            format!(
-                "{}|{}|{}|{}",
-                pair.member_ids[0],
-                pair.member_ids[1],
-                pair.baseline_ref,
-                pair.normalization_version
-            )
-        })
-        .collect();
-    pairs.sort();
 
     let mut hasher = Sha256::new();
-    hasher.update(b"workbuddy-shift-group-v1\0");
+    hasher.update(b"workbuddy-shift-group-structure-v1\0");
     hasher.update(group.variant.as_str().as_bytes());
     hasher.update([0u8]);
     hasher.update(group.id.as_bytes());
     hasher.update([0u8]);
     for entry in members {
-        hasher.update(entry.as_bytes());
-        hasher.update([0u8]);
-    }
-    for entry in pairs {
         hasher.update(entry.as_bytes());
         hasher.update([0u8]);
     }

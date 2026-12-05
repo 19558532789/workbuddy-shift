@@ -6,16 +6,67 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(target_os = "windows")]
+// `RunningCache`（两格运行状态缓存）在三个平台上都参与单测，因此时间类型不再按 cfg 收窄。
+// 运行缓存只在 Windows 的生产路径使用；单测在三个平台都要跑，因此用 `any(windows, test)` 收口，
+// 避免 Linux 的 bin 构建把这几项判成 dead_code（CI 的 clippy -D warnings 会直接失败）。
+#[cfg(any(target_os = "windows", test))]
 use std::time::{Duration, Instant};
 
 use wb_shift_core::modules::locks;
 use wb_shift_core::modules::{process, variant::WbVariant};
 
-/// WorkBuddy 运行状态缓存：Windows 上检测要跑 tasklist（慢），缓存几秒避免
-/// 前端切 tab 频繁触发命令行导致卡顿/闪窗。按档位分别缓存。
+/// WorkBuddy 运行状态缓存：Windows 上检测要跑进程枚举（T15 之后是 Toolhelp，仍要几百微秒
+/// 到几毫秒 + 偶发 PowerShell 兜底），缓存一段时间避免前端轮询频繁触发。
+///
+/// **两格 + 15 秒**（issue #73 / T14）：按档位各一格，`get` 只在**本档位**那一格上判定
+/// 新鲜度——旧实现只有一格，国内版与国际版交替查询会互相把对方顶掉，等于两档位都在
+/// 频繁重探。TTL 从 3s 放宽到 15s：页头轮询期间客户端是否在跑不会 3 秒内反复变，
+/// 15s 足够让「刚启动/刚关闭」在两次刷新内跟上，同时把探测频率降到原来的 1/5。
+#[cfg(any(target_os = "windows", test))]
+const RUNNING_CACHE_TTL: Duration = Duration::from_secs(15);
+
+/// 一格缓存：上次探测的时刻与结论。
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy)]
+struct RunningSlot {
+    at: Instant,
+    running: bool,
+}
+
+/// 按档位分开的两格运行状态缓存（档位与下标的映射见 [`RunningCache::index`]）。
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Default)]
+struct RunningCache {
+    slots: [Option<RunningSlot>; 2],
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl RunningCache {
+    /// 档位 → 格位下标（`WbVariant` 只有国内版 / 国际版两档）。
+    fn index(variant: WbVariant) -> usize {
+        match variant {
+            WbVariant::Cn => 0,
+            WbVariant::Ai => 1,
+        }
+    }
+
+    /// 读本档位的缓存：未探测过或已过期 → `None`（调用方据此重新探测）。
+    fn get(&self, variant: WbVariant, now: Instant) -> Option<bool> {
+        let slot = self.slots[Self::index(variant)]?;
+        (now.saturating_duration_since(slot.at) < RUNNING_CACHE_TTL).then_some(slot.running)
+    }
+
+    /// 写本档位的缓存（只覆盖自己那一格，另一档位不受影响）。
+    fn put(&mut self, variant: WbVariant, running: bool, now: Instant) {
+        self.slots[Self::index(variant)] = Some(RunningSlot { at: now, running });
+    }
+}
+
 #[cfg(target_os = "windows")]
-static RUNNING_CACHE: Mutex<Option<(Instant, bool, WbVariant)>> = Mutex::new(None);
+#[cfg(any(target_os = "windows", test))]
+static RUNNING_CACHE: Mutex<RunningCache> = Mutex::new(RunningCache {
+    slots: [None, None],
+});
 
 pub(crate) fn cached_workbuddy_running(variant: WbVariant) -> bool {
     #[cfg(target_os = "windows")]
@@ -23,14 +74,12 @@ pub(crate) fn cached_workbuddy_running(variant: WbVariant) -> bool {
         // 纯派生缓存：锁中毒时取回旧值继续，命中与否都会在下一次检测时被覆盖；
         // 进程状态本身仍以 process::is_workbuddy_running 为准。
         let mut cache = locks::recover(&RUNNING_CACHE);
-        if let Some((t, v, cached_variant)) = cache.as_ref() {
-            if *cached_variant == variant && t.elapsed() < Duration::from_secs(3) {
-                return *v;
-            }
+        if let Some(cached) = cache.get(variant, Instant::now()) {
+            return cached;
         }
-        let v = process::is_workbuddy_running(variant);
-        *cache = Some((Instant::now(), v, variant));
-        v
+        let running = process::is_workbuddy_running(variant);
+        cache.put(variant, running, Instant::now());
+        running
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -163,5 +212,58 @@ mod tests {
         drop(state.run_guard());
         assert_eq!(state.progress().as_deref(), Some("开始切换账号…"));
         assert!(!state.is_running());
+    }
+
+    /// 运行状态缓存的两格互不覆盖：国内版与国际版交替查询时，各读各的格子。
+    ///
+    /// 旧实现只有一格 `Option<(Instant, bool, WbVariant)>`：cn 探测后紧接一次 ai 查询，
+    /// ai 会把 cn 那一格顶掉，两档位都退化成「每次都重新探测」。
+    #[test]
+    fn running_cache_keeps_two_variant_slots() {
+        let mut cache = RunningCache::default();
+        let t0 = Instant::now();
+        assert_eq!(cache.get(WbVariant::Cn, t0), None, "从未探测过 = 未命中");
+
+        cache.put(WbVariant::Cn, true, t0);
+        cache.put(WbVariant::Ai, false, t0);
+        assert_eq!(
+            cache.get(WbVariant::Cn, t0 + Duration::from_secs(1)),
+            Some(true),
+            "国际版写入不得顶掉国内版那一格"
+        );
+        assert_eq!(
+            cache.get(WbVariant::Ai, t0 + Duration::from_secs(1)),
+            Some(false),
+            "国际版自己的格子要保留自己的结论"
+        );
+
+        // 只更新国内版：国际版仍是旧值（互不牵连）。
+        let t1 = t0 + Duration::from_secs(20);
+        cache.put(WbVariant::Cn, false, t1);
+        assert_eq!(cache.get(WbVariant::Cn, t1), Some(false));
+        assert_eq!(
+            cache.get(WbVariant::Ai, t1),
+            None,
+            "国际版那一格早在 20 秒前就过期了"
+        );
+    }
+
+    /// TTL 边界：3s → 15s 之后，14.9 秒内仍命中，15 秒整必须重新探测。
+    #[test]
+    fn running_cache_ttl_is_fifteen_seconds() {
+        assert_eq!(RUNNING_CACHE_TTL, Duration::from_secs(15));
+        let mut cache = RunningCache::default();
+        let t0 = Instant::now();
+        cache.put(WbVariant::Ai, true, t0);
+        assert_eq!(
+            cache.get(WbVariant::Ai, t0 + Duration::from_millis(14_900)),
+            Some(true),
+            "15 秒内必须命中缓存（页头轮询不应触发探测）"
+        );
+        assert_eq!(
+            cache.get(WbVariant::Ai, t0 + RUNNING_CACHE_TTL),
+            None,
+            "到点必须允许重新探测（客户端可能刚被关掉）"
+        );
     }
 }

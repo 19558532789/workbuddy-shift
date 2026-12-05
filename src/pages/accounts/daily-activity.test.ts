@@ -222,25 +222,40 @@ describe("每日活跃整块是否展示", () => {
   const intl = account("ai", { variant: "ai" });
   const cn = account("cn", { variant: "cn" });
 
-  it("国际版档位启用且有可跑账号时展示", () => {
-    expect(dailyActivityVisible([cn, intl], ["cn", "ai"])).toBe(true);
+  it("当前档位是国际版、档位启用且有可跑账号时展示", () => {
+    expect(dailyActivityVisible([cn, intl], ["cn", "ai"], "ai")).toBe(true);
   });
 
-  it("关掉国际版开关后不展示（账号仍在库里也不算）", () => {
+  // Q11 的核心回归：判据从「国际版开关被启用」改为「当前界面档位是国际版」。
+  // 改之前这条断言是 `true`（只看 enabledVariants + 库里有 ai 账号），于是国内版界面
+  // 工具栏上一直挂着「每日活跃」按钮（tooltip 还写着「为国际版账号跑一轮…」）。
+  it("当前档位是国内版时不展示（即使两档启用、库里有 ai 账号）", () => {
+    expect(dailyActivityVisible([cn, intl], ["cn", "ai"], "cn")).toBe(false);
+  });
+
+  it("档位还没定（undefined）时不展示", () => {
+    // `page.effectiveVariant` 在两个开关都关掉 / 首次加载完成前是 `undefined`；
+    // 这时不该出现任何一个档位的运行时能力入口。
+    expect(dailyActivityVisible([cn, intl], ["cn", "ai"], undefined)).toBe(false);
+  });
+
+  it("关掉国际版开关后不展示（当前档位与国际版一致也不算）", () => {
+    // 防御性判据：单看当前档位不够，档位开关关掉后整块 WorkBuddy 能力都不该出现。
     // 关键回归：账号库是全量的，只看 accounts 会让按钮关掉开关后仍留在屏幕上。
-    expect(dailyActivityVisible([cn, intl], ["cn"])).toBe(false);
+    expect(dailyActivityVisible([cn, intl], ["cn"], "ai")).toBe(false);
   });
 
   it("两个档位都关掉时不展示", () => {
-    expect(dailyActivityVisible([cn, intl], [])).toBe(false);
+    expect(dailyActivityVisible([cn, intl], [], undefined)).toBe(false);
   });
 
-  it("国际版启用但没有可跑账号时不展示", () => {
-    expect(dailyActivityVisible([cn], ["cn", "ai"])).toBe(false);
+  it("当前国际版但没有可跑账号时不展示", () => {
+    expect(dailyActivityVisible([cn], ["cn", "ai"], "ai")).toBe(false);
     expect(
       dailyActivityVisible(
         [cn, account("env", { variant: "ai", credentialKind: "envelope" })],
         ["cn", "ai"],
+        "ai",
       ),
     ).toBe(false);
   });

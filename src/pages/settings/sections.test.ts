@@ -91,11 +91,17 @@ describe("设置页节注册表", () => {
     const boot = filterSections(sections, "开机").map((section) => section.id);
     expect(boot).toContain("settings-desktop-behavior");
 
+    // 「令牌」反映的是保活/续期这件事（Q2 拆卡后归「保活与续期」）：
+    // 断言意图是「用户按这个概念搜索要落在**讲这件事**的那张卡上」，
+    // 不是「必须命中签到卡」。
     const token = filterSections(sections, "令牌").map((section) => section.id);
-    expect(token).toContain("settings-auto-checkin");
+    expect(token).toContain("settings-keepalive");
+    expect(token).not.toContain("settings-auto-checkin");
 
     const checkin = filterSections(sections, "签到").map((section) => section.id);
     expect(checkin).toContain("settings-auto-checkin");
+    // 搜「签到」不该冒出保活卡：两张卡已经解耦，同时命中会被读成「还是一件事」。
+    expect(checkin).not.toContain("settings-keepalive");
 
     // 清空（含纯空白）搜索 = 全部恢复。
     expect(filterSections(sections, "")).toHaveLength(sections.length);
@@ -170,8 +176,12 @@ describe("设置页节注册表", () => {
     // 合并了「未完成的写入」（演示模式没有后端），可见性取更严的那一个。
     const section = SETTINGS_SECTIONS.find((entry) => entry.id === "settings-repair");
     expect(section?.availability).toBe("not-demo");
-    // 行标题必须与卡片里渲染的控件文字一致，否则搜不到眼前这一行。
-    expect(section?.rows).toEqual(["预览诊断包", "导出诊断包", "查看与结束"]);
+    // 这张卡全是动作（预览诊断包 / 导出诊断包 / 修复同步记录 / 结束这次写入 都是按钮），
+    // Q3 收紧 `rows` 语义后不再有行标题，因此是空数组；搜索改由 keywords 承担。
+    expect(section?.rows).toEqual([]);
+    for (const button of ["预览诊断包", "导出诊断包", "结束这次写入", "修复同步记录", "查看与结束"]) {
+      expect(section?.keywords, `按钮「${button}」应进 keywords`).toContain(button);
+    }
   });
 
   /**
@@ -180,18 +190,26 @@ describe("设置页节注册表", () => {
    * 此前一张卡里可能有「组 → 卡 → 段」三层标题，而段标题往往只是父标题的复述
    * （「更新与设置包」下面是「自动更新」「设置包」）。现在段标题一律为空，卡内改用
    * 细分隔线分区；段 `id` 与 `rows` 仍保留——前者让旧深链照常定位，后者让搜索仍能命中。
+   *
+   * 段 `rows` 允许为空（Q3 收紧后）：段里的内容全是按钮时（「诊断与修复」「从旧版导入
+   * 关联」，以及「凭据与权限」的权限段），按钮按分工进了父节的 `keywords`，
+   * 段本身没有行标题可登记。有行标题的段仍然必须逐条出现在父节 `rows` 里。
    */
-  it("合并卡的段不显示小标题，但 id 与行标题仍完整保留", () => {
+  it("合并卡的段不显示小标题，段行标题仍完整保留在父节 rows 里", () => {
     for (const section of SETTINGS_SECTIONS) {
       for (const segment of section.segments ?? []) {
         expect(segment.title, `${segment.id} 不应再有段小标题`).toBe("");
-        // 行标题不能因为去掉小标题而丢：搜索靠它命中。
-        expect(segment.rows.length).toBeGreaterThan(0);
+        // 行标题不能因为去掉小标题而丢：搜索靠它命中（为空的段见上面的说明）。
         for (const row of segment.rows) {
           expect(section.rows, `${section.id} 缺少段行标题「${row}」`).toContain(row);
         }
       }
     }
+    // 全部分段里至少要有一部分真的带行标题，否则这条用例会退化成恒真。
+    const rowsInSegments = SETTINGS_SECTIONS.flatMap((section) =>
+      (section.segments ?? []).flatMap((segment) => segment.rows),
+    );
+    expect(rowsInSegments.length).toBeGreaterThan(15);
   });
 
   it("合并卡的段 id 与父节 id 不重复，且作为锚点仍可深链", () => {
@@ -250,5 +268,203 @@ describe("设置页节注册表", () => {
   it("「支持工具」归入账号与同步（它控制账号页的档位开关）", () => {
     const section = SETTINGS_SECTIONS.find((entry) => entry.id === "settings-tools");
     expect(section?.group).toBe("account");
+  });
+
+  /**
+   * Q2（2026-12-05）：保活与签到解耦，从「自动签到」卡里拆出「保活与续期」。
+   *
+   * 拆的理由是事实层面的：`keepalive_user_disabled` 只看 `keepalive_days`、**不看**
+   * `enabled`，所以「关掉自动签到」本来就不停保活；两条并列在一张卡里，用户会以为
+   * 签到开关是保活总开关，而保活停掉的代价是掉登录。这里锁住拆卡后的四条约束。
+   */
+  it("保活与续期是独立一节：位置紧随签到、可见性与签到一致、id 为追加", () => {
+    const ids = SETTINGS_SECTIONS.map((section) => section.id);
+    const keepaliveIndex = ids.indexOf("settings-keepalive");
+    expect(keepaliveIndex, "缺少 settings-keepalive 节").toBeGreaterThan(-1);
+    // 紧随「自动签到」之后：用户在签到卡里找不到保活参数时会顺着往下看。
+    expect(ids[keepaliveIndex - 1]).toBe("settings-auto-checkin");
+
+    const keepalive = SETTINGS_SECTIONS[keepaliveIndex];
+    expect(keepalive.title).toBe("保活与续期");
+    expect(keepalive.group).toBe("automation");
+    // 与签到卡一致：读写真实账号配置，演示模式没有后端。
+    expect(keepalive.availability).toBe("not-demo");
+    // 行标题必须与「保活与续期」卡渲染的行逐字一致、顺序也一致（渲染门禁在 index.test.ts）。
+    // Q1 补齐了主旋钮（保活频率 / 仅在临期时续期 / 分摊天数），Q5 加了参与保活的名单。
+    expect(keepalive.rows).toEqual([
+      "保活频率",
+      "续期间隔",
+      "仅在临期时续期",
+      "保活阈值",
+      "分摊天数",
+      "惰性刷新",
+      "参与保活的账号",
+    ]);
+    // 已发布的深链 id 一个都不能改名：签到卡还在，保活卡是**追加**。
+    expect(ids).toContain("settings-auto-checkin");
+  });
+
+  it("搜「续期」「间隔」「频率」「保活」只命中「保活与续期」一张卡", () => {
+    const ids = (query: string) => filterSections(SETTINGS_SECTIONS, query).map((s) => s.id);
+    for (const query of ["续期", "自动续期", "续期间隔", "间隔", "频率", "保活", "闲置", "分摊", "refresh", "keepalive"]) {
+      expect(ids(query), `关键词「${query}」应命中保活卡`).toContain("settings-keepalive");
+      expect(ids(query), `关键词「${query}」不该命中签到卡`).not.toContain("settings-auto-checkin");
+    }
+    // 用户搜「续期」后要能在卡里看到「续期间隔」这一行（Q2 的直接症状是
+    // 「匹配 0 项」；修好之后至少要能搜到卡、并在卡里看到对应的行）。
+    const keepalive = SETTINGS_SECTIONS.find((section) => section.id === "settings-keepalive");
+    expect(keepalive?.rows).toContain("续期间隔");
+  });
+
+  it("签到卡不再索引保活相关词（否则同一个词会命中两张卡）", () => {
+    const checkin = SETTINGS_SECTIONS.find((section) => section.id === "settings-auto-checkin");
+    expect(checkin?.keywords).toEqual(expect.arrayContaining(["签到", "旅行", "派猫猫", "积分"]));
+    for (const word of ["保活", "令牌", "刷新"]) {
+      expect(checkin?.keywords, `签到卡不该再索引「${word}」`).not.toContain(word);
+      // 行标题同样不该留着保活的三行（它们已经搬走）。
+      expect(checkin?.rows, `签到卡不该再有「${word}」相关行`).not.toContain(word);
+    }
+    // 派猫猫旅行的行标题实际渲染成「启用自动旅行」，旧名只能留在 keywords 里兜底。
+    expect(checkin?.rows).not.toContain("派猫猫旅行");
+    expect(checkin?.keywords).toContain("派猫猫旅行");
+  });
+
+  /**
+   * Q3：注册表与真实渲染文案系统性漂移的 14 处 + 3 个漏登按钮。
+   *
+   * 这张表就是问题清单里的对照表：左边是用户**会输入**的词（旧索引词 / 页面实际文案 /
+   * 按钮文案），右边是它该命中的卡片。每一条在修之前都是 0 命中——用户搜自己刚在页面上
+   * 看到的字，得到「没有匹配的设置项」，看起来就像那一项被删了。
+   *
+   * `rows` 与渲染文案的「逐字一致」由 `index.test.ts` 的渲染门禁守；这里守的是
+   * 「这些词仍然能被搜到」（行标题改了、按钮挪进 keywords 之后不能让搜索退化）。
+   */
+  const DRIFT_WORDS: Array<[string, string]> = [
+    // 表格第 1–3 行：支持工具按档位拆成两行、两个客户端的真实标题更长。
+    ["WorkBuddy 国际版", "settings-tools"],
+    ["WorkBuddy 国内版", "settings-tools"],
+    ["VS Code 插件", "settings-tools"],
+    ["JetBrains 插件", "settings-tools"],
+    // 第 4 行：行标题是按钮「预览差异」，旧索引写的是「同步预览」。
+    ["同步预览", "settings-account-sync"],
+    ["预览差异", "settings-account-sync"],
+    // 第 5–8 行：凭据三行改名 + 「认证文件路径」只有路径值没有标题。
+    ["只读解密", "settings-credential-permission"],
+    ["写操作解密", "settings-credential-permission"],
+    ["平台探测状态", "settings-credential-permission"],
+    ["认证文件路径", "settings-credential-permission"],
+    // 第 9 行：Q2 拆卡后归「保活与续期」，行标题是「续期间隔」。
+    ["续期间隔", "settings-keepalive"],
+    // 第 10 行：行标题实际是「启用自动旅行」。
+    ["派猫猫旅行", "settings-auto-checkin"],
+    // 第 11 行：按钮实际叫「结束这次写入」。
+    ["查看与结束", "settings-repair"],
+    // 第 12–13 行：检测是自动发起的（页面上是「发现旧版关联记录：N 组」），
+    // 预览按钮实际叫「重新预览」。
+    ["检测旧版关联记录", "settings-legacy-import"],
+    ["预览分类", "settings-legacy-import"],
+    ["重新预览", "settings-legacy-import"],
+    // 另发现：3 个之前完全没登记的按钮。
+    ["打开 App 管理", "settings-credential-permission"],
+    ["在 Finder 中显示", "settings-credential-permission"],
+    ["在资源管理器中显示认证文件", "settings-credential-permission"],
+  ];
+
+  it("Q3 的 14 处失效词与 3 个漏登按钮都能命中对应卡片", () => {
+    for (const [word, expectedId] of DRIFT_WORDS) {
+      const hits = filterSections(SETTINGS_SECTIONS, word).map((section) => section.id);
+      expect(hits, `搜索「${word}」得到空结果`).not.toEqual([]);
+      expect(hits, `搜索「${word}」未命中 ${expectedId}`).toContain(expectedId);
+    }
+  });
+
+  it("「稍后再看」这个页面上从未存在的按钮已从索引里删除", () => {
+    // 清单第 14 行：页面从来没有这个按钮、注释也没有对应功能，直接删，不新增按钮。
+    // 整份注册表（含 keywords）都不该再出现它。
+    const allWords = SETTINGS_SECTIONS.flatMap((section) => [
+      section.title,
+      ...section.rows,
+      ...section.keywords,
+    ]);
+    expect(allWords).not.toContain("稍后再看");
+    expect(filterSections(SETTINGS_SECTIONS, "稍后再看")).toHaveLength(0);
+  });
+
+  /**
+   * Q21 / Q20 / R14 T24：五项「请求节奏」偏好（刷新间隔 / 并发数 / 抖动区间 / 会话每页 /
+   * 紧急窗口）迁移到独立节后的注册表约束。
+   *
+   * 三件事一起锁：①搜索词仍命中新卡（用户按「多久刷一次」「一页几条」找得到）；
+   * ②行标题逐字进 `rows`（渲染门禁在 `index.test.ts`），顺序 = 卡片渲染顺序；
+   * ③旧「外观与交互」卡（含外观段）一个都不留，不允许两个入口。
+   * T22 另补一条反向断言：已下线的「客户端活跃守卫」必须 0 命中。
+   */
+  it("请求节奏节：搜索命中、五行顺序与卡片一致、旧外观卡无重复入口", () => {
+    const ids = (query: string) => filterSections(SETTINGS_SECTIONS, query).map((s) => s.id);
+    const queries = [
+      "积分刷新间隔", "刷新间隔", "会话每页", "每页", "紧急窗口", "紧急",
+      "批量刷新", "并发", "并发数", "抖动", "抖动区间", "频率", "背靠背",
+    ];
+    for (const query of queries) {
+      expect(ids(query), `关键词「${query}」应命中请求节奏卡`).toContain("settings-request-rhythm");
+    }
+
+    const section = SETTINGS_SECTIONS.find((entry) => entry.id === "settings-request-rhythm");
+    expect(section).toBeTruthy();
+    expect(section?.title).toBe("请求节奏");
+    expect(section?.group).toBe("automation");
+    // 五项都只写 localStorage：WebUI 与演示页同样可改，必须是 always。
+    expect(section?.availability).toBe("always");
+    // 没有合并段：普通单段卡片（不是从别的卡拆出来的段锚点）。
+    expect(section?.segments).toBeUndefined();
+    // 行清单与顺序：刷新间隔是主旋钮，并发与抖动是它的两个补丁。
+    expect(section?.rows).toEqual([
+      "积分刷新间隔",
+      "批量刷新并发数",
+      "批量刷新抖动区间",
+      "会话每页",
+      "紧急窗口",
+    ]);
+
+    // 旧入口必须消失：父节与外观段都不再登记这五行。
+    const appearance = SETTINGS_SECTIONS.find((entry) => entry.id === "settings-desktop-behavior");
+    const appearanceSegment = appearance?.segments?.find((entry) => entry.id === "settings-appearance");
+    for (const row of section?.rows ?? []) {
+      expect(appearance?.rows, `外观卡不该再有行「${row}」`).not.toContain(row);
+      expect(appearanceSegment?.rows, `外观段不该再有行「${row}」`).not.toContain(row);
+    }
+
+    // T22：下线的「客户端活跃守卫」不再命中任何一张卡，也不在轮换卡的 rows 里。
+    expect(ids("客户端活跃守卫")).toEqual([]);
+    expect(ids("客户端活跃")).toEqual([]);
+    expect(ids("active_guard_minutes")).toEqual([]);
+    const rotate = SETTINGS_SECTIONS.find((entry) => entry.id === "settings-auto-rotate");
+    expect(rotate?.rows).not.toContain("客户端活跃守卫");
+  });
+
+  /**
+   * Q22：全局恢复是**追加的独立节**（`settings-reset-all`）。
+   *
+   * 三条约束：分组在「数据与日志」（低频、破坏性维护动作）、演示模式不渲染（会写真实配置）、
+   * 整卡全是动作所以 `rows` 为空数组、搜索靠标题与 keywords 命中。
+   */
+  it("Q22「恢复所有设置」是追加的独立节，落在数据与日志组、演示模式不渲染", () => {
+    const ids = SETTINGS_SECTIONS.map((section) => section.id);
+    expect(ids).toContain("settings-reset-all");
+
+    const section = SETTINGS_SECTIONS.find((entry) => entry.id === "settings-reset-all");
+    expect(section?.title).toBe("恢复所有设置");
+    expect(section?.group).toBe("data");
+    expect(section?.availability).toBe("not-demo");
+    // 全是动作（唯一的行入口是「恢复所有设置」按钮 + 确认框），按 Q3 的分工不进 rows。
+    expect(section?.rows).toEqual([]);
+
+    const hits = (query: string) => filterSections(SETTINGS_SECTIONS, query).map((s) => s.id);
+    expect(hits("恢复所有设置")).toContain("settings-reset-all");
+    expect(hits("恢复出厂")).toContain("settings-reset-all");
+    expect(hits("重置")).toContain("settings-reset-all");
+    // 范围词也能命中它：用户会直接搜某一项来确认「它会不会被重置」。
+    expect(hits("紧凑模式")).toContain("settings-reset-all");
+    expect(hits("会话每页")).toContain("settings-reset-all");
   });
 });

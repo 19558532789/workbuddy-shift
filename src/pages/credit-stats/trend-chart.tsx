@@ -144,11 +144,19 @@ export function TrendChart({
   stats,
   officialUsage,
   range,
+  updatedAt,
 }: {
   stats: CreditStatistics;
   officialUsage?: CreditOfficialUsage;
   /** 全局统计范围：本卡片不再单独持有范围状态。 */
   range: StatsRangeKey;
+  /**
+   * 页面唯一权威时间（R14 T27）：传入时「更新于」只渲染它。
+   *
+   * 不传时保留旧回退（官方采集时刻 → 投影时刻），仅供其它调用方/测试使用；
+   * 积分页必须传，否则账本模式会出现第二个「更新于」（见 `updated-at.ts`）。
+   */
+  updatedAt?: number | null;
 }) {
   /** null = 所有账号汇总；本卡片独立，不影响其他卡片 */
   const [accountFilter, setAccountFilter] = useState<string | null>(null);
@@ -297,7 +305,9 @@ export function TrendChart({
                     ? "官方已返回明细，当前范围暂无积分消耗"
                     : "已采集快照，暂未观察到余额下降"}
               </span>
-              <span>{officialAvailable ? `数据更新于 ${formatDateTime(official?.collectedAt ?? stats.generatedAt)}` : `数据覆盖至 ${formatDate(stats.generatedAt)}`}</span>
+              <span>{officialAvailable
+                  ? `数据更新于 ${formatDateTime(updatedAt ?? official?.collectedAt ?? stats.generatedAt)}`
+                  : `数据覆盖至 ${formatDate(stats.generatedAt)}`}</span>
             </div>
             <p className="sr-only">
               {chartData.map((point) => `${point.date} 消耗 ${formatAmount(point.total)} 积分`).join("；")}

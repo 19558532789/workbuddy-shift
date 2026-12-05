@@ -3,7 +3,13 @@ import { describe, expect, it } from "vitest";
 import type { SessionGroupSummary } from "@/lib/types";
 
 import { PAGE_SIZE, PAGINATION_HIDE_MAX, PROJECT_SECTIONS_PER_PAGE } from "./constants";
-import { emptyBucketHint, filterAndSortGroups, groupByProject, paginateList } from "./list-view";
+import {
+  emptyBucketHint,
+  filterAndSortGroups,
+  groupByProject,
+  paginateList,
+  sectionsPerPage,
+} from "./list-view";
 
 /**
  * 关联会话列表「搜索 / 筛选 / 排序 / 分组 / 分页」纯逻辑单测。
@@ -225,5 +231,55 @@ describe("paginateList", () => {
     expect(page.currentPage).toBe(1);
     expect(page.visibleGroups).toEqual([]);
     expect(page.showPagination).toBe(false);
+  });
+
+  /**
+   * Q21：会话每页从写死的 8 条改成 8 / 16 / 24 / 全部（设置 → 外观与交互）。
+   *
+   * 三条断言各守一件容易回归的事：档位真的改了每页条数、分组模式跟着按比例放大、
+   * 「全部」不渲染分页条（否则会出现一个永远只有第 1 页的分页条，点了没反应）。
+   */
+  it("每页条数可选 8 / 16 / 24 条：档位直接决定一页条目数", () => {
+    const groups = many(50);
+    for (const size of [8, 16, 24] as const) {
+      const page = paginateList(groups, [], false, 1, size);
+      expect(page.visibleGroups).toHaveLength(size);
+      expect(page.pageCount).toBe(Math.ceil(groups.length / size));
+      expect(page.showPagination).toBe(true);
+    }
+    // 默认档（不传第五个参数）保持改造前的 8 条：老用户行为不变。
+    expect(paginateList(groups, [], false, 1).visibleGroups).toHaveLength(PAGE_SIZE);
+  });
+
+  it("选「全部」时不分页：一页装下全部条目，且不渲染分页条", () => {
+    const groups = many(37);
+    const page = paginateList(groups, [], false, 1, "all");
+    expect(page.pageCount).toBe(1);
+    expect(page.currentPage).toBe(1);
+    expect(page.visibleGroups).toHaveLength(37);
+    expect(page.showPagination).toBe(false);
+
+    // 分组模式同理：一次给全部节，页面上没有第二页可翻。
+    const grouped = ["项目A", "项目B", "项目C", "项目D", "项目E", "项目F"].flatMap((project) => many(1, project));
+    const sections = groupByProject(grouped);
+    const allSections = paginateList(grouped, sections, true, 1, "all");
+    expect(allSections.visibleSections).toHaveLength(6);
+    expect(allSections.pageCount).toBe(1);
+    expect(allSections.showPagination).toBe(false);
+  });
+
+  it("分组模式按同一比例放大每页节数：8→4 节、16→8 节、24→12 节", () => {
+    expect(sectionsPerPage(8, 100)).toBe(PROJECT_SECTIONS_PER_PAGE);
+    expect(sectionsPerPage(16, 100)).toBe(PROJECT_SECTIONS_PER_PAGE * 2);
+    expect(sectionsPerPage(24, 100)).toBe(PROJECT_SECTIONS_PER_PAGE * 3);
+    // 「全部」= 节总数（由调用方传入），空列表也不会算出 0 节。
+    expect(sectionsPerPage("all", 5)).toBe(5);
+    expect(sectionsPerPage("all", 0)).toBe(1);
+
+    const projects = Array.from({ length: 10 }, (_, index) => `项目${index + 1}`);
+    const groups = projects.flatMap((project) => many(2, project));
+    const sections = groupByProject(groups);
+    expect(paginateList(groups, sections, true, 1, 16).visibleSections).toHaveLength(8);
+    expect(paginateList(groups, sections, true, 2, 16).visibleSections).toHaveLength(2);
   });
 });

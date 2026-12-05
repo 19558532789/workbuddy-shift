@@ -12,10 +12,19 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
 use std::time::{Duration, Instant};
 
+/// 客户端安装位置的手动指定与解析链（issue #74 / T12）。
+mod client_paths;
 mod parsing;
+/// 自动探测的失败负缓存（issue #73 / T14）：探测失败记 `failedAt`，60 秒内不重复探测。
+/// 平台无关（纯函数 + 一份 JSON），因此不加 Windows cfg——单测在三平台都要能跑。
+mod probe_cache;
 mod processes;
 mod registry;
 mod self_guard;
+/// 开始菜单 / 桌面 `.lnk` 探测（issue #74 / T11）：纯解析 + 有界目录遍历。
+mod shortcuts;
+/// Toolhelp32 进程枚举（issue #73 / T15）：不起子进程判运行、取完整路径。
+mod toolhelp;
 
 pub(crate) use parsing::{parse_windows_display_icon, parse_windows_process_rows};
 // 关进程前的自我保护（判定 + 拒绝文案 + 日志）：判定是纯函数与平台无关，
@@ -38,7 +47,17 @@ pub(crate) use processes::{windows_exe_names, WindowsProcessRow};
 #[cfg(target_os = "windows")]
 pub(crate) use registry::persist_workbuddy_exe;
 #[cfg(target_os = "windows")]
-pub use registry::{windows_default_app_path, windows_workbuddy_exe_path};
+pub use registry::{
+    windows_cached_workbuddy_app_path, windows_default_app_path,
+    windows_default_app_path_installed, windows_workbuddy_exe_path,
+};
+// 客户端安装位置（issue #74 / T12）：四个客户端的手动指定 + 解析链 + 立即生效写入。
+// 两个宿主无条件调用，所以这里不按平台 cfg 收窄（非 Windows 上走各自的自动探测）。
+pub use client_paths::{
+    client_paths_overview, reset_client_path, set_client_path, MANUAL_STALE_MESSAGE,
+    MANUAL_UNUSABLE_MESSAGE,
+};
+pub use registry::ClientPathSource;
 
 #[cfg(test)]
 mod tests {
@@ -49,9 +68,11 @@ mod tests {
     use super::processes::*;
     use super::registry::*;
     use super::self_guard::*;
+    use super::shortcuts::*;
     include!("tests/parsing.rs");
     include!("tests/processes.rs");
     include!("tests/registry.rs");
     include!("tests/running.rs");
     include!("tests/self_guard.rs");
+    include!("tests/shortcuts.rs");
 }

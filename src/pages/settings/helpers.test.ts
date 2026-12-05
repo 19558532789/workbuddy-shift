@@ -4,6 +4,7 @@ import {
   CHECKIN_NUMBER_FIELDS,
   ROTATE_NUMBER_FIELDS,
   checkinWindowIssue,
+  defaultChanges,
   isProxyDirty,
   logLabel,
   normalizeProxy,
@@ -11,6 +12,7 @@ import {
   resolveNumberInput,
   validateProxyUrl,
 } from "./helpers";
+import type { AutoRotateConfig } from "@/lib/types";
 
 describe("settings helpers", () => {
   it("logLabel 映射签到结果文案与色调", () => {
@@ -53,8 +55,10 @@ describe("settings helpers", () => {
 
   it("numberInputHint 按是否有上限给出不同提示", () => {
     expect(numberInputHint(CHECKIN_NUMBER_FIELDS.keepalive_days)).toContain("0–90");
+    // Q2（2026-12-05）：label 从「最大闲置续期间隔」改为「续期间隔」——它是
+    // 「每个账号多久续一次」的主旋钮，旧名字把实现细节写进了用户可见标题。
     expect(CHECKIN_NUMBER_FIELDS.keepalive_max_idle_hours).toEqual({
-      label: "最大闲置续期间隔",
+      label: "续期间隔",
       min: 1,
       max: 720,
     });
@@ -98,3 +102,85 @@ describe("settings helpers", () => {
     expect(isProxyDirty("", "http://127.0.0.1:7897")).toBe(true);
   });
 });
+
+/**
+ * Q22 字段级 / 卡片级恢复默认的纯逻辑：字段定义与差异比对。
+ *
+ * 差异比对是确认框里「将被改写：检查间隔 15 → 5」那段文字的唯一来源，所以这里钉住
+ * 三件事：只列真正会变的字段、后端没下发默认值的键不列、旧的卡片级恢复（整份回填）
+ * 不会因为新增字段而多写一个 `undefined`。
+ */
+describe("恢复默认的差异清单（defaultChanges）", () => {
+  const FIELDS = [
+    { key: "enabled", label: "启用自动轮换" },
+    { key: "check_interval_minutes", label: "检查间隔" },
+    { key: "min_urgency_hours", label: "到期紧迫阈值" },
+  ] as const;
+
+  /**
+   * R14 T22（2026-12-06）：`active_guard_minutes` 从设置页下线。
+   *
+   * 锁两件事：①它不再是「设置页可编辑的数字参数」（表里没有 → 不渲染输入框、
+   * 卡片级恢复默认也不列它）；②配置字段本身没删（`AutoRotateConfig` 里仍是必填数字，
+   * 导出设置包/旧包导入都不受影响）。删字段是兼容性破坏，删旋钮不是——这条用例把两者分开钉住。
+   */
+  it("T22：客户端活跃守卫已不在设置页参数表里，但配置字段仍保留", () => {
+    expect(Object.keys(ROTATE_NUMBER_FIELDS)).not.toContain("active_guard_minutes");
+
+    const config: AutoRotateConfig = {
+      enabled: true,
+      check_interval_minutes: 15,
+      cooldown_minutes: 120,
+      min_gap_hours: 24,
+      min_urgency_hours: 72,
+      active_guard_minutes: 30,
+      min_remaining_credits: 50,
+    };
+    // 配置字段仍是必填数字：前端不再暴露它，但读写配置时它必须还在。
+    expect(config.active_guard_minutes).toBe(30);
+  });
+
+  it("只列出真正会变的字段，顺序与入参一致，布尔按「开启 / 关闭」展示", () => {
+    const changes = defaultChanges(
+      FIELDS,
+      { enabled: false, check_interval_minutes: 15, min_urgency_hours: 72 },
+      { enabled: true, check_interval_minutes: 5, min_urgency_hours: 72 },
+    );
+    expect(changes).toEqual([
+      { label: "启用自动轮换", from: "关闭", to: "开启" },
+      { label: "检查间隔", from: "15", to: "5" },
+    ]);
+  });
+
+  it("后端没下发默认值（旧后端）时返回空清单，不列出任何字段", () => {
+    expect(defaultChanges(FIELDS, { check_interval_minutes: 15 }, undefined)).toEqual([]);
+    expect(defaultChanges(FIELDS, undefined, { check_interval_minutes: 5 })).toEqual([]);
+    // 某个键缺失：只跳过那一个键，其余照常比对。
+    expect(
+      defaultChanges(FIELDS, { check_interval_minutes: 15 }, { check_interval_minutes: 5 }),
+    ).toEqual([{ label: "检查间隔", from: "15", to: "5" }]);
+  });
+
+  it("当前值缺失（配置还没加载完）时不列出该字段", () => {
+    expect(defaultChanges(FIELDS, { enabled: false }, { enabled: true, check_interval_minutes: 5 })).toEqual([
+      { label: "启用自动轮换", from: "关闭", to: "开启" },
+    ]);
+  });
+
+  it("自定义 format 生效（时间段 / 名单这类非数字字段）", () => {
+    const fields = [
+      { key: "checkin_start", label: "签到时间段", format: (value: unknown) => `${String(value)} 起` },
+      { key: "excluded_account_ids", label: "参与自动签到的账号" },
+    ];
+    expect(
+      defaultChanges(fields, { checkin_start: "09:00", excluded_account_ids: ["a"] }, {
+        checkin_start: "08:00",
+        excluded_account_ids: [] as string[],
+      }),
+    ).toEqual([
+      { label: "签到时间段", from: "09:00 起", to: "08:00 起" },
+      { label: "参与自动签到的账号", from: "1 项", to: "0 项" },
+    ]);
+  });
+});
+

@@ -92,6 +92,13 @@ pub fn account_meta(acc: &Value) -> Value {
         "createdAt": display_value(acc, "createdAt"),
         "needsRelogin": acc.get("needs_relogin").and_then(|v| v.as_bool()) == Some(true),
         "needsReloginReason": display_value(acc, "needs_relogin_reason"),
+        // Q24 收口：标记是「未确认」还是「已确认吊销」。
+        //
+        // 判据不在这里重复实现——`has_confirmed_revocation` 是刷新侧（停自动重试）与
+        // 展示侧（卡片文案）**共用**的那一份，见 `account::has_confirmed_revocation`。
+        // 两处各写一份必然漂移：刷新那边判「确定性」、卡片这边判「带标记」，就会出现
+        // 「卡片说已确认吊销、刷新却还在偷偷重试」这种自相矛盾。
+        "needsReloginConfirmed": has_confirmed_revocation(acc),
         // 凭据形态（R6-02）：加法式扩展，`"plain" | "envelope" | "missing"`，只有枚举没有值。
         // 前端据此把信封账号的 chip 从「需重新登录」换成「凭据已加密」。
         "credentialKind": credential_kind(acc),
@@ -371,8 +378,10 @@ pub fn update_account_display_in(
 pub fn envelope_token_error(account: &Value) -> Option<String> {
     if is_envelope(account, "access_token") {
         return Some(
-            "该账号凭据为 WorkBuddy 加密信封态，无法直接调用签到 / 积分 / Token 统计等接口；\
-             切换功能不受影响，如需上述功能请删除该账号后改用「OAuth 扫码添加」获取明文凭据。"
+            "该账号凭据是客户端加密信封，Shift 会在本机内存里解密后再调用签到 / 积分 / Token 统计等接口；\
+             这次没有解开。请确认本机 WorkBuddy 客户端正在运行、且当前登录的就是这个账号（客户端只保留\
+             一个登录态）；仍不行就在账号菜单里「重新登录」，并在「设置 → 凭据与权限」开启「只读解密」。\
+             切换账号不受影响。"
                 .to_string(),
         );
     }

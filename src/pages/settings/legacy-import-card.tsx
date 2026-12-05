@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, History, Loader2, TriangleAlert } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { CheckCircle2, ChevronDown, History, Loader2, TriangleAlert } from "lucide-react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CardContent } from "@/components/ui/card";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Switch } from "@/components/ui/switch";
 import * as api from "@/lib/api";
 import type {
   LegacyGroupClass,
+  LegacyGroupPreview,
   LegacyLinkImportPreview,
   LegacyLinkImportReport,
   LegacyLinkImportStatus,
@@ -17,20 +19,232 @@ import type {
 import {
   LEGACY_CLASS_LABEL,
   LEGACY_CLASS_TONE,
+  LEGACY_EXISTS_HINT,
   canApply,
   classCount,
+  defaultExpandedClasses,
+  groupPreviewByClass,
   groupsToImport,
   nonEmptyClasses,
+  paginateGroups,
   reportSummaryLine,
 } from "./legacy-import-state";
 import { SettingsGroup } from "./rows";
+
+/** 组内一行的「进度 x/y」：只有真的要写入进度的三类才有意义。 */
+function progressSuffix(group: LegacyGroupPreview): string {
+  if (group.class === "exists" || group.pairBases <= 0) return "";
+  return ` · 进度 ${group.recoverableBaselines}/${group.pairBases}`;
+}
+
+/**
+ * 按分类分组的分组列表（Q14）。
+ *
+ * 分类顺序由 `LEGACY_CLASS_ORDER` 决定（先能导的，再跳过的，最后有损的）；每类一个可折叠
+ * 小节，标题是「分类名 · N 组」，`exists` 另有固定说明。组内默认只渲染前 20 条 + 底部
+ * 「显示全部 N 组」——「冲突 300 组」时同样不会把页面撑爆。
+ *
+ * 折叠状态由本组件自己持有：父级每次重新预览都会换 `key`，让它整体重挂载，
+ * 于是折叠与「显示全部」都回到默认（否则用户看到旧折叠状态会以为结果没更新）。
+ */
+export function LegacyPreviewGroups({ groups }: { groups: LegacyGroupPreview[] }) {
+  const buckets = useMemo(() => groupPreviewByClass(groups), [groups]);
+  const [expanded, setExpanded] = useState<LegacyGroupClass[]>(() => defaultExpandedClasses(buckets));
+  const [showAll, setShowAll] = useState<LegacyGroupClass[]>([]);
+
+  function setClassExpanded(groupClass: LegacyGroupClass, next: boolean) {
+    setExpanded((previous) => {
+      const rest = previous.filter((item) => item !== groupClass);
+      return next ? [...rest, groupClass] : rest;
+    });
+  }
+
+  function expandAllRows(groupClass: LegacyGroupClass) {
+    setShowAll((previous) => (previous.includes(groupClass) ? previous : [...previous, groupClass]));
+  }
+
+  return (
+    <div className="border-t border-border/50">
+      {buckets.map((bucket) => {
+        const open = expanded.includes(bucket.class);
+        const { visible, hidden } = paginateGroups(bucket.groups, showAll.includes(bucket.class));
+        return (
+          <Collapsible
+            key={bucket.class}
+            open={open}
+            onOpenChange={(next) => setClassExpanded(bucket.class, next)}
+            className="border-b border-border/50 last:border-b-0"
+          >
+            <CollapsibleTrigger
+              type="button"
+              className="group flex w-full items-start gap-2 px-4 py-2.5 text-left hover:bg-foreground/[0.03] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none sm:px-5"
+            >
+              <ChevronDown
+                className="mt-0.5 size-3.5 shrink-0 text-muted-foreground transition-transform group-data-[state=closed]:-rotate-90"
+                aria-hidden="true"
+              />
+              <span className="min-w-0 flex-1">
+                <span
+                  className={`block text-[13px] font-medium ${LEGACY_CLASS_TONE[bucket.class]}`}
+                >
+                  {bucket.label} · {bucket.groups.length} 组
+                </span>
+                {bucket.class === "exists" ? (
+                  <span className="mt-0.5 block text-[11px] leading-5 text-muted-foreground">
+                    {LEGACY_EXISTS_HINT}
+                  </span>
+                ) : null}
+              </span>
+            </CollapsibleTrigger>
+            <CollapsibleContent>
+              <ul className="divide-y divide-border/50 border-t border-border/40">
+                {visible.map((group) => (
+                  <li key={group.groupId} className="space-y-1 px-4 py-2.5 sm:px-5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge
+                        variant="secondary"
+                        className="shrink-0 px-1.5 text-[10px] font-normal shadow-none"
+                      >
+                        {LEGACY_CLASS_LABEL[group.class]}
+                      </Badge>
+                      <span
+                        className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground"
+                        title={group.groupId}
+                      >
+                        {group.groupId}
+                      </span>
+                      <span className="shrink-0 text-[11px] text-muted-foreground">
+                        {group.members} 成员{progressSuffix(group)}
+                      </span>
+                    </div>
+                    {/* 「已存在」的原因是固定文案，已经在组标题下说过一次，逐行重复没有信息量。 */}
+                    {group.class === "exists" ? null : (
+                      <div className="text-[11px] leading-5 text-muted-foreground">{group.reason}</div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+              {hidden > 0 ? (
+                <div className="border-t border-border/40 px-4 py-2 sm:px-5">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => expandAllRows(bucket.class)}
+                    aria-label={`显示「${bucket.label}」的全部 ${bucket.groups.length} 组`}
+                  >
+                    显示全部 {bucket.groups.length} 组
+                    <span className="ml-1.5 font-normal text-muted-foreground">
+                      还有 {hidden} 组未显示
+                    </span>
+                  </Button>
+                </div>
+              ) : null}
+            </CollapsibleContent>
+          </Collapsible>
+        );
+      })}
+    </div>
+  );
+}
+
+/**
+ * 预览结果里"要用户做决定"的那一段：四类计数、本次会写入多少、确认/重新预览按钮、
+ * 以及按类分组的组列表。
+ *
+ * 与取数（{@link LegacyImportContent}）分开，是因为这一段的输入全部来自 `preview`：
+ * 拆开之后组件级渲染（用夹具预览载荷渲染成静态 HTML）也能覆盖到「本次会写入 N 组」
+ * 与按钮，而不必先造出一份真实的上一代数据目录。
+ */
+export interface LegacyImportPreviewSectionProps {
+  preview: LegacyLinkImportPreview;
+  importUnrecoverable: boolean;
+  applying: boolean;
+  loading: boolean;
+  /** 每次「重新预览」都要换一个值：分组列表据此重挂载，折叠状态回到默认。 */
+  previewKey: number;
+  onToggleUnrecoverable: (next: boolean) => void;
+  onApply: () => void;
+  onReload: () => void;
+}
+
+export function LegacyImportPreviewSection({
+  preview,
+  importUnrecoverable,
+  applying,
+  loading,
+  previewKey,
+  onToggleUnrecoverable,
+  onApply,
+  onReload,
+}: LegacyImportPreviewSectionProps) {
+  const summary = preview.summary;
+  const canRun = canApply(summary, importUnrecoverable);
+
+  return (
+    <>
+      <ul className="divide-y divide-border/50">
+        {nonEmptyClasses(summary).map((groupClass) => (
+          <li
+            key={groupClass}
+            className="flex items-center justify-between gap-3 px-4 py-2.5 sm:px-5"
+          >
+            <span className={`text-[13px] ${LEGACY_CLASS_TONE[groupClass]}`}>
+              {LEGACY_CLASS_LABEL[groupClass]}
+            </span>
+            <span className="shrink-0 text-[13px] tabular-nums text-muted-foreground">
+              {classCount(summary, groupClass)} 组
+            </span>
+          </li>
+        ))}
+      </ul>
+
+      <div className="space-y-2 border-t border-border/50 px-4 py-3 sm:px-5">
+        <div className="text-[11px] leading-5 text-muted-foreground">
+          本次会写入 {groupsToImport(summary, importUnrecoverable)} 组
+          {summary.recoverableBaselines > 0
+            ? ` · 恢复 ${summary.recoverableBaselines} 处同步进度`
+            : ""}
+          {summary.unrecoverableBaselines > 0
+            ? ` · ${summary.unrecoverableBaselines} 处进度无法恢复`
+            : ""}
+        </div>
+        {summary.baselineUnrecoverable > 0 ? (
+          <label className="flex items-start gap-2 text-[11px] leading-5 text-muted-foreground">
+            <Switch
+              checked={importUnrecoverable}
+              onCheckedChange={onToggleUnrecoverable}
+              aria-label="导入历史进度不可恢复的组"
+            />
+            <span>
+              连「历史进度不可恢复」的组一起导入：成员关系会保留，但这些组需要重新
+              同步一次才能继续接力。
+            </span>
+          </label>
+        ) : null}
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" disabled={!canRun || applying} onClick={onApply}>
+            {applying ? <Loader2 className="mr-1.5 size-3.5 animate-spin" /> : null}
+            确认导入
+          </Button>
+          <Button size="sm" variant="outline" disabled={loading || applying} onClick={onReload}>
+            重新预览
+          </Button>
+        </div>
+      </div>
+
+      {preview.groups.length > 0 ? (
+        <LegacyPreviewGroups key={previewKey} groups={preview.groups} />
+      ) : null}
+    </>
+  );
+}
 
 /**
  * 「从旧版导入关联」（issue #58）。
  *
  * 一次性入口，**不会**在启动时自动写入：
  * 1. 先看检测结果（有没有旧数据、多少组多少成员）；
- * 2. 点「预览分类」拿到四类分组与计数；
+ * 2. 点「重新预览」拿到四类分组与计数；
  * 3. 用户确认后才执行，执行完展示回执（导入组数 / 成员数 / 跳过数 / 不可恢复数）。
  *
  * 为什么把分类摊开给用户看，而不是只给一个「一键导入」：
@@ -46,6 +260,14 @@ export function LegacyImportContent() {
   const [loading, setLoading] = useState(false);
   const [applying, setApplying] = useState(false);
   const [importUnrecoverable, setImportUnrecoverable] = useState(true);
+  /**
+   * 预览代次：每次拿到新的预览结果就 +1，作为分组列表的 `key`。
+   *
+   * 「重新预览」之后折叠状态与「显示全部」必须回到默认，否则用户看到旧折叠状态会以为
+   * 结果没更新（清单 Q14 的明确要求）。用 key 重挂载而不是在列表里写重置 effect：
+   * 后者的依赖（`preview` 对象身份）无法区分「同一份数据重渲染」与「重新预览」。
+   */
+  const [previewSeq, setPreviewSeq] = useState(0);
 
   const loadPreview = useCallback(async () => {
     setLoading(true);
@@ -53,6 +275,7 @@ export function LegacyImportContent() {
     try {
       const next = await api.legacyLinkImportPreview();
       setPreview(next);
+      setPreviewSeq((seq) => seq + 1);
     } catch (e) {
       setError(api.asError(e));
     } finally {
@@ -70,6 +293,7 @@ export function LegacyImportContent() {
         // 检测到就顺手算好分类：这一步是只读的，不需要额外确认。
         const classification = await api.legacyLinkImportPreview();
         setPreview(classification);
+        setPreviewSeq((seq) => seq + 1);
       }
     } catch (e) {
       setError(api.asError(e));
@@ -99,9 +323,6 @@ export function LegacyImportContent() {
       setApplying(false);
     }
   }
-
-  const summary = preview?.summary;
-  const canRun = summary ? canApply(summary, importUnrecoverable) : false;
 
   return (
     <SettingsGroup id="settings-legacy-import" title="从旧版导入关联">
@@ -155,92 +376,17 @@ export function LegacyImportContent() {
               ) : null}
             </div>
 
-            {summary ? (
-              <>
-                <ul className="divide-y divide-border/50">
-                  {nonEmptyClasses(summary).map((groupClass) => (
-                    <li
-                      key={groupClass}
-                      className="flex items-center justify-between gap-3 px-4 py-2.5 sm:px-5"
-                    >
-                      <span className={`text-[13px] ${LEGACY_CLASS_TONE[groupClass]}`}>
-                        {LEGACY_CLASS_LABEL[groupClass]}
-                      </span>
-                      <span className="shrink-0 text-[13px] tabular-nums text-muted-foreground">
-                        {classCount(summary, groupClass)} 组
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-
-                <div className="space-y-2 border-t border-border/50 px-4 py-3 sm:px-5">
-                  <div className="text-[11px] leading-5 text-muted-foreground">
-                    本次会写入 {groupsToImport(summary, importUnrecoverable)} 组
-                    {summary.recoverableBaselines > 0
-                      ? ` · 恢复 ${summary.recoverableBaselines} 处同步进度`
-                      : ""}
-                    {summary.unrecoverableBaselines > 0
-                      ? ` · ${summary.unrecoverableBaselines} 处进度无法恢复`
-                      : ""}
-                  </div>
-                  {summary.baselineUnrecoverable > 0 ? (
-                    <label className="flex items-start gap-2 text-[11px] leading-5 text-muted-foreground">
-                      <Switch
-                        checked={importUnrecoverable}
-                        onCheckedChange={setImportUnrecoverable}
-                        aria-label="导入历史进度不可恢复的组"
-                      />
-                      <span>
-                        连「历史进度不可恢复」的组一起导入：成员关系会保留，但这些组需要重新
-                        同步一次才能继续接力。
-                      </span>
-                    </label>
-                  ) : null}
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button size="sm" disabled={!canRun || applying} onClick={() => void apply()}>
-                      {applying ? <Loader2 className="mr-1.5 size-3.5 animate-spin" /> : null}
-                      确认导入
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={loading || applying}
-                      onClick={() => void loadPreview()}
-                    >
-                      重新预览
-                    </Button>
-                  </div>
-                </div>
-
-                {preview && preview.groups.length > 0 ? (
-                  <ul className="divide-y divide-border/50 border-t border-border/50">
-                    {preview.groups.map((group) => (
-                      <li key={group.groupId} className="space-y-1 px-4 py-2.5 sm:px-5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Badge
-                            variant="secondary"
-                            className="shrink-0 px-1.5 text-[10px] font-normal shadow-none"
-                          >
-                            {LEGACY_CLASS_LABEL[group.class as LegacyGroupClass]}
-                          </Badge>
-                          <span className="min-w-0 truncate font-mono text-[11px] text-muted-foreground">
-                            {group.groupId}
-                          </span>
-                          <span className="shrink-0 text-[11px] text-muted-foreground">
-                            {group.members} 成员
-                            {group.pairBases > 0
-                              ? ` · 进度 ${group.recoverableBaselines}/${group.pairBases}`
-                              : ""}
-                          </span>
-                        </div>
-                        <div className="text-[11px] leading-5 text-muted-foreground">
-                          {group.reason}
-                        </div>
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
-              </>
+            {preview ? (
+              <LegacyImportPreviewSection
+                preview={preview}
+                importUnrecoverable={importUnrecoverable}
+                applying={applying}
+                loading={loading}
+                previewKey={previewSeq}
+                onToggleUnrecoverable={setImportUnrecoverable}
+                onApply={() => void apply()}
+                onReload={() => void loadPreview()}
+              />
             ) : (
               <div className="px-4 py-4 text-xs text-muted-foreground sm:px-5">
                 {loading ? "正在计算分类…" : "还没有分类结果，点「重新预览」重试。"}

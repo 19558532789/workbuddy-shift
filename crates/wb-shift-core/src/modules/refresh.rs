@@ -15,9 +15,13 @@
 //! 复核的三道闸都在本文件内：
 //! - 单飞：进程内 `Mutex<HashSet<account_id>>`，同账号同时只有一次（[`VerifySlot`]）；
 //! - 冷却：`needs_relogin_checked_at` + 退避阶梯（60s → 5min → 30min → … → 6h 上限）；
-//! - 旁路：[`note_auth_success`] / [`ensure_fresh_token`] 只 `spawn` 复核，不 await，
+//! - 旁路：[`ensure_fresh_token`] 只 `spawn` 复核，不 await，
 //!   触发它的那次请求的返回值不受影响。会内联刷新的账号不再 spawn（[`should_spawn_verify`]），
-//!   否则同一账号会并发打两次刷新接口，refresh token 轮换会让两次请求互相作废。
+//!   否则同一账号会并发打两次刷新接口，refresh token 轮换会让两次请求互相作废；
+//! - 兜底：宿主的 [`run_relogin_verify_sweep`] 每 6 小时扫一轮「已标记未确认」账号
+//!   （R14 T25）。原先还有一个「任意已认证请求成功时顺带复核」的
+//!   `note_auth_success`，全仓无调用方，已于 R14 删除——留着它只会让读者以为复核
+//!   在每次请求后都会发生。
 //!
 //! # 3. 当前账号不再被「抢刷」（T01）
 //!
@@ -126,7 +130,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use crate::modules::account::{
     account_meta, build_auth_headers, credential_source, has_unexpired_plain_token, is_envelope,
-    is_envelope_value, secret_value, upsert_account,
+    is_envelope_value, secret_value, upsert_account, MISLABELED_RELOGIN_REASONS,
+    REVOKED_REASON_PREFIX,
 };
 use crate::modules::auth_file;
 use crate::modules::config::{
@@ -147,7 +152,73 @@ use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod keepalive;
+/// Q9：「这个账号是否已临期」的唯一判据，供宿主（托盘）复用。
+///
+/// `keepalive` 模块本身是私有的，这里只把判据与它的结论类型导出去：托盘需要「同一输入得
+/// 同一结论」，但它不该看见保活内部的抖动 / 分片 / 轮次实现。
+pub use keepalive::policy::{overdue_from_expiry, Overdue};
 pub use keepalive::{run_keepalive_cycle, run_keepalive_now, KEEPALIVE_INTERVAL};
+
+/// 后台保活状态的**只读**快照（Q15）：设置页「保活与续期」卡的「后台保活状态」区块。
+///
+/// 两个宿主（Tauri `get_keepalive_state` 与 `GET /api/keepalive/state`）返回**同一个结构**，
+/// 形状由本结构体的 serde 名称唯一决定 —— 不在宿主各写一份逐字段映射（那正是
+/// 「桌面端有 `lastCycle`、网页版没有」这类漂移的来源）。
+///
+/// # 它是只读的，而且必须一直只读
+///
+/// 前端会按 60 秒轮询这个接口。任何「顺手跑一轮」「顺手补一条状态」的实现都会污染
+/// `lastCycle` 这个**观察信号**本身，也会把真正的后台轮次挤到下一轮（Q6 的
+/// 「上一轮刚跑过」窗口）。数据来源只有 `keepalive-state.json` 与一个进程内原子量。
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeepaliveStateSnapshot {
+    /// 上一轮记录；`null` = 暂无轮次记录（状态文件不存在 / 损坏 / 从未跑过）。
+    pub last_cycle: Option<KeepaliveCycleSnapshot>,
+    /// 待重试账号数（上一轮失败、等下一轮再试的条目数）。
+    pub retries: usize,
+    /// 上一轮是否由**本进程**写入。`false` 且 [`Self::last_cycle`] 很新 = 由另一进程运行
+    /// （WebUI / Docker 在跑、桌面端没开），**不是**「没在保活」。
+    pub running_in_this_process: bool,
+    /// 扫描间隔（毫秒）。前端用它算「2 × 间隔」的健康阈值，不写死 15 分钟：
+    /// 唯一的数字来源是 `crate::modules::config::KEEPALIVE_SCAN_INTERVAL`。
+    pub scan_interval_ms: i64,
+}
+
+/// 一轮保活的可观察结果（Q15 的三行状态里「当前进程 / 轮次健康」两行都用它）。
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeepaliveCycleSnapshot {
+    /// 本轮开始的时刻（epoch 毫秒）。
+    pub started_at: i64,
+    /// 本轮结束的时刻（epoch 毫秒）；`<= 0` = 没有完成时间，前端不得据此算「多久没跑」。
+    pub finished_at: i64,
+    /// 本轮实际续期成功的账号数。
+    pub processed: usize,
+    /// 本轮耗时（毫秒）。
+    pub elapsed_ms: i64,
+    /// 距「现在」多久（毫秒）。在 core 里**饱和减 + 未来值 clamp 到 0**：
+    /// 前端可能在另一台机器上打开 WebUI，浏览器时钟与服务端差几分钟，两侧各算一次
+    /// 就会得出「已 X 小时未运行」这种假警告。
+    pub age_ms: i64,
+}
+
+/// 后台保活状态（只读）。命令名 = ROUTES key = `GET /api/keepalive/state`。
+pub fn get_keepalive_state() -> KeepaliveStateSnapshot {
+    let snapshot = keepalive::retry::snapshot(&crate::modules::config::store_dir(), now_ms());
+    KeepaliveStateSnapshot {
+        last_cycle: snapshot.has_cycle.then_some(KeepaliveCycleSnapshot {
+            started_at: snapshot.started_at,
+            finished_at: snapshot.finished_at,
+            processed: snapshot.processed,
+            elapsed_ms: snapshot.elapsed_ms,
+            age_ms: snapshot.age_ms,
+        }),
+        retries: snapshot.retries,
+        running_in_this_process: snapshot.running_in_this_process,
+        scan_interval_ms: snapshot.scan_interval_ms,
+    }
+}
 
 static RELOGIN_SWEEP_RUNNING: AtomicBool = AtomicBool::new(false);
 static UNAUTHORIZED_REFRESH_TIMES: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
@@ -333,6 +404,8 @@ const REFRESH_OUTCOME_KEPT_PLAINTEXT: &str = "kept_plaintext";
 const REFRESH_OUTCOME_SKIPPED_ENCRYPTED: &str = "skipped_encrypted";
 /// R6-06 的临时账号副本（`__at_rest`）：绝刷新（会轮换掉客户端手里的令牌）。
 const REFRESH_OUTCOME_SKIPPED_AT_REST: &str = "skipped_at_rest";
+/// Q23：该账号在官方客户端里处于激活态，**自动**续期一律跳过（不改库、不发请求）。
+const REFRESH_OUTCOME_ACTIVE_CLIENT: &str = "active_client";
 
 /// 本次刷新的机器可读结果；不是本文件产出的对象（或没走到刷新）时返回 `None`。
 ///
@@ -347,7 +420,8 @@ const REFRESH_OUTCOME_SKIPPED_AT_REST: &str = "skipped_at_rest";
 /// - `skipped_encrypted`：凭据是信封且不该刷新（R6-01 / R6-02）；
 /// - `skipped_live_unreadable`：live 文件存在但读不出来（可能在写）；
 /// - `skipped_credential_lock`：抢不到凭据写入锁；
-/// - `skipped_at_rest`：R6-06 的临时账号副本，禁止刷新。
+/// - `skipped_at_rest`：R6-06 的临时账号副本，禁止刷新；
+/// - `active_client`：该账号正被官方客户端使用（Q23），**自动**续期一律跳过。
 ///
 /// 标记只在返回值里，`upsert_account` 之后才插入，因此**不会**出现在账号库里（单测
 /// `adopt_when_live_credentials_are_newer` 同时断言这一点）。
@@ -412,6 +486,11 @@ pub async fn refresh_after_unauthorized(account: Value, trigger: RefreshTrigger)
     let started = unauthorized_now();
     let (refreshed, audit) = refresh_account_token_collect_audit(account, trigger).await;
     finish_unauthorized_refresh(&reservation, &refreshed);
+    // Q23：激活态账号这次**没有**真的刷新。用同一份旧 access token 重发原请求只是
+    // 再吃一次 401，还会把「网关拒绝」断路器误上锁 6 小时（那本该留给真正的网关问题）。
+    if refresh_outcome(&refreshed) == Some(REFRESH_OUTCOME_ACTIVE_CLIENT) {
+        return None;
+    }
     // 记下这一轮的结论，供「用新凭据重试仍然 401/403」时补全审计与断路器判定。
     remember_gateway_rejection_candidate(&refreshed, trigger, started, audit);
     Some(refreshed)
@@ -727,23 +806,31 @@ pub fn refresh_skip_message(account: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// 「刷新令牌」入口的响应投影：`account_meta` + 跳过标记（issue #202）。
+/// 「刷新令牌」入口的响应投影：`account_meta` + 跳过标记（issue #202）+ 本次走向（Q8）。
 ///
 /// 两个宿主（Tauri `commands::refresh_account_token` 与 HTTP `api_refresh_token`）**共用**
 /// 本函数，字段名与取值只有这一处定义：
 ///
-/// - 正常刷新：与改造前完全一致，只有 `account_meta`，不新增任何字段；
+/// - 正常刷新：`account_meta` + `refreshOutcome: "refreshed"`；
 /// - 抢不到凭据写入锁：额外带 `refreshSkipped`（机器可读，当前唯一取值
-///   `credential_lock_busy`）与 `refreshSkippedReason`（用户可读原因）。
+///   `credential_lock_busy`）与 `refreshSkippedReason`（用户可读原因）；
+/// - Q8：`refreshOutcome` 是**加法式**字段，取值来自既有的诊断词表（`kept_plaintext` /
+///   `skipped_encrypted` / `persist_failed` / `adopted` / `active_client` / …）。
+///   单账号「立即续期」必须靠它区分「真刷新」与「一条不发请求地走完了流程」：
+///   `kept_plaintext` / `skipped_encrypted` 两支**一个时间戳都没推进**，把它们报成
+///   「已续期」就是假成功（Q9 第 4 条与 Q8 同批修）。
 ///
 /// 为什么不复用 `needsRelogin` 之类既有字段：跳过既不是成功也不是「账号失效」，
-/// 借用任何一种都会让前端给出错误结论；新字段只在真正发生跳过的响应里出现，
-/// 老客户端读到未知字段会忽略，不构成兼容问题。
+/// 借用任何一种都会让前端给出错误结论；新字段只在响应里出现，老客户端读到未知字段会
+/// 忽略，不构成兼容问题（账号库、列表接口都不带它）。
 pub fn refresh_result_meta(account: &Value) -> Value {
     let mut meta = account_meta(account);
     if let Some(reason) = refresh_skip_reason(account) {
         meta["refreshSkipped"] = json!(reason);
         meta["refreshSkippedReason"] = json!(refresh_skip_message(account).unwrap_or_default());
+    }
+    if let Some(outcome) = refresh_outcome(account) {
+        meta["refreshOutcome"] = json!(outcome);
     }
     meta
 }
@@ -948,8 +1035,10 @@ pub fn classify_refresh_failure(resp: &Value) -> RefreshFailure {
 }
 
 /// 失败响应 → 给人看的原因文案（分级 + code + 上游原话）。
-const REVOKED_REASON_PREFIX: &str = "续期被拒（code=";
-
+///
+/// 前缀常量住在 `account`（`REVOKED_REASON_PREFIX`）：判定「已确认吊销」的
+/// [`crate::modules::account::has_confirmed_revocation`] 要按同一个前缀匹配，而
+/// `account` 是 `refresh` 的下层，不能反向依赖。
 fn refresh_failure_reason(failure: RefreshFailure, resp: &Value) -> String {
     let code = response_code(resp)
         .map(|code| code.to_string())
@@ -973,32 +1062,35 @@ fn refresh_failure_reason(failure: RefreshFailure, resp: &Value) -> String {
 // R5-08 A：标记的读写（纯内存，落盘由调用方负责）
 // ---------------------------------------------------------------------------
 
-/// 「需重新登录」标记的全部字段。清标记时必须一起清，否则会残留旧 reason /
-/// 旧起点，前端 tooltip 会显示上一次失败的时间。
-const RELOGIN_FIELDS: [&str; 5] = [
-    "needs_relogin",
-    "needs_relogin_reason",
-    "needs_relogin_since",
-    "needs_relogin_fail_count",
-    "needs_relogin_last_result",
-];
+/// 「需重新登录」标记的全部字段（**测试期别名**）。
+///
+/// Q24 收口后清单的**实义定义**只有一处：`account::RELOGIN_STATE_FIELDS`
+/// （`account::clear_relogin_state` 按它逐个清，`account::LOCAL_ACCOUNT_FIELDS` 按它对齐）。
+/// 生产代码不再需要在本模块复述一遍，所以这里是 `cfg(test)` 别名：
+/// 保留它只为让本模块的用例仍然写 `for key in RELOGIN_FIELDS`，而不是各自手抄六个键名
+/// （抄漏一个键的用例会「全过」但什么也没断言）。
+///
+/// 不加 `cfg(test)` 会得到一条 `dead_code` 警告 —— 只在 `cargo build` 可见，
+/// `cargo check --all-targets` 因为编译了测试模块而看不到它。
+#[cfg(test)]
+const RELOGIN_FIELDS: [&str; 6] = crate::modules::account::RELOGIN_STATE_FIELDS;
 
 /// 暂时失败的诊断字段（不属于标记，清标记时一并清掉）。
 const TEMPORARY_FIELDS: [&str; 2] = ["refresh_failed_at", "refresh_failed_reason"];
 
-/// 账号是否带「需重新登录」标记。
-pub fn has_relogin_marker(account: &Value) -> bool {
-    account.get("needs_relogin").and_then(Value::as_bool) == Some(true)
-}
-
-/// 只有刷新分级器确认吊销时才写这个前缀。已有数据可直接判定，无须改写账号库。
-fn has_confirmed_revocation(account: &Value) -> bool {
-    has_relogin_marker(account)
-        && account
-            .get("needs_relogin_reason")
-            .and_then(Value::as_str)
-            .is_some_and(|reason| reason.starts_with(REVOKED_REASON_PREFIX))
-}
+/// 「需重新登录 / 已确认吊销」的判定**定义在 `account` 模块**，这里只做转出。
+///
+/// 为什么搬走（Q24 收口）：`account::display::account_meta` 要下发
+/// `needsReloginConfirmed` 给卡片用，而 `account` 是 `refresh` 的**下层**。
+/// 判定留在这里，展示侧就只能反向依赖，或者各写一份前缀匹配——后者正是 Q24
+/// 要消灭的「两套判据」。搬到 `account` 之后，刷新侧的闸门与卡片文案读的是**同一个**
+/// 函数（[`crate::modules::account::has_confirmed_revocation`]）。
+///
+/// `pub use` 而不是纯 `use`：`refresh/keepalive.rs` 一直从 `super` 里取这几个名字
+/// （保活候选过滤与重试入队都要用），转出可保持那个调用点一行不改。
+pub use crate::modules::account::{
+    has_confirmed_revocation, has_envelope_credential, has_relogin_marker, is_deterministic_relogin,
+};
 
 /// 写入「需重新登录」标记（仅 [`RefreshFailure::Revoked`] / 缺 refresh token 时调用）。
 ///
@@ -1032,12 +1124,23 @@ fn mark_temporary_failure(account: &mut Value, reason: String) {
     account["refresh_failed_reason"] = json!(reason);
 }
 
-/// 清除「需重新登录」标记及其它刷新诊断字段（唯一清除点，只在续期成功时调用）。
+/// 清除「需重新登录」标记及其它刷新诊断字段（唯一清除点，只在续期成功 / 惰性清理误标时调用）。
+///
+/// # 为什么写 `null` 而不是删键（Q24 收口）
+///
+/// 这些字段已经在 [`crate::modules::account::LOCAL_ACCOUNT_FIELDS`] 里（官方资料重采
+/// 必须保留吊销状态，否则下一轮又拿已吊销的 RT 重放）。而继承的语义是「`incoming`
+/// 缺键就用旧值补回」——本函数所在的记录随后要过 `upsert_account` → `upsert_account_in`
+/// → `inherit_local_fields`，删掉的键会被**盘上那份旧记录**原样补回来：
+/// 续期成功了，卡片却继续显示「需重新登录」，而且 `has_confirmed_revocation` 为真，
+/// 自动续期被永久关掉，日志里查不到任何异常（issue #190 的形态）。
+///
+/// 清除动作本身在 [`crate::modules::account::clear_relogin_state`]（导入备份也要用同一份
+/// 语义：换了一份凭据，上一代的吊销结论随之作废），这里只负责把「暂时失败」的
+/// `TEMPORARY_FIELDS` 一并删掉：它们不在白名单里，删键即可，账号库不该留下空的诊断字段。
 fn clear_relogin_marker(account: &mut Value) {
+    crate::modules::account::clear_relogin_state(account);
     if let Some(map) = account.as_object_mut() {
-        for key in RELOGIN_FIELDS {
-            map.remove(key);
-        }
         for key in TEMPORARY_FIELDS {
             map.remove(key);
         }
@@ -1048,25 +1151,8 @@ fn clear_relogin_marker(account: &mut Value) {
 // R6-01 / R6-02：客户端加密信封凭据
 // ---------------------------------------------------------------------------
 
-/// 账号的凭据里是否有加密信封（`access_token` **或** `refresh_token` 是信封对象）。
-///
-/// R6-02 的判据就是它：信封的 `refresh_token` 是对象，`as_str()` 取不到 → 旧实现误判成
-/// 「缺少 refresh token」并写「需重新登录」。两个字段都要认——只判 `refresh_token` 会漏掉
-/// 「access 是信封、refresh 缺失」这种形态，只判 `access_token` 会漏掉反向形态。
-fn has_envelope_credential(account: &Value) -> bool {
-    is_envelope(account, "refresh_token") || is_envelope(account, "access_token")
-}
-
-/// 工具自己生成的「缺少 refresh token」文案（R6-02 历史误标**逐字**匹配表）。
-///
-/// 两条分别来自 `refresh_account_token`（刷新）与 `run_keepalive_cycle`（保活）。
-/// 只有**逐字相等**才允许清理：服务端吊销也有自己的文案（`续期被拒（code=…）`），
-/// 放宽成「包含关键词」会误清真实吊销标记。
-const MISLABELED_RELOGIN_REASONS: [&str; 2] = [
-    "缺少 refresh token，无法刷新，需重新登录",
-    "缺少 refresh token，无法保活，需重新登录",
-];
-
+/// R6-02 的历史误标清理只在这里留下**清除动作**；判据（信封判定、误标文案表、
+/// 吊销前缀）全部来自 `account`，见文件上方 R5-08 A 段的 `pub use`。
 /// 惰性清理 R6-02 的历史误标：**只有**「带标记 + 原因逐字匹配 + 当前确实是信封」三条
 /// 同时成立才清，返回是否真的清过（调用方据此决定要不要落盘）。
 ///
@@ -1114,6 +1200,18 @@ fn skip_encrypted_credential(mut account: Value) -> Value {
 
 /// 首次复核的冷却窗口。
 pub const RELOGIN_VERIFY_COOLDOWN_MS: i64 = 60_000;
+
+/// 宿主兜底复核的扫描间隔（R14 T25）：每 6 小时一轮。
+///
+/// 与 [`verify_cooldown_ms`] 是两层节流：扫描间隔决定「多久看一次全库」，冷却决定
+/// 「这个账号这次能不能刷」。两个数字都调大才会显著降低请求量，只调一个没有意义。
+pub const RELOGIN_VERIFY_SWEEP_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// 单轮兜底复核的账号上限（R14 T25）。
+///
+/// 账号库可能很大（有用户 50+ 账号），启动后首轮扫全库会把刷新接口打成突发流量；
+/// 取前 20 个已过冷却的账号，剩下的下一轮继续（`should_verify_relogin` 仍会命中）。
+pub const RELOGIN_VERIFY_SWEEP_LIMIT: usize = 20;
 
 /// 退避阶梯：60s → 5min → 30min → 1h → 2h → 4h → 6h（封顶）。
 ///
@@ -1239,6 +1337,10 @@ fn account_identity(account: &Value) -> Option<String> {
 }
 
 /// 复核结束后回写复核时间与结果（`needs_relogin_checked_at` 是冷却的唯一依据）。
+///
+/// 写失败必须留一行日志（Q24）：`needs_relogin_checked_at` 没有落盘就等于**冷却没有开始**，
+/// 下一次兜底扫描会立刻再复核一次。以前这里 `let _ =` 把错误吞掉，
+/// 于是「账号库写不进去」会表现成「刷新接口被频繁调用」，日志里一个字都查不到。
 fn record_verify_result(account_id: &str, recovered: bool) {
     let Some(mut account) = crate::modules::account::find_account(account_id) else {
         return;
@@ -1249,13 +1351,15 @@ fn record_verify_result(account_id: &str, recovered: bool) {
     }
     account["needs_relogin_checked_at"] = json!(now_ms());
     account["needs_relogin_last_result"] = json!(if recovered { "ok" } else { "failed" });
-    let _ = upsert_account(&account);
+    if let Err(error) = upsert_account(&account) {
+        eprintln!("[refresh] 复核结果没能落盘（冷却起点没有推进，下一轮会再复核一次）：{error}");
+    }
 }
 
 /// 复核一个带「需重新登录」标记的账号：真正打一次刷新接口，成功才清标记。
 ///
-/// 返回值只用于日志/单测，**不是**业务结果：调用方（[`note_auth_success`]）不会
-/// 等它，也不会改自己那次请求的返回值。
+/// 返回值只用于日志/单测，**不是**业务结果：`spawn` 它的那次请求不会等它，
+/// 也不会改自己那次的返回值。
 ///
 /// 顺序很重要：
 /// 1. 先按 id 读档 → 不存在就跳过（不复活已删除账号）；
@@ -1319,6 +1423,16 @@ pub async fn verify_relogin(account_id: &str) -> Value {
             "reason": Value::Null,
         });
     }
+    if refresh_outcome(&verified) == Some(REFRESH_OUTCOME_ACTIVE_CLIENT) {
+        // Q23：账号在客户端里激活 → 这次没有打接口，同样**不写**冷却起点。
+        // 写冷却会把「客户端还开着」误记成「复核失败」，而客户端一退出就该立刻恢复自愈。
+        return json!({
+            "accountId": account_id,
+            "verified": false,
+            "skipped": "active_client",
+            "reason": Value::Null,
+        });
+    }
     let recovered = !has_relogin_marker(&verified);
     record_verify_result(account_id, recovered);
     json!({
@@ -1344,39 +1458,206 @@ fn spawn_verify_relogin(account_id: String) {
     }
 }
 
-/// 一次已认证请求成功后调用：带旧标记的账号顺带复核续期。
-///
-/// 未带标记的账号直接返回（零额外请求）——这是方案 1 的关键前提：正常账号不会
-/// 因为这条钩子多打刷新接口。并发与频率由 [`verify_relogin`] 内部保证。
-pub fn note_auth_success(account_id: &str) {
-    let Some(account) = crate::modules::account::find_account(account_id) else {
-        return;
-    };
-    if !should_verify_relogin(&account, now_ms()) {
-        return;
-    }
-    spawn_verify_relogin(account_id.to_string());
-}
-
 /// 兜底扫描：给带标记的账号逐个复核（方案 2）。
 ///
 /// 覆盖「只有后台任务在跑、没有前端请求」的场景。已过冷却的账号才处理，
-/// 因此可以按任意间隔调用（建议 10 分钟）而不会产生额外请求。
+/// 因此可以按任意间隔调用（宿主按 [`RELOGIN_VERIFY_SWEEP_INTERVAL`] 每 6 小时一轮）。
+///
+/// 过滤口径（R14 T25）：
+/// - 只取 `needs_relogin` 且**未确认吊销**的账号（[`should_verify_relogin`]）；
+/// - 已确认吊销（12153 / invalid_grant）永不重试，只能用户手动重登；
+/// - 命中 active_client 的账号由 [`verify_relogin`] 在发请求前跳过，且**不推进冷却**；
+/// - 单轮最多 [`RELOGIN_VERIFY_SWEEP_LIMIT`] 个，按账号库顺序取前面的。
 pub async fn run_relogin_verify_sweep() -> Value {
     let Some(_guard) = RunFlagGuard::try_acquire(&RELOGIN_SWEEP_RUNNING) else {
         return json!({"skipped": "already_running"});
     };
     let now = now_ms();
-    let targets: Vec<String> = crate::modules::account::load_accounts()
-        .iter()
-        .filter(|account| should_verify_relogin(account, now))
-        .filter_map(account_identity)
-        .collect();
+    let accounts = crate::modules::account::load_accounts();
+    let targets = relogin_verify_targets(&accounts, now, RELOGIN_VERIFY_SWEEP_LIMIT);
     let mut results: Vec<Value> = Vec::with_capacity(targets.len());
     for account_id in targets {
         results.push(verify_relogin(&account_id).await);
     }
-    json!({"checked": results.len(), "results": results})
+    let verified = results
+        .iter()
+        .filter(|result| result.get("verified").and_then(Value::as_bool) == Some(true))
+        .count();
+    let revoked = results
+        .iter()
+        .filter(|result| result.get("skipped").and_then(Value::as_str) == Some("revoked"))
+        .count();
+    let active_client = results
+        .iter()
+        .filter(|result| result.get("skipped").and_then(Value::as_str) == Some("active_client"))
+        .count();
+    // 一轮一条：4 次/天不会淹没日志，同时能证明「扫描确实在跑、跑了几个」。
+    crate::modules::error_log::record(
+        "backend",
+        "兜底复核扫描完成",
+        &format!(
+            "checked={} limit={} verified={} revoked={} active_client={} elapsed_ms={}",
+            results.len(),
+            RELOGIN_VERIFY_SWEEP_LIMIT,
+            verified,
+            revoked,
+            active_client,
+            now_ms().saturating_sub(now)
+        ),
+    );
+    json!({
+        "checked": results.len(),
+        "limit": RELOGIN_VERIFY_SWEEP_LIMIT,
+        "verified": verified,
+        "results": results,
+    })
+}
+
+/// 兜底扫描的**候选筛选**（纯函数，`now` 由调用方注入便于单测）。
+///
+/// 显式列出而不是内联在 [`run_relogin_verify_sweep`] 里：这段过滤是 T25 的验收核心
+/// （只扫未确认、跳过已确认吊销、单轮封顶），直接用账号快照断言比起一个 HTTP 桩便宜。
+pub fn relogin_verify_targets(accounts: &[Value], now: i64, limit: usize) -> Vec<String> {
+    accounts
+        .iter()
+        .filter(|account| should_verify_relogin(account, now))
+        .filter_map(account_identity)
+        .take(limit)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Q23：客户端激活态账号禁止自动续期
+// ---------------------------------------------------------------------------
+//
+// 服务端 refresh token 一次性轮换 + 重放检测，而官方客户端**每 25 分钟**就轮换一次、
+// 并自禁重放；Shift 保活 12 小时才读一次 live —— 只要这个账号在客户端里是「当前登录
+// 账号」，账号库里那份 refresh token 几乎注定已被消耗。拿它去刷 = 提交一个已消耗的值，
+// 服务端返回 `invalid_grant`（code 12153）并吊销**整个 token family**，用户看到的就是
+// 「客户端突然掉登录」。
+//
+// 因此一切**自动**续期（保活轮次、`ensure_fresh_token` 的临期/闲置/惰性刷新、复核、
+// 401 单次刷新）在构造请求之前先判激活态，命中即 `skipped("active_client")`：
+// 不发请求、不改账号库、不打日志之外任何持久化痕迹。手动「立即续期」
+// （[`RefreshTrigger::Manual`]，单账号入口）**不受约束**——那是用户显式意图，
+// 二次确认与「可能使客户端掉登录」的提示由前端负责。
+//
+// 判定（取值见执行总纲附录 A，不要再自选）：
+// - **主判据**：live 认证文件的 uid/email 与账号一致 **且** 官方客户端进程在跑；
+// - **辅判据**：live uid/email 与账号一致 **且** `lastUsedAt` 距今 ≤ 2 小时
+//   （进程探测不可用或未命中时用它兜底：`is_workbuddy_running` 只有布尔返回值，
+//   探测失败与「确实没跑」不可区分，一律退回辅判据）；
+// - 两条都不满足 → 不算激活，照旧刷新。
+//
+// 取舍是**保守优先**：误判「激活」最坏结果是这个账号 28 天后才需要重登（access token
+// 还有约 28 天，积分/签到/旅行照常可读）；误刷一次就是整个 family 被吊销。
+
+/// 辅判据的闲置窗口：`lastUsedAt` 距今 ≤ 2 小时算「客户端刚用过这个账号」。
+pub(crate) const ACTIVE_CLIENT_IDLE_MS: i64 = 2 * 60 * 60 * 1000;
+
+/// 激活态判定的**纯逻辑**（无 IO，`now` 由调用方注入便于单测逐条覆盖）。
+///
+/// - `identity_matched`：live 认证文件的 uid/email 与账号一致；
+/// - `process_running`：官方客户端进程在跑（探测不到按「否」处理 → 退回辅判据）；
+/// - `last_used_at`：账号库里本工具最后一次切到该账号的时刻（缺失 = 从未记录）。
+fn active_client_decision(
+    identity_matched: bool,
+    process_running: bool,
+    last_used_at: Option<i64>,
+    now: i64,
+) -> bool {
+    if !identity_matched {
+        // 客户端登的是别的号：绝不能判成激活（否则这个账号永远不续期）。
+        return false;
+    }
+    if process_running {
+        return true;
+    }
+    last_used_at.is_some_and(|at| at > 0 && now.saturating_sub(at) <= ACTIVE_CLIENT_IDLE_MS)
+}
+
+/// live 认证文件里的 login email（顶层 / `account` / `auth` 三个落点，与导入口径同源）。
+fn live_login_email(root: &Value) -> Option<String> {
+    let read = |holder: Option<&Value>| {
+        holder
+            .and_then(|value| value.get("email"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|email| !email.is_empty())
+            .map(str::to_string)
+    };
+    read(Some(root))
+        .or_else(|| read(root.get("account")))
+        .or_else(|| read(root.get("auth")))
+}
+
+/// live 认证文件当前登录的账号是不是它。
+///
+/// uid 口径**复用** [`auth_file::same_account`]（与切号写回同源，两处各写一份迟早会分裂）；
+/// 只有 uid 取不到（历史账号库/认证文件缺 uid）时才退回 email 比对，忽略大小写。
+fn live_identity_matches(account: &Value, root: &Value) -> bool {
+    if auth_file::same_account(account, root) {
+        return true;
+    }
+    let account_email = account
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|email| !email.is_empty());
+    match (account_email, live_login_email(root)) {
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(&right),
+        _ => false,
+    }
+}
+
+/// 该账号此刻是否处于「官方客户端激活态」（只读：读 live 认证文件 + 探测客户端进程）。
+///
+/// 身份不匹配时**不探测进程**：Windows 的探测在未命中时会起一次 PowerShell（3s 预算），
+/// 对「客户端登的是别的号」这种占多数的情况白花不起。
+fn account_active_in_client(account: &Value) -> bool {
+    let variant = crate::modules::account::variant_of(account);
+    let live = match read_live_auth_state(variant) {
+        LiveAuthState::Parsed(root) => root,
+        // 文件不存在：该档位没有登录的官方客户端 —— 没有「当前账号」，也就没有激活态。
+        // 文件读不出来：正在被客户端写，此刻没有任何可信身份（判成激活会让切号期间永不续期）。
+        LiveAuthState::Absent | LiveAuthState::Unreadable => return false,
+    };
+    if !live_identity_matches(account, &live) {
+        return false;
+    }
+    // `lastUsedAt` 是本工具切换时写的本地字段：调用方快照可能缺它（例如只带展示字段的
+    // 记录），缺失时再读一次账号库，避免辅判据因快照不完整而恒不成立。
+    let last_used_at = account
+        .get("lastUsedAt")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            account_identity(account)
+                .as_deref()
+                .and_then(crate::modules::account::find_account)
+                .and_then(|stored| stored.get("lastUsedAt").and_then(Value::as_i64))
+        });
+    // 单测里**不做进程探测**：进程表是全机共享的，`cargo test` 与本机真实运行的客户端
+    // 会互相干扰（开发机开着 WorkBuddy 时，一批「live 身份匹配」的用例会随机变成激活态），
+    // 断言就成了环境彩票。判定逻辑本身由 [`active_client_decision`] 的纯函数用例逐条覆盖；
+    // 生产构建（含集成测试）永远走真实探测。
+    #[cfg(not(test))]
+    let process_running = crate::modules::process::is_workbuddy_running(variant);
+    #[cfg(test)]
+    let process_running = {
+        let _ = variant;
+        false
+    };
+    active_client_decision(true, process_running, last_used_at, now_ms())
+}
+
+/// 命中激活态时的返回：**不发请求、不改账号库**，只放内存 outcome 与一行 `[refresh]` 日志。
+fn skip_active_client(mut account: Value) -> Value {
+    account[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_ACTIVE_CLIENT);
+    eprintln!(
+        "[refresh] 跳过自动续期：该账号正被官方客户端使用（live 身份匹配，且客户端进程在跑或 2 小时内用过）；\
+         用库内旧 refresh token 刷新会触发重放并吊销整个令牌族，手动入口「立即续期」仍可强制"
+    );
+    account
 }
 
 // ---------------------------------------------------------------------------
@@ -2077,7 +2358,7 @@ async fn refresh_account_token_collect_audit(
 ) -> (Value, RefreshRequestAudit) {
     let started = Instant::now();
     let mut audit = RefreshRequestAudit::default();
-    let fresh = refresh_account_token_inner(account, &mut audit).await;
+    let fresh = refresh_account_token_inner(account, trigger, &mut audit).await;
     if let Some(outcome) = audit.outcome.or_else(|| match refresh_outcome(&fresh) {
         Some(REFRESH_OUTCOME_SKIPPED_CREDENTIAL_LOCK) => Some(RefreshAuditOutcome::SkippedLock),
         Some(REFRESH_OUTCOME_SKIPPED_ENCRYPTED | REFRESH_OUTCOME_KEPT_PLAINTEXT) => {
@@ -2110,7 +2391,11 @@ struct RefreshRequestAudit {
     new_rt_jti: Option<String>,
 }
 
-async fn refresh_account_token_inner(mut account: Value, audit: &mut RefreshRequestAudit) -> Value {
+async fn refresh_account_token_inner(
+    mut account: Value,
+    trigger: RefreshTrigger,
+    audit: &mut RefreshRequestAudit,
+) -> Value {
     if has_confirmed_revocation(&account) {
         return account;
     }
@@ -2123,6 +2408,13 @@ async fn refresh_account_token_inner(mut account: Value, audit: &mut RefreshRequ
     // 否则信封的 refresh_token（对象）取 `as_str()` 得空串，会走进「缺 RT」分支误标重登。
     if has_envelope_credential(&account) {
         return skip_encrypted_credential(account);
+    }
+    // ⓪'' Q23：客户端激活态账号禁止一切**自动**续期（不改库、不发请求）。
+    // 位置在两把锁之外：进程探测在 Windows 未命中时会起一次 PowerShell（3s 预算），
+    // 绝不能带着任何锁等它。手动入口（`RefreshTrigger::Manual`）刻意放行 —— 那是用户
+    // 显式意图（二次确认与风险提示在前端），强制续期后由服务端轮换、账号库跟着写回。
+    if trigger != RefreshTrigger::Manual && account_active_in_client(&account) {
+        return skip_active_client(account);
     }
     // 同账号进程内互斥：让同进程并发刷新排队，后进者在锁内通过 `accounts.json` 对账直接 adopt。
     let account_id = account_identity(&account);
@@ -2649,11 +2941,18 @@ pub async fn ensure_fresh_token_with_trigger(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .is_empty();
+    // Q24：已确认吊销的账号**不再参与**任何自动路径。这里把两条闸门都写实：
+    // `should_verify_relogin` 目前对确认吊销恒为 false，但那是复核闸门的内部实现，
+    // 将来改退避策略时很容易让它重新变 true —— 那时这里就是唯一还能兜住的地方。
+    let confirmed_revoked = has_confirmed_revocation(&account);
     let in_relogin_cooldown = has_relogin_marker(&account) && !should_verify_relogin(&account, now);
-    let will_refresh = stale && has_rt && !in_relogin_cooldown;
+    let will_refresh = stale && has_rt && !in_relogin_cooldown && !confirmed_revoked;
     // 只有「本次不会内联刷新」「确实有 refresh token 可试」且不在冷却窗口内时才旁路复核：
     // 没有 refresh token 的账号刷新必然失败，spawn 出去也只是白读一次账号库。
-    if !in_relogin_cooldown && should_spawn_verify(stale, has_rt, has_relogin_marker(&account)) {
+    if !confirmed_revoked
+        && !in_relogin_cooldown
+        && should_spawn_verify(stale, has_rt, has_relogin_marker(&account))
+    {
         if let Some(account_id) = account_identity(&account) {
             spawn_verify_relogin(account_id);
         }
@@ -2692,6 +2991,8 @@ pub(crate) fn should_retry_refresh_on_unauthorized(account: &Value) -> bool {
     let now = now_ms();
     let blocked_by_marker_cooldown = |record: &Value| {
         has_envelope_credential(record)
+            // Q24：确认吊销 = 永久不再重试（复核闸门将来若放宽，这里仍然拦得住）。
+            || has_confirmed_revocation(record)
             || (has_relogin_marker(record) && !should_verify_relogin(record, now))
     };
     if blocked_by_marker_cooldown(account) {
@@ -2729,6 +3030,33 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
     use std::sync::Barrier;
+
+    /// 「标记字段已被清掉」：键缺失 **或** 值为 `null`。
+    ///
+    /// Q24 起清标记写的是显式 `null` 而不是删键（见 `account::clear_relogin_state`：
+    /// 删掉的键会被 `inherit_local_fields` 从盘上的旧记录里补回来）。`null` 与缺键在全部
+    /// 读侧等价（[`has_relogin_marker`] 只看 `true`），所以断言也按「等价」写，
+    /// 不再逐个 `.is_none()`——那种写法把实现细节（删键 vs 写空值）当成了契约。
+    ///
+    /// 落盘后的记录里不应再有 `null`（`inherit_local_fields` 收尾会摘掉），
+    /// 因此同一个断言对「内存里刚清过」与「从账号库读回来」两种形态都成立。
+    fn marker_gone(account: &Value, key: &str) -> bool {
+        account.get(key).is_none_or(Value::is_null)
+    }
+
+    /// 六个标记字段全部消失（清标记的唯一判据，供多条用例复用）。
+    fn assert_relogin_marker_gone(account: &Value, context: &str) {
+        for key in RELOGIN_FIELDS {
+            assert!(
+                marker_gone(account, key),
+                "{context}：`{key}` 仍带值 —— {account}"
+            );
+        }
+        assert!(
+            !has_relogin_marker(account),
+            "{context}：仍判定为需重新登录"
+        );
+    }
 
     // -----------------------------------------------------------------------
     // 分级（R5-08 A）
@@ -2915,8 +3243,9 @@ mod tests {
         clear_relogin_marker(&mut account);
 
         assert!(!has_relogin_marker(&account));
-        for key in RELOGIN_FIELDS.iter().chain(TEMPORARY_FIELDS.iter()) {
-            assert!(account.get(*key).is_none(), "{key} 应当被清除：{account}");
+        assert_relogin_marker_gone(&account, "续期成功后清标记");
+        for key in TEMPORARY_FIELDS {
+            assert!(account.get(key).is_none(), "{key} 应当被清除：{account}");
         }
         // 凭据字段不受影响。
         assert_eq!(
@@ -3046,8 +3375,9 @@ mod tests {
         );
 
         assert!(!has_relogin_marker(&account), "成功必须清除标记");
-        for key in RELOGIN_FIELDS.iter().chain(TEMPORARY_FIELDS.iter()) {
-            assert!(account.get(*key).is_none(), "{key} 应当被清除：{account}");
+        assert_relogin_marker_gone(&account, "apply_refresh_response 成功后");
+        for key in TEMPORARY_FIELDS {
+            assert!(account.get(key).is_none(), "{key} 应当被清除：{account}");
         }
         assert_eq!(
             account.get("access_token").and_then(Value::as_str),
@@ -3260,26 +3590,41 @@ mod tests {
         assert!(!should_spawn_verify(false, true, false));
     }
 
-    /// 标记字段**不得**进入「本地字段继承白名单」。
+    /// 标记字段**必须**进入「本地字段继承白名单」（Q24 收口，原用例方向已反转）。
     ///
-    /// `account::LOCAL_ACCOUNT_FIELDS` 的语义是「`incoming` 缺该键时用旧值补回」
-    /// （`inherit_local_fields`）。而续期成功清除标记靠的是**删键**，一旦把
-    /// `needs_relogin` 之类加进白名单，删掉的键会被旧值原样补回 —— 标记复活，
-    /// 上游 issue #190 会静默回归，且没有任何编译或运行期报错。这条用例把它变成红灯。
+    /// 历史沿革值得写下来，否则下一次「为什么标记要在白名单里」又会被当成错误改回去：
+    /// - 改造前（issue #190 的护栏）真实约束是「标记**不得**进白名单」，因为清标记靠删键，
+    ///   白名单会把删掉的键从盘上旧记录补回来 → 续期成功但卡片永久显示「需重新登录」；
+    /// - Q24 的现场是反过来的：官方资料重采（自动导入本机登录态）用采集结果整体替换记录，
+    ///   采集结果里没有这些键 ⇒ 吊销标记与 `fail_count` 被整条删掉 ⇒ 下一轮自动续期又拿
+    ///   已吊销的 RT 重放一次（放大器）。两害相权：**保留标记**才是对的，因为重放是真实
+    ///   的网络请求，而「标记复活」有确定性解法（清标记写 `null` 挡住继承）。
+    ///
+    /// 所以现在的约束是成对的两条，缺一条就会静默回归：
+    /// 1. 本用例：六个标记键 **都在** `LOCAL_ACCOUNT_FIELDS` 里；
+    /// 2. `clear_marker_is_not_resurrected_by_inheritance`：清除必须写 `null` 而不是删键。
     #[test]
-    fn marker_fields_are_not_local_account_fields() {
-        for key in RELOGIN_FIELDS.iter().chain(TEMPORARY_FIELDS.iter()) {
+    fn marker_fields_are_local_account_fields() {
+        for key in RELOGIN_FIELDS {
             assert!(
-                !crate::modules::account::LOCAL_ACCOUNT_FIELDS.contains(key),
-                "`{key}` 不得进入 LOCAL_ACCOUNT_FIELDS：刷新成功靠删键清标记，\
-                 白名单会把旧标记复活（issue #190 回归）"
+                crate::modules::account::LOCAL_ACCOUNT_FIELDS.contains(&key),
+                "`{key}` 必须在 LOCAL_ACCOUNT_FIELDS 里：否则官方资料重采会删掉吊销标记，\
+                 下一轮自动续期又拿废票重放（Q24 放大器回归）"
             );
         }
-        // 反证：白名单确实只装「展示类」字段，标记类字段一律不在此列。
+        // 反证：白名单不能被清空，否则上面那条循环会「全过」而毫无意义。
         assert!(
             !crate::modules::account::LOCAL_ACCOUNT_FIELDS.is_empty(),
             "白名单为空说明已被清空，本用例失去意义，需同步调整"
         );
+        // 「暂时失败」的诊断字段仍然**不得**进来：它们只属于本次调用，进白名单就会被旧值
+        // 补回、长期沉在盘上，让卡片一直显示「续期未保存」。
+        for key in TEMPORARY_FIELDS {
+            assert!(
+                !crate::modules::account::LOCAL_ACCOUNT_FIELDS.contains(&key),
+                "`{key}` 不得进入 LOCAL_ACCOUNT_FIELDS：它是本次调用的诊断字段"
+            );
+        }
         // T01 的诊断字段同理：它只属于本次调用，进白名单就会被旧值补回、长期沉在盘上。
         assert!(
             !crate::modules::account::LOCAL_ACCOUNT_FIELDS.contains(&REFRESH_OUTCOME_FIELD),
@@ -4009,6 +4354,320 @@ mod tests {
         assert_eq!(refreshed["access_token"], "at-expired");
     }
 
+    // -----------------------------------------------------------------------
+    // Q8：单账号「立即续期」的结果投影 + 两支跳过的「不推进时间戳」
+    // -----------------------------------------------------------------------
+
+    /// Q8：`refresh_result_meta` 把本次走向（`refreshOutcome`）投给宿主，且不泄露凭据。
+    ///
+    /// 宿主的两个入口（Tauri `refresh_account_token` / HTTP `api_refresh_token`）共用本函数，
+    /// 前端「立即续期」靠它区分「真刷新」与「一条请求都没发」。
+    #[test]
+    fn refresh_result_meta_projects_outcome() {
+        // 真刷新：带 `refreshed`，没有 `refreshSkipped`（跳过字段只在真跳过时出现）。
+        let refreshed = refresh_result_meta(&json!({
+            "id": "acc-meta-1",
+            "access_token": "SECRET",
+            "refresh_token": "SECRET2",
+            "refresh_outcome": REFRESH_OUTCOME_REFRESHED,
+        }));
+        assert_eq!(refreshed["refreshOutcome"], json!("refreshed"));
+        assert!(
+            refreshed.get("refreshSkipped").is_none(),
+            "没跳过就不该有跳过标记：{refreshed}"
+        );
+        assert!(refreshed.get("access_token").is_none(), "不得泄露 token");
+        assert!(refreshed.get("refresh_token").is_none(), "不得泄露 token");
+
+        // 跳过 + 抢不到锁：两个字段同时出现（跳过原因与走向是两件事，缺一不可）。
+        let skipped = refresh_result_meta(&json!({
+            "id": "acc-meta-2",
+            "refresh_outcome": REFRESH_OUTCOME_SKIPPED_CREDENTIAL_LOCK,
+            "refresh_skipped": REFRESH_SKIPPED_LOCK_BUSY,
+        }));
+        assert_eq!(
+            skipped["refreshOutcome"],
+            json!(REFRESH_OUTCOME_SKIPPED_CREDENTIAL_LOCK)
+        );
+        assert_eq!(skipped["refreshSkipped"], json!(REFRESH_SKIPPED_LOCK_BUSY));
+
+        // 老形态（账号对象不是刷新产出的，没有 outcome）：保持改造前逐字一致，键缺省。
+        let plain = refresh_result_meta(&json!({"id": "acc-meta-3"}));
+        assert!(
+            plain.get("refreshOutcome").is_none(),
+            "没有走向就不要凭空造一个：{plain}"
+        );
+        assert_eq!(plain["needsRelogin"], false);
+        assert_eq!(plain["needsReloginConfirmed"], false);
+    }
+
+    /// Q8（与 Q9 第 4 条同批）：`kept_plaintext` **不推进任何时间戳**、不算成功。
+    ///
+    /// 判据不能只看「账号库字节不变」——那只证明没落盘；要证明的是**返回给宿主的对象**
+    /// 里三个时间戳一个都没动（`refreshedAt` / `expiresAt` / `refreshExpiresAt`），否则
+    /// 前端按 `expiresAt` 展示「有效期至 …」时会显示一个假的新时间。
+    #[tokio::test]
+    async fn kept_plaintext_does_not_advance_timestamps() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let variant = WbVariant::Cn;
+
+        // 三个时间戳都给固定值：任何推进都能被看见。
+        let expires_at = now_ms() + 86_400_000i64;
+        let refresh_expires_at = now_ms() + 30 * 86_400_000i64;
+        let refreshed_at = now_ms() - 3_600_000i64;
+        let account = json!({
+            "id": "acc-q8-keep",
+            "uid": "uid-q8-keep",
+            "variant": "cn",
+            "access_token": "at-plain",
+            "refresh_token": "rt-plain",
+            "expiresAt": expires_at,
+            "refreshExpiresAt": refresh_expires_at,
+            "refreshedAt": refreshed_at,
+        });
+        seed_accounts(&account);
+        write_live_auth_file(
+            variant,
+            &live_auth_json_values(
+                "uid-q8-keep",
+                envelope(),
+                envelope(),
+                now_ms() - 60_000,
+                now_ms() + 7_200_000,
+            ),
+        );
+
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        let kept = refresh_account_token(account).await;
+
+        assert_eq!(
+            refresh_outcome(&kept),
+            Some(REFRESH_OUTCOME_KEPT_PLAINTEXT),
+            "live 信封 + 明文有效 → 保留明文"
+        );
+        assert_eq!(
+            REFRESH_HTTP_CALLS.load(Ordering::SeqCst),
+            calls_before,
+            "保留明文不得发刷新请求"
+        );
+        for (key, expected) in [
+            ("expiresAt", expires_at),
+            ("refreshExpiresAt", refresh_expires_at),
+            ("refreshedAt", refreshed_at),
+        ] {
+            assert_eq!(
+                kept.get(key).and_then(Value::as_i64),
+                Some(expected),
+                "`kept_plaintext` 不得推进 `{key}`（推进了就是假成功）：{kept}"
+            );
+        }
+        assert!(!has_relogin_marker(&kept), "保留明文不是失败");
+        assert!(
+            kept.get("refresh_failed_reason").is_none(),
+            "保留明文不是失败，不得写失败原因：{kept}"
+        );
+        // 投影给宿主时同样是「无需续期」，而不是成功。
+        let meta = refresh_result_meta(&kept);
+        assert_eq!(
+            meta["refreshOutcome"],
+            json!(REFRESH_OUTCOME_KEPT_PLAINTEXT)
+        );
+    }
+
+    /// Q8：`skipped_encrypted` 同样不推进时间戳（信封账号不是坏了，但也没续期）。
+    #[tokio::test]
+    async fn skipped_encrypted_does_not_advance_timestamps() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let variant = WbVariant::Cn;
+
+        let expires_at = 1_700_000_000_000i64;
+        let refresh_expires_at = 1_700_500_000_000i64;
+        let refreshed_at = 1_699_000_000_000i64;
+        let account = json!({
+            "id": "acc-q8-skip",
+            "uid": "uid-q8-skip",
+            "variant": "cn",
+            "credentialSource": "local",
+            "access_token": "at-expired",
+            "refresh_token": "rt-shared",
+            "expiresAt": expires_at,
+            "refreshExpiresAt": refresh_expires_at,
+            "refreshedAt": refreshed_at,
+        });
+        seed_accounts(&account);
+        write_live_auth_file(
+            variant,
+            &live_auth_json_values(
+                "uid-q8-skip",
+                envelope(),
+                envelope(),
+                now_ms() - 60_000,
+                now_ms() + 7_200_000,
+            ),
+        );
+
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        let skipped = refresh_account_token(account).await;
+
+        assert_eq!(
+            refresh_outcome(&skipped),
+            Some(REFRESH_OUTCOME_SKIPPED_ENCRYPTED)
+        );
+        assert_eq!(
+            REFRESH_HTTP_CALLS.load(Ordering::SeqCst),
+            calls_before,
+            "跳过不得发刷新请求"
+        );
+        for (key, expected) in [
+            ("expiresAt", expires_at),
+            ("refreshExpiresAt", refresh_expires_at),
+            ("refreshedAt", refreshed_at),
+        ] {
+            assert_eq!(
+                skipped.get(key).and_then(Value::as_i64),
+                Some(expected),
+                "`skipped_encrypted` 不得推进 `{key}`：{skipped}"
+            );
+        }
+        assert!(
+            skipped.get("refresh_failed_reason").is_none(),
+            "跳过不是失败，不得写失败原因：{skipped}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Q24 收口：吊销标记不得被官方重采抹掉，也不得被继承复活
+    // -----------------------------------------------------------------------
+
+    /// Q24 的放大器：官方资料重采（自动导入本机登录态）不得抹掉吊销标记与退避计数。
+    ///
+    /// 现场：账号被服务端吊销 → 标记 + `fail_count = 7` → 本机登录态被重新采集（采集结果
+    /// 里永远没有这六个键）→ 标记整条消失 → 下一轮自动续期又拿已吊销的 RT 重放一次，
+    /// 退避阶梯从 0 重新开始（实测 9 / 7 / 9 / 9 反复涨）。修法是把六个键纳入
+    /// `account::LOCAL_ACCOUNT_FIELDS`，本条用例逐键钉住「重采后还在」。
+    #[test]
+    fn marker_state_survives_recollect() {
+        let _sandbox = SandboxHome::new();
+        let marked = json!({
+            "id": "acc-amp-1",
+            "uid": "uid-amp-1",
+            "variant": "cn",
+            "access_token": "at-dead",
+            "refresh_token": "rt-dead",
+            "expiresAt": 1_700_000_000_000i64,
+            "needs_relogin": true,
+            "needs_relogin_reason": "续期被拒（code=12153）：invalid_grant",
+            "needs_relogin_since": 1_700_000_000_000i64,
+            "needs_relogin_fail_count": 7,
+            "needs_relogin_last_result": "revoked",
+            "needs_relogin_checked_at": 1_700_000_600_000i64,
+        });
+        crate::modules::account::save_accounts(std::slice::from_ref(&marked))
+            .expect("写入沙箱账号库");
+
+        // 重采：只有官方资料与凭据，**一个标记键都不带**（就是放大器的那次写入）。
+        let recollected = json!({
+            "id": "acc-amp-1",
+            "uid": "uid-amp-1",
+            "variant": "cn",
+            "nickname": "重采后的昵称",
+            "access_token": "at-dead",
+            "refresh_token": "rt-dead",
+            "expiresAt": 1_700_000_000_000i64,
+        });
+        crate::modules::account::save_collected_account(recollected).expect("重采写回");
+
+        let stored = crate::modules::account::load_accounts();
+        assert_eq!(stored.len(), 1);
+        let stored = &stored[0];
+        assert_eq!(
+            stored["nickname"],
+            json!("重采后的昵称"),
+            "官方资料仍应更新"
+        );
+        assert!(
+            has_relogin_marker(stored),
+            "吊销标记被官方重采抹掉了（Q24 放大器回归）：{stored}"
+        );
+        assert_eq!(
+            stored["needs_relogin_fail_count"],
+            json!(7),
+            "退避计数归零会让下一轮复核从最短冷却起步：{stored}"
+        );
+        assert_eq!(
+            stored["needs_relogin_reason"],
+            json!("续期被拒（code=12153）：invalid_grant")
+        );
+        assert_eq!(
+            stored["needs_relogin_since"],
+            json!(1_700_000_000_000i64),
+            "起始时间必须保留：卡片 tooltip 靠它说「从什么时候开始失效」"
+        );
+        assert_eq!(
+            stored["needs_relogin_checked_at"],
+            json!(1_700_000_600_000i64),
+            "复核冷却起点必须保留，否则重采一次就等于「从未复核过」"
+        );
+        assert!(has_confirmed_revocation(stored), "重采后仍是已确认吊销");
+    }
+
+    /// Q24：续期成功后标记**不能被继承复活**（issue #190 的形态）。
+    ///
+    /// 标记已在白名单里（见上一条），所以清标记必须写显式 `null` 而不是删键；删掉的键会在
+    /// 同一次 `upsert_account` 的继承阶段被盘上那份旧记录补回来 —— 表现为「换了 Token，
+    /// 卡片一直显示需重新登录，自动续期被永久关掉」，且没有任何报错。
+    #[test]
+    fn clear_marker_is_not_resurrected_by_inheritance() {
+        let _sandbox = SandboxHome::new();
+        let marked = json!({
+            "id": "acc-norevive",
+            "uid": "uid-norevive",
+            "variant": "cn",
+            "access_token": "at-old",
+            "refresh_token": "rt-old",
+            "needs_relogin": true,
+            "needs_relogin_reason": "续期被拒（code=12153）：invalid_grant",
+            "needs_relogin_since": 1_700_000_000_000i64,
+            "needs_relogin_fail_count": 3,
+            "needs_relogin_last_result": "revoked",
+            "needs_relogin_checked_at": 1_700_000_600_000i64,
+            "refresh_failed_reason": "续期暂时失败（code=-1）",
+        });
+        crate::modules::account::save_accounts(std::slice::from_ref(&marked))
+            .expect("写入沙箱账号库");
+
+        // 续期成功：清标记（写 null）+ 新凭据，然后按刷新路径回写。
+        let mut renewed = marked.clone();
+        clear_relogin_marker(&mut renewed);
+        renewed["access_token"] = json!("at-new");
+        renewed["refresh_token"] = json!("rt-new");
+        renewed["refreshedAt"] = json!(now_ms());
+        crate::modules::account::upsert_account(&renewed).expect("回写续期结果");
+
+        let stored = crate::modules::account::load_accounts();
+        assert_eq!(stored.len(), 1);
+        let stored = &stored[0];
+        assert_eq!(stored["access_token"], json!("at-new"), "新凭据应当落盘");
+        assert_relogin_marker_gone(stored, "续期成功后标记不得被继承复活");
+        assert!(
+            !has_confirmed_revocation(stored),
+            "标记复活会让自动续期被永久关掉（issue #190）：{stored}"
+        );
+        assert!(
+            stored.get("refresh_failed_reason").is_none(),
+            "暂时失败的诊断字段仍走删键：{stored}"
+        );
+        // `null` 哨兵只用于挡继承，不该沉淀到账号库里。
+        for key in RELOGIN_FIELDS {
+            assert!(
+                stored.get(key).is_none(),
+                "`{key}` 不该带着 null 落在盘上（继承收尾应已摘除）：{stored}"
+            );
+        }
+    }
+
     /// 验收 3：live 是信封、明文已过期、来源 `local` → 跳过。
     ///
     /// `local` 与客户端共用 refresh 会话，用库里的旧 RT 去刷会把客户端顶掉；因此
@@ -4062,7 +4721,7 @@ mod tests {
             !has_relogin_marker(&skipped),
             "跳过不是「需重新登录」：账号本身没被吊销"
         );
-        let summary = run_keepalive_now().await;
+        let summary = run_keepalive_now(None).await;
         assert_eq!(summary["accounts"][0]["reason"], "official_client");
         assert_eq!(REFRESH_HTTP_CALLS.load(Ordering::SeqCst), calls_before);
     }
@@ -5467,7 +6126,8 @@ mod tests {
 
         // 实际用于账号间隔的抖动落在 500–3000ms。
         for seed in [0u64, 1, 2, 99, u64::MAX] {
-            let account = keepalive_account_delay_ms(seed);
+            // Q20：账号间抖动改由配置驱动，缺省区间仍是 500–3000ms。
+            let account = keepalive_account_delay_ms(&json!({}), seed);
             assert!((500..=3_000).contains(&account), "seed={seed} {account}");
         }
     }
@@ -5731,11 +6391,11 @@ mod tests {
         let _override_guard = RefreshUrlOverrideGuard::set(&id, url);
         for now in [first_tick, first_tick + HOUR_MS] {
             let lock = auth_file::try_acquire_credential_write_lock().expect("模拟切号持锁");
-            let summary = run_keepalive_cycle_at(false, now).await;
+            let summary = run_keepalive_cycle_at(false, now, None).await;
             drop(lock);
             assert_eq!(summary["skipped"]["lock_busy"], 1);
         }
-        let summary = run_keepalive_cycle_at(false, next_day).await;
+        let summary = run_keepalive_cycle_at(false, next_day, None).await;
         server.abort();
         assert_eq!(summary["processed"], 1);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -5818,7 +6478,7 @@ mod tests {
         let _lock_busy_override = CredentialLockBusyOverrideGuard::set("manual-keepalive-0");
         let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
 
-        let summary = run_keepalive_now().await;
+        let summary = run_keepalive_now(None).await;
         server.abort();
 
         assert_eq!(summary["checked"], json!(12), "{summary}");
@@ -5858,6 +6518,198 @@ mod tests {
             "每个未续期账号都必须有明确结论"
         );
         println!("checked=12 successful=10 lock_busy=1 needsRelogin=1 upstream_mock_requests=10");
+    }
+
+    /// Q19：手动续期的作用范围跟随 `variant` 参数，缺省仍是全量。
+    ///
+    /// 现场：账号库 2 个国内版 + 1 个国际版。三个账号都**没有**刷新凭据，手动轮次会以
+    /// `missing_refresh_token` 跳过它们 —— 这样本用例断言的是「范围过滤」本身，
+    /// 不会因为 mock 服务器/网络把结论搅浑（0 请求、0 写入）。
+    ///
+    /// 两条断言各锁一个方向：
+    /// - `Some(Cn)` 只处理该档位（界面口径：按钮写着「续期当前档位（11）」，明细也必须是 11 行）；
+    /// - `None` 保持全量（旧调用方 —— CLI、未升级的入口、后台 `run_keepalive_cycle` 的口径）。
+    #[tokio::test]
+    async fn manual_keepalive_scope_follows_variant_and_defaults_to_all() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        crate::modules::config::save_checkin_config(&json!({
+            "keepalive_days": 0,
+            "keepalive_max_idle_hours": 12,
+        }))
+        .expect("关闭自动保活，手动续期仍应生效");
+
+        let cn_accounts = [
+            refresh_fixture("acc-scope-cn-1", "AT-cn-1", ""),
+            refresh_fixture("acc-scope-cn-2", "AT-cn-2", ""),
+        ];
+        let mut ai_account = refresh_fixture("acc-scope-ai-1", "AT-ai-1", "");
+        ai_account["variant"] = json!("ai");
+        crate::modules::account::save_accounts(&[
+            cn_accounts[0].clone(),
+            cn_accounts[1].clone(),
+            ai_account,
+        ])
+        .expect("写入沙箱账号库");
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+
+        let cn_only = run_keepalive_now(Some(WbVariant::Cn)).await;
+        assert_eq!(cn_only["variant"], json!("cn"), "{cn_only}");
+        assert_eq!(
+            cn_only["checked"],
+            json!(2),
+            "只处理 2 个国内版账号：{cn_only}"
+        );
+        let cn_rows = cn_only["accounts"].as_array().expect("明细必须是数组");
+        assert_eq!(cn_rows.len(), 2, "{cn_only}");
+        let mut cn_ids: Vec<&str> = cn_rows
+            .iter()
+            .map(|row| row["accountId"].as_str().unwrap_or_default())
+            .collect();
+        cn_ids.sort_unstable();
+        assert_eq!(
+            cn_ids,
+            vec!["acc-scope-cn-1", "acc-scope-cn-2"],
+            "国际版账号不得出现在国内版续期明细里：{cn_only}"
+        );
+
+        let ai_only = run_keepalive_now(Some(WbVariant::Ai)).await;
+        assert_eq!(ai_only["variant"], json!("ai"), "{ai_only}");
+        assert_eq!(
+            ai_only["checked"],
+            json!(1),
+            "只处理 1 个国际版账号：{ai_only}"
+        );
+        assert_eq!(
+            ai_only["accounts"][0]["accountId"],
+            json!("acc-scope-ai-1"),
+            "{ai_only}"
+        );
+
+        // 旧调用方（不传 variant）行为不变：全量 3 个。
+        let full = run_keepalive_now(None).await;
+        assert_eq!(full["variant"], Value::Null, "缺省必须标注为全量：{full}");
+        assert_eq!(full["checked"], json!(3), "不传 variant 仍是全量：{full}");
+        assert_eq!(
+            full["skipped"]["missing_refresh_token"],
+            json!(3),
+            "三个账号都缺刷新凭据，0 请求：{full}"
+        );
+
+        assert_eq!(
+            REFRESH_HTTP_CALLS.load(Ordering::SeqCst),
+            calls_before,
+            "三个账号都没有刷新凭据，任何范围下都不得发出请求"
+        );
+    }
+
+    /// Q6：`keepalive-state.json` 是跨进程的「上一轮刚跑过」契约，坏文件只降级不拒跑。
+    ///
+    /// 三个相位各锁一条验收：
+    /// 1. 本进程真正跑完一轮 → 状态文件按文档形状落盘（`version` / `lastCycle`）；
+    /// 2. 另一个进程 1 秒前刚跑完（`finishedAt` 与本进程记的不是同一个值）→ 整轮跳过，
+    ///    **连账号库都不扫**（`checked == 0`）、0 请求；
+    /// 3. 状态文件被写坏 → 降级为空状态，照常扫描（`checked == 1`，不是 `recent_cycle`）。
+    ///
+    /// 为什么不让相位 2 用「本进程刚跑完」来构造：那条路径由进程内
+    /// `LOCAL_LAST_FINISHED_AT` 放行（同进程的 tick 应该跑），跨进程窗口才是被测契约。
+    #[tokio::test]
+    async fn keepalive_state_file_blocks_duplicate_cross_process_cycle() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let now = now_ms();
+        let id = format!("keepalive-state-{}", uuid::Uuid::new_v4().simple());
+        let mut account = refresh_fixture(
+            &id,
+            &uuid::Uuid::new_v4().simple().to_string(),
+            &uuid::Uuid::new_v4().simple().to_string(),
+        );
+        // 到期时间未知 + 闲置很久：出厂口径下该续期（不依赖分片日）。
+        account["expiresAt"] = Value::Null;
+        account["refreshedAt"] = json!(now - 48 * HOUR_MS);
+        seed_accounts(&account);
+        let cfg = load_checkin_config();
+        assert!(keepalive_should_process(&account, &cfg, now));
+
+        let (url, calls, server) = spawn_mock_refresh_server(
+            vec![(
+                200,
+                json!({"code": 0, "data": {
+                    "accessToken": uuid::Uuid::new_v4().simple().to_string(),
+                    "refreshToken": uuid::Uuid::new_v4().simple().to_string(),
+                    "expiresIn": 7200,
+                }}),
+            )],
+            0,
+        )
+        .await;
+        let _override_guard = RefreshUrlOverrideGuard::set(&id, url);
+        // 状态文件路径是文档契约的一部分（`docs/ARCHITECTURE.md` 数据存储表）。
+        let state_path = crate::modules::config::store_dir().join("keepalive-state.json");
+
+        // 相位 1：真的跑一轮，状态文件必须落盘。
+        let first = run_keepalive_cycle_at(false, now, None).await;
+        assert_eq!(first["processed"], json!(1), "{first}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let raw: Value = serde_json::from_str(
+            &std::fs::read_to_string(&state_path).expect("后台轮次必须写 keepalive-state.json"),
+        )
+        .expect("状态文件必须是 JSON");
+        assert_eq!(raw["version"], json!(1), "{raw}");
+        assert!(
+            raw["lastCycle"]["finishedAt"].as_i64().unwrap_or_default() >= now,
+            "必须记下本轮结束时刻：{raw}"
+        );
+        assert_eq!(raw["lastCycle"]["processed"], json!(1), "{raw}");
+
+        // 相位 2：模拟另一个进程 1 秒前刚跑完。
+        let other_finished = now - 1_000;
+        std::fs::write(
+            &state_path,
+            json!({
+                "version": 1,
+                "lastCycle": {
+                    "startedAt": other_finished - 500,
+                    "finishedAt": other_finished,
+                    "processed": 1,
+                    "elapsedMs": 500,
+                },
+                "retries": {},
+            })
+            .to_string(),
+        )
+        .expect("写入另一进程的状态文件");
+        let blocked = run_keepalive_cycle_at(false, now, None).await;
+        assert_eq!(
+            blocked["skipped"],
+            json!({"recent_cycle": 1}),
+            "跨进程窗口内必须整轮跳过：{blocked}"
+        );
+        assert_eq!(
+            blocked["checked"],
+            json!(0),
+            "跳过的轮次连库都不扫：{blocked}"
+        );
+        assert_eq!(blocked["accounts"], json!([]), "{blocked}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "跳过的一轮不得发请求");
+
+        // 相位 3：状态文件写坏（半截 JSON）→ 空状态降级，照常扫描。
+        std::fs::write(&state_path, "{\"version\": 1, \"lastCycle\": {").expect("写坏状态文件");
+        let recovered = run_keepalive_cycle_at(false, now, None).await;
+        assert_eq!(
+            recovered["skipped"].get("recent_cycle"),
+            None,
+            "坏文件不得挡住本轮：{recovered}"
+        );
+        assert_eq!(
+            recovered["checked"],
+            json!(1),
+            "坏文件降级为空状态后必须照常扫库：{recovered}"
+        );
+        server.abort();
+        println!(
+            "keepalive state: cycle -> recent_cycle blocked -> corrupt degraded; mock requests=1"
+        );
     }
 
     #[tokio::test]
@@ -7220,5 +8072,713 @@ mod tests {
         }
         forget_pending_credentials(first);
         forget_pending_credentials(second);
+    }
+
+    // -----------------------------------------------------------------------
+    // Q23：客户端激活态账号禁止自动续期
+    // -----------------------------------------------------------------------
+
+    /// 纯判定矩阵：身份不匹配一律不算激活；进程在跑、或 2 小时内用过才算。
+    ///
+    /// 两条判据的边界（恰好 2 小时 / 超 1 毫秒）都在这里锁定，改常量必须改这条用例。
+    #[test]
+    fn active_client_decision_matrix() {
+        const NOW: i64 = 1_763_000_000_000;
+        assert!(
+            !active_client_decision(false, true, Some(NOW), NOW),
+            "live 登录的是别的号：绝不能判成激活（否则这个账号永远不续期）"
+        );
+        assert!(!active_client_decision(false, false, Some(NOW), NOW));
+        assert!(
+            active_client_decision(true, true, None, NOW),
+            "主判据：身份匹配 + 客户端进程在跑"
+        );
+        assert!(
+            active_client_decision(true, false, Some(NOW - ACTIVE_CLIENT_IDLE_MS), NOW),
+            "辅判据：lastUsedAt 恰好 2 小时前仍算激活"
+        );
+        assert!(
+            !active_client_decision(true, false, Some(NOW - ACTIVE_CLIENT_IDLE_MS - 1), NOW),
+            "超过 2 小时且进程没在跑 → 不算激活，照旧续期"
+        );
+        assert!(
+            !active_client_decision(true, false, None, NOW),
+            "没有 lastUsedAt 也没有进程 → 不算激活"
+        );
+        assert!(
+            !active_client_decision(true, false, Some(0), NOW),
+            "非正时间戳等于「从未记录」，不能当激活"
+        );
+    }
+
+    /// live 身份匹配：uid 优先（与切号写回同源），缺 uid 时退回 email（忽略大小写）。
+    #[test]
+    fn live_identity_matches_uid_then_email() {
+        let account = json!({"id": "acc-id", "uid": "uid-1", "email": "User@Example.com"});
+        assert!(live_identity_matches(
+            &account,
+            &json!({"account": {"uid": "uid-1"}})
+        ));
+        assert!(!live_identity_matches(
+            &account,
+            &json!({"account": {"uid": "uid-2"}})
+        ));
+        // 账号只有 email（历史数据 / 只带展示字段的记录）时，live 的三个落点都要认。
+        let email_only = json!({"id": "acc-mail", "email": "user@example.com"});
+        assert!(live_identity_matches(
+            &email_only,
+            &json!({"email": "USER@example.com"})
+        ));
+        assert!(live_identity_matches(
+            &email_only,
+            &json!({"account": {"email": "user@example.com"}})
+        ));
+        assert!(live_identity_matches(
+            &email_only,
+            &json!({"auth": {"email": "user@example.com"}})
+        ));
+        assert!(!live_identity_matches(
+            &email_only,
+            &json!({"email": "other@example.com"})
+        ));
+        // 两边都取不到身份：按「不是同一个」处理（宁可不拦也不误刷？不——这里是判激活，
+        // 判不出身份就不许判激活，否则会把别人的账号永久停掉）。
+        assert!(!live_identity_matches(
+            &json!({"id": "acc-none"}),
+            &json!({"email": "user@example.com"})
+        ));
+    }
+
+    /// Q23 夹具：账号库里这条记录正被官方客户端使用。
+    ///
+    /// - live 认证文件里 `account.uid` 与它一致（判据 1 成立）；
+    /// - `lastUsedAt` = 1 分钟前（辅判据成立，**不依赖**跑测试的机器上装没装客户端）；
+    /// - 剩余不足硬兜底 3 天（本轮一定是保活候选，闸门失效就会真的发请求）。
+    fn active_client_fixture(id: &str) -> Value {
+        let now = now_ms();
+        json!({
+            "id": id,
+            "uid": format!("uid-{id}"),
+            "variant": "cn",
+            "access_token": "at-active",
+            "refresh_token": "rt-active",
+            "expiresAt": now + 2 * DAY_MS,
+            "refreshedAt": now + 2 * DAY_MS - 28 * DAY_MS,
+            "lastUsedAt": now - 60_000,
+        })
+    }
+
+    /// 把 live 认证文件写成「当前登录的就是这个 uid」。
+    fn write_active_live_auth(account: &Value) {
+        let uid = account["uid"].as_str().expect("夹具必须有 uid");
+        let now = now_ms();
+        write_live_auth_file(
+            WbVariant::Cn,
+            &live_auth_json(uid, "at-live", "rt-live", now, now + HOUR_MS),
+        );
+    }
+
+    /// live 写成「同一个 uid、**同一对令牌**」：`differs_from` 为假，因此不会走 adopt，
+    /// 手动续期能真的打到刷新接口（这里要验的是闸门是否放行，不是 adopt 是否生效）。
+    fn write_same_credentials_live_auth(account: &Value) {
+        let uid = account["uid"].as_str().expect("夹具必须有 uid");
+        write_live_auth_file(
+            WbVariant::Cn,
+            &live_auth_json(
+                uid,
+                account["access_token"].as_str().expect("夹具必须有 AT"),
+                account["refresh_token"].as_str().expect("夹具必须有 RT"),
+                account["refreshedAt"]
+                    .as_i64()
+                    .expect("夹具必须有 refreshedAt"),
+                account["expiresAt"].as_i64().expect("夹具必须有 expiresAt"),
+            ),
+        );
+    }
+
+    /// 验收 1（保活）：客户端激活态账号在保活轮次里 **0 次**刷新请求、账号库逐字节不变，
+    /// 结论单列 `active_client`。
+    #[tokio::test]
+    async fn keepalive_skips_active_client_account_with_zero_requests() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let account = active_client_fixture("acc-active-keepalive");
+        write_active_live_auth(&account);
+        let before = seed_accounts(&account);
+
+        let response = json!({"code": 0, "data": {
+            "accessToken": "AT-new", "refreshToken": "RT-new", "expiresIn": 7200,
+        }});
+        let (url, requests, server) =
+            spawn_mock_refresh_server(vec![(200, response.clone()), (200, response)], 0).await;
+        let _url_guard = RefreshUrlOverrideGuard::set("*", url);
+
+        let summary = run_keepalive_cycle().await;
+        server.abort();
+
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            0,
+            "激活态账号必须 0 次刷新请求（一次重放就吊销整个令牌族）：{summary}"
+        );
+        assert_eq!(summary["candidates"], json!(1), "{summary}");
+        assert_eq!(summary["processed"], json!(0), "{summary}");
+        assert_eq!(
+            summary["skipped"]["active_client"],
+            json!(1),
+            "跳过原因必须是 active_client：{summary}"
+        );
+        assert_eq!(summary["needsRelogin"], json!(0), "{summary}");
+        let account_row = &summary["accounts"][0];
+        assert_eq!(account_row["status"], "skipped", "{summary}");
+        assert_eq!(account_row["reason"], "active_client", "{summary}");
+        assert_eq!(
+            std::fs::read(crate::modules::config::accounts_file()).expect("读取账号库"),
+            before,
+            "跳过时账号库必须逐字节不变（不改库、不写标记、不写 refreshedAt）"
+        );
+        // 凭证事件里也不能出现任何「续期过 / 续期失败」的结论。
+        assert!(
+            credential_events::recent(10)
+                .iter()
+                .all(|event| event["action"] != ACTION_REFRESHED
+                    && event["action"] != ACTION_REFRESH_FAILED),
+            "激活态跳过不得记成 refreshed / refresh_failed"
+        );
+    }
+
+    /// Q23 逃生口：手动「立即续期」（`RefreshTrigger::Manual`）不受激活态闸门约束。
+    ///
+    /// 这一条是「宁可少续」的兜底：误判激活时用户仍能强制拿新令牌，二次确认与风险提示
+    /// 由前端负责（Q8），core 侧只保证**能刷**。
+    #[tokio::test]
+    async fn manual_refresh_forces_active_client_account() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let account = active_client_fixture("acc-active-manual");
+        write_same_credentials_live_auth(&account);
+        seed_accounts(&account);
+
+        let response = json!({"code": 0, "data": {
+            "accessToken": "AT-forced", "refreshToken": "RT-forced", "expiresIn": 7200,
+        }});
+        let (url, requests, server) =
+            spawn_mock_refresh_server(vec![(200, response), (200, json!({"code": 0}))], 0).await;
+        let _url_guard = RefreshUrlOverrideGuard::set("*", url);
+
+        let refreshed = refresh_account_token(account).await;
+        server.abort();
+
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "手动续期必须真的发一次请求（否则逃生口不存在）"
+        );
+        assert_eq!(
+            refresh_outcome(&refreshed),
+            Some(REFRESH_OUTCOME_REFRESHED),
+            "手动续期照旧走刷新路径"
+        );
+        assert_eq!(
+            crate::modules::account::find_account("acc-active-manual").expect("账号仍在库里")
+                ["access_token"],
+            "AT-forced"
+        );
+    }
+
+    /// 验收 2（惰性刷新）：积分/签到/旅行入口（`ensure_fresh_token`）同样 0 次请求。
+    #[tokio::test]
+    async fn ensure_fresh_token_skips_active_client_account() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let mut account = active_client_fixture("acc-active-lazy");
+        // 让 access token 落到「临期」：闸门失效时 `ensure_fresh_token` 必然去刷新。
+        account["expiresAt"] = json!(now_ms() + 60_000);
+        write_active_live_auth(&account);
+        seed_accounts(&account);
+
+        let response = json!({"code": 0, "data": {
+            "accessToken": "AT-new", "refreshToken": "RT-new", "expiresIn": 7200,
+        }});
+        let (url, requests, server) =
+            spawn_mock_refresh_server(vec![(200, response.clone()), (200, response)], 0).await;
+        let _url_guard = RefreshUrlOverrideGuard::set("*", url);
+
+        let ensured = ensure_fresh_token_with_trigger(
+            account.clone(),
+            &json!({"lazy_refresh_hours": 24}),
+            RefreshTrigger::Credits,
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            0,
+            "临期判定命中也不许对激活态账号发刷新请求"
+        );
+        assert_eq!(
+            refresh_outcome(&ensured),
+            Some(REFRESH_OUTCOME_ACTIVE_CLIENT)
+        );
+        assert_eq!(
+            ensured["access_token"], "at-active",
+            "跳过时不得改动凭据，调用方照常拿原 access token 去查询"
+        );
+    }
+
+    /// 验收 3（复核）：带未确认标记的激活态账号复核时 0 请求，且**不写冷却起点**
+    /// （写了就等于把「客户端还开着」谎报成「复核失败」，客户端退出后还要白等一个退避窗口）。
+    #[tokio::test]
+    async fn verify_relogin_skips_active_client_without_advancing_cooldown() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let now = now_ms();
+        let mut account = active_client_fixture("acc-active-verify");
+        account["needs_relogin"] = json!(true);
+        account["needs_relogin_reason"] = json!("刷新失败：invalid_grant（历史文案，未确认）");
+        account["needs_relogin_since"] = json!(now - 10 * DAY_MS);
+        account["needs_relogin_fail_count"] = json!(2);
+        // 冷却早已过去：不写闸门的话这里一定会发起复核请求。
+        account["needs_relogin_checked_at"] = json!(now - 10 * HOUR_MS);
+        write_active_live_auth(&account);
+        seed_accounts(&account);
+
+        let response = json!({"code": 0, "data": {
+            "accessToken": "AT-new", "refreshToken": "RT-new", "expiresIn": 7200,
+        }});
+        let (url, requests, server) =
+            spawn_mock_refresh_server(vec![(200, response.clone()), (200, response)], 0).await;
+        let _url_guard = RefreshUrlOverrideGuard::set("*", url);
+
+        let result = verify_relogin("acc-active-verify").await;
+        server.abort();
+
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            0,
+            "激活态账号复核必须 0 请求：{result}"
+        );
+        assert_eq!(result["skipped"], "active_client", "{result}");
+        assert_eq!(result["verified"], json!(false), "{result}");
+        let stored =
+            crate::modules::account::find_account("acc-active-verify").expect("账号仍在库里");
+        assert_eq!(
+            stored["needs_relogin_checked_at"],
+            json!(now - 10 * HOUR_MS),
+            "跳过不是「复核失败」：冷却起点一个字都不许动：{stored}"
+        );
+        assert_eq!(
+            stored["needs_relogin_fail_count"],
+            json!(2),
+            "跳过不得让失败计数膨胀：{stored}"
+        );
+    }
+
+    /// 反向对照：live 登录的是**别的**账号时不算激活，保活照旧刷新。
+    ///
+    /// 没有这条对照，上面几条「0 请求」在闸门被改成恒 `true` 时也依然会绿。
+    #[tokio::test]
+    async fn keepalive_still_refreshes_when_live_belongs_to_another_account() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let account = active_client_fixture("acc-active-other");
+        let now = now_ms();
+        // live 里是另一个 uid：客户端登的是别的号，不能判这个账号激活。
+        write_live_auth_file(
+            WbVariant::Cn,
+            &live_auth_json("uid-someone-else", "at-live", "rt-live", now, now + HOUR_MS),
+        );
+        seed_accounts(&account);
+
+        let response = json!({"code": 0, "data": {
+            "accessToken": "AT-new", "refreshToken": "RT-new", "expiresIn": 7200,
+        }});
+        let (url, requests, server) =
+            spawn_mock_refresh_server(vec![(200, response.clone()), (200, response)], 0).await;
+        let _url_guard = RefreshUrlOverrideGuard::set("*", url);
+
+        let summary = run_keepalive_cycle().await;
+        server.abort();
+
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "live 属于别的账号时必须照旧续期：{summary}"
+        );
+        assert_eq!(summary["processed"], json!(1), "{summary}");
+        assert!(
+            summary["skipped"].get("active_client").is_none(),
+            "不该出现 active_client 跳过：{summary}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Q24：已确认吊销后永久停止自动重试
+    // -----------------------------------------------------------------------
+
+    /// 服务端确认吊销的标记（`12153`，刷新分级器写下的原样文案）。
+    const CONFIRMED_REASON: &str = "续期被拒（code=12153）：invalid_grant: Invalid refresh token";
+
+    /// Q24 夹具：已确认吊销的账号（令牌齐全，因此「不发请求」只能来自闸门，
+    /// 不是「没有 refresh token 可试」）。
+    fn confirmed_revoked_fixture(id: &str) -> Value {
+        json!({
+            "id": id,
+            "uid": format!("uid-{id}"),
+            "variant": "cn",
+            "access_token": "at-revoked",
+            "refresh_token": "rt-revoked",
+            "expiresAt": now_ms() - 60_000,
+            "refreshedAt": now_ms() - 30 * DAY_MS,
+            "needs_relogin": true,
+            "needs_relogin_reason": CONFIRMED_REASON,
+            "needs_relogin_since": now_ms() - 3 * DAY_MS,
+            "needs_relogin_fail_count": 9,
+            "needs_relogin_checked_at": now_ms() - 10 * HOUR_MS,
+            "needs_relogin_last_result": "failed",
+        })
+    }
+
+    /// 确定性判定：吊销前缀算，缺 refresh token（明文且**现在仍然没有** RT）也算。
+    #[test]
+    fn deterministic_relogin_covers_revoked_and_missing_token() {
+        let revoked = confirmed_revoked_fixture("acc-det-revoked");
+        assert!(is_deterministic_relogin(&revoked));
+        assert!(has_confirmed_revocation(&revoked));
+
+        // 缺 refresh token：明文、现在也没有 RT → 确定性。
+        let mut no_rt = json!({
+            "id": "acc-det-nort",
+            "access_token": "at",
+            "needs_relogin": true,
+        });
+        no_rt["needs_relogin_reason"] = json!(MISLABELED_RELOGIN_REASONS[0]);
+        assert!(has_confirmed_revocation(&no_rt));
+
+        // RT 被补回来（重新导入 / 采纳 live）→ 立刻恢复自动续期，不许永久停用。
+        let mut restored = no_rt.clone();
+        restored["refresh_token"] = json!("rt-restored");
+        assert!(
+            !has_confirmed_revocation(&restored),
+            "RT 回来后必须允许自动续期，否则账号被永久停在「已确认吊销」"
+        );
+
+        // 信封账号上的同一条文案是 R6-02 的历史误标 → 不算确定性，留给惰性清理。
+        let mut envelope_acc = json!({
+            "id": "acc-det-envelope",
+            "access_token": envelope(),
+            "refresh_token": envelope(),
+            "needs_relogin": true,
+        });
+        envelope_acc["needs_relogin_reason"] = json!(MISLABELED_RELOGIN_REASONS[0]);
+        assert!(
+            !has_confirmed_revocation(&envelope_acc),
+            "信封账号的「缺 RT」是误标，判成确定性会让 R6-02 的清理路径永远走不到"
+        );
+
+        // 历史文案（没有前缀）仍然算「未确认」，保留一次自愈机会。
+        let mut historical = confirmed_revoked_fixture("acc-det-historical");
+        historical["needs_relogin_reason"] = json!("刷新失败：invalid_grant");
+        assert!(!has_confirmed_revocation(&historical));
+    }
+
+    /// 验收 1（复核）：确认吊销的账号**不再复核**——0 请求，且
+    /// `needs_relogin_fail_count` / `needs_relogin_checked_at` 一个字都不动。
+    #[tokio::test]
+    async fn confirmed_revocation_stops_verify_and_keeps_fail_count() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let account = confirmed_revoked_fixture("acc-confirmed-verify");
+        let fail_count = account["needs_relogin_fail_count"].clone();
+        let checked_at = account["needs_relogin_checked_at"].clone();
+        seed_accounts(&account);
+
+        // 冷却是唯一可能拦住的「软」理由：这里让它早就过期，只剩确定性判定能拦住。
+        assert!(!should_verify_relogin(&account, now_ms()));
+        assert_eq!(verify_plan(&account, now_ms()), VerifyPlan::SkipRevoked);
+
+        let response = json!({"code": 0, "data": {
+            "accessToken": "AT-new", "refreshToken": "RT-new", "expiresIn": 7200,
+        }});
+        let (url, requests, server) =
+            spawn_mock_refresh_server(vec![(200, response.clone()), (200, response)], 0).await;
+        let _url_guard = RefreshUrlOverrideGuard::set("*", url);
+
+        let result = verify_relogin("acc-confirmed-verify").await;
+        server.abort();
+
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            0,
+            "确认吊销的账号一次复核请求都不许发：{result}"
+        );
+        assert_eq!(result["skipped"], "revoked", "{result}");
+        let stored =
+            crate::modules::account::find_account("acc-confirmed-verify").expect("账号仍在库里");
+        assert_eq!(
+            stored["needs_relogin_fail_count"], fail_count,
+            "失败计数不得再增长：{stored}"
+        );
+        assert_eq!(
+            stored["needs_relogin_checked_at"], checked_at,
+            "复核时间不得再被推进：{stored}"
+        );
+    }
+
+    /// 验收 2（惰性刷新 + 401 重试链）：确认吊销的账号两条路都不再发请求。
+    #[tokio::test]
+    async fn confirmed_revocation_blocks_lazy_refresh_and_unauthorized_retry() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let account = confirmed_revoked_fixture("acc-confirmed-lazy");
+        seed_accounts(&account);
+
+        let response = json!({"code": 0, "data": {
+            "accessToken": "AT-new", "refreshToken": "RT-new", "expiresIn": 7200,
+        }});
+        let (url, requests, server) =
+            spawn_mock_refresh_server(vec![(200, response.clone()), (200, response)], 0).await;
+        let _url_guard = RefreshUrlOverrideGuard::set("*", url);
+
+        let ensured = ensure_fresh_token_with_trigger(
+            account.clone(),
+            &json!({"lazy_refresh_hours": 24}),
+            RefreshTrigger::Credits,
+        )
+        .await;
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            0,
+            "确认吊销的账号不许走惰性刷新"
+        );
+        assert_eq!(
+            ensured["access_token"], "at-revoked",
+            "凭据不得被改动（只保留给用户手动重登）"
+        );
+
+        // 401 单次刷新重试链：前置守卫必须为假，且 `refresh_after_unauthorized` 直接放弃。
+        assert!(
+            !should_retry_refresh_on_unauthorized(&account),
+            "确认吊销的账号不许再走 401 刷新重试"
+        );
+        let retried = refresh_after_unauthorized(account.clone(), RefreshTrigger::Credits).await;
+        assert!(retried.is_none(), "401 重试链必须直接放弃，不刷新");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            0,
+            "两条自动路径合计 0 次请求"
+        );
+        server.abort();
+
+        let stored =
+            crate::modules::account::find_account("acc-confirmed-lazy").expect("账号仍在库里");
+        assert_eq!(stored["needs_relogin_fail_count"], json!(9));
+    }
+
+    /// 验收 3（保活）：确认吊销的账号被逐账号过滤，0 请求、账号库逐字节不变。
+    #[tokio::test]
+    async fn confirmed_revocation_is_skipped_by_keepalive() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let account = confirmed_revoked_fixture("acc-confirmed-keepalive");
+        let before = seed_accounts(&account);
+
+        let response = json!({"code": 0, "data": {
+            "accessToken": "AT-new", "refreshToken": "RT-new", "expiresIn": 7200,
+        }});
+        let (url, requests, server) =
+            spawn_mock_refresh_server(vec![(200, response.clone()), (200, response)], 0).await;
+        let _url_guard = RefreshUrlOverrideGuard::set("*", url);
+
+        let summary = run_keepalive_cycle().await;
+        server.abort();
+
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            0,
+            "保活不得再请求确认吊销的账号：{summary}"
+        );
+        assert_eq!(summary["skipped"]["revoked"], json!(1), "{summary}");
+        assert_eq!(summary["candidates"], json!(0), "{summary}");
+        assert_eq!(
+            std::fs::read(crate::modules::config::accounts_file()).expect("读取账号库"),
+            before,
+            "保活跳过时账号库必须逐字节不变（fail_count / checked_at 都不许动）"
+        );
+    }
+
+    /// 验收 4（Q24 的真正病根）：**缺 refresh token** 的明文账号也是确定性结论。
+    ///
+    /// 改前它被当成「未确认」→ 每个退避窗口复核一次 → `needs_relogin_checked_at` 持续
+    /// 更新、`needs_relogin_fail_count` 一路涨（实测 9 / 7 / 9 / 9），而每次复核都不可能成功。
+    #[tokio::test]
+    async fn missing_refresh_token_mark_stops_the_endless_verify_loop() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let checked_at = now_ms() - 10 * HOUR_MS;
+        let mut account = json!({
+            "id": "acc-nort-verify",
+            "uid": "uid-nort-verify",
+            "variant": "cn",
+            "access_token": "at-nort",
+            "expiresAt": now_ms() + 20 * DAY_MS,
+            "refreshedAt": now_ms() - 20 * DAY_MS,
+            "needs_relogin": true,
+            "needs_relogin_since": now_ms() - 5 * DAY_MS,
+            "needs_relogin_fail_count": 9,
+            // 冷却早已过期：改前这里会立刻再复核一次并再写一次标记。
+            "needs_relogin_checked_at": checked_at,
+        });
+        account["needs_relogin_reason"] = json!(MISLABELED_RELOGIN_REASONS[0]);
+        seed_accounts(&account);
+
+        assert!(has_confirmed_revocation(&account));
+        assert!(
+            !should_verify_relogin(&account, now_ms()),
+            "确定性结论不得再复核"
+        );
+
+        let response = json!({"code": 0, "data": {
+            "accessToken": "AT-new", "refreshToken": "RT-new", "expiresIn": 7200,
+        }});
+        let (url, requests, server) =
+            spawn_mock_refresh_server(vec![(200, response.clone()), (200, response)], 0).await;
+        let _url_guard = RefreshUrlOverrideGuard::set("*", url);
+
+        let result = verify_relogin("acc-nort-verify").await;
+        server.abort();
+
+        assert_eq!(result["skipped"], "revoked", "{result}");
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        let stored =
+            crate::modules::account::find_account("acc-nort-verify").expect("账号仍在库里");
+        assert_eq!(
+            stored["needs_relogin_fail_count"],
+            json!(9),
+            "失败计数不再膨胀：{stored}"
+        );
+        assert_eq!(
+            stored["needs_relogin_checked_at"],
+            json!(checked_at),
+            "复核时间不再推进（这正是「每 6 小时重试一次」的表现）：{stored}"
+        );
+    }
+
+    /// 反向对照：**未确认**的历史标记仍然按退避自愈（Q24 不许把自愈路径一起掐掉）。
+    #[tokio::test]
+    async fn unconfirmed_relogin_mark_still_self_heals() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let mut account = json!({
+            "id": "acc-unconfirmed-verify",
+            "uid": "uid-unconfirmed-verify",
+            "variant": "cn",
+            "access_token": "at-old",
+            "refresh_token": "rt-old",
+            "expiresAt": now_ms() - 60_000,
+            "refreshedAt": now_ms() - 30 * DAY_MS,
+            "needs_relogin": true,
+            "needs_relogin_since": now_ms() - 2 * DAY_MS,
+            "needs_relogin_fail_count": 2,
+            "needs_relogin_checked_at": now_ms() - 10 * HOUR_MS,
+        });
+        // 历史文案（没有吊销前缀）：不是确定性结论，必须保留一次复核机会。
+        account["needs_relogin_reason"] = json!("刷新失败：invalid_grant");
+        seed_accounts(&account);
+        assert!(!has_confirmed_revocation(&account));
+        assert!(should_verify_relogin(&account, now_ms()));
+
+        let response = json!({"code": 0, "data": {
+            "accessToken": "AT-healed", "refreshToken": "RT-healed", "expiresIn": 7200,
+        }});
+        let (url, requests, server) =
+            spawn_mock_refresh_server(vec![(200, response.clone()), (200, response)], 0).await;
+        let _url_guard = RefreshUrlOverrideGuard::set("*", url);
+
+        let result = verify_relogin("acc-unconfirmed-verify").await;
+        server.abort();
+
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "未确认标记必须真的复核一次"
+        );
+        assert_eq!(result["verified"], json!(true), "{result}");
+        let stored =
+            crate::modules::account::find_account("acc-unconfirmed-verify").expect("账号仍在库里");
+        assert!(!has_relogin_marker(&stored), "自愈后标记必须清掉：{stored}");
+        assert_eq!(stored["access_token"], "AT-healed");
+    }
+}
+
+#[cfg(test)]
+mod relogin_sweep_selection_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn marked(id: &str, reason: &str, checked_at: Option<i64>) -> Value {
+        let mut account = json!({
+            "id": id,
+            "uid": id,
+            "needs_relogin": true,
+            "needs_relogin_reason": reason,
+            "access_token": "AT",
+            "refresh_token": "RT",
+        });
+        if let Some(at) = checked_at {
+            account["needs_relogin_checked_at"] = json!(at);
+        }
+        account
+    }
+
+    /// T25：只扫「已标记但未确认」，已确认吊销与冷却中的账号一个都不能进候选。
+    #[test]
+    fn sweep_targets_only_unconfirmed_marked_accounts() {
+        let now = 1_800_000_000_000_i64;
+        let accounts = vec![
+            json!({"id": "healthy", "uid": "healthy", "refresh_token": "RT"}),
+            marked(
+                "unconfirmed",
+                "刷新失败：网络异常（历史文案，未确认）",
+                Some(now - 10 * 3_600_000),
+            ),
+            marked(
+                "cooling",
+                "刷新失败：网络异常（历史文案，未确认）",
+                Some(now - 1_000),
+            ),
+            marked(
+                "revoked",
+                &format!("{REVOKED_REASON_PREFIX}：12153"),
+                Some(now - 10 * 3_600_000),
+            ),
+            json!({
+                "id": "no-rt",
+                "uid": "no-rt",
+                "needs_relogin": true,
+                "needs_relogin_reason": MISLABELED_RELOGIN_REASONS[0],
+                "access_token": "AT",
+            }),
+        ];
+        let targets = relogin_verify_targets(&accounts, now, RELOGIN_VERIFY_SWEEP_LIMIT);
+        assert_eq!(targets, vec!["unconfirmed".to_string()]);
+    }
+
+    /// 单轮封顶：账号库再大也只取前 `limit` 个，剩下的下一轮继续。
+    #[test]
+    fn sweep_targets_are_capped_by_limit() {
+        let now = 1_800_000_000_000_i64;
+        let accounts: Vec<Value> = (0..5)
+            .map(|index| {
+                marked(
+                    &format!("acc-{index}"),
+                    "历史文案",
+                    Some(now - 10 * 3_600_000),
+                )
+            })
+            .collect();
+        let targets = relogin_verify_targets(&accounts, now, 2);
+        assert_eq!(targets, vec!["acc-0".to_string(), "acc-1".to_string()]);
     }
 }
