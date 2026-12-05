@@ -1,4 +1,8 @@
-import type { LegacyGroupClass, LegacyImportSummary } from "@/lib/types";
+import type {
+  LegacyGroupClass,
+  LegacyGroupPreview,
+  LegacyImportSummary,
+} from "@/lib/types";
 
 /**
  * 旧版关联导入的**纯展示逻辑**：分类词表、计数装配、能否执行。
@@ -89,3 +93,97 @@ export function reportSummaryLine(report: {
   if (report.unrecoverableBaselines <= 0) return base;
   return `${base}；${report.unrecoverableBaselines} 处历史同步进度不可恢复`;
 }
+
+// ---------------------------------------------------------------------------
+// 列表分组 / 折叠 / 限条数（Q14）
+//
+// 后端已经把每组分好类（`preview.groups[].class`），界面原先却把四类混在一个平铺列表里：
+// 160 组时 141 行「已存在（跳过）」把真正要看的两行信息（本次写入几组、19 组冲突）埋掉。
+// 这里把这套「按类分组 → 默认折叠哪些类 → 每类只渲染前 N 条」的判断抽成纯函数，
+// 组件只负责渲染，用例直接锁住口径。
+// ---------------------------------------------------------------------------
+
+/** 组内默认渲染条数：超过就折到「显示全部 N 组」（四类共用，防「冲突 300 组」再次撑爆）。 */
+export const LEGACY_GROUP_PAGE_SIZE = 20;
+
+/**
+ * 默认折叠的分类：`exists` 是「本次不写盘」的噪音，占 88% 的行却不携带任何决策信息。
+ *
+ * 其余三类**默认展开**：冲突与「历史进度不可恢复」是有损/会保留现状的那一类，
+ * 用户必须在动手前看见，折叠起来等于把它们藏了。
+ */
+export const LEGACY_CLASS_DEFAULT_COLLAPSED: readonly LegacyGroupClass[] = ["exists"];
+
+/**
+ * `exists` 类的固定说明。
+ *
+ * 这一类每行的 `reason` 都是同一句（后端固定文案），逐行重复 141 遍毫无信息量，
+ * 折到组标题下面说一次即可。
+ */
+export const LEGACY_EXISTS_HINT =
+  "新库里已有内容一致的组，已跳过（幂等）；这一类不写入任何内容。";
+
+/** 一类分组的界面载体：分类 + 该类全部组（类内保持后端原顺序）。 */
+export interface LegacyClassBucket {
+  class: LegacyGroupClass;
+  label: string;
+  groups: LegacyGroupPreview[];
+}
+
+/**
+ * 按 [`LEGACY_CLASS_ORDER`] 把预览分组，空类不出现。
+ *
+ * 只做「分桶 + 丢弃空桶」，不排序类内顺序：类内的先后是后端的判断顺序，界面不重排。
+ */
+export function groupPreviewByClass(groups: LegacyGroupPreview[]): LegacyClassBucket[] {
+  const buckets = new Map<LegacyGroupClass, LegacyGroupPreview[]>();
+  for (const groupClass of LEGACY_CLASS_ORDER) {
+    buckets.set(groupClass, []);
+  }
+  for (const group of groups) {
+    // 后端将来加了新分类时不要静默丢掉这一组：未知类按「冲突」口径落到最后一类会误导，
+    // 因此这里显式只认四类，未知值忽略（前端 `LegacyGroupClass` 是四值联合，理论上不可达）。
+    const bucket = buckets.get(group.class);
+    if (!bucket) continue;
+    bucket.push(group);
+  }
+  return LEGACY_CLASS_ORDER.filter((groupClass) => (buckets.get(groupClass) ?? []).length > 0).map(
+    (groupClass) => ({
+      class: groupClass,
+      label: LEGACY_CLASS_LABEL[groupClass],
+      groups: buckets.get(groupClass) ?? [],
+    }),
+  );
+}
+
+/** 一类是否默认展开（由 [`LEGACY_CLASS_DEFAULT_COLLAPSED`] 决定）。 */
+export function classDefaultExpanded(groupClass: LegacyGroupClass): boolean {
+  return !LEGACY_CLASS_DEFAULT_COLLAPSED.includes(groupClass);
+}
+
+/** 按默认口径应当展开的分类（入参是已过滤空类的桶）。 */
+export function defaultExpandedClasses(
+  buckets: readonly LegacyClassBucket[],
+): LegacyGroupClass[] {
+  return buckets.filter((bucket) => classDefaultExpanded(bucket.class)).map((bucket) => bucket.class);
+}
+
+/**
+ * 组内限条数：默认只给前 [`LEGACY_GROUP_PAGE_SIZE`] 条，`showAll` 时全量。
+ *
+ * 返回 `hidden` 是为了让界面直接说清「还有多少没显示」（按钮文案是「显示全部 N 组」，
+ * N 取该类总数，不用再算一遍）。
+ */
+export function paginateGroups(
+  groups: readonly LegacyGroupPreview[],
+  showAll: boolean,
+): { visible: LegacyGroupPreview[]; hidden: number } {
+  if (showAll || groups.length <= LEGACY_GROUP_PAGE_SIZE) {
+    return { visible: [...groups], hidden: 0 };
+  }
+  return {
+    visible: groups.slice(0, LEGACY_GROUP_PAGE_SIZE),
+    hidden: groups.length - LEGACY_GROUP_PAGE_SIZE,
+  };
+}
+
