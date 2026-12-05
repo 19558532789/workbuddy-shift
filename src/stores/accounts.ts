@@ -375,12 +375,17 @@ async function loadCredits(accountIds: string[], options: LoadCreditOptions) {
       // 序号在**认领入池**时就发放（与改造前一致：按调用顺序，而不是按实际落网顺序）。
       // 因此并发池与抖动都不会改变「更晚发起优先」的语义——旧响应仍然照旧被丢弃。
       const seq = claimCreditRequest(id);
+      // 抖动在**每个请求发出前**单独采样、单独等待：只在批次开头等一次的话，批内那 3 个
+      // 仍然是同一瞬间齐发，峰值没被压下来（Q20 实测的正是这一点）。
+      // `0-0`（背靠背）时 `delayMs` 为 0，下面**不进 await**——请求在本拍就发出，
+      // 与改造前的 `Promise.all` 完全一致。
+      //
+      // 等待刻意放在**入池之前**：纯等待不占并发名额，否则「3 并发 × 每请求 400ms 抖动」
+      // 会把 50 个账号拖成 17 波 × 500ms ≈ 9s，抖动就从「打散落点」变成了「吞吐杀手」。
+      // 峰值仍由池兜住（同一瞬间真正在途的请求不超过偏好值）。
+      const delayMs = creditBatchJitterDelay(getCreditBatchJitter());
+      if (delayMs > 0) await creditBatchSleep(delayMs);
       return creditFetchLimiter.run(async () => {
-        // 抖动在**每个请求发出前**单独采样、单独等待：只在批次开头等一次的话，批内那 3 个
-        // 仍然是同一瞬间齐发，峰值没被压下来（Q20 实测的正是这一点）。
-        // `0-0`（背靠背）时 `delay` 为 0，这里**不进 await**，连一个宏任务都不多排。
-        const delayMs = creditBatchJitterDelay(getCreditBatchJitter());
-        if (delayMs > 0) await creditBatchSleep(delayMs);
         const result = await fetchCreditExpiry(id);
         creditInflight.delete(id);
         // 乱序保护：更晚发起的那次刷新已经认领了序号，本次响应已过期——连 `creditMap`
