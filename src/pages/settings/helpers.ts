@@ -200,18 +200,19 @@ export const CHECKIN_KEEPALIVE_DEFAULT_KEYS = [
   "keepalive_excluded_account_ids",
 ] as const;
 
-/** 轮换数字参数。 */
+/**
+ * 轮换数字参数（设置页可见、可改的那些）。
+ *
+ * R14 T22（2026-12-06）：`active_guard_minutes` 从**这张表**移除 → 设置页不再渲染它的
+ * 输入框、卡片级「恢复默认」也不再把它列为待改写字段。配置字段本身没有删：
+ * `AutoRotateConfig`、core 的保存白名单与设置包字段都保留（导出仍带、导入仍认），
+ * 只是前端不再提供旋钮；它仍随整份配置保存/回填，不会被这条改动抹掉。
+ */
 export const ROTATE_NUMBER_FIELDS = {
   check_interval_minutes: { label: "检查间隔", min: 1, max: 1440 },
   cooldown_minutes: { label: "切换冷却", min: 1, max: 1440 },
   min_gap_hours: { label: "到期差异阈值", min: 0, max: 720 },
   min_urgency_hours: { label: "到期紧迫阈值", min: 0, max: 720 },
-  /**
-   * Q21：`active_guard_minutes` 早就在配置、保存白名单与设置包里，前端一直没暴露
-   * （`ROTATE_NUMBER_FIELDS` 是唯一缺口）。范围 1–1440、默认 30 由后端下发，
-   * 这里只写边界，默认值一律取 `cfg.defaults`（前端不存第二份）。
-   */
-  active_guard_minutes: { label: "客户端活跃守卫", min: 1, max: 1440 },
   min_remaining_credits: { label: "最小剩余积分", min: 0 },
 } as const satisfies Record<string, NumberFieldSpec>;
 

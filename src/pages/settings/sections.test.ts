@@ -391,27 +391,29 @@ describe("设置页节注册表", () => {
   });
 
   /**
-   * Q21：四项原本「有但没暴露」的参数必须在设置页搜得到。
+   * Q21 的四项参数：三个前端偏好必须搜得到（用户根本不知道它们可配）。
    *
-   * 前三项（会话每页、积分刷新间隔、紧急窗口）此前是写死的前端常量，
-   * 用户根本不知道它们可配，所以「搜得到」是这一批改动的验收门槛之一；
-   * 第四项 `active_guard_minutes` 是补 UI，行标题直接进 `rows`。
+   * R14 T22（2026-12-06）修正：第四项 `active_guard_minutes` 已从 UI 下线，
+   * 它的行标题与口语词也一并从注册表移除——注册表里留着一个页面上不存在的行，
+   * 正是 Q3 治过的「搜得到卡、找不到那一行」漂移。这里改为**反向**断言：
+   * 搜索这个词必须 0 命中（用户不会看到一个点了没用的入口）。
    */
-  it("Q21 四项参数都能搜到：活跃守卫进轮换卡，三个前端偏好进外观卡", () => {
+  it("Q21 的三项前端偏好都能搜到；已下线的活跃守卫搜索 0 命中", () => {
     const ids = (query: string) => filterSections(SETTINGS_SECTIONS, query).map((s) => s.id);
-
-    expect(ids("客户端活跃守卫")).toEqual(["settings-auto-rotate"]);
-    expect(ids("守卫")).toContain("settings-auto-rotate");
-    expect(ids("active_guard_minutes")).toContain("settings-auto-rotate");
 
     for (const query of ["积分刷新间隔", "刷新间隔", "会话每页", "每页", "紧急窗口", "紧急"]) {
       expect(ids(query), `关键词「${query}」应命中外观卡`).toContain("settings-desktop-behavior");
     }
 
+    // T22：行标题与口语词都撤了，搜索不该再命中任何一张卡。
+    expect(ids("客户端活跃守卫")).toEqual([]);
+    expect(ids("客户端活跃")).toEqual([]);
+    expect(ids("active_guard_minutes")).toEqual([]);
+
     // 行标题必须真的登记在 `rows`（不是只靠 keywords 兜底）：`index.test.ts` 的渲染门禁
     // 会逐条比对「rows 是否出现在卡片渲染文本里」，这里锁住注册表这一侧。
     const rotate = SETTINGS_SECTIONS.find((section) => section.id === "settings-auto-rotate");
-    expect(rotate?.rows).toContain("客户端活跃守卫");
+    expect(rotate?.rows).not.toContain("客户端活跃守卫");
     const appearance = SETTINGS_SECTIONS.find((section) => section.id === "settings-desktop-behavior");
     for (const row of ["紧急窗口", "积分刷新间隔", "会话每页"]) {
       expect(appearance?.rows, `外观卡缺少行「${row}」`).toContain(row);

@@ -12,6 +12,7 @@ import {
   resolveNumberInput,
   validateProxyUrl,
 } from "./helpers";
+import type { AutoRotateConfig } from "@/lib/types";
 
 describe("settings helpers", () => {
   it("logLabel 映射签到结果文案与色调", () => {
@@ -103,7 +104,7 @@ describe("settings helpers", () => {
 });
 
 /**
- * Q22 字段级 / 卡片级恢复默认的纯逻辑：`active_guard_minutes` 的字段定义与差异比对。
+ * Q22 字段级 / 卡片级恢复默认的纯逻辑：字段定义与差异比对。
  *
  * 差异比对是确认框里「将被改写：检查间隔 15 → 5」那段文字的唯一来源，所以这里钉住
  * 三件事：只列真正会变的字段、后端没下发默认值的键不列、旧的卡片级恢复（整份回填）
@@ -113,26 +114,37 @@ describe("恢复默认的差异清单（defaultChanges）", () => {
   const FIELDS = [
     { key: "enabled", label: "启用自动轮换" },
     { key: "check_interval_minutes", label: "检查间隔" },
-    { key: "active_guard_minutes", label: "客户端活跃守卫" },
+    { key: "min_urgency_hours", label: "到期紧迫阈值" },
   ] as const;
 
-  it("Q21 的轮换守卫：范围 1–1440，label 与卡片渲染文字一致", () => {
-    expect(ROTATE_NUMBER_FIELDS.active_guard_minutes).toEqual({
-      label: "客户端活跃守卫",
-      min: 1,
-      max: 1440,
-    });
-    // 越界收敛与其它数字参数同一条路径（后端不做范围校验，前端必须先收敛）。
-    expect(resolveNumberInput("0", ROTATE_NUMBER_FIELDS.active_guard_minutes)).toBe(1);
-    expect(resolveNumberInput("1441", ROTATE_NUMBER_FIELDS.active_guard_minutes)).toBe(1440);
-    expect(resolveNumberInput("30", ROTATE_NUMBER_FIELDS.active_guard_minutes)).toBe(30);
+  /**
+   * R14 T22（2026-12-06）：`active_guard_minutes` 从设置页下线。
+   *
+   * 锁两件事：①它不再是「设置页可编辑的数字参数」（表里没有 → 不渲染输入框、
+   * 卡片级恢复默认也不列它）；②配置字段本身没删（`AutoRotateConfig` 里仍是必填数字，
+   * 导出设置包/旧包导入都不受影响）。删字段是兼容性破坏，删旋钮不是——这条用例把两者分开钉住。
+   */
+  it("T22：客户端活跃守卫已不在设置页参数表里，但配置字段仍保留", () => {
+    expect(Object.keys(ROTATE_NUMBER_FIELDS)).not.toContain("active_guard_minutes");
+
+    const config: AutoRotateConfig = {
+      enabled: true,
+      check_interval_minutes: 15,
+      cooldown_minutes: 120,
+      min_gap_hours: 24,
+      min_urgency_hours: 72,
+      active_guard_minutes: 30,
+      min_remaining_credits: 50,
+    };
+    // 配置字段仍是必填数字：前端不再暴露它，但读写配置时它必须还在。
+    expect(config.active_guard_minutes).toBe(30);
   });
 
   it("只列出真正会变的字段，顺序与入参一致，布尔按「开启 / 关闭」展示", () => {
     const changes = defaultChanges(
       FIELDS,
-      { enabled: false, check_interval_minutes: 15, active_guard_minutes: 30 },
-      { enabled: true, check_interval_minutes: 5, active_guard_minutes: 30 },
+      { enabled: false, check_interval_minutes: 15, min_urgency_hours: 72 },
+      { enabled: true, check_interval_minutes: 5, min_urgency_hours: 72 },
     );
     expect(changes).toEqual([
       { label: "启用自动轮换", from: "关闭", to: "开启" },

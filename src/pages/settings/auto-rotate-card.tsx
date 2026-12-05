@@ -29,7 +29,11 @@ import { useConfigAutosave } from "./use-config-autosave";
  * 本卡负责的「恢复默认」字段（Q22 卡片级确认要逐条列出）。
  *
  * 顺序与卡内行顺序一致：确认框读起来就是「从上到下这几行会变」。
- * 只列本卡真正写回的键（`enabled` + 六个数字），凭据 / 日志 / 状态不在这里。
+ * 只列本卡真正写回的键（`enabled` + 五个数字），凭据 / 日志 / 状态不在这里。
+ *
+ * R14 T22（2026-12-06）：`active_guard_minutes` 从 UI 下线（不再渲染、不再进本清单）。
+ * 配置字段本身、保存白名单与设置包字段全部保留——旧配置包仍能导入，前端只是不再提供
+ * 这个旋钮；`defaults` 里的该字段仍随整份配置回填（恢复默认照旧把它写回出厂值）。
  */
 const ROTATE_DEFAULT_FIELDS = [
   { key: "enabled", label: "启用自动轮换" },
@@ -37,7 +41,6 @@ const ROTATE_DEFAULT_FIELDS = [
   { key: "cooldown_minutes", label: "切换冷却" },
   { key: "min_gap_hours", label: "到期差异阈值" },
   { key: "min_urgency_hours", label: "到期紧迫阈值" },
-  { key: "active_guard_minutes", label: "客户端活跃守卫" },
   { key: "min_remaining_credits", label: "最小剩余积分" },
 ] as const satisfies readonly DefaultFieldSpec[];
 
@@ -244,22 +247,6 @@ export function AutoRotateCard() {
                   defaultValue={cfg.defaults?.min_urgency_hours}
                   disabled={autosave.saving}
                 />
-                {/*
-                  Q21：`active_guard_minutes` 一直在配置与设置包里，只是没有 UI。
-                  文案必须说清两件事：①它是「检测到客户端活跃就放弃本次轮换」的窗口；
-                  ②容器 / WebUI 下没有桌面客户端可检测，该判定恒为未运行。
-                */}
-                <NumberSettingRow
-                  className={PANEL_ROW}
-                  id="ar-guard"
-                  spec={ROTATE_NUMBER_FIELDS.active_guard_minutes}
-                  description="分钟；切号前在该时间内检测到客户端活跃就放弃本次轮换。容器 / WebUI 下没有桌面客户端，该检测恒为未运行。"
-                  value={autosave.numDraft.active_guard_minutes ?? String(cfg.active_guard_minutes)}
-                  onChange={(text) => autosave.onNumberChange("active_guard_minutes", text)}
-                  onCommit={(raw, successTitle) => autosave.onNumberCommit("active_guard_minutes", raw, successTitle)}
-                  defaultValue={cfg.defaults?.active_guard_minutes}
-                  disabled={autosave.saving}
-                />
                 <NumberSettingRow
                   className={cn(PANEL_ROW, "border-b-0")}
                   id="ar-min"
@@ -271,12 +258,17 @@ export function AutoRotateCard() {
                   defaultValue={cfg.defaults?.min_remaining_credits}
                   disabled={autosave.saving}
                 />
+                {/*
+                  R14 T22（2026-12-06）：`active_guard_minutes` 的输入框已下线。
+                  字段本身仍留在配置、保存白名单与设置包里（导出设置包照样带它、旧包照样能导入），
+                  设置页只是不再提供这个旋钮——容器 / WebUI 形态下「客户端活跃」恒为未运行，
+                  摆出来只会让用户以为调它能影响切号时机。
+                */}
                 <p className="pt-1 text-[13px] leading-5 text-muted-foreground">
                   切换时机：目标账号剩余到期时间少于「紧迫阈值」且比当前账号早超过「差异阈值」，且目标剩余积分不低于「最小剩余积分」。检测到有 CodeBuddy CLI 会话在运行时，本次轮换会跳过并在当日最多提示 5 次；重启 CLI 后新账号才会生效。
-                  「客户端活跃守卫」控制的就是这段「检测到活跃」的时间窗口，默认 30 分钟（即推荐值）；它随配置保存、也进设置包，容器 / WebUI 形态下「客户端活跃」恒为否。
                 </p>
                 <RestoreDefaultsRow
-                  description="把检查间隔、切换冷却、活跃守卫与各阈值恢复为出厂默认。"
+                  description="把检查间隔、切换冷却与各阈值恢复为出厂默认。"
                   disabled={autosave.saving || !cfg.defaults}
                   onRestore={restoreDefaults}
                   changes={defaultChanges(ROTATE_DEFAULT_FIELDS, cfg, cfg.defaults)}

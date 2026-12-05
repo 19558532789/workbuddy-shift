@@ -326,22 +326,20 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
     id: "settings-auto-rotate",
     title: "CodeBuddy CLI 自动轮换",
     group: "automation",
-    // 「客户端活跃守卫」是 Q21 补上的 UI（`active_guard_minutes` 早就在配置与设置包里，
-    // 只是 `ROTATE_NUMBER_FIELDS` 漏了这一项）；行标题必须与卡片渲染的 label 逐字一致。
+    // R14 T22（2026-12-06）：「客户端活跃守卫」行从 UI 下线，`rows` 与 `keywords` 同步移除
+    // ——注册表里留着一个页面上不存在的行，就是 Q3 治过的那种「搜得到卡、找不到行」。
+    // 配置字段 `active_guard_minutes` 与设置包字段都保留（旧设置包仍能导入），只是没有入口。
     rows: [
       "启用自动轮换",
       "检查间隔",
       "切换冷却",
       "到期差异阈值",
       "到期紧迫阈值",
-      "客户端活跃守卫",
       "最小剩余积分",
       "轮换日志",
     ],
     keywords: [
       "轮换", "切换", "cli", "到期", "积分", "恢复默认",
-      // Q21：`active_guard_minutes` 的口语写法（用户会搜「守卫」「活跃」「客户端」）。
-      "守卫", "活跃", "客户端活跃", "guard", "active_guard_minutes",
       // 按钮文案（Q3）：「立即检查一次」。
       "立即检查一次", "检查一次",
     ],
