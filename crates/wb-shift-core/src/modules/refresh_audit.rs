@@ -136,9 +136,21 @@ pub fn record(account: &Value, fields: RefreshAuditFields) {
     let _ = record_at(&store_dir(), &entry);
 }
 
-/// `hop` 的唯一收敛点：按字符截断到 [`REFRESH_AUDIT_HOP_LIMIT`]。
+/// `hop` 的唯一收敛点：**先去掉 query / fragment，再按字符截断**到
+/// [`REFRESH_AUDIT_HOP_LIMIT`]；去完为空则整字段省略。
+///
+/// 顺序不能反：`/x?token=SECRET` 只有 15 个字符，靠 `take(32)` 是挡不住的——今天 5 个
+/// 调用点都传 `&'static str` 受控标签，但将来若有人把带 query 的 URL 传进来，凭据参数
+/// 会原样落进审计 JSONL。审计行只允许受控枚举与数字，所以这里两道都做。
 fn trim_hop(hop: Option<String>) -> Option<String> {
-    hop.map(|hop| hop.chars().take(REFRESH_AUDIT_HOP_LIMIT).collect())
+    let bare = hop?
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let trimmed: String = bare.chars().take(REFRESH_AUDIT_HOP_LIMIT).collect();
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 pub(crate) fn record_at(root: &Path, entry: &RefreshAuditEntry) -> io::Result<()> {
@@ -348,6 +360,8 @@ mod tests {
             "/activity/growth/buddy/travel/status?token=SECRET-VALUE".to_string(),
         ))
         .expect("hop 非空");
+        // 去掉 query 后仍有 36 字符，所以这里同时验证第二道闸（截断）。
+        assert_eq!(trimmed, "/activity/growth/buddy/travel/st");
         assert_eq!(trimmed.chars().count(), REFRESH_AUDIT_HOP_LIMIT);
         assert!(!trimmed.contains("SECRET-VALUE"));
         assert_eq!(
@@ -369,6 +383,57 @@ mod tests {
         let hop = row["hop"].as_str().expect("hop 必须是字符串");
         assert!(!hop.contains("SECRET-VALUE"), "{row}");
         assert!(hop.chars().count() <= REFRESH_AUDIT_HOP_LIMIT, "{row}");
+    }
+
+    /// 短 query 靠的是「去 query」，不是「截断长度」：`/x?t=SECRET` 只有 15 字符，
+    /// `take(32)` 完全挡不住，必须整段砍掉。
+    #[test]
+    fn hop_short_query_is_stripped_not_merely_truncated() {
+        assert_eq!(
+            trim_hop(Some("/x?t=SECRET".to_string())),
+            Some("/x".to_string())
+        );
+        assert_eq!(
+            trim_hop(Some("/x#frag-SECRET".to_string())),
+            Some("/x".to_string())
+        );
+        // query 里带 `?`/`#` 之外的敏感键也一样整段丢掉。
+        assert_eq!(
+            trim_hop(Some(
+                "/billing/meter/summary?access_token=SECRET&x=1".to_string()
+            )),
+            Some("/billing/meter/summary".to_string())
+        );
+        // 去完是空串 ⇒ 整字段省略（不写一个空 hop 进审计）。
+        assert_eq!(trim_hop(Some("?only-query=SECRET".to_string())), None);
+        assert_eq!(trim_hop(Some("   ".to_string())), None);
+        assert_eq!(trim_hop(Some("".to_string())), None);
+        // 无 query 的受控标签逐字保留（与 5 个真实调用点一致）。
+        for label in [
+            "config",
+            "status",
+            "dispatch",
+            "claim",
+            "summary",
+            "paid_packages",
+            "free_packages",
+            "legacy_resource",
+            "enterprise_usage",
+        ] {
+            assert_eq!(trim_hop(Some(label.to_string())), Some(label.to_string()));
+        }
+
+        // 落盘同样看不到 query（entry 层再确认一次）。
+        let root = temp_root("hop-strip");
+        let mut entry = entry(3);
+        entry.outcome = "gateway_rejected".to_string();
+        entry.hop = trim_hop(Some("/x?t=SECRET".to_string()));
+        record_at(&root, &entry).expect("写审计行");
+        let row: Value = serde_json::from_str(
+            &read_lines(&root.join(REFRESH_AUDIT_FILE_NAME)).expect("读审计")[0],
+        )
+        .expect("解析审计行");
+        assert_eq!(row["hop"], serde_json::json!("/x"), "{row}");
     }
 
     #[test]
