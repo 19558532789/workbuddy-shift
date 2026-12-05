@@ -17,8 +17,7 @@ import { cn } from "@/lib/utils";
 
 import type { WbVariant } from "@/lib/types";
 
-import { keepaliveButtonState, refreshActionCopy } from "../keepalive-cooldown";
-import { KEEPALIVE_CLICK_COOLDOWN_MS } from "../keepalive-now-result";
+import { clickCooldownSeconds, keepaliveButtonState, refreshActionCopy } from "../keepalive-cooldown";
 import { type SortKey, type SortState } from "../ordering";
 
 interface Props {
@@ -197,7 +196,8 @@ export function AccountListToolbar({
    */
   useEffect(() => {
     if (!keepaliveBusy) return;
-    setCooldownSeconds(KEEPALIVE_CLICK_COOLDOWN_MS);
+    // 状态是**秒**：毫秒常量必须换算（否则按钮会显示「续期（30000 秒）」，见 clickCooldownSeconds）。
+    setCooldownSeconds(clickCooldownSeconds());
   }, [keepaliveBusy]);
 
   const keepaliveButton = keepaliveButtonState({

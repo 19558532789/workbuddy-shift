@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { keepaliveButtonState, refreshActionCopy } from "./keepalive-cooldown";
+import { KEEPALIVE_CLICK_COOLDOWN_MS } from "./keepalive-now-result";
+import { clickCooldownSeconds, keepaliveButtonState, refreshActionCopy } from "./keepalive-cooldown";
 
 /**
  * R14 T18：冷却从「请求发出」开始，打开/取消确认框都不进入冷却。
@@ -56,6 +57,29 @@ describe("keepaliveButtonState：续期按钮的冷却状态机", () => {
     expect(cooling.disabled).toBe(true);
     expect(cooling.label).toBe("续期（17 秒）");
     expect(cooling.ariaLabel).toBe("续期：17 秒后可再次点击");
+  });
+});
+
+describe("clickCooldownSeconds：毫秒常量 → 秒状态", () => {
+  /**
+   * R14 实机复核抓到的真实缺陷（commit 77297b50）：组件把 `KEEPALIVE_CLICK_COOLDOWN_MS`
+   * （30_000**毫秒**）直接写进按**秒**走钟的状态，按钮于是显示「续期（30000 秒）」，
+   * 可点时间被推迟到 8 小时后。这条用例把单位换算钉在纯函数上，组件只负责调用。
+   */
+  it("默认取 KEEPALIVE_CLICK_COOLDOWN_MS，换算结果是 30 秒（不是 30000）", () => {
+    expect(clickCooldownSeconds()).toBe(30);
+    expect(clickCooldownSeconds(KEEPALIVE_CLICK_COOLDOWN_MS)).toBe(30);
+  });
+
+  it("非法 / 非正数按 0 处理，不会把按钮永久置于冷却", () => {
+    expect(clickCooldownSeconds(Number.NaN)).toBe(0);
+    expect(clickCooldownSeconds(0)).toBe(0);
+    expect(clickCooldownSeconds(-1_000)).toBe(0);
+  });
+
+  it("不足 1 秒的零头向上取整，避免显示「0 秒」却还被禁用", () => {
+    expect(clickCooldownSeconds(1)).toBe(1);
+    expect(clickCooldownSeconds(29_500)).toBe(30);
   });
 });
 

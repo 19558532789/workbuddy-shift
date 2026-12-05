@@ -16,6 +16,8 @@
  * 说「续期中…」而不是「N 秒后可再点」——后者会让用户以为请求已经结束。
  */
 
+import { KEEPALIVE_CLICK_COOLDOWN_MS } from "./keepalive-now-result";
+
 export type KeepaliveButtonPhase = "idle" | "running" | "cooling";
 
 export interface KeepaliveButtonInput {
@@ -74,4 +76,19 @@ export function refreshActionCopy(variant: "cn" | "ai"): {
   return variant === "cn"
     ? { visibleLabel: "签到并刷新", successTitle: "已签到并刷新" }
     : { visibleLabel: "刷新积分", successTitle: "积分已刷新" };
+}
+
+/**
+ * 冷却状态的**秒**口径（R14 T18 收尾）。
+ *
+ * 状态机按「秒」走钟（每秒 `-1`，文案写 `N 秒后可再次点击`），而冷却时长常量
+ * `KEEPALIVE_CLICK_COOLDOWN_MS` 是毫秒。commit 77297b50 直接把毫秒写进秒状态，
+ * 实机结果是按钮显示「续期（30000 秒）」、可点时间被推迟到 8 小时后（R14 现场复核发现）。
+ *
+ * 换算只在这里做一次，组件只负责 `setCooldownSeconds(clickCooldownSeconds())`：
+ * 之后无论是调时长还是改文案，单位都只有一个来源。
+ */
+export function clickCooldownSeconds(totalMs: number = KEEPALIVE_CLICK_COOLDOWN_MS): number {
+  if (!Number.isFinite(totalMs) || totalMs <= 0) return 0;
+  return Math.ceil(totalMs / 1000);
 }
