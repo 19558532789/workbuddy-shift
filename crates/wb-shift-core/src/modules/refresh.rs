@@ -992,11 +992,17 @@ fn refresh_failure_reason(failure: RefreshFailure, resp: &Value) -> String {
 // R5-08 A：标记的读写（纯内存，落盘由调用方负责）
 // ---------------------------------------------------------------------------
 
-/// 「需重新登录」标记的全部字段。
+/// 「需重新登录」标记的全部字段（**测试期别名**）。
 ///
-/// Q24 收口后清单**只定义在** `account::RELOGIN_STATE_FIELDS`：它与
-/// `account::LOCAL_ACCOUNT_FIELDS`（本地字段继承白名单）必须逐键对齐，
-/// 两份清单分开维护必然漂移（漏一个键 = 那个键被官方重采删掉、或续期成功后复活）。
+/// Q24 收口后清单的**实义定义**只有一处：`account::RELOGIN_STATE_FIELDS`
+/// （`account::clear_relogin_state` 按它逐个清，`account::LOCAL_ACCOUNT_FIELDS` 按它对齐）。
+/// 生产代码不再需要在本模块复述一遍，所以这里是 `cfg(test)` 别名：
+/// 保留它只为让本模块的用例仍然写 `for key in RELOGIN_FIELDS`，而不是各自手抄六个键名
+/// （抄漏一个键的用例会「全过」但什么也没断言）。
+///
+/// 不加 `cfg(test)` 会得到一条 `dead_code` 警告 —— 只在 `cargo build` 可见，
+/// `cargo check --all-targets` 因为编译了测试模块而看不到它。
+#[cfg(test)]
 const RELOGIN_FIELDS: [&str; 6] = crate::modules::account::RELOGIN_STATE_FIELDS;
 
 /// 暂时失败的诊断字段（不属于标记，清标记时一并清掉）。
