@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
  * 账号 store 里**积分取数**的行为测试。
@@ -39,7 +39,46 @@ vi.mock("@/lib/stats-cache", () => ({
 
 import type { CreditExpiry } from "@/lib/types";
 
+import { CreditBatchConcurrencyPreference, CreditBatchJitterPreference } from "@/lib/credit-batch";
+
 import { useAccountsStore } from "./accounts";
+
+/**
+ * 假 `localStorage`：批量刷新的并发数与抖动是 `persisted-preference` 偏好，
+ * node 环境没有浏览器存储 → `readPreference` 会一直回退默认值（抖动 200–600 ms），
+ * 那么既有用例里「两次 `refreshCredits` 立刻各发一个请求」这类**同步断言**就会因为
+ * 请求被抖动推迟而失败。所以这里注入一份可写的假存储，默认把抖动钉成 `0-0`
+ * （= 背靠背），需要抖动的用例再自己把区间改大。
+ */
+const preferenceStore = new Map<string, string>();
+
+const fakeLocalStorage = {
+  getItem: (key: string) => preferenceStore.get(key) ?? null,
+  setItem: (key: string, val: string) => {
+    preferenceStore.set(key, String(val));
+  },
+  removeItem: (key: string) => {
+    preferenceStore.delete(key);
+  },
+  clear: () => preferenceStore.clear(),
+  get length() {
+    return preferenceStore.size;
+  },
+  key: (index: number) => Array.from(preferenceStore.keys())[index] ?? null,
+};
+
+const originalLocalStorage = globalThis.localStorage;
+const originalWindow = globalThis.window;
+
+/** 抖动偏好写回默认 200–600 ms（需要观察抖动的用例用）；`0-0` 即背靠背不等待。 */
+function setBatchJitter(raw: string): void {
+  preferenceStore.set(CreditBatchJitterPreference.key, raw);
+}
+
+/** 并发数偏好；默认 3，与出厂值一致。 */
+function setBatchConcurrency(value: number): void {
+  preferenceStore.set(CreditBatchConcurrencyPreference.key, String(value));
+}
 
 /** 手写 deferred：用来制造「在途」与「乱序完成」。 */
 function createDeferred<T>(): {
@@ -63,6 +102,12 @@ function creditOk(remaining: number): CreditExpiry {
 beforeEach(() => {
   // 先还原上一次用例里对 `Date.now` 的改写（避免时间戳跨用例泄漏），再重置 mock 行为。
   vi.restoreAllMocks();
+  // 偏好存储：抖动默认 `0-0`（背靠背），并发数默认 3。需要抖动的用例自己改。
+  preferenceStore.clear();
+  setBatchJitter("0-0");
+  setBatchConcurrency(3);
+  Object.defineProperty(globalThis, "localStorage", { value: fakeLocalStorage, writable: true, configurable: true });
+  Object.defineProperty(globalThis, "window", { value: new EventTarget(), writable: true, configurable: true });
   mocks.getStatus.mockReset();
   mocks.getAccounts.mockReset();
   mocks.getCreditExpiry.mockReset();
@@ -81,6 +126,20 @@ beforeEach(() => {
     creditFailureMap: {},
     refreshingCredits: false,
     lastCreditRefreshAt: 0,
+  });
+});
+
+afterEach(() => {
+  // 还原 node 环境（这些全局是 `beforeEach` 为了读偏好而临时注入的）。
+  Object.defineProperty(globalThis, "localStorage", {
+    value: originalLocalStorage,
+    writable: true,
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, "window", {
+    value: originalWindow,
+    writable: true,
+    configurable: true,
   });
 });
 

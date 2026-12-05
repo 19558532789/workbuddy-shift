@@ -3,6 +3,17 @@ import { CardContent } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import {
+  CREDIT_BATCH_CONCURRENCY_OPTIONS,
+  CREDIT_BATCH_JITTER_OPTIONS,
+  DEFAULT_CREDIT_BATCH_CONCURRENCY,
+  DEFAULT_CREDIT_BATCH_JITTER,
+  creditBatchConcurrencyLabel,
+  creditBatchJitterKey,
+  creditBatchJitterLabel,
+  useCreditBatchConcurrencyState,
+  useCreditBatchJitterState,
+} from "@/lib/credit-batch";
+import {
   CREDIT_REFRESH_INTERVAL_OPTIONS,
   useCreditRefreshIntervalState,
   type CreditRefreshInterval,
@@ -46,12 +57,18 @@ function urgentWindowLabel(value: UrgentWindowDays): string {
  * Q21 新增的三行（积分刷新间隔、会话每页、紧急窗口）此前都是写死的前端常量：
  * 30 分钟、8 条、24 小时。它们不影响任何后端契约，只存在 localStorage，
  * 因此这里直接读写偏好而不是走配置保存链——保存即时生效，没有「保存失败」这条路径。
+ *
+ * Q20 又在这一卡（就在「积分刷新间隔」下面）加了两行「批量刷新并发数 / 批量刷新抖动区间」：
+ * 它们与该间隔是同一件事的三个面（多久刷一次 → 一次刷几个 → 相邻两个之间隔多久），
+ * 分开摆会让用户以为「刷新并发」是另一个功能。两行同样只写 localStorage，即时生效。
  */
 export function AppearanceContent() {
   const [theme, setTheme] = useState<ThemePreference>(getThemePreference);
   const sessionsNavEnabled = useSessionsNavEnabled();
   const [creditPalette, setCreditPalette] = useCreditBarPaletteState();
   const [creditInterval, setCreditInterval] = useCreditRefreshIntervalState();
+  const [creditConcurrency, setCreditConcurrency] = useCreditBatchConcurrencyState();
+  const [creditJitter, setCreditJitter] = useCreditBatchJitterState();
   const [sessionPageSize, setSessionPageSize] = useSessionPageSizeState();
   const [urgentWindowDays, setUrgentWindowDays] = useUrgentWindowDaysState();
 
@@ -71,6 +88,22 @@ export function AppearanceContent() {
     else if (value === "10") setCreditInterval(10);
     else if (value === "30") setCreditInterval(30);
     else if (value === "60") setCreditInterval(60);
+  }
+
+  /**
+   * 批量刷新的两个旋钮（Q20）都从选项表里反查，而不是把字符串 `as` 成字面量联合：
+   * 选项表是唯一真源，将来加档位只改 `credit-batch.ts` 一处。
+   */
+  function onCreditConcurrencyChange(value: string) {
+    const option = CREDIT_BATCH_CONCURRENCY_OPTIONS.find((entry) => String(entry) === value);
+    if (option !== undefined) setCreditConcurrency(option);
+  }
+
+  function onCreditJitterChange(value: string) {
+    const option = CREDIT_BATCH_JITTER_OPTIONS.find(
+      (entry) => creditBatchJitterKey(entry) === value,
+    );
+    if (option !== undefined) setCreditJitter(option);
   }
 
   function onSessionPageSizeChange(value: string) {
@@ -160,6 +193,59 @@ export function AppearanceContent() {
               {CREDIT_REFRESH_INTERVAL_OPTIONS.map((option) => (
                 <SelectItem key={String(option)} value={String(option)}>
                   {creditIntervalLabel(option)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </SettingsFieldRow>
+        <SettingsFieldRow
+          label="批量刷新并发数"
+          description="同时发出的积分查询请求上限（默认 3 个并发，即推荐值）。越低越慢越保守：1 表示严格一个一个发，接口与网络压力最小；调高能把一批账号刷得更快，但峰值也更高。"
+          htmlFor="appearance-credit-batch-concurrency"
+        >
+          <Select value={String(creditConcurrency)} onValueChange={onCreditConcurrencyChange}>
+            <SelectTrigger
+              id="appearance-credit-batch-concurrency"
+              size="sm"
+              className="w-full sm:w-40"
+              aria-label="批量刷新并发数"
+            >
+              <SelectValue>{creditBatchConcurrencyLabel(creditConcurrency)}</SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              {CREDIT_BATCH_CONCURRENCY_OPTIONS.map((option) => (
+                <SelectItem key={String(option)} value={String(option)}>
+                  {creditBatchConcurrencyLabel(option)}
+                  {option === DEFAULT_CREDIT_BATCH_CONCURRENCY ? "（默认）" : ""}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </SettingsFieldRow>
+        <SettingsFieldRow
+          label="批量刷新抖动区间"
+          description="每个请求发出前随机等待的区间（默认 200–600 ms，即推荐值）。抖动把请求打散到不同瞬间，避免同一毫秒齐发；选 0 ms 就是背靠背、完全不等待。压峰值靠并发数，抖动只负责打散落点。"
+          htmlFor="appearance-credit-batch-jitter"
+        >
+          <Select
+            value={creditBatchJitterKey(creditJitter)}
+            onValueChange={onCreditJitterChange}
+          >
+            <SelectTrigger
+              id="appearance-credit-batch-jitter"
+              size="sm"
+              className="w-full sm:w-40"
+              aria-label="批量刷新抖动区间"
+            >
+              <SelectValue>{creditBatchJitterLabel(creditJitter)}</SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              {CREDIT_BATCH_JITTER_OPTIONS.map((option) => (
+                <SelectItem key={creditBatchJitterKey(option)} value={creditBatchJitterKey(option)}>
+                  {creditBatchJitterLabel(option)}
+                  {creditBatchJitterKey(option) === creditBatchJitterKey(DEFAULT_CREDIT_BATCH_JITTER)
+                    ? "（默认）"
+                    : ""}
                 </SelectItem>
               ))}
             </SelectContent>

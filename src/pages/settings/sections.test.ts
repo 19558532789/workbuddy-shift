@@ -422,6 +422,33 @@ describe("设置页节注册表", () => {
   });
 
   /**
+   * Q20：批量刷新的并发数与抖动也是**外观卡里的两行**（紧随「积分刷新间隔」）。
+   *
+   * 为什么必须同卡：它与刷新间隔是同一件事的三个面（多久刷一次 → 一次刷几个 → 相邻两个
+   * 之间隔多久）。分开放会让用户以为「刷新并发」是另一个功能，而它其实是那个间隔的补丁。
+   * 行标题必须逐字进 `rows`（渲染门禁在 `index.test.ts` 逐条比对），搜索词进 `keywords`。
+   */
+  it("Q20 并发/抖动两行在「外观与交互」卡里，且「并发/抖动/频率」能搜到", () => {
+    const ids = (query: string) => filterSections(SETTINGS_SECTIONS, query).map((s) => s.id);
+    for (const query of ["批量刷新", "并发", "并发数", "抖动", "抖动区间", "频率", "背靠背"]) {
+      expect(ids(query), `关键词「${query}」应命中外观卡`).toContain("settings-desktop-behavior");
+    }
+
+    const appearance = SETTINGS_SECTIONS.find((section) => section.id === "settings-desktop-behavior");
+    const segment = appearance?.segments?.find((entry) => entry.id === "settings-appearance");
+    for (const row of ["批量刷新并发数", "批量刷新抖动区间"]) {
+      expect(appearance?.rows, `外观卡缺少行「${row}」`).toContain(row);
+      expect(segment?.rows, `外观段缺少行「${row}」`).toContain(row);
+    }
+    // 顺序与卡片渲染一致：紧跟「积分刷新间隔」。
+    const refreshAt = appearance?.rows.indexOf("积分刷新间隔") ?? -1;
+    expect(appearance?.rows.slice(refreshAt + 1, refreshAt + 3)).toEqual([
+      "批量刷新并发数",
+      "批量刷新抖动区间",
+    ]);
+  });
+
+  /**
    * Q22：全局恢复是**追加的独立节**（`settings-reset-all`）。
    *
    * 三条约束：分组在「数据与日志」（低频、破坏性维护动作）、演示模式不渲染（会写真实配置）、

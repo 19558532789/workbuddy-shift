@@ -5,6 +5,13 @@ import {
   creditRetryAt,
   type CreditFailureKind,
 } from "@/lib/api/credit-failure";
+import {
+  createConcurrencyLimiter,
+  creditBatchJitterDelay,
+  creditBatchSleep,
+  getCreditBatchConcurrency,
+  getCreditBatchJitter,
+} from "@/lib/credit-batch";
 import { invalidateCreditStatisticsCache } from "@/lib/stats-cache";
 import { DEFAULT_VARIANT, normalizeVariant } from "@/lib/variant";
 import type {
@@ -20,6 +27,17 @@ import type {
 
 /** In-flight credit fetches, shared so a remount does not start a second round. */
 const creditInflight = new Set<string>();
+/**
+ * 全局在途积分请求的**并发池**（Q20）。
+ *
+ * 放在模块级而不是 `loadCredits` 里现造：手动刷新、静默轮询、失败退避重试三条入口都会
+ * 走到 `loadCredits`，池若每次新建，「3 并发」就变成「3 × 同时在跑的路数」——手动刷新
+ * 撞上定时轮询时峰值立刻翻倍。共用一份才是真正的峰值上限。
+ *
+ * 名额按需读偏好（`createConcurrencyLimiter` 每次取名额都调 `getCreditBatchConcurrency`）：
+ * 设置页把并发从 3 改成 1，已经在途的不打断，新排队立刻按新值走，不需要重载页面。
+ */
+const creditFetchLimiter = createConcurrencyLimiter(getCreditBatchConcurrency);
 /**
  * 每个账号「最近一次发起」的积分取数序号。
  *
@@ -354,37 +372,46 @@ async function loadCredits(accountIds: string[], options: LoadCreditOptions) {
 
   await Promise.all(
     toFetch.map(async (id) => {
+      // 序号在**认领入池**时就发放（与改造前一致：按调用顺序，而不是按实际落网顺序）。
+      // 因此并发池与抖动都不会改变「更晚发起优先」的语义——旧响应仍然照旧被丢弃。
       const seq = claimCreditRequest(id);
-      const result = await fetchCreditExpiry(id);
-      creditInflight.delete(id);
-      // 乱序保护：更晚发起的那次刷新已经认领了序号，本次响应已过期——连 `creditMap`
-      // 都不能覆盖（数据整体换了一份），直接丢弃。
-      if (!isLatestCreditRequest(id, seq)) return;
-      const finishedAt = Date.now();
-      useAccountsStore.setState((s) => {
-        const failure = nextCreditFailure(
-          s.creditFailureMap[id],
-          result,
-          finishedAt,
-          options.resetBackoff === true,
-          id,
-        );
-        return {
-          // 失败**不写** `creditMap`：那里只存最后一次成功结果，卡片才能继续显示旧数字。
-          creditMap: result.ok ? { ...s.creditMap, [id]: result } : s.creditMap,
-          // 只有**成功**才推进「最近一次采集时间」：`creditUpdatedAtMap` 是积分页头部
-          // 「当前数据更新于」的候选来源，失败也写会把「上次失败尝试的时刻」冒充成数据
-          // 更新时间，而且一次失败会覆盖掉前一次成功的时间。
-          // 失败时**保留**上一次成功时间（不清空）：历史成功时间仍然可读。
-          creditUpdatedAtMap: result.ok
-            ? { ...s.creditUpdatedAtMap, [id]: finishedAt }
-            : s.creditUpdatedAtMap,
-          // 失败态单独一张表：归类文案 + 连续次数 + 下次重试时刻（Q17）。
-          creditFailureMap: failure
-            ? { ...s.creditFailureMap, [id]: failure }
-            : omitFailure(s.creditFailureMap, id),
-          creditLoadingMap: silent ? s.creditLoadingMap : { ...s.creditLoadingMap, [id]: false },
-        };
+      return creditFetchLimiter.run(async () => {
+        // 抖动在**每个请求发出前**单独采样、单独等待：只在批次开头等一次的话，批内那 3 个
+        // 仍然是同一瞬间齐发，峰值没被压下来（Q20 实测的正是这一点）。
+        // `0-0`（背靠背）时 `delay` 为 0，这里**不进 await**，连一个宏任务都不多排。
+        const delayMs = creditBatchJitterDelay(getCreditBatchJitter());
+        if (delayMs > 0) await creditBatchSleep(delayMs);
+        const result = await fetchCreditExpiry(id);
+        creditInflight.delete(id);
+        // 乱序保护：更晚发起的那次刷新已经认领了序号，本次响应已过期——连 `creditMap`
+        // 都不能覆盖（数据整体换了一份），直接丢弃。
+        if (!isLatestCreditRequest(id, seq)) return;
+        const finishedAt = Date.now();
+        useAccountsStore.setState((s) => {
+          const failure = nextCreditFailure(
+            s.creditFailureMap[id],
+            result,
+            finishedAt,
+            options.resetBackoff === true,
+            id,
+          );
+          return {
+            // 失败**不写** `creditMap`：那里只存最后一次成功结果，卡片才能继续显示旧数字。
+            creditMap: result.ok ? { ...s.creditMap, [id]: result } : s.creditMap,
+            // 只有**成功**才推进「最近一次采集时间」：`creditUpdatedAtMap` 是积分页头部
+            // 「当前数据更新于」的候选来源，失败也写会把「上次失败尝试的时刻」冒充成数据
+            // 更新时间，而且一次失败会覆盖掉前一次成功的时间。
+            // 失败时**保留**上一次成功时间（不清空）：历史成功时间仍然可读。
+            creditUpdatedAtMap: result.ok
+              ? { ...s.creditUpdatedAtMap, [id]: finishedAt }
+              : s.creditUpdatedAtMap,
+            // 失败态单独一张表：归类文案 + 连续次数 + 下次重试时刻（Q17）。
+            creditFailureMap: failure
+              ? { ...s.creditFailureMap, [id]: failure }
+              : omitFailure(s.creditFailureMap, id),
+            creditLoadingMap: silent ? s.creditLoadingMap : { ...s.creditLoadingMap, [id]: false },
+          };
+        });
       });
     }),
   );
