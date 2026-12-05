@@ -289,8 +289,17 @@ describe("设置页节注册表", () => {
     expect(keepalive.group).toBe("automation");
     // 与签到卡一致：读写真实账号配置，演示模式没有后端。
     expect(keepalive.availability).toBe("not-demo");
-    // 行标题必须与「保活与续期」卡渲染的三行逐字一致（渲染门禁在 index.test.ts）。
-    expect(keepalive.rows).toEqual(["保活阈值", "续期间隔", "惰性刷新"]);
+    // 行标题必须与「保活与续期」卡渲染的行逐字一致、顺序也一致（渲染门禁在 index.test.ts）。
+    // Q1 补齐了主旋钮（保活频率 / 仅在临期时续期 / 分摊天数），Q5 加了参与保活的名单。
+    expect(keepalive.rows).toEqual([
+      "保活频率",
+      "续期间隔",
+      "仅在临期时续期",
+      "保活阈值",
+      "分摊天数",
+      "惰性刷新",
+      "参与保活的账号",
+    ]);
     // 已发布的深链 id 一个都不能改名：签到卡还在，保活卡是**追加**。
     expect(ids).toContain("settings-auto-checkin");
   });

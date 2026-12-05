@@ -65,11 +65,21 @@ export function CheckinConfigScope({ children }: { children: ReactNode }) {
     saveErrorMessage: "自动签到设置保存失败",
     numberFields: CHECKIN_NUMBER_FIELDS,
     enabledSuccessTitles: { on: "自动签到已开启", off: "自动签到已关闭" },
-    // 落盘值回填显示：保留半填 / 非法时间段草稿，那是刻意不落盘的本地状态。
-    mergeAdopted: (saved, draft) =>
-      draft && checkinWindowIssue(draft.checkin_start, draft.checkin_end) !== null
-        ? { ...saved, checkin_start: draft.checkin_start, checkin_end: draft.checkin_end }
-        : saved,
+    /**
+     * 落盘回包**不含 `defaults`**（那是 `get_*_config` 的增量字段，`save_*` 只回配置本体）。
+     *
+     * 不保留它的话，用户改完任何一个参数（哪怕只改一个数字）之后：`cfg.defaults` 变
+     * `undefined` → 本卡与保活卡的字段级 ↺ 全部消失、「恢复默认」按钮变成禁用，直到下次
+     * 重挂载才回来。这与自动轮换卡（`auto-rotate-card.tsx` 的同名字段）是同一个坑，
+     * 处理方式保持一致：配置本体仍以回读值为准（失败回滚语义不变），只把 `defaults` 续上。
+     */
+    mergeAdopted: (saved, draft) => {
+      const base = { ...saved, defaults: saved.defaults ?? draft?.defaults };
+      // 落盘值回填显示：保留半填 / 非法时间段草稿，那是刻意不落盘的本地状态。
+      return draft && checkinWindowIssue(draft.checkin_start, draft.checkin_end) !== null
+        ? { ...base, checkin_start: draft.checkin_start, checkin_end: draft.checkin_end }
+        : base;
+    },
   });
   /**
    * 读一次落盘配置。
@@ -109,6 +119,78 @@ export function useCheckinConfig(): CheckinConfigController {
     throw new Error("缺少 CheckinConfigScope：自动签到与保活卡必须在同一次 CheckinConfigScope 内渲染");
   }
   return controller;
+}
+
+export interface AccountToggleListProps {
+  /** 逐账号开关只列出本卡适用的账号（签到卡已按档位过滤，保活卡是全量）。 */
+  accounts: readonly AccountMeta[];
+  /** 已排除的账号 id 集合：开关**开** = 参与。 */
+  excludedIds: ReadonlySet<string>;
+  /** 名单为空时的一句话（两张卡的空态原因不同，文案由调用方给）。 */
+  emptyText: string;
+  /** 行内状态词：被排除时显示（两张卡各用「已关闭」/「已排除」，与折叠行的计数同词）。 */
+  excludedLabel: string;
+  /** 无障碍标签后缀：`${账号名}${ariaSuffix}`。 */
+  ariaSuffix: string;
+  /** 切换一个账号的参与资格（调用方负责落盘）。 */
+  onToggle: (account: AccountMeta, allowed: boolean) => void;
+}
+
+/**
+ * 逐账号参与开关列表（「自动签到」与「保活与续期」两张卡共用）。
+ *
+ * 为什么抽成组件：两张卡的列表**行为完全相同**（一行一个开关、切换即落盘、行内带
+ * 「已关闭 / 已排除」状态），只有名单来源、过滤规则与文案不同。抄两份的话，
+ * 下一次改行高或无障碍标签就要改两处，而漏改的那一处没有任何门禁能发现
+ * （渲染门禁只比对**行标题**，不看列表内部结构）。
+ *
+ * 只导出组件、不导出判定逻辑：名单与落盘仍由各自卡片持有（两份名单刻意独立，
+ * 见 `keepalive-card.tsx` 的说明）。
+ */
+export function AccountToggleList({
+  accounts,
+  excludedIds,
+  emptyText,
+  excludedLabel,
+  ariaSuffix,
+  onToggle,
+}: AccountToggleListProps) {
+  if (accounts.length === 0) {
+    return <p className="py-2 text-xs text-muted-foreground">{emptyText}</p>;
+  }
+  return (
+    <>
+      {accounts.map((account) => {
+        const name = displayName(account);
+        const participating = !excludedIds.has(account.id);
+        return (
+          <div
+            key={account.id}
+            className="flex min-w-0 items-center justify-between gap-3 border-b border-border/50 py-2.5 last:border-b-0"
+          >
+            <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
+              <span className="min-w-0 truncate text-xs leading-4" title={name}>
+                {name}
+              </span>
+              {/* 行内状态：与折叠行的计数用同一个词，避免两套说法。 */}
+              {!participating && (
+                <span className="shrink-0 text-[10px] leading-4 text-muted-foreground">
+                  {excludedLabel}
+                </span>
+              )}
+            </span>
+            <DemoAction>
+              <Switch
+                checked={participating}
+                onCheckedChange={(allowed) => onToggle(account, allowed)}
+                aria-label={`${name}${ariaSuffix}`}
+              />
+            </DemoAction>
+          </div>
+        );
+      })}
+    </>
+  );
 }
 
 /** 自动签到配置 + 一键签到 + 日志（含自动旅行行）。 */
@@ -367,7 +449,7 @@ export function AutoCheckinCard() {
               <AccordionSettingsRow
                 value="excluded"
                 label="参与自动签到的账号"
-                description="关闭后，后台轮次、刷新积分与全部立即签到都会跳过该账号；仍可在账号卡片进行单账号手动签到。"
+                description="关闭后，后台轮次、刷新积分与全部立即签到都会跳过该账号；仍可在账号卡片进行单账号手动签到。本名单只影响签到，与「参与保活的账号」无关。"
                 actions={
                   excludedCount > 0 ? (
                     <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
@@ -377,45 +459,20 @@ export function AutoCheckinCard() {
                 }
               >
                 <div className={INSET_PANEL}>
-                  {checkinAccounts.length === 0 ? (
-                    <p className="py-2 text-xs text-muted-foreground">
-                      {accounts.length === 0
+                  <AccountToggleList
+                    accounts={checkinAccounts}
+                    excludedIds={excludedIds}
+                    excludedLabel="已关闭"
+                    ariaSuffix="参与自动签到"
+                    emptyText={
+                      accounts.length === 0
                         ? "尚未添加账号，添加后可按账号选择是否参与自动签到"
                         : intlOnlyCount > 0
                           ? `没有可参与自动签到的账号：其中 ${intlOnlyCount} 个国际版账号不支持自动签到`
-                          : "没有可参与自动签到的账号"}
-                    </p>
-                  ) : (
-                    checkinAccounts.map((account) => {
-                      const name = displayName(account);
-                      const participating = !excludedIds.has(account.id);
-                      return (
-                        <div
-                          key={account.id}
-                          className="flex min-w-0 items-center justify-between gap-3 border-b border-border/50 py-2.5 last:border-b-0"
-                        >
-                          <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
-                            <span className="min-w-0 truncate text-xs leading-4" title={name}>
-                              {name}
-                            </span>
-                            {/* 行内状态：与折叠行的「已关闭 N 个」用同一个词，避免两套说法。 */}
-                            {!participating && (
-                              <span className="shrink-0 text-[10px] leading-4 text-muted-foreground">
-                                已关闭
-                              </span>
-                            )}
-                          </span>
-                          <DemoAction>
-                            <Switch
-                              checked={participating}
-                              onCheckedChange={(allowed) => onAutoCheckinChange(account, allowed)}
-                              aria-label={`${name}参与自动签到`}
-                            />
-                          </DemoAction>
-                        </div>
-                      );
-                    })
-                  )}
+                          : "没有可参与自动签到的账号"
+                    }
+                    onToggle={onAutoCheckinChange}
+                  />
                 </div>
               </AccordionSettingsRow>
             </>

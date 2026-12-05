@@ -187,7 +187,7 @@ function cardMarkup(html: string, id: string): string {
  * 1. **理由**：本仓库 `src/` 的测试跑在 node 环境、没有 jsdom/happy-dom，
  *    `renderToStaticMarkup` 不会执行 `useEffect`，所以「配置加载后才渲染的行」在首帧
  *    标记里物理上不存在。不改这条判定就只能是「要么整节跳过门禁、要么给工程加 DOM 依赖」。
- * 2. **影响**：最坏情况是这 18 行（自动签到 4 / 保活 3 / 自动轮换 8 / 凭据 3）的
+ * 2. **影响**：最坏情况是这 22 行（自动签到 4 / 保活 7 / 自动轮换 8 / 凭据 3）的
  *    「索引 vs 渲染」只由 `sections` 与卡片源码的对应关系保证，而不是渲染门禁；这 4 张卡
  *    改文案漏改索引时门禁不会响。代价被两条反向用例收窄：豁免项必须仍在该节 `rows` 里
  *    （删了行没删豁免 → 失败），且未登记的「看不见的行」→ 失败。改动只影响前端测试判定，
@@ -200,7 +200,18 @@ function cardMarkup(html: string, id: string): string {
  */
 const LOADED_LATER_ROWS: Record<string, string[]> = {
   "settings-auto-checkin": ["启用自动签到", "签到时间段", "参与自动签到的账号", "签到日志"],
-  "settings-keepalive": ["保活阈值", "续期间隔", "惰性刷新"],
+  // Q1/Q5 之后这张卡有 7 行：档位、续期间隔、仅临期开关、保活阈值、分摊天数、惰性刷新、
+  // 参与保活的账号。它们与签到卡同源（同一个 `CheckinConfigScope` 的 autosave），
+  // 首帧同样是「加载配置中…」，所以整卡行都必须在这里登记。
+  "settings-keepalive": [
+    "保活频率",
+    "续期间隔",
+    "仅在临期时续期",
+    "保活阈值",
+    "分摊天数",
+    "惰性刷新",
+    "参与保活的账号",
+  ],
   "settings-auto-rotate": [
     "启用自动轮换",
     "检查间隔",

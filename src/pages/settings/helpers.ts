@@ -137,10 +137,15 @@ export interface SaveCommit<T> {
  * 口径从「最大闲置续期间隔」改为「续期间隔」：它是「每个账号多久续一次」的主旋钮，
  * 旧名字把「最大闲置」这个实现细节写进了用户可见标题，`sections.ts` 的 `rows` 必须同步改，
  * 否则又出现「搜得到卡、找不到行」。
+ *
+ * Q1 再补 `keepalive_shard_days`（分摊天数，1–30）：它此前只存在于配置文件与设置包里，
+ * 设置页没有任何入口。范围与 core 侧 `KEEPALIVE_SHARD_DAYS_MAX` 同源，但**默认值不在这里**
+ * ——默认值一律取后端下发的 `cfg.defaults`，前端不存第二份。
  */
 export const CHECKIN_NUMBER_FIELDS = {
   keepalive_days: { label: "保活阈值", min: 0, max: 90 },
   keepalive_max_idle_hours: { label: "续期间隔", min: 1, max: 720 },
+  keepalive_shard_days: { label: "分摊天数", min: 1, max: 30 },
   lazy_refresh_hours: { label: "惰性刷新", min: 1, max: 72 },
 } as const satisfies Record<string, NumberFieldSpec>;
 
@@ -179,11 +184,20 @@ export const CHECKIN_SIGNIN_DEFAULT_KEYS = [
   "excluded_account_ids",
 ] as const;
 
-/** 「保活与续期」卡负责的默认值字段（三个数字参数）。 */
+/**
+ * 「保活与续期」卡负责的默认值字段（四个数字 + 仅临期开关 + 参与名单）。
+ *
+ * 顺序与卡内行顺序一致：卡片级「恢复默认」的确认框照着这个顺序列出会变的字段。
+ * `keepalive_excluded_account_ids` 是 Q5 的**保活独立**排除名单——它属于这张卡，
+ * 所以也归这里恢复（签到的 `excluded_account_ids` 仍归签到卡）。
+ */
 export const CHECKIN_KEEPALIVE_DEFAULT_KEYS = [
   "keepalive_days",
   "keepalive_max_idle_hours",
+  "keepalive_only_when_due",
+  "keepalive_shard_days",
   "lazy_refresh_hours",
+  "keepalive_excluded_account_ids",
 ] as const;
 
 /** 轮换数字参数。 */

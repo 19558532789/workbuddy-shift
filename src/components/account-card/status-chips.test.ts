@@ -84,6 +84,8 @@ it("经真实卡片状态组件显示 25 小时逾期，续期后自动清除", 
     checkin_end: "",
     keepalive_days: 7,
     keepalive_max_idle_hours: 12,
+    keepalive_shard_days: 7,
+    keepalive_only_when_due: false,
     lazy_refresh_hours: 24,
   };
   const hour = 3_600_000;
