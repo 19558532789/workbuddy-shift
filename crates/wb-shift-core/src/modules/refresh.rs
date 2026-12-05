@@ -6409,6 +6409,75 @@ mod tests {
         println!("gate_shared=true cap={GATEWAY_REJECTION_MAX_ENTRIES}");
     }
 
+    /// 闸门必须扛住**重启**与**另一个进程**：结论只在盘上，内存里没有第二份。
+    ///
+    /// 桌面端与 server 是两个进程，各自只记内存的话同一账号 6 小时内会被两边各刷一次；
+    /// 崩溃重启循环下更是没有上限。所以这里显式验证三件事：
+    /// ① 清掉全部进程内状态（`UNAUTHORIZED_REFRESH_CANDIDATES` 是唯一还带状态的东西）后
+    ///    判定仍然成立 —— 说明结论来自文件而不是内存；
+    /// ② 只用文件系统读同一份文件（模拟另一个进程），能看到该账号且 `until` 落在 6 小时内；
+    /// ③ 文件里只有内部 account id 与毫秒时间戳，没有账号名 / 邮箱 / 令牌。
+    #[tokio::test]
+    async fn gateway_breaker_survives_restart_and_is_shared_across_processes() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let id = "acc-gateway-restart";
+        let account = refresh_fixture(id, "AT-restart-1", &synthetic_rt("restart1"));
+        seed_accounts(&account);
+
+        let now = unauthorized_now_ms();
+        let cooldown_ms = i64::try_from(UNAUTHORIZED_GATEWAY_REJECTION_COOLDOWN.as_millis())
+            .expect("冷却窗口可换算成毫秒");
+        assert!(arm_gateway_rejection(id, now, now + cooldown_ms));
+
+        // ① 模拟重启：把进程内唯一的状态（候选快照）清空，闸门判定必须照旧成立。
+        crate::modules::locks::recover(gateway_rejection_candidates()).clear();
+        assert!(
+            gateway_rejection_active_for(id, now + 1),
+            "重启后判定必须来自盘上文件"
+        );
+        assert!(gateway_rejection_active(&account), "公开查询同样要读盘");
+        assert!(
+            !should_retry_refresh_on_unauthorized(&account),
+            "重启后同一个 401 仍然不得触发刷新"
+        );
+
+        // ② 另一个进程：只经文件系统读同一份文件。
+        let path = crate::modules::config::store_dir().join(GATEWAY_REJECTIONS_FILE_NAME);
+        let text = std::fs::read_to_string(&path).expect("读取网关拒绝闸门");
+        let other_process: BTreeMap<String, i64> =
+            serde_json::from_str(&text).expect("另一个进程解析闸门");
+        let until_in_file = *other_process
+            .get(id)
+            .unwrap_or_else(|| panic!("另一个进程必须能看到该账号：{text}"));
+        assert!(
+            until_in_file > now && until_in_file <= now + cooldown_ms,
+            "until 必须落在 6 小时窗口内：until={until_in_file} now={now}"
+        );
+        // 到期后同一条目自然失效（不需要任何内存状态参与）。
+        assert!(!gateway_rejection_active_for(id, until_in_file));
+
+        // ③ 文件内容只允许内部 account id + 毫秒时间戳。
+        for forbidden in [
+            "AT-restart",
+            "e30.",
+            "@",
+            "uid-",
+            "refresh_token",
+            "access_token",
+            "acc@",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "闸门文件不得含 {forbidden}：{text}"
+            );
+        }
+        println!(
+            "restart_survives=true other_process_sees_account=true gate_bytes={}",
+            text.len()
+        );
+    }
+
     /// 一个账号上锁不影响另一个账号的 401 刷新（断路器是**按账号**的）。
     #[tokio::test]
     async fn gateway_breaker_allows_other_accounts() {
