@@ -1,27 +1,33 @@
 /**
- * 账号总览页（Q29，路由 `/overview`）。
+ * 账号总览页（`/overview`，R14 T02 整页重写：20 列表格 → 分组行列表 · 方案 A）。
  *
- * # 定位
+ * # 页面在回答什么
  *
- * 左侧导航里的独立页面：**一张表覆盖全部账号**（不按档位过滤），四组只读指标
- * （续期与风险 / 限额与积分 / 使用时间线 / 身份与占用），可排序、可筛选。
+ * 「每个账号还能撑多久、最近谁给它续过、下一步该做什么」。所以自上而下是：
+ *
+ * 1. **轮次条**：后台保活到底在不在跑、多久没跑了、频率是多少、「改频率 →」深链；
+ * 2. **汇总 pill**（恒按全库）：需重登 / 7 天内到期 / 积分异常 / 共 N（全正常时补一个正反馈）；
+ * 3. **筛选 + 排序**：全部 / 只看要处理的 / 国内版 / 国际版；6 种排序（持久化）；
+ * 4. **需要处理**（默认展开、不可折叠）与**状态正常**（默认展开、可收起）两组行；
+ * 5. 每行两行 + 仅异常行的建议行（结构见 `overview-table.tsx`）。
  *
  * # 只读 + 跳转
  *
- * 本页**没有任何写操作**：不切号、不续期、不签到、不改备注。点一行只做一件事——
- * 跳到 `/`（账号管理）并带上 `?focus=<accountId>`，由账号页滚动到对应卡片。
- * 所有动作都留在账号页，避免在这里出现第二套写入口。
+ * 本页**没有任何写操作**：不改配置、不续期、不签到。普通单击行进账号页（不强制滚动），
+ * Ctrl + 单击账号名走 `/?focus=<id>` 精准跳转（账号页负责切档位 + 滚动 + 高亮 2 秒 + 消费参数）。
  *
- * # 数据来源
+ * # 数据来源（规格 §3，不新造接口）
  *
- * - 账号库 / 积分 / 积分失败：`useAccountsStore`（与账号页同一份 store，不重复拉取）；
- * - 今日签到 / 今日旅行：`signals/fetch-maps` 的两个只读查询，**只查国内版账号**
- *   （国际版没有签到接口、没有成长中心）；
- * - 保活排除名单与 `keepalive_days`：`getAutoCheckinConfig`（只读配置）；
- * - 官方客户端当前登录账号：store 里的 `AppStatus.current`（按档位各一份，档位不匹配
- *   时显示「—」，不新增后端接口）。
+ * - 账号 / 积分 / 积分失败：`useAccountsStore`（与账号页同一份 store，不重复拉取）；
+ * - 手动 / 后台最近一次：T01 的 `getRefreshActivity()`；
+ * - 保活开关 / 仅临期 / 排除名单：`getAutoCheckinConfig()`；
+ * - 轮次条：`getKeepaliveState()`；
+ * - 信封解密两开关 / 平台探测：`getCredentialConfig()`；
+ * - 今日签到 / 旅行：`signals/fetch-maps`（只查国内版，国际版没有这两个接口）；
+ * - 官方当前账号：store 的 `AppStatus.current`（跨档位无法判定 → 「—」）。
  *
- * 派生值一律走 `overview-model.ts` 的纯函数；本文件只负责取数与摆放。
+ * 所有派生值走 `overview-model.ts` / `overview-status.ts` / `overview-sort.ts` 的纯函数，
+ * 本文件只负责取数与摆放。
  */
 
 import { useEffect, useMemo, useState } from "react";
@@ -31,35 +37,29 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { useVisibleInterval } from "@/hooks/use-visible-interval";
 import * as api from "@/lib/api";
-import type { TravelStatus } from "@/lib/types";
+import { usePersistedPreferenceState } from "@/lib/persisted-preference";
+import type { CheckinConfig, CredentialConfig, KeepaliveStateSnapshot, TravelStatus } from "@/lib/types";
 import { accountVariant } from "@/lib/variant";
 import { fetchTodayCheckinMap, fetchTravelMap } from "@/pages/accounts/signals/fetch-maps";
 import { useAccountsStore } from "@/stores/accounts";
 
-import { accountFocusPath, buildOverviewRows } from "./overview-model";
+import { ACCOUNTS_PATH, accountFocusPath, buildOverviewRows, indexRefreshActivity } from "./overview-model";
+import { OverviewSortPreference } from "./overview-prefs";
+import { formatAgeText, OverviewRoundBar } from "./overview-round-bar";
 import {
-  DEFAULT_OVERVIEW_SORT,
   filterOverviewRows,
-  nextOverviewSort,
-  OVERVIEW_FILTER_LABELS,
-  OVERVIEW_FILTERS,
-  overviewSummaryText,
   sortOverviewRows,
   summarizeOverview,
   type OverviewFilter,
-  type OverviewSort,
-  type OverviewSortKey,
 } from "./overview-sort";
-import { OverviewTable } from "./overview-table";
+import { OverviewRowList } from "./overview-table";
+import { OverviewToolbar } from "./overview-toolbar";
 
 /** 相对时间（还剩几天 / 多久之前）每分钟推进一次：本页可能一直开着。 */
 const CLOCK_TICK_MS = 60_000;
 
-/** 保活配置的只读快照（`null` = 还没读到，相关列显示「—」）。 */
-interface KeepaliveSnapshot {
-  excluded: ReadonlySet<string>;
-  days: number | null;
-}
+/** 轮次条与续期记录的刷新间隔：与保活状态页一致（扫描粒度 15 分钟，60 秒足够）。 */
+const SNAPSHOT_POLL_MS = 60_000;
 
 export default function OverviewPage() {
   const accounts = useAccountsStore((state) => state.accounts);
@@ -79,11 +79,18 @@ export default function OverviewPage() {
   useVisibleInterval(() => setNow(Date.now()), CLOCK_TICK_MS);
 
   const [filter, setFilter] = useState<OverviewFilter>("all");
-  const [sort, setSort] = useState<OverviewSort>(DEFAULT_OVERVIEW_SORT);
-  const navigate = useNavigate();
+  const [sort, setSort] = usePersistedPreferenceState(OverviewSortPreference);
+  /** 「状态正常」组是否收起：规格 §6 明确不持久化（下次打开还是展开）。 */
+  const [normalCollapsed, setNormalCollapsed] = useState(false);
+
+  const [config, setConfig] = useState<CheckinConfig | null>(null);
+  const [copyState, setCopyState] = useState<KeepaliveStateSnapshot | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
+  const [activity, setActivity] = useState<Awaited<ReturnType<typeof api.getRefreshActivity>> | null>(null);
+  const [credential, setCredential] = useState<CredentialConfig | null>(null);
   const [checkinMap, setCheckinMap] = useState<Record<string, boolean>>({});
   const [travelMap, setTravelMap] = useState<Record<string, TravelStatus>>({});
-  const [keepalive, setKeepalive] = useState<KeepaliveSnapshot | null>(null);
+  const navigate = useNavigate();
 
   useEffect(() => {
     void fetchAll();
@@ -96,7 +103,7 @@ export default function OverviewPage() {
     void ensureCredits(accountIds);
   }, [accountIds, ensureCredits]);
 
-  // 签到 / 旅行只有国内版有：国际版账号的这两列恒为「—」。
+  // 签到 / 旅行只有国内版有：国际版账号的这两列恒为「—」（第二行会说明无此能力）。
   const cnAccountIds = useMemo(
     () => accounts.filter((account) => accountVariant(account) === "cn").map((account) => account.id),
     [accounts],
@@ -124,25 +131,57 @@ export default function OverviewPage() {
     };
   }, [cnAccountIds]);
 
-  // 保活排除名单 + 续期阈值：读一次配置即可，读不到就整列显示「—」（不猜「参与」）。
+  // 保活配置与信封解密开关：一次读够。读不到时相关字段保持 `null`，
+  // 模型层按「配置未读到」处理（不猜「参与」、不猜「解密开着」）。
   useEffect(() => {
     let cancelled = false;
     void api
       .getAutoCheckinConfig()
-      .then((config) => {
-        if (cancelled) return;
-        setKeepalive({
-          excluded: new Set(config.keepalive_excluded_account_ids ?? []),
-          days: typeof config.keepalive_days === "number" ? config.keepalive_days : null,
-        });
+      .then((next) => {
+        if (!cancelled) setConfig(next);
       })
       .catch(() => {
-        /* 配置读取失败：保持 `null`，相关列显示「—」 */
+        /* 配置读取失败：相关徽标 / 频率行显示「读取中 / —」，不猜 */
+      });
+    void api
+      .getCredentialConfig()
+      .then((next) => {
+        if (!cancelled) setCredential(next);
+      })
+      .catch(() => {
+        /* 凭据配置读取失败：信封账号按「解密开着」展示（与后端默认一致） */
       });
     return () => {
       cancelled = true;
     };
   }, []);
+
+  /**
+   * 轮次条 + 续期记录：只读快照，60 秒刷新一次（可见时才轮询）。
+   *
+   * 两者都是只读接口（`get_keepalive_state` 不触发轮次、`get_refresh_activity` 不写审计），
+   * 所以轮询是安全的；读失败时保留上一次成功的数据，只在轮次条下方补一行灰字。
+   */
+  const loadSnapshots = useMemo(
+    () => async () => {
+      const [stateResult, activityResult] = await Promise.allSettled([
+        api.getKeepaliveState(),
+        api.getRefreshActivity(),
+      ]);
+      if (stateResult.status === "fulfilled") {
+        setCopyState(stateResult.value);
+        setCopyError(null);
+      } else {
+        setCopyError(api.asError(stateResult.reason));
+      }
+      if (activityResult.status === "fulfilled") setActivity(activityResult.value);
+    },
+    [],
+  );
+  useVisibleInterval(() => void loadSnapshots(), SNAPSHOT_POLL_MS, true, {
+    onShow: () => void loadSnapshots(),
+    onTick: () => void loadSnapshots(),
+  });
 
   /**
    * 官方客户端「当前登录账号」快照。
@@ -158,6 +197,12 @@ export default function OverviewPage() {
     [status, variant],
   );
 
+  const activityMap = useMemo(() => indexRefreshActivity(activity), [activity]);
+  const keepaliveExcludedIds = useMemo(
+    () => (config ? new Set(config.keepalive_excluded_account_ids ?? []) : null),
+    [config],
+  );
+
   const rows = useMemo(
     () =>
       buildOverviewRows(
@@ -169,8 +214,12 @@ export default function OverviewPage() {
           creditLoadingMap,
           checkinMap,
           travelMap,
-          keepaliveExcludedIds: keepalive?.excluded ?? null,
-          keepaliveDays: keepalive?.days ?? null,
+          activityMap,
+          keepaliveExcludedIds,
+          keepaliveDays: config ? config.keepalive_days : null,
+          keepaliveOnlyWhenDue: config ? config.keepalive_only_when_due : null,
+          envelopeReadable: credential ? credential.decryptReadOnly : null,
+          envelopeProbeFailed: credential?.platformProbe === "failed",
           officialCurrent,
         },
       ),
@@ -182,92 +231,90 @@ export default function OverviewPage() {
       creditLoadingMap,
       checkinMap,
       travelMap,
-      keepalive,
+      activityMap,
+      keepaliveExcludedIds,
+      config,
+      credential,
       officialCurrent,
       now,
     ],
   );
 
-  // 汇总行说的是**全库**：不受筛选影响，否则「共 N 个账号」会随筛选跳动。
+  // 汇总 pill 说的是**全库**：不受筛选影响，否则「共 N 个账号」会随筛选跳动。
   const summary = useMemo(() => summarizeOverview(rows), [rows]);
   const visibleRows = useMemo(
     () => sortOverviewRows(filterOverviewRows(rows, filter), sort),
     [rows, filter, sort],
   );
 
-  const onSortChange = (key: OverviewSortKey) => setSort((prev) => nextOverviewSort(prev, key));
+  const lastCycleText = useMemo(() => {
+    const cycle = copyState?.lastCycle;
+    if (!cycle) return null;
+    return formatAgeText(cycle.ageMs);
+  }, [copyState]);
 
   const empty = accounts.length === 0 && !loading;
 
   return (
-    // 总览表有 20 列：容器比账号页（1180）更宽，让四组在桌面宽度下尽量一次看全；
-    // 窄屏由表格自身的 `overflow-x-auto` 承担横向滚动，页面本身不溢出。
-    <div className="mx-auto w-full max-w-[1440px] px-4 py-8 sm:px-6 sm:py-9">
-      <header className="mb-6">
-        <h1 className="text-2xl font-semibold tracking-tight">账号总览</h1>
-        <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
-          一张表看全部账号：续期与风险、限额与积分、使用时间线、身份与占用。本页只读——
-          点任意一行跳到「账号管理」并定位该账号，所有写操作都在那边完成。
+    <div className="mx-auto w-full max-w-[1440px] px-4 py-6 sm:px-6 sm:py-7" data-overview-page>
+      <header className="mb-3">
+        <h1 className="text-[22px] font-semibold leading-8 tracking-tight">账号总览</h1>
+        <p className="mt-1 max-w-2xl text-[12.5px] leading-5 text-muted-foreground">
+          每个账号还能撑多久、最近谁给它续过、下一步该做什么。本页只读——
+          <span className="mx-1 whitespace-nowrap">
+            <kbd className="rounded-[5px] border border-border bg-card px-1 text-[11px]">Ctrl</kbd> + 单击账号名
+          </span>
+          可精准跳到该账号卡片，普通单击只打开账号页。
         </p>
       </header>
 
       {error && (
-        <Alert variant="destructive" className="mb-4">
+        <Alert variant="destructive" className="mb-3">
           <AlertTitle>加载失败</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
 
       {empty ? (
-        <div className="rounded-xl border border-dashed px-4 py-16 text-center text-sm text-muted-foreground">
-          <p>账号库里还没有账号。</p>
-          <p className="mt-2 text-xs leading-5">
-            到
-            <Link to="/" className="mx-1 text-primary underline-offset-2 hover:underline">
-              账号管理
-            </Link>
-            用「OAuth 扫码添加」或「本机导入」接入账号后，这里会给出全部账号的四组指标。
+        <div
+          className="rounded-xl border border-dashed border-border/70 px-4 py-16 text-center"
+          data-overview-empty="accounts"
+        >
+          <p className="text-sm font-medium text-foreground">还没有账号</p>
+          <p className="mt-1 text-xs leading-5 text-muted-foreground">
+            接入账号后，这里会给出每个账号还能撑多久、最近谁给它续过、下一步该做什么。
           </p>
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+            <Button asChild size="sm">
+              <Link to={ACCOUNTS_PATH}>OAuth 登录</Link>
+            </Button>
+            <Button asChild size="sm" variant="outline">
+              <Link to={ACCOUNTS_PATH}>导入备份</Link>
+            </Button>
+          </div>
         </div>
       ) : (
         <>
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
-            <p className="min-w-0 text-sm tabular-nums text-muted-foreground">
-              {overviewSummaryText(summary)}
-            </p>
-            <div role="group" aria-label="筛选账号" className="flex flex-wrap items-center gap-1.5">
-              {OVERVIEW_FILTERS.map((option) => (
-                <Button
-                  key={option}
-                  type="button"
-                  size="sm"
-                  variant={filter === option ? "secondary" : "ghost"}
-                  aria-pressed={filter === option}
-                  className="h-7 px-2.5 text-xs"
-                  onClick={() => setFilter(option)}
-                >
-                  {OVERVIEW_FILTER_LABELS[option]}
-                </Button>
-              ))}
-            </div>
-          </div>
+          <OverviewRoundBar state={copyState} config={config} accountCount={accounts.length} error={copyError} />
 
-          <OverviewTable
-            rows={visibleRows}
+          <OverviewToolbar
+            summary={summary}
+            filter={filter}
+            onFilterChange={setFilter}
             sort={sort}
-            onSortChange={onSortChange}
-            onSelect={(accountId) => {
-              // 只跳转：滚动定位与高亮由账号页按 `?focus=` 处理。
-              navigate(accountFocusPath(accountId));
-            }}
-            loading={loading}
+            onSortChange={setSort}
+            lastCycleText={summary.needsAction === 0 ? lastCycleText : null}
           />
 
-          <p className="mt-3 text-[11px] leading-5 text-muted-foreground">
-            共 20 列，窗口较窄时表格区域可横向滚动（账号列固定在左侧）。「—」表示账号库里没有这个字段，
-            或本页没有查询（今日签到 / 今日旅行只查国内版账号；官方当前账号只对当前档位有判定）。
-            「需关注」= 需重登、已过期 / 7 天内到期、积分查询失败。
-          </p>
+          <OverviewRowList
+            rows={visibleRows}
+            normalCollapsed={normalCollapsed}
+            onToggleNormal={() => setNormalCollapsed((prev) => !prev)}
+            onOpen={() => navigate(ACCOUNTS_PATH)}
+            onFocusAccount={(accountId) => navigate(accountFocusPath(accountId))}
+            loading={loading}
+            sort={sort}
+          />
         </>
       )}
     </div>

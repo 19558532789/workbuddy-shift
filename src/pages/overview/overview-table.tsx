@@ -1,487 +1,400 @@
 /**
- * 账号总览表（Q29）：四组列分组 + 可排序表头 + 分页。
+ * 总览页的行列表（R14 T02 整页重写的展示层；本文件承接原 20 列表格的职责）。
+ *
+ * # 为什么从「表格」改成「分组行列表」
+ *
+ * 20 列在 1080 宽的窗口里必然横向滚动，用户看一屏要来回拖；而总览真正要回答的是
+ * 「哪个号快不行了、下一步做什么」。方案 A 把一屏的信息压成**两行 + 仅异常行的建议行**：
+ *
+ * ```text
+ * ● 账号名  邮箱        国内版 [徽标1] [徽标2] [+N]   还剩 24 天 12/29 ▬▬▬  ›
+ *   手动 2 天前 09:10 成功 · 后台 今天 20:53 跳过（未到期） · 切号 2 天前 · 今日 已签
+ *   ⚠ 已被上游吊销、自动续期已停止。请在账号卡片里点「重新登录」恢复。
+ * ```
+ *
+ * # 交互（规格 §6）
+ *
+ * | 交互 | 行为 |
+ * | --- | --- |
+ * | 普通单击行 | 跳账号页（`/`），**不**强制滚动 |
+ * | Ctrl + 单击名称 | `/?focus=<id>` 精准跳转（账号页切档位 + 滚动 + 高亮 2 秒 + 消费参数） |
+ * | 名称悬停 | 手型 + 极浅底色（不加下划线）；Tooltip 说明 Ctrl 单击的用法 |
+ * | 组折叠 | 「需要处理」恒展开不可折叠；「状态正常」默认展开、可收起（不持久化） |
  *
  * # 只读
  *
- * 整张表没有任何写操作：点一行只做**跳转**（到账号页并定位该账号），
- * 因此没有按钮、没有确认框，也不需要「操作中」状态。
- *
- * # 为什么列定义写成数据
- *
- * 20 列、四组，如果逐列手写 `<TableHead>` / `<TableCell>`，分组表头的 `colSpan` 与列数
- * 会各写一遍，加一列就要改两处（漏改就是错位）。这里把列定义成数组，`colSpan` 由
- * `columns.length` 算出来，加列只动一处。
- *
- * # 窄屏
- *
- * 表格外层是 `overflow-x-auto`（`ui/table.tsx` 的容器），375px 下**横向滚动**而不是撑破
- * 页面；账号列 sticky 在左侧，横向滚动时仍然知道自己在看谁。
+ * 本页没有任何写操作：行内没有按钮（除了可点的名称），建议行里的动作只有「去设置」这类跳转。
  */
 
-import { useMemo, useState, type ReactNode } from "react";
-import { ArrowDown, ArrowUp, ArrowUpDown, Loader2 } from "lucide-react";
-import { Link } from "react-router-dom";
+import * as React from "react";
+import { ChevronRight } from "lucide-react";
 
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Badge } from "@/components/ui/badge";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import type { PersistedPreferenceOptions } from "@/lib/persisted-preference";
-import { usePersistedPreferenceState } from "@/lib/persisted-preference";
-import {
-  slicePage,
-  TablePager,
-  type PageSize,
-} from "@/pages/credit-stats/table-pager";
-import type { StatusTone } from "@/components/account-info/renewal-status";
 
-import { accountFocusPath, type OverviewRow } from "./overview-model";
-import type { OverviewSort, OverviewSortKey } from "./overview-sort";
+import { DOT_CLASS, OVERVIEW_TOOLTIP_CLASS, primaryBadgeTone, StatusBadges } from "./overview-badges";
+import type { CheckinSegment, CreditTone, ExpiryTone, LastUsedSegment, OverviewRow } from "./overview-model";
+import type { ActivityView, ActivityTone } from "./overview-activity";
+import { groupOverviewRows, type OverviewSortKey } from "./overview-sort";
+import type { OverviewSuggestion, SuggestionTone } from "./overview-status";
 
-/** 到期强度 → 文字色（语义类，不写死颜色；深色/浅色主题都成立）。 */
-const TONE_CLASS: Record<StatusTone, string> = {
-  neutral: "text-foreground",
+/** 到期文字色。 */
+const EXPIRY_TEXT_CLASS: Readonly<Record<ExpiryTone, string>> = {
+  normal: "text-foreground",
+  soon: "text-warning",
+  expired: "text-danger",
+  unknown: "text-muted-foreground",
+};
+
+/** 到期细条颜色（56px 细条，宽度按剩余比例）。 */
+const EXPIRY_BAR_CLASS: Readonly<Record<ExpiryTone, string>> = {
+  normal: "bg-primary",
+  soon: "bg-warning",
+  expired: "bg-danger",
+  unknown: "bg-muted-foreground/30",
+};
+
+/** 第二行「结果」的颜色：成功用主题蓝（正向但不刺眼）、失败用红、跳过/无记录用灰。 */
+const ACTIVITY_TONE_CLASS: Readonly<Record<ActivityTone, string>> = {
+  ok: "font-medium text-primary-soft-foreground",
+  bad: "font-medium text-danger",
+  skip: "text-muted-foreground",
+  muted: "text-muted-foreground",
+};
+
+/** 积分位颜色。 */
+const CREDIT_TONE_CLASS: Readonly<Record<CreditTone, string>> = {
+  normal: "text-foreground",
   warning: "text-warning",
   danger: "text-danger",
-  success: "text-success",
+  muted: "text-muted-foreground",
 };
 
-/** 每页条数：默认 20 条（≥20 行不整页铺开），与积分明细页同一套分页组件。 */
-const PAGE_SIZE_OPTIONS: readonly PageSize[] = [20, 50, 100, "all"];
-
-/**
- * 每页条数偏好。
- *
- * 键与积分明细页**分开**：两页的「一次想看多少行」不是同一个意图（明细是日志，
- * 这里是账号清单），共用会让改一边影响另一边。
- */
-const OverviewPageSizePreference: PersistedPreferenceOptions<PageSize> = {
-  key: "workbuddy-shift.overview-page-size",
-  fallback: 20,
-  parse: (raw) => {
-    if (raw === "all") return "all";
-    const parsed = Number(raw);
-    return (PAGE_SIZE_OPTIONS as readonly unknown[]).includes(parsed) ? (parsed as PageSize) : null;
-  },
-  serialize: (value) => String(value),
-  eventName: "workbuddy-shift:overview-page-size-changed",
+/** 建议行底色：按语气取淡底（不用实心底，避免抢红色主结论的权重）。 */
+const SUGGESTION_CLASS: Readonly<Record<SuggestionTone, string>> = {
+  danger: "bg-danger-soft text-danger-foreground",
+  warning: "bg-warning-soft text-warning",
+  info: "bg-primary-soft text-primary-soft-foreground",
+  muted: "bg-muted text-muted-foreground",
 };
 
-/** 一列的渲染定义。`sortKey` 有值即表示该列可排序。 */
-interface OverviewColumn {
-  key: string;
-  label: string;
-  sortKey?: OverviewSortKey;
-  /** 单元格内容。 */
-  render: (row: OverviewRow) => ReactNode;
-  /** 表头补充说明（口径来源），进 `title`。 */
-  hint?: string;
+/** 建议行前缀图标（`!` 表示要动手，`i` 表示只是说明）。 */
+function suggestionMark(tone: SuggestionTone): string {
+  return tone === "info" ? "i" : "!";
 }
 
-/** 一组列（表头第一行的分组标签）。 */
-interface OverviewColumnGroup {
-  title: string;
-  columns: OverviewColumn[];
-}
-
-/** 截断的长文本单元格：完整值进 `title`，上屏最多 11 个字宽。 */
-function Truncated({ text, title, className }: { text: string; title?: string | null; className?: string }) {
+/** 第二行里的一段：`手动` / `后台` 这类小标签 + 时间 + 结果。 */
+function ActivitySegment({ label, view }: { label: string; view: ActivityView }) {
   return (
-    <span className={cn("inline-block max-w-[11rem] truncate align-bottom", className)} title={title ?? undefined}>
-      {text}
+    <span className="inline-flex min-w-0 items-baseline gap-1">
+      <span
+        className="rounded-[5px] border border-border/60 bg-muted/40 px-1 text-[10.5px] leading-4 text-muted-foreground"
+      >
+        {label}
+      </span>
+      <span className="whitespace-nowrap font-medium tabular-nums text-foreground/80" title={view.title ?? undefined}>
+        {view.when}
+      </span>
+      <span className={cn("whitespace-nowrap", ACTIVITY_TONE_CLASS[view.tone])}>{view.result}</span>
     </span>
   );
 }
 
-/** 纯文本单元格（带可选 tooltip）。 */
-function TextCell({ text, title, className }: { text: string; title?: string | null; className?: string }) {
+/** 第二行的「上次切号」段。 */
+function LastUsedSegment({ segment }: { segment: LastUsedSegment }) {
   return (
-    <span className={className} title={title ?? undefined}>
-      {text}
+    <span className="inline-flex min-w-0 items-baseline gap-1">
+      <span className="whitespace-nowrap">切号</span>
+      <span className="whitespace-nowrap font-medium tabular-nums text-foreground/80" title={segment.title ?? undefined}>
+        {segment.text}
+      </span>
+      {segment.clientText ? <span className="whitespace-nowrap text-muted-foreground">· {segment.clientText}</span> : null}
     </span>
   );
 }
 
-/**
- * 四组列定义（顺序即上屏顺序）。
- *
- * 每一列的 `hint` 写明数据来源，避免以后有人「顺手换个字段」把口径改掉。
- */
-const COLUMN_GROUPS: readonly OverviewColumnGroup[] = [
-  {
-    title: "续期与风险",
-    columns: [
-      {
-        key: "expiry",
-        label: "到期剩余",
-        sortKey: "expiry",
-        hint: "登录凭据到期时间（AccountMeta.expiresAt），相对当前时刻",
-        render: (row) => (
-          <TextCell text={row.expiryText} title={row.expiryTitle} className={TONE_CLASS[row.expiryTone]} />
-        ),
-      },
-      {
-        key: "refreshed",
-        label: "上次刷新",
-        sortKey: "refreshed",
-        hint: "本工具上次续期写回的时刻（AccountMeta.refreshedAt）",
-        render: (row) => <TextCell text={row.refreshedText} title={row.refreshedTitle} />,
-      },
-      {
-        key: "refreshExpiry",
-        label: "刷新凭据到期",
-        hint: "刷新凭据到期时间（AccountMeta.refreshExpiresAt）",
-        render: (row) => <TextCell text={row.refreshExpiryText} title={row.refreshExpiryTitle} />,
-      },
-      {
-        key: "relogin",
-        label: "需重登",
-        hint: "needsRelogin / needsReloginConfirmed + 后端给出的原因",
-        render: (row) =>
-          row.needsRelogin ? (
-            <span className="inline-flex min-w-0 items-baseline gap-1.5">
-              <Badge variant="danger" className="shrink-0">
-                {row.reloginText}
-              </Badge>
-              {row.reloginReason ? (
-                <Truncated text={row.reloginReason} title={row.reloginReason} className="max-w-[9rem] text-muted-foreground" />
-              ) : null}
-            </span>
-          ) : (
-            <span className="text-muted-foreground">正常</span>
-          ),
-      },
-      {
-        key: "failure",
-        label: "失败 · 重试",
-        hint: "积分查询的连续失败次数与下次自动重试时刻（store 的退避状态）",
-        render: (row) =>
-          row.failureAttempts === 0 ? (
-            <span className="text-muted-foreground">—</span>
-          ) : (
-            <span className="inline-flex items-baseline gap-1.5">
-              <span className="tabular-nums">{row.failureAttempts} 次</span>
-              <span className="text-muted-foreground" title={row.failureRetryTitle ?? undefined}>
-                {row.failureRetryText}
-              </span>
-            </span>
-          ),
-      },
-      {
-        key: "keepalive",
-        label: "保活",
-        hint: "是否在保活排除名单里（设置里的 keepalive_excluded_account_ids）",
-        render: (row) =>
-          row.keepaliveExcluded === null ? (
-            <span className="text-muted-foreground">—</span>
-          ) : row.keepaliveExcluded ? (
-            <Badge variant="warning">已排除</Badge>
-          ) : (
-            <span className="text-muted-foreground">参与</span>
-          ),
-      },
-    ],
-  },
-  {
-    title: "限额与积分",
-    columns: [
-      {
-        key: "credits",
-        label: "积分总额",
-        sortKey: "credits",
-        hint: "最后一次成功查询到的剩余积分（CreditExpiry.totalRemaining）",
-        render: (row) => <TextCell text={row.creditTotalText} className="tabular-nums" />,
-      },
-      {
-        key: "packages",
-        label: "积分包",
-        hint: "还有剩余量的积分包数量（与账号卡片同一口径）",
-        render: (row) => <TextCell text={row.creditPackageText} className="tabular-nums" />,
-      },
-      {
-        key: "creditUpdated",
-        label: "上次成功刷新",
-        hint: "最近一次积分查询成功的时刻",
-        render: (row) => <TextCell text={row.creditUpdatedText} />,
-      },
-      {
-        key: "creditStatus",
-        label: "积分状态",
-        hint: "失败时给中文分级文案（classifyCreditFailure），不直接上屏英文错误串",
-        render: (row) =>
-          row.creditFailed ? (
-            <TextCell
-              text={row.creditStatusText}
-              title={row.creditStatusTitle}
-              className={row.creditDanger ? "text-danger" : "text-warning"}
-            />
-          ) : (
-            <TextCell text={row.creditStatusText} className="text-muted-foreground" />
-          ),
-      },
-    ],
-  },
-  {
-    title: "使用时间线",
-    columns: [
-      {
-        key: "lastUsed",
-        label: "上次切号",
-        sortKey: "lastUsed",
-        hint: "本机最后一次把该账号切到某个客户端的时刻与来源端",
-        render: (row) => (
-          <span className="inline-flex items-baseline gap-1.5">
-            <TextCell text={row.lastUsedText} title={row.lastUsedTitle} />
-            {row.lastUsedClientText ? (
-              <span className="text-muted-foreground">{row.lastUsedClientText}</span>
-            ) : null}
-          </span>
-        ),
-      },
-      {
-        key: "created",
-        label: "创建时间",
-        sortKey: "created",
-        hint: "账号记录的创建时间（AccountMeta.createdAt）",
-        render: (row) => <TextCell text={row.createdText} />,
-      },
-      {
-        key: "checkin",
-        label: "今日签到",
-        hint: "今日签到状态（getCheckinStatus，仅国内版账号查询）",
-        render: (row) =>
-          row.checkedIn === true ? (
-            <Badge variant="success">已签到</Badge>
-          ) : row.checkedIn === false ? (
-            <span className="text-muted-foreground">未签到</span>
-          ) : (
-            <span className="text-muted-foreground">—</span>
-          ),
-      },
-      {
-        key: "travel",
-        label: "今日旅行",
-        hint: "成长中心派猫猫旅行的今日状态（getTravelStatus，仅国内版）",
-        render: (row) => <TextCell text={row.travelText} title={row.travelTitle} />,
-      },
-      {
-        key: "dailyActivity",
-        label: "每日活跃",
-        hint: "每日活跃会话能否跑（accountSupportsDailyActivity 的展示层镜像）",
-        render: (row) => (
-          <TextCell
-            text={row.dailyActivityText}
-            title={row.dailyActivityTitle}
-            className={row.dailyActivityRunnable === true ? "text-success" : "text-muted-foreground"}
-          />
-        ),
-      },
-    ],
-  },
-  {
-    title: "身份与占用",
-    columns: [
-      {
-        key: "variant",
-        label: "档位",
-        hint: "账号自身档位（AccountMeta.variant，缺省国内版）",
-        render: (row) => <TextCell text={row.variantText} />,
-      },
-      {
-        key: "credential",
-        label: "凭据类型",
-        hint: "AccountMeta.credentialKind：明文 / 客户端加密信封 / 无凭据",
-        render: (row) => <TextCell text={row.credentialText} />,
-      },
-      {
-        key: "official",
-        label: "官方当前账号",
-        hint: "是否为官方客户端当前登录账号；档位不匹配或状态未读到时显示「—」",
-        render: (row) =>
-          row.officialCurrentText === "是" ? (
-            <Badge variant="default">是</Badge>
-          ) : (
-            <span className="text-muted-foreground">{row.officialCurrentText}</span>
-          ),
-      },
-    ],
-  },
-];
-
-/** 拍平后的列（第二行表头与单元格共用同一份顺序）。 */
-const FLAT_COLUMNS: readonly OverviewColumn[] = COLUMN_GROUPS.flatMap((group) => group.columns);
-
-/** 可排序列头按钮：当前列显示方向箭头，其余列给一个淡的「可排序」提示。 */
-function SortHeader({
-  label,
-  sortKey,
-  sort,
-  onSortChange,
-  hint,
-}: {
-  label: string;
-  sortKey: OverviewSortKey;
-  sort: OverviewSort;
-  onSortChange: (key: OverviewSortKey) => void;
-  hint?: string;
-}) {
-  const active = sort.key === sortKey;
-  const Icon = active ? (sort.dir === "asc" ? ArrowUp : ArrowDown) : ArrowUpDown;
+/** 第二行的「今日签到」段（国际版恒「—」，说明在 tooltip 里）。 */
+function CheckinView({ segment }: { segment: CheckinSegment }) {
   return (
-    <button
-      type="button"
-      onClick={() => onSortChange(sortKey)}
-      title={hint}
-      aria-label={`按${label}排序${active ? (sort.dir === "asc" ? "（升序）" : "（降序）") : ""}`}
+    <span className="inline-flex min-w-0 items-baseline gap-1" title={segment.title ?? undefined}>
+      <span className="whitespace-nowrap">今日</span>
+      <span className={cn("whitespace-nowrap font-medium", segment.tone === "ok" ? "text-primary-soft-foreground" : "text-muted-foreground")}>
+        {segment.text}
+      </span>
+    </span>
+  );
+}
+
+/** 建议行（只在「需要处理」组出现）。 */
+function SuggestionLine({ suggestion }: { suggestion: OverviewSuggestion }) {
+  return (
+    <div
       className={cn(
-        "inline-flex cursor-pointer items-center gap-1 rounded-sm outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50",
-        active ? "text-foreground" : "text-muted-foreground",
+        "mt-1.5 flex w-fit max-w-full items-start gap-1.5 rounded-[7px] px-2 py-1 text-[11.5px] leading-[1.55]",
+        SUGGESTION_CLASS[suggestion.tone],
       )}
+      data-overview-suggestion
     >
-      {label}
-      <Icon className={cn("size-3", active ? "opacity-100" : "opacity-40")} aria-hidden="true" />
-    </button>
+      <span className="shrink-0 font-extrabold" aria-hidden="true">
+        {suggestionMark(suggestion.tone)}
+      </span>
+      <span className="min-w-0">
+        {suggestion.text}
+        {suggestion.action ? (
+          <>
+            {" "}
+            <a
+              href={suggestion.action.href}
+              onClick={(event) => event.stopPropagation()}
+              className="font-medium underline underline-offset-2"
+            >
+              {suggestion.action.label}
+            </a>
+          </>
+        ) : null}
+      </span>
+    </div>
   );
 }
 
-export interface OverviewTableProps {
+export interface OverviewRowItemProps {
+  row: OverviewRow;
+  /** 普通单击行：跳账号页，不强制滚动。 */
+  onOpen: (accountId: string) => void;
+  /** Ctrl + 单击名称：精准跳转。 */
+  onFocusAccount: (accountId: string) => void;
+}
+
+/** 一行（两行 + 仅异常行的建议行）。 */
+export function OverviewRowItem({ row, onOpen, onFocusAccount }: OverviewRowItemProps) {
+  const tone = primaryBadgeTone(row.badges);
+  // 状态点跟着主徽标走；「积分异常」不占徽标（短标签在积分位），所以它按严重度补琥珀色——
+  // 有异常的行走蓝色点会与「一切正常」混淆。
+  const dotClass = tone ? DOT_CLASS[tone] : row.severity === "credit" ? "bg-warning" : "bg-primary";
+
+  function onNameClick(event: React.MouseEvent<HTMLButtonElement>) {
+    event.stopPropagation();
+    if (event.ctrlKey || event.metaKey) {
+      event.preventDefault();
+      onFocusAccount(row.id);
+      return;
+    }
+    onOpen(row.id);
+  }
+
+  return (
+    <li className="border-t border-border/60 first:border-t-0">
+      <div
+        className="cursor-pointer px-3 py-2.5 outline-none transition-colors hover:bg-primary-soft/25 sm:px-4"
+        onClick={() => onOpen(row.id)}
+        data-overview-row={row.id}
+        data-overview-severity={row.severity}
+      >
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+          <span className={cn("size-[7px] shrink-0 rounded-full", dotClass)} aria-hidden="true" />
+          <span className="min-w-0 flex-[0_1_auto]">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  onClick={onNameClick}
+                  className="block max-w-[16rem] cursor-pointer truncate rounded px-0.5 text-left text-[13.5px] font-semibold leading-5 outline-none transition-colors hover:bg-primary-soft focus-visible:ring-2 focus-visible:ring-ring/50"
+                  aria-label={`${row.name}（Ctrl + 单击精准跳转）`}
+                  data-overview-row-name={row.id}
+                >
+                  {row.name}
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="top" align="start" className={OVERVIEW_TOOLTIP_CLASS}>
+                Ctrl + 单击 → 跳到该账号卡片
+              </TooltipContent>
+            </Tooltip>
+            <span className="block max-w-[16rem] truncate pl-0.5 text-[10.5px] leading-4 text-muted-foreground">
+              {row.identity}
+            </span>
+          </span>
+
+          <span className="shrink-0 rounded-[5px] bg-muted/60 px-1.5 text-[10.5px] leading-5 text-muted-foreground">
+            {row.variantText}
+          </span>
+          {row.enterprise ? (
+            // 企业名可能很长（「示例企业（华东研发中心）」这类）：超宽时截断，全文进 title，
+            // 不用 overflow 硬裁——`truncate` 自带省略号，窄屏也不会把同行挤成歪的（规格 #25）。
+            <span
+              className="max-w-[13rem] shrink truncate rounded-[5px] bg-muted/60 px-1.5 text-[10.5px] leading-5 text-muted-foreground"
+              title={row.enterpriseName ?? "企业版账号"}
+              data-overview-identity-chip="enterprise"
+            >
+              {row.enterpriseName ? `企业版 · ${row.enterpriseName}` : "企业版"}
+            </span>
+          ) : null}
+          {row.mark ? (
+            <span
+              className="max-w-[10rem] shrink truncate rounded-[5px] bg-muted/60 px-1.5 text-[10.5px] leading-5 text-muted-foreground"
+              title={row.mark}
+              data-overview-identity-chip="mark"
+            >
+              {row.mark}
+            </span>
+          ) : null}
+
+          <StatusBadges badges={row.badges} />
+
+          {/* 积分位：给一个上限宽度，超长时省略而不是把「到期」挤到下一行
+              （1080 档第二行必须单行、第一行不该因为一句失败文案断成两行）。
+              全文与原始错误在 title 里，不靠硬裁吞掉信息。 */}
+          <span
+            className={cn("min-w-0 max-w-[12rem] truncate text-[11.5px] tabular-nums xl:max-w-[15rem]", CREDIT_TONE_CLASS[row.creditTone])}
+            title={row.creditTitle ?? undefined}
+            data-overview-credit
+          >
+            {row.creditText}
+          </span>
+
+          <span className="ml-auto flex shrink-0 items-center gap-1.5" data-overview-expiry>
+            <span className={cn("whitespace-nowrap text-[12.5px] font-semibold tabular-nums", EXPIRY_TEXT_CLASS[row.expiryTone])} title={row.expiryTitle ?? undefined}>
+              {row.expiryText}
+            </span>
+            {row.expiryDate ? (
+              <span className="text-[11px] tabular-nums text-muted-foreground">{row.expiryDate}</span>
+            ) : null}
+            {row.expiryRatio !== null ? (
+              <span className="h-1 w-14 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+                <span
+                  className={cn("block h-full rounded-full", EXPIRY_BAR_CLASS[row.expiryTone])}
+                  style={{ width: `${Math.round(row.expiryRatio * 100)}%` }}
+                />
+              </span>
+            ) : null}
+            <ChevronRight className="size-3.5 shrink-0 text-muted-foreground/50" aria-hidden="true" />
+          </span>
+        </div>
+
+        {/* 第二行：只有三段 —— 手动 / 后台最近一次、上次切号、今日签到。
+            刷新凭据、积分包到期这些刻意不进这一行（规格 §2）。 */}
+        <div className="mt-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 pl-4 text-[11.5px] leading-5 text-muted-foreground">
+          <ActivitySegment label="手动" view={row.manual} />
+          <span className="text-border" aria-hidden="true">
+            ·
+          </span>
+          <ActivitySegment label="后台" view={row.auto} />
+          <span className="text-border" aria-hidden="true">
+            ·
+          </span>
+          <LastUsedSegment segment={row.lastUsed} />
+          <span className="text-border" aria-hidden="true">
+            ·
+          </span>
+          <CheckinView segment={row.checkin} />
+        </div>
+
+        {row.suggestion ? <SuggestionLine suggestion={row.suggestion} /> : null}
+      </div>
+    </li>
+  );
+}
+
+/** 组标题（`需要处理 5 个 ────────`；正常组多一个折叠按钮）。 */
+function GroupHeading({
+  title,
+  count,
+  collapse,
+}: {
+  title: string;
+  count: number;
+  collapse?: { collapsed: boolean; onToggle: () => void };
+}) {
+  return (
+    <div className="mt-4 flex items-center gap-2 first:mt-2">
+      <h3 className="text-[12.5px] font-semibold leading-5">{title}</h3>
+      <span className="text-[11.5px] tabular-nums text-muted-foreground" data-overview-group-count>
+        {count} 个
+      </span>
+      <span className="h-px flex-1 bg-border/60" aria-hidden="true" />
+      {collapse ? (
+        <button
+          type="button"
+          onClick={collapse.onToggle}
+          aria-expanded={!collapse.collapsed}
+          className="cursor-pointer rounded-[6px] px-1.5 text-[11.5px] font-medium text-primary outline-none transition-colors hover:bg-primary-soft focus-visible:ring-2 focus-visible:ring-ring/50"
+          data-overview-group-toggle
+        >
+          {collapse.collapsed ? "展开" : "收起"}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+export interface OverviewRowListProps {
+  /** 已排序的行（组内顺序沿用排序结果）。 */
   rows: readonly OverviewRow[];
-  sort: OverviewSort;
-  onSortChange: (key: OverviewSortKey) => void;
-  /** 点一行：跳转到账号页并定位该账号（只读，无写操作）。 */
-  onSelect: (accountId: string) => void;
-  /** 账号库是否还在加载（只影响空态文案，不阻塞表格）。 */
+  /** 「状态正常」组是否收起（不持久化）。 */
+  normalCollapsed: boolean;
+  onToggleNormal: () => void;
+  onOpen: (accountId: string) => void;
+  onFocusAccount: (accountId: string) => void;
+  /** 账号库是否还在加载（只影响空态文案）。 */
   loading?: boolean;
+  /** 排序方式（仅用于空态说明，不参与渲染顺序）。 */
+  sort?: OverviewSortKey;
 }
 
 /**
- * 总览表本体。
+ * 分组行列表。
  *
- * 空态分两种：账号库为空（还没接入任何账号）与「筛选后为空」——两者的下一步动作
- * 完全不同，不能共用一句「暂无数据」。
+ * 三种空态刻意分开，因为下一步动作完全不同：
+ * 1. 账号库加载中 → 「正在加载账号…」；
+ * 2. 筛选后为空 → 「没有符合当前筛选条件的账号」+ 提示切换筛选；
+ * 3. 账号库为空 → 由页面层渲染专门的空态（OAuth 登录 / 导入备份两个入口），不进这里。
  */
-export function OverviewTable({ rows, sort, onSortChange, onSelect, loading = false }: OverviewTableProps) {
-  const [size, setSize] = usePersistedPreferenceState(OverviewPageSizePreference);
-  const [page, setPage] = useState(0);
-  const slice = useMemo(() => slicePage(rows, page, size), [rows, page, size]);
+export function OverviewRowList({
+  rows,
+  normalCollapsed,
+  onToggleNormal,
+  onOpen,
+  onFocusAccount,
+  loading = false,
+}: OverviewRowListProps) {
+  const groups = groupOverviewRows(rows);
 
   if (rows.length === 0) {
     return (
-      <div className="rounded-xl border border-dashed px-4 py-14 text-center text-sm text-muted-foreground">
-        {loading ? (
-          <span className="inline-flex items-center gap-2">
-            <Loader2 className="size-4 animate-spin" aria-hidden="true" />
-            正在加载账号…
-          </span>
-        ) : (
-          "没有符合当前筛选条件的账号。切换上方筛选，或到「账号管理」添加账号。"
-        )}
+      <div className="rounded-xl border border-dashed border-border/70 px-4 py-10 text-center text-sm text-muted-foreground">
+        {loading ? "正在加载账号…" : "没有符合当前筛选条件的账号。切换上方筛选查看其它账号。"}
       </div>
     );
   }
 
   return (
-    <div className="min-w-0 overflow-hidden rounded-xl border bg-card">
-      <Table containerClassName="max-h-[calc(100vh-22rem)] overflow-y-auto">
-        <TableHeader className="sticky top-0 z-20 bg-card">
-          <TableRow className="hover:bg-transparent">
-            {/* 账号列横跨两行表头：分组标签（续期与风险 / …）盖不住它。 */}
-            <TableHead rowSpan={2} className="sticky left-0 z-30 bg-card px-2 align-bottom">
-              <SortHeader label="账号" sortKey="name" sort={sort} onSortChange={onSortChange} hint="显示名（备注优先）" />
-            </TableHead>
-            {COLUMN_GROUPS.map((group) => (
-              <TableHead
-                key={group.title}
-                colSpan={group.columns.length}
-                className="border-l border-border/60 text-center text-[11px] font-medium text-muted-foreground"
-              >
-                {group.title}
-              </TableHead>
+    <div className="space-y-4" data-overview-groups>
+      {groups.attention.length > 0 ? (
+        <section aria-label="需要处理" data-overview-group="attention">
+          <GroupHeading title="需要处理" count={groups.attention.length} />
+          <ul className="mt-1 overflow-hidden rounded-xl border border-border/60 bg-card">
+            {groups.attention.map((row) => (
+              <OverviewRowItem key={row.id} row={row} onOpen={onOpen} onFocusAccount={onFocusAccount} />
             ))}
-          </TableRow>
-          <TableRow className="hover:bg-transparent">
-            {FLAT_COLUMNS.map((column, index) => (
-              <TableHead
-                key={column.key}
-                className={cn(
-                  "bg-card px-2",
-                  // 每组第一列画一条竖线，让四组的边界在密集列里也看得出来。
-                  isGroupStart(index) && "border-l border-border/60",
-                )}
-              >
-                {column.sortKey ? (
-                  <SortHeader
-                    label={column.label}
-                    sortKey={column.sortKey}
-                    sort={sort}
-                    onSortChange={onSortChange}
-                    hint={column.hint}
-                  />
-                ) : (
-                  <span title={column.hint}>{column.label}</span>
-                )}
-              </TableHead>
-            ))}
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {slice.rows.map((row) => (
-            <TableRow
-              key={row.id}
-              // 整行可点：鼠标用户点任意格子都跳转；键盘用户走账号列里的链接。
-              onClick={() => onSelect(row.id)}
-              className="group cursor-pointer"
-            >
-              <TableCell className="sticky left-0 z-10 bg-card px-2 group-hover:bg-muted/50">
-                <div className="flex min-w-0 flex-col gap-0.5">
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <Link
-                      to={accountFocusPath(row.id)}
-                      onClick={(event) => event.stopPropagation()}
-                      className="max-w-[12rem] truncate font-medium text-foreground underline-offset-2 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring/50"
-                    >
-                      {row.name}
-                    </Link>
-                    {row.enterprise ? (
-                      <Badge variant="secondary" className="shrink-0">
-                        企业
-                      </Badge>
-                    ) : null}
-                  </span>
-                  <span className="max-w-[12rem] truncate text-[11px] text-muted-foreground">{row.identity}</span>
-                </div>
-              </TableCell>
-              {FLAT_COLUMNS.map((column, index) => (
-                <TableCell
-                  key={column.key}
-                  className={cn("px-2 align-top", isGroupStart(index) && "border-l border-border/60")}
-                >
-                  {column.render(row)}
-                </TableCell>
+          </ul>
+        </section>
+      ) : null}
+
+      {groups.normal.length > 0 ? (
+        <section aria-label="状态正常" data-overview-group="normal">
+          <GroupHeading
+            title="状态正常"
+            count={groups.normal.length}
+            collapse={{ collapsed: normalCollapsed, onToggle: onToggleNormal }}
+          />
+          {normalCollapsed ? null : (
+            <ul className="mt-1 overflow-hidden rounded-xl border border-border/60 bg-card">
+              {groups.normal.map((row) => (
+                <OverviewRowItem key={row.id} row={row} onOpen={onOpen} onFocusAccount={onFocusAccount} />
               ))}
-            </TableRow>
-          ))}
-        </TableBody>
-      </Table>
-      <TablePager
-        total={rows.length}
-        slice={slice}
-        size={size}
-        onSizeChange={(next) => {
-          setSize(next);
-          setPage(0);
-        }}
-        onPageChange={setPage}
-      />
+            </ul>
+          )}
+        </section>
+      ) : null}
     </div>
   );
-}
-
-/** 该列是否是某一组的第一列（用来画分组竖线）。 */
-function isGroupStart(flatIndex: number): boolean {
-  let cursor = 0;
-  for (const group of COLUMN_GROUPS) {
-    if (cursor === flatIndex) return true;
-    cursor += group.columns.length;
-  }
-  return false;
 }
