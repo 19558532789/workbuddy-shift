@@ -363,6 +363,8 @@ pub fn run() {
             commands::save_auto_travel_config,
             commands::refresh_account_token,
             commands::run_keepalive_now,
+            // Q15：后台保活状态（只读）。与 `GET /api/keepalive/state` 同源同形。
+            commands::get_keepalive_state,
             commands::storage_scan,
             commands::storage_sessions,
             commands::storage_clean,

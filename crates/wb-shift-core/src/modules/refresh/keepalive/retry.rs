@@ -355,6 +355,68 @@ impl KeepaliveState {
     }
 }
 
+/// 后台保活状态的**只读**快照（Q15）。
+///
+/// 字段刻意是**扁平原始值**（不拼文案、不换算小时数）：文案与单位在前端
+/// （`src/pages/settings/keepalive-state.ts`）里做，core 只负责「读盘 + 这东西有多旧」。
+///
+/// # 只读保证
+///
+/// 只由 [`snapshot`] 产出，后者仅做一次 `read_to_string`（[`KeepaliveState::load`]）与原子读，
+/// **不跑轮次、不取锁、不写盘、不发任何请求**。调用它前后 `keepalive-state.json`
+/// 逐字节不变（用例 `snapshot_is_read_only_and_reports_the_last_cycle` 断言）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StateSnapshot {
+    /// 是否有一轮完成记录（文件不存在 / 损坏 / 从未跑过都是 `false`）。
+    pub(crate) has_cycle: bool,
+    pub(crate) started_at: i64,
+    /// `<= 0` = 记录里没有完成时间（半截写入）：前端不得据此算「多久没跑」。
+    pub(crate) finished_at: i64,
+    pub(crate) processed: usize,
+    pub(crate) elapsed_ms: i64,
+    /// `now - finishedAt` 的**饱和**毫秒数；未来时间（时钟回拨 / 另一进程时钟领先）一律 clamp 到 0。
+    pub(crate) age_ms: i64,
+    /// 待重试账号数（上一轮失败、等下一轮再试的条目数）。
+    pub(crate) retries: usize,
+    /// 上一轮是否由**本进程**写入。`false` + `age_ms` 很小 = 由另一个进程在跑。
+    pub(crate) running_in_this_process: bool,
+    /// 扫描间隔（毫秒）：前端据它算「2× 间隔」的健康阈值，不写死 15 分钟。
+    pub(crate) scan_interval_ms: i64,
+}
+
+/// 读一份只读快照；`now` 可注入，单测直接断言时钟回拨 / 未来时间 / 无文件三种边界。
+///
+/// 「上一轮是不是我写的」用 [`LOCAL_LAST_FINISHED_AT`] 比对 `finishedAt`：桌面端与 server
+/// 都可能跑后台轮次，只有状态文件能回答「谁在跑」。判「本进程活着」会把
+/// 「WebUI/Docker 在跑、桌面端没开」误报成「没在保活」——正是 Q15 要澄清的那条。
+pub(crate) fn snapshot(root: &Path, now: i64) -> StateSnapshot {
+    let state = KeepaliveState::load(root);
+    let local_finished_at = LOCAL_LAST_FINISHED_AT.load(Ordering::SeqCst);
+    let Some(cycle) = state.last_cycle else {
+        return StateSnapshot {
+            retries: state.retries.0.len(),
+            scan_interval_ms: scan_interval_ms(),
+            ..StateSnapshot::default()
+        };
+    };
+    StateSnapshot {
+        has_cycle: true,
+        started_at: cycle.started_at,
+        finished_at: cycle.finished_at,
+        processed: cycle.processed,
+        elapsed_ms: cycle.elapsed_ms,
+        // 未来时间绝不能算出负数：前端会把负数读成「刚跑过」，也会把 i64 溢出读成天文数字。
+        age_ms: if cycle.finished_at > 0 {
+            now.saturating_sub(cycle.finished_at).max(0)
+        } else {
+            0
+        },
+        retries: state.retries.0.len(),
+        running_in_this_process: local_finished_at > 0 && cycle.finished_at == local_finished_at,
+        scan_interval_ms: scan_interval_ms(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,6 +607,105 @@ mod tests {
         ledger.retain_known(&known);
         assert_eq!(ledger.len(), 1);
         assert!(ledger.contains(&account("acc-keep", Some(1))));
+    }
+
+    /// Q15：快照必须**只读**——调用前后状态文件逐字节不变，且内容能如实回答三个问题
+    /// （有没有轮次 / 多久以前 / 是不是本进程跑的）。
+    ///
+    /// 只读是契约的一部分：WebUI 与桌面端都会定时轮询这个接口，任何「顺手写一下」的
+    /// 实现都会把 `lastCycle` 的观察窗口搅乱，甚至把后台轮次挤到下一轮。
+    #[test]
+    fn snapshot_is_read_only_and_reports_the_last_cycle() {
+        let root = temp_root("snapshot-read-only");
+        let finished_at = NOW - 90_000;
+        let mut state = KeepaliveState {
+            last_cycle: Some(CycleMark {
+                started_at: finished_at - 2_000,
+                finished_at,
+                processed: 4,
+                elapsed_ms: 2_000,
+            }),
+            retries: RetryLedger::default(),
+        };
+        state.retries.add(
+            &account("acc-1", Some(NOW - 10_000)),
+            Some(NOW - 10_000),
+            NOW,
+        );
+        state.store(&root).expect("写状态");
+
+        let path = KeepaliveState::path(&root);
+        let before = std::fs::read_to_string(&path).expect("读状态");
+        let first = snapshot(&root, NOW);
+        let second = snapshot(&root, NOW);
+        let after = std::fs::read_to_string(&path).expect("读状态");
+
+        assert_eq!(before, after, "快照不得改状态文件（连一个字节都不行）");
+        assert_eq!(first, second, "同一时刻两次调用的结果必须逐字段一致");
+        assert!(first.has_cycle);
+        assert_eq!(first.age_ms, 90_000, "age = now - finishedAt");
+        assert_eq!(first.processed, 4);
+        assert_eq!(first.retries, 1, "待重试条目数如实上报");
+        assert_eq!(first.scan_interval_ms, 15 * 60 * 1000);
+        assert!(
+            !first.running_in_this_process,
+            "写状态的是另一份「进程」（本进程没记过这个 finishedAt）"
+        );
+
+        // 本进程刚写完这一轮：同一个 finishedAt → 判为本进程在跑。
+        KeepaliveState::remember_local_finish(finished_at);
+        assert!(snapshot(&root, NOW).running_in_this_process);
+        // 复原进程级原子量，避免影响同文件里的其它用例（本 crate 的测试按 --test-threads=1 跑）。
+        KeepaliveState::remember_local_finish(0);
+        assert!(!snapshot(&root, NOW).running_in_this_process);
+    }
+
+    /// Q15：无状态文件 / 时钟回拨 / 半截记录都不能崩，也不能算出负数或天文数字。
+    #[test]
+    fn snapshot_clamps_future_and_missing_timestamps() {
+        let root = temp_root("snapshot-clamp");
+        // 文件不存在：空快照，前端据此显示「暂无轮次记录」。
+        let empty = snapshot(&root, NOW);
+        assert_eq!(
+            empty,
+            StateSnapshot {
+                retries: 0,
+                scan_interval_ms: 15 * 60 * 1000,
+                ..StateSnapshot::default()
+            }
+        );
+        assert!(!empty.has_cycle);
+
+        // 另一进程时钟领先 10 分钟（`finishedAt` 在「未来」）：clamp 到 0，不是负数。
+        std::fs::write(
+            KeepaliveState::path(&root),
+            json!({"version": 1, "lastCycle": {"startedAt": NOW, "finishedAt": NOW + 600_000, "processed": 2, "elapsedMs": 10}})
+                .to_string(),
+        )
+        .expect("写未来时间");
+        let future = snapshot(&root, NOW);
+        assert!(future.has_cycle);
+        assert_eq!(future.age_ms, 0, "未来时间不得算出负的 age");
+
+        // 半截记录（只有 startedAt，没有 finishedAt）：has_cycle 为真但 age 记 0，
+        // 前端不得据 `finishedAt = 0` 算出「已 500000 小时未运行」。
+        std::fs::write(
+            KeepaliveState::path(&root),
+            json!({"version": 1, "lastCycle": {"startedAt": NOW, "finishedAt": 0}}).to_string(),
+        )
+        .expect("写半截记录");
+        let partial = snapshot(&root, NOW);
+        assert!(partial.has_cycle);
+        assert_eq!(partial.finished_at, 0);
+        assert_eq!(partial.age_ms, 0);
+
+        // 损坏文件：降级为空快照，不 panic。
+        std::fs::write(
+            KeepaliveState::path(&root),
+            "{\"version\": 1, \"lastCycle\": {",
+        )
+        .expect("写坏文件");
+        assert!(!snapshot(&root, NOW).has_cycle);
     }
 
     /// 同一账号连续失败：`attempts` 累加、`retryAt` 顺延（不做退避阶梯，只是一轮一次）。

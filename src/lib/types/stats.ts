@@ -29,7 +29,7 @@ export interface CheckinConfig {
    */
   keepalive_only_when_due: boolean;
   /**
-   * 保活**独立**排除名单（Q5）：不参与后台保活与「立即保活」的账号 id。
+   * 保活**独立**排除名单（Q5）：不参与后台轮次与手动「续期」的账号 id。
    *
    * 与签到的 `excluded_account_ids` 是两份独立名单（刻意不共用）：复用会让升级瞬间把
    * 「签到关掉但登录要保住」的账号一起停保活。账号卡片上的单账号「立即续期」不受它限制。

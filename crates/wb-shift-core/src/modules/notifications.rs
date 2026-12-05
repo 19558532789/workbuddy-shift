@@ -171,6 +171,54 @@ pub fn record_at(
     write_store_at(root, &store)
 }
 
+/// 一条逾期提醒的正文（Q9：判据是「到期」，文案必须跟着判据走）。
+///
+/// 三种输入对应三种说法，**不合并**：
+/// - `criterion = "expiry"`（Q9 主路径）→「还剩 N 天到期」/「已过期 N 天」；
+/// - 有 `hours`（旧的闲置判据 / `expiresAt` 缺失时的兜底）→「已 N 小时未续期」；
+/// - 连时间都没有 →「续期时间未知」。
+///
+/// 天数/小时的切换点与前端 `renewal-status.ts` 的 `formatExpiryRemaining` 同一口径
+/// （≥48 小时说天、≥1 小时说小时），否则卡片与系统通知会对同一账号给出两种读数。
+fn keepalive_overdue_body(account: u32, overdue: &serde_json::Value) -> String {
+    let criterion = overdue
+        .get("criterion")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("idle");
+    if criterion == "expiry" {
+        if let Some(remaining_hours) = overdue
+            .get("remainingHours")
+            .and_then(serde_json::Value::as_i64)
+        {
+            let expired = overdue
+                .get("expired")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(remaining_hours <= 0);
+            if expired {
+                let expired_hours = remaining_hours.saturating_neg();
+                if expired_hours >= 24 {
+                    return format!("账号序号 {account}；已过期 {} 天", expired_hours / 24);
+                }
+                if expired_hours >= 1 {
+                    return format!("账号序号 {account}；已过期 {expired_hours} 小时");
+                }
+                return format!("账号序号 {account}；已过期");
+            }
+            if remaining_hours >= 48 {
+                return format!("账号序号 {account}；还剩 {} 天到期", remaining_hours / 24);
+            }
+            if remaining_hours >= 1 {
+                return format!("账号序号 {account}；还剩 {remaining_hours} 小时到期");
+            }
+            return format!("账号序号 {account}；还剩不足 1 小时到期");
+        }
+    }
+    match overdue.get("hours").and_then(serde_json::Value::as_i64) {
+        Some(hours) => format!("账号序号 {account}；已 {hours} 小时未续期"),
+        None => format!("账号序号 {account}；续期时间未知，账号可能被上游回收"),
+    }
+}
+
 /// 把通知与 24 小时的去重时间同批写下，重启后仍可判断是否已发。
 pub fn record_keepalive_overdue_at(
     root: &Path,
@@ -203,10 +251,7 @@ pub fn record_keepalive_overdue_at(
         if store.keepalive_notified_at.contains_key(&account_key) {
             continue;
         }
-        let body = match overdue.get("hours").and_then(serde_json::Value::as_i64) {
-            Some(hours) => format!("账号序号 {account}；已 {hours} 小时未续期"),
-            None => format!("账号序号 {account}；续期时间未知，账号可能被上游回收"),
-        };
+        let body = keepalive_overdue_body(account, overdue);
         let entry = NotificationEntry {
             level: "warning".to_string(),
             title: KEEPALIVE_NOTIFICATION_TITLE.to_string(),
@@ -434,6 +479,41 @@ mod tests {
         assert!(second.is_empty() && third.is_empty());
         assert_eq!(list_at(&temp.0).expect("读取通知").len(), 1);
         println!("startup_checks=3 notifications=1");
+    }
+
+    /// Q9：到期判据的行给「还剩 N 天到期 / 已过期 N 天」，与卡片徽标同一个说法；
+    /// 退化成闲置判据的行仍说「已 N 小时未续期」（不把两种判据说成一句话）。
+    #[test]
+    fn keepalive_notification_uses_expiry_wording_for_expiry_rows() {
+        let temp = TempDir::new("keepalive_expiry_wording");
+        let rows = [
+            serde_json::json!({
+                "account": 2, "accountKey": "fixture-expiry-warn",
+                "criterion": "expiry", "remainingHours": 144, "expired": false,
+            }),
+            serde_json::json!({
+                "account": 3, "accountKey": "fixture-expiry-hours",
+                "criterion": "expiry", "remainingHours": 36, "expired": false,
+            }),
+            serde_json::json!({
+                "account": 4, "accountKey": "fixture-expiry-gone",
+                "criterion": "expiry", "remainingHours": -48, "expired": true,
+            }),
+            serde_json::json!({
+                "account": 5, "accountKey": "fixture-idle-row",
+                "criterion": "idle", "hours": 25,
+            }),
+        ];
+        let bodies = record_keepalive_overdue_at(&temp.0, &rows, 1_000_000).expect("通知正文");
+        assert_eq!(
+            bodies,
+            [
+                "账号序号 2；还剩 6 天到期",
+                "账号序号 3；还剩 36 小时到期",
+                "账号序号 4；已过期 2 天",
+                "账号序号 5；已 25 小时未续期",
+            ]
+        );
     }
 
     struct TempDir(PathBuf);

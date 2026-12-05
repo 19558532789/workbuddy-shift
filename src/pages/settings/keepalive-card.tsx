@@ -1,9 +1,13 @@
 import { useEffect, useState } from "react";
 import { Accordion } from "@/components/ui/accordion";
+import { Button } from "@/components/ui/button";
 import { CardContent } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import type { AccountMeta, CheckinConfig } from "@/lib/types";
+import { useKeepaliveStatus } from "@/hooks/use-keepalive-status";
+import * as api from "@/lib/api";
+import type { AccountMeta, CheckinConfig, KeepaliveStateSnapshot } from "@/lib/types";
+import { cn } from "@/lib/utils";
 import { useAccountsStore } from "@/stores/accounts";
 
 import { AccountToggleList, useCheckinConfig } from "./auto-checkin-card";
@@ -14,6 +18,7 @@ import {
   pickCheckinDefaults,
   type DefaultFieldSpec,
 } from "./helpers";
+import { describeCurrentProcess, describeHealth, type StatusLine } from "./keepalive-state";
 import { AccordionSettingsRow, INSET_PANEL, NumberSettingRow, SettingsFieldRow, SettingsGroup } from "./rows";
 import { RestoreDefaultsRow } from "./restore-defaults";
 
@@ -193,11 +198,14 @@ export function KeepaliveCard() {
   return (
     <SettingsGroup id="settings-keepalive" title="保活与续期">
       <CardContent className="space-y-0 p-0">
+        {/* Q15：后台保活状态置顶——它是这张卡唯一能回答「不打开窗口时到底在不在保活」的地方，
+            而且必须在配置读取失败时也能显示（因此放在 `cfg` 三元表达式之外）。 */}
+        <KeepaliveStatusRows keepaliveDisabled={cfg ? cfg.keepalive_days <= 0 : false} />
         {cfg ? (
           <div className="py-1">
             <SettingsFieldRow
               label="保活频率"
-              description="每个账号两次续期之间的间隔。选「关闭」= 不再后台主动保活（手动「立即保活」仍可用）。"
+              description="每个账号两次续期之间的间隔。选「关闭」= 不再后台主动保活（手动「续期」仍可用）。"
               htmlFor="ka-frequency"
             >
               <Select value={keepaliveTier(cfg.keepalive_days, cfg.keepalive_max_idle_hours)} onValueChange={onFrequencyChange}>
@@ -215,7 +223,7 @@ export function KeepaliveCard() {
             </SettingsFieldRow>
             {cfg.keepalive_days <= 0 ? (
               <p className="px-4 pb-2 text-xs leading-4 text-warning sm:px-5">
-                后台保活当前是关闭状态：后台轮次不会刷新任何账号（「立即保活」仍可手动触发）。
+                后台保活当前是关闭状态：后台轮次不会刷新任何账号（手动「续期」仍可触发）。
                 把「保活频率」选回任意档位，或在「保活阈值」里填一个大于 0 的天数即可恢复。
               </p>
             ) : null}
@@ -292,13 +300,13 @@ export function KeepaliveCard() {
             </div>
 
             {/* 参与保活的账号（Q5）：与签到的「参与自动签到的账号」是**两份独立名单**。
-                名单里的账号在后台轮次与「立即保活」里都会被跳过（0 请求），但账号卡片上的
+                名单里的账号在后台轮次与手动「续期」里都会被跳过（0 请求），但账号卡片上的
                 单账号「立即续期」永远不受它限制——用户点某个账号就是显式要求续它。 */}
             <Accordion type="multiple" value={openSections} onValueChange={setOpenSections}>
               <AccordionSettingsRow
                 value="excluded"
                 label="参与保活的账号"
-                description="关闭后，后台轮次与「立即保活」都会跳过该账号；账号卡片上的单账号「立即续期」不受影响。本名单只影响保活，与「参与自动签到的账号」无关。"
+                description="关闭后，后台轮次与手动「续期」都会跳过该账号；账号卡片上的单账号「立即续期」不受影响。本名单只影响保活，与「参与自动签到的账号」无关。"
                 divider={false}
                 actions={
                   excludedCount > 0 ? (
@@ -326,6 +334,138 @@ export function KeepaliveCard() {
         )}
       </CardContent>
     </SettingsGroup>
+  );
+}
+
+/**
+ * 「后台保活状态」的轮询间隔。
+ *
+ * 60 秒：`lastCycle` 的记录粒度是扫描间隔（15 分钟），轮询更快没有新信息；更慢则
+ * 「上次 14:32」与健康判据在用户盯着的这段时间里会明显滞后。
+ */
+const KEEPALIVE_STATE_POLL_MS = 60_000;
+
+/** 状态值：按语气给颜色；警告行是唯一允许用 warning 色的地方。 */
+function StatusValue({ line }: { line: StatusLine }) {
+  return (
+    <span
+      className={cn(
+        "text-xs leading-4 tabular-nums",
+        line.tone === "warning" ? "text-warning" : undefined,
+        line.tone === "muted" ? "text-muted-foreground" : undefined,
+      )}
+    >
+      {line.text}
+    </span>
+  );
+}
+
+/**
+ * 「后台保活状态」区块（Q15）：登录自启 / 当前进程 / 轮次健康三行 + 一句固定说明。
+ *
+ * # 它回答的问题
+ *
+ * 用户问的是「不打开软件的情况下有后台自动保活吗」。改造前界面上没有任何地方能验证这件事：
+ * 只有两条路径（开机静默启动到托盘 / 启动过且没在托盘点退出），而「关窗口 ≠ 退出」一个字都没写。
+ *
+ * # 只读
+ *
+ * 数据来自 `get_keepalive_state`（桌面 invoke / 网页 `GET /api/keepalive/state`），
+ * **不触发轮次、不发网络请求、不写状态文件**——所以这里可以放心地 60 秒轮询。
+ *
+ * # 读不到时
+ *
+ * 读取失败只在最后补一行灰字，**不**把三行换成红色错误：没有状态文件（老版本、从未跑过、
+ * 文件被删）是正常情况，显示「暂无轮次记录」；真失败时保留上一次成功的数据，不让界面闪空。
+ */
+function KeepaliveStatusRows({ keepaliveDisabled }: { keepaliveDisabled: boolean }) {
+  const status = useKeepaliveStatus();
+  const [snapshot, setSnapshot] = useState<KeepaliveStateSnapshot | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function load() {
+      try {
+        const next = await api.getKeepaliveState();
+        if (cancelled) return;
+        setSnapshot(next);
+        setError(null);
+      } catch (e) {
+        if (cancelled) return;
+        setError(api.asError(e));
+      }
+    }
+    void load();
+    const timer = window.setInterval(() => void load(), KEEPALIVE_STATE_POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const desktop = api.isDesktop();
+  const startup = status.startupEnabled;
+  const pending: StatusLine = { tone: "muted", text: "读取中…" };
+  const current = snapshot ? describeCurrentProcess(snapshot) : pending;
+  const health = snapshot ? describeHealth(snapshot, keepaliveDisabled) : pending;
+
+  /**
+   * 未开启登录自启时的跳转：滚到「外观与交互 → 开机时静默启动到托盘」。
+   *
+   * 用 `scrollIntoView` 而不是改 hash：设置页的深链（`/settings#settings-startup`）由
+   * `SettingsToc` 接管，这里只是一次页内滚动，不该改写地址栏（否则用户点后退会以为没反应）。
+   */
+  function jumpToStartupSwitch() {
+    document.getElementById("settings-startup")?.scrollIntoView({ block: "start" });
+  }
+
+  // 登录自启这一行在网页版没有意义：那个开关是桌面端的用户级登录项。
+  const startupLine: StatusLine = !desktop
+    ? { tone: "muted", text: keepaliveDisabled ? "未开启后台保活" : "由宿主启动策略决定" }
+    : startup === true
+      ? { tone: "ok", text: "已开启" }
+      : startup === false
+        ? { tone: "warning", text: "未开启（退出应用后将停止保活）" }
+        : pending;
+
+  return (
+    <div className="py-1">
+      <SettingsFieldRow
+        label="登录自启"
+        description="开机时静默启动到托盘（桌面端用户级登录项）。没有系统服务，关掉它之后，退出应用就不会再有后台轮次。"
+      >
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <StatusValue line={startupLine} />
+          {desktop && startup === false ? (
+            <Button type="button" size="sm" variant="outline" onClick={jumpToStartupSwitch}>
+              去开启
+            </Button>
+          ) : null}
+        </div>
+      </SettingsFieldRow>
+      <SettingsFieldRow
+        label="当前进程"
+        description="上一轮是谁跑的。显示「由另一进程运行」= 网页版 / Docker 正在保活，不是没在跑。"
+      >
+        <StatusValue line={current} />
+      </SettingsFieldRow>
+      <SettingsFieldRow
+        label="轮次健康"
+        description="超过 2 个扫描间隔没有新轮次才告警。"
+        className="border-b-0"
+      >
+        <StatusValue line={health} />
+      </SettingsFieldRow>
+      <p className="px-4 pb-2 text-xs leading-4 text-muted-foreground sm:px-5">
+        关闭窗口只是隐藏到托盘，保活继续；从托盘「退出」或注销 / 重启后才停止。
+      </p>
+      {error ? (
+        <p className="px-4 pb-2 text-xs leading-4 text-muted-foreground sm:px-5">
+          保活状态读取失败：{error}
+        </p>
+      ) : null}
+    </div>
   );
 }
 
