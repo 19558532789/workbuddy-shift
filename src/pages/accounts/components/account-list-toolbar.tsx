@@ -137,7 +137,12 @@ export function AccountListToolbar({
         </Badge>
       </div>
       <TooltipProvider delayDuration={400}>
-        <div className="ml-auto flex items-center gap-1">
+        {/*
+          `min-w-0` + `flex-wrap` + `justify-end`：窄屏下这一排按钮宁可折成两行，
+          也不许撑破工具栏（`overflow-x: hidden` 会把溢出悄悄裁掉，按钮跑到视口外
+          却没有任何报错——2026-12-05 在 375px 实测到刷新按钮右边界 445 > 375）。
+        */}
+        <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1">
           <DropdownMenu>
             <Tooltip>
               <TooltipTrigger asChild>

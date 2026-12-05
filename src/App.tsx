@@ -42,7 +42,9 @@ import { useAccountsStore } from "@/stores/accounts";
  */
 function sidebarNavItemClass(isActive: boolean): string {
   return cn(
-    "flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-sidebar-ring/50",
+    // `max-sm:*`（<640px，只可能出现在手机浏览器的 WebUI 里；桌面窗口最小 720px）：
+    // 侧栏收成 56px 图标栏，导航项居中、去掉左右内边距，文案由 `sr-only` 保留可访问性。
+    "flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-sidebar-ring/50 max-sm:justify-center max-sm:px-0",
     isActive
       ? "bg-primary-soft font-medium text-primary-soft-foreground [&>svg]:text-primary"
       : "text-muted-foreground hover:bg-primary-soft/60 hover:text-foreground",
@@ -149,12 +151,20 @@ function Layout() {
         <aside
           className={cn(
             "flex min-h-0 w-[220px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar px-3 pb-4",
+            /*
+              窄屏（<640px，手机浏览器里的 WebUI）：220px 固定侧栏会把内容区压到 155px，
+              账号页工具栏与续期面板无论怎么改都会横向溢出（实测 375px 视口下内容区
+              `155px`、续期/刷新按钮右边界 396/445 全部跑到视口外）。这里收成 56px 图标栏，
+              内容区回到 319px，工具栏与面板才谈得上「不溢出」。
+              桌面窗口 `minWidth: 720`，永远落在 `sm` 以上，外观零变化。
+            */
+            "max-sm:w-14 max-sm:px-1.5",
             hasUnifiedTitleBar ? "pt-20" : "pt-4",
           )}
         >
-          <div className="flex items-center gap-2.5 px-1 pb-5">
+          <div className="flex items-center gap-2.5 px-1 pb-5 max-sm:justify-center max-sm:px-0">
             <AppIconMark size={36} className="drop-shadow-sm" />
-            <div className="min-w-0">
+            <div className="min-w-0 max-sm:hidden">
               <div className="flex items-center gap-1.5">
                 <div
                   className="truncate text-[15px] leading-5 tracking-[-0.02em] text-sidebar-foreground/90"
@@ -188,17 +198,19 @@ function Layout() {
             <NavLink
               to="/"
               end
+              title="账号管理"
               className={({ isActive }) => sidebarNavItemClass(isActive)}
             >
               <User className="size-4" />
-              账号管理
+              <span className="max-sm:sr-only">账号管理</span>
             </NavLink>
             {sessionsNavEnabled && (
               <NavLink
                 to="/sessions"
+                title="关联会话"
                 className={({ isActive }) =>
                   cn(
-                    "flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-sidebar-ring/50",
+                    "flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-sidebar-ring/50 max-sm:justify-center max-sm:px-0",
                     isActive
                       ? "bg-foreground/[0.06] font-medium text-foreground"
                       : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
@@ -206,30 +218,33 @@ function Layout() {
                 }
               >
                 <Link2 className="size-4" />
-                关联会话
+                <span className="max-sm:sr-only">关联会话</span>
               </NavLink>
             )}
-            <NavLink to="/token-stats" className={({ isActive }) => sidebarNavItemClass(isActive)}><MessagesSquare className="size-4" />Token 统计</NavLink>
+            <NavLink to="/token-stats" title="Token 统计" className={({ isActive }) => sidebarNavItemClass(isActive)}><MessagesSquare className="size-4" /><span className="max-sm:sr-only">Token 统计</span></NavLink>
             <NavLink
               to="/credit-stats"
+              title="积分统计"
               className={({ isActive }) => sidebarNavItemClass(isActive)}
             >
               <Sparkles className="size-4" />
-              积分统计
+              <span className="max-sm:sr-only">积分统计</span>
             </NavLink>
             <NavLink
               to="/storage"
+              title="存储管理"
               className={({ isActive }) => sidebarNavItemClass(isActive)}
             >
               <Database className="size-4" />
-              存储管理
+              <span className="max-sm:sr-only">存储管理</span>
             </NavLink>
             <NavLink
               to="/settings"
+              title="设置"
               className={({ isActive }) => sidebarNavItemClass(isActive)}
             >
               <Settings className="size-4" />
-              设置
+              <span className="max-sm:sr-only">设置</span>
             </NavLink>
           </nav>
           {api.isWebui() && !demoModeEnabled ? null : <UpdateCenter running={running} />}

@@ -57,7 +57,12 @@ export default function AccountsPage() {
   );
 
   return (
-    <div className="mx-auto w-full max-w-[1180px] px-6 py-8 sm:px-8 sm:py-9">
+    /*
+      窄屏（<640px）把左右内边距从 24px 收到 16px：侧栏收成图标栏后内容区 319px，
+      再留 48px 内边距就只剩 271px，工具栏那一排按钮会紧贴右边缘。桌面窗口最小 720px，
+      `sm:px-8` 照旧，外观零变化。
+    */
+    <div className="mx-auto w-full max-w-[1180px] px-4 py-8 sm:px-8 sm:py-9">
       <AccountsHeader
         variant={page.effectiveVariant ?? "cn"}
         availableVariants={page.availableVariants}
