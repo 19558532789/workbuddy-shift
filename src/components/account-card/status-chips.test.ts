@@ -98,12 +98,12 @@ it("经真实卡片状态组件显示 25 小时逾期，续期后自动清除", 
 });
 
 describe("失效提示的恢复路径（R6-05）", () => {
-  it("hint 不再提「从本机导入」，改为「删除该账号后重新 OAuth 扫码」", () => {
+  it("hint 不再提「从本机导入」，改为「在账号菜单里点「重新登录」」", () => {
     const html = render(account({ needsRelogin: true, needsReloginReason: "缺少 refresh token" }));
 
     expect(html).toContain(NEEDS_RELOGIN_LABEL);
     expect(html).not.toContain(LEGACY_HINT_KEYWORD);
-    expect(html).toContain("OAuth 扫码");
+    expect(html).toContain("在账号菜单里点「重新登录」");
     expect(html).toContain(RELOGIN_RECOVERY_HINT);
   });
 
@@ -133,7 +133,7 @@ describe("已确认吊销的失效提示（Q24）", () => {
     );
     expect(html).toContain(RELOGIN_CONFIRMED_LABEL);
     // 关键差别：说明里必须点明「已停止自动重试」，否则用户分不出「等一下会好」和
-    // 「等多久都不会好」——这正是 Q24 之前卡片说不清的地方。恢复路径（OAuth 扫码）
+    // 「等多久都不会好」——这正是 Q24 之前卡片说不清的地方。恢复路径（原位重新登录）
     // 仍然保留在末尾，但前面多了一句「不会再试一次」。
     expect(html).toContain("已停止自动续期与重试");
     expect(html).toContain(RELOGIN_RECOVERY_HINT);

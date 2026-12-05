@@ -22,11 +22,14 @@ import type { AccountMeta, CredentialConfig } from "@/lib/types";
  */
 
 /**
- * 「删除该账号后重新 OAuth 扫码」——账号真的失效时**唯一**的恢复路径（R6-05 / R6-02 共用）。
+ * 「在账号菜单里点「重新登录」」——账号真的失效时**唯一**的恢复路径（R6-05 / R6-02 共用）。
+ *
+ * R14 T21：原位重登（R13 T1.4）上线后，恢复路径不再是「删号重扫」——那会让用户丢掉
+ * 备注、标记与最近切号记录。账号卡片菜单里就有「重新登录」，写原位入口才和界面对得上。
  *
  * 只在这一处定义：失效提示、凭据 chip 的三种加密说明都要提它，各写一遍必然漂移。
  */
-export const OAUTH_RELOGIN_RECOVERY = "删除该账号后重新 OAuth 扫码";
+export const OAUTH_RELOGIN_RECOVERY = "在账号菜单里点「重新登录」";
 
 /** 「需重新登录 / Token 已过期」chip 的 hover 说明（R6-05）。 */
 export const RELOGIN_RECOVERY_HINT = `若客户端仍可正常使用，请${OAUTH_RELOGIN_RECOVERY}`;

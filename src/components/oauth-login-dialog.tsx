@@ -62,22 +62,26 @@ interface Props {
   reloginAccountName?: string;
 }
 
-/** 登录链路文案按档位区分：国内版是扫码授权，国际版只有浏览器 Web 登录授权（无二维码）。 */
+/**
+ * 登录链路文案：两档同名「OAuth 登录」。
+ *
+ * R14 T20：不再区分「扫码」与「Web 登录」——登录方式由官方页面决定，本工具只负责
+ * 打开链接并等待授权结果。说明只写「完成登录授权」，不列举具体方式（列举必然滞后）。
+ */
 const LOGIN_COPY = {
   cn: {
-    title: "OAuth 扫码登录",
+    title: "OAuth 登录",
     // 国内版保留产品名（档位与产品同名，无歧义）；产品名仍取自 variant.ts 单一来源
-    description: `在浏览器中打开验证链接，扫码授权后将自动采集 ${variantAppName("cn")} 账号并入库。`,
-    start: "开始扫码登录",
-    waiting: "正在等待扫码授权，请在浏览器完成操作…",
+    description: `在浏览器中打开验证链接，完成登录授权后将自动采集 ${variantAppName("cn")} 账号并入库。`,
+    start: "开始登录",
+    waiting: "正在等待授权，请在浏览器完成操作…",
   },
   ai: {
-    title: "OAuth Web 登录",
-    // 国际版只说档位：与账号页同口径（原来写作「WorkBuddy 国际版 账号」，
-    // 既有中英混排的冗余空格，又让同一句话里出现产品名与档位名两种叫法）
-    description: "在浏览器中打开验证链接，完成 Web 登录授权后将自动采集国际版账号并入库。",
-    start: "开始 Web 登录",
-    waiting: "请在浏览器中完成 Web 登录授权，正在等待授权结果…",
+    title: "OAuth 登录",
+    // 国际版只说档位：与账号页同口径，避免同一句话里出现产品名与档位名两种叫法。
+    description: "在浏览器中打开验证链接，完成登录授权后将自动采集国际版账号并入库。",
+    start: "开始登录",
+    waiting: "请在浏览器中完成登录授权，正在等待授权结果…",
   },
 } as const;
 
@@ -96,7 +100,7 @@ export function OAuthLoginDialog({
   const relogin = Boolean(reloginAccountId);
   const title = relogin ? `重新登录（${variantLabel(variant)}）` : `${copy.title}（${variantLabel(variant)}）`;
   const description = relogin
-    ? `在浏览器中完成${variant === "ai" ? " Web 登录" : "扫码授权"}后，新凭据会写回${
+    ? `在浏览器中完成登录授权后，新凭据会写回${
         reloginAccountName ? `账号「${reloginAccountName}」` : "该账号"
       }，不会新增账号记录；登录的账号必须与原账号一致，否则不会覆盖。`
     : copy.description;

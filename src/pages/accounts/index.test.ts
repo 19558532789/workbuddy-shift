@@ -33,7 +33,7 @@ describe("账号页", () => {
   it("空账号时渲染标题、页头动作与空态", () => {
     const html = render();
     expect(html).toContain("账号管理");
-    expect(html).toContain("OAuth 扫码添加");
+    expect(html).toContain("OAuth 登录");
     expect(html).toContain("暂无账号");
   });
 
