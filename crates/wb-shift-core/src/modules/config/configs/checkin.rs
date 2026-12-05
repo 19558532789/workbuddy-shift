@@ -38,6 +38,21 @@ pub const KEEPALIVE_SHARD_DAYS_DEFAULT: i64 = 7;
 /// `keepalive_shard_days` 的合法上限（下限是 1）：超过 30 天等于把保活摊到过期之后。
 pub const KEEPALIVE_SHARD_DAYS_MAX: i64 = 30;
 
+/// 「仅在临期时续期」出厂值：**false**。
+///
+/// 为什么默认关：`true` 会关掉「闲置维度」，把「每 N 小时轮一次」换成「只看到期」。
+/// 出厂打开等于给所有存量用户换了一套调度语义（升级不再无感），所以必须由用户显式开启。
+pub const KEEPALIVE_ONLY_WHEN_DUE_DEFAULT: bool = false;
+
+/// 保活账号间抖动的默认下/上限（毫秒）：与改造前硬编码的 500–3000ms 一致。
+pub const KEEPALIVE_JITTER_MIN_MS_DEFAULT: i64 = 500;
+
+/// 保活账号间抖动的默认上限（毫秒）。
+pub const KEEPALIVE_JITTER_MAX_MS_DEFAULT: i64 = 3_000;
+
+/// 保活抖动字段的合法上限（毫秒）：设置包与配置文件都可能带越界值，使用处统一收敛。
+pub const KEEPALIVE_JITTER_MS_MAX: i64 = 10_000;
+
 /// 默认签到配置。旧时间窗口字段仅为配置文件兼容保留，调度不再读取。
 ///
 /// `enabled` 默认关闭：全新安装需用户在设置页显式开启；已有用户在
@@ -66,6 +81,9 @@ pub(crate) fn checkin_config_with_enabled(enabled: bool) -> Value {
         "keepalive_days": KEEPALIVE_DEFAULT_DAYS,
         "keepalive_max_idle_hours": KEEPALIVE_MAX_IDLE_HOURS_DEFAULT,
         "keepalive_shard_days": KEEPALIVE_SHARD_DAYS_DEFAULT,
+        "keepalive_only_when_due": KEEPALIVE_ONLY_WHEN_DUE_DEFAULT,
+        "keepalive_jitter_min_ms": KEEPALIVE_JITTER_MIN_MS_DEFAULT,
+        "keepalive_jitter_max_ms": KEEPALIVE_JITTER_MAX_MS_DEFAULT,
         KEEPALIVE_POLICY_VERSION_FIELD: KEEPALIVE_POLICY_VERSION,
         "lazy_refresh_hours": 24,
     })
@@ -121,6 +139,46 @@ pub(crate) fn apply_checkin_config(merged: &mut Value, input: &Value) {
     }
     if let Some(hours) = map.get("keepalive_max_idle_hours").and_then(Value::as_i64) {
         merged["keepalive_max_idle_hours"] = json!(hours.clamp(1, KEEPALIVE_MAX_IDLE_HOURS_MAX));
+    }
+    // 「仅在临期时续期」：只认真正的布尔值，其它类型按「没有这个字段」处理（保持默认）。
+    if let Some(only_when_due) = map.get("keepalive_only_when_due").and_then(Value::as_bool) {
+        merged["keepalive_only_when_due"] = json!(only_when_due);
+    }
+    // 保活抖动区间：两侧都 clamp 到 0–10000，再保证 min <= max。
+    //
+    // `0` 是合法值（= 背靠背发请求，UI 负责风险提示，core 不阻断）。上下限写反时**交换**
+    // 而不是拒绝：保存入口是数字输入框，写反属于手误，静默纠正比让整份配置保存失败更合理；
+    // 交换后落盘的值与读路径 [`crate::modules::refresh`] 收敛出来的区间完全一致。
+    let jitter_min = map
+        .get("keepalive_jitter_min_ms")
+        .and_then(Value::as_i64)
+        .map(|value| value.clamp(0, KEEPALIVE_JITTER_MS_MAX));
+    let jitter_max = map
+        .get("keepalive_jitter_max_ms")
+        .and_then(Value::as_i64)
+        .map(|value| value.clamp(0, KEEPALIVE_JITTER_MS_MAX));
+    match (jitter_min, jitter_max) {
+        (Some(min), Some(max)) => {
+            merged["keepalive_jitter_min_ms"] = json!(min.min(max));
+            merged["keepalive_jitter_max_ms"] = json!(min.max(max));
+        }
+        (Some(min), None) => {
+            let max = merged
+                .get("keepalive_jitter_max_ms")
+                .and_then(Value::as_i64)
+                .unwrap_or(KEEPALIVE_JITTER_MAX_MS_DEFAULT);
+            merged["keepalive_jitter_min_ms"] = json!(min.min(max));
+            merged["keepalive_jitter_max_ms"] = json!(min.max(max));
+        }
+        (None, Some(max)) => {
+            let min = merged
+                .get("keepalive_jitter_min_ms")
+                .and_then(Value::as_i64)
+                .unwrap_or(KEEPALIVE_JITTER_MIN_MS_DEFAULT);
+            merged["keepalive_jitter_min_ms"] = json!(min.min(max));
+            merged["keepalive_jitter_max_ms"] = json!(min.max(max));
+        }
+        (None, None) => {}
     }
     // `keepalive_policy_version` 是**内部**字段：只由本工具写入，绝不从入参采信。否则一份
     // 旧前端回传（或手工编辑）的配置只要省掉它，读路径就会把用户显式选的 0 重新解释成

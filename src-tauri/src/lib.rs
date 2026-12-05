@@ -123,7 +123,9 @@ fn spawn_background_loops(app: tauri::AppHandle) {
 
     let keepalive_app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(modules::refresh::KEEPALIVE_INTERVAL);
+        // 扫描间隔只在 `config::KEEPALIVE_SCAN_INTERVAL` 定义一次：core 的重复轮次窗口
+        // 与这里、以及 server 的循环必须同源，否则「刚跑过」的窗口与真实节奏对不上。
+        let mut interval = tokio::time::interval(modules::config::KEEPALIVE_SCAN_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         loop {

@@ -5,6 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::super::{account_identity, has_relogin_marker};
+use crate::modules::config::{
+    KEEPALIVE_JITTER_MAX_MS_DEFAULT as JITTER_MAX_DEFAULT,
+    KEEPALIVE_JITTER_MIN_MS_DEFAULT as JITTER_MIN_DEFAULT,
+};
 
 // ---------------------------------------------------------------------------
 // 保活策略：阈值（含比例兜底）/ 分片 / 抖动
@@ -33,9 +37,12 @@ pub(in crate::modules::refresh) const KEEPALIVE_HARD_FLOOR_MS: i64 = 3 * DAY_MS;
 /// 比例兜底：有效阈值最多取凭据寿命的这个百分比。
 const KEEPALIVE_LIFETIME_RATIO_PERCENT: i64 = 25;
 
-/// 账号之间的抖动区间（毫秒）。
-const KEEPALIVE_ACCOUNT_JITTER_MIN_MS: u64 = 500;
-const KEEPALIVE_ACCOUNT_JITTER_MAX_MS: u64 = 3_000;
+/// 逾期分级里 `danger` 的窗口：剩余不足 3 天（含已过期）。
+///
+/// 与 Q9/Q10 的展示分级同一口径（≥7 天不显示 / <7 天 warning / <3 天 danger / 已过期
+/// danger）：`7 天` 这一档由「是否进入本函数」的阈值决定（默认 `keepalive_days = 7`），
+/// 本常量只负责第二条分界线，两处不能各写一份。
+pub(crate) const OVERDUE_DANGER_WINDOW_MS: i64 = 3 * DAY_MS;
 
 /// 抖动等待总开关：生产恒开；单测默认关掉。
 ///
@@ -166,6 +173,16 @@ pub(in crate::modules::refresh) fn keepalive_idle_threshold_ms(cfg: &Value) -> i
     hours.saturating_mul(HOUR_MS)
 }
 
+/// 用户是否开了「仅在临期时续期」（Q1）。
+///
+/// `true` 时整个「闲置维度」被关掉：只在 [`keepalive_expiration_is_due`] 命中时续期。
+/// 出厂 `false`，此时两个维度与改造前完全一致（升级无感的前提）。
+pub(crate) fn keepalive_only_when_due(cfg: &Value) -> bool {
+    cfg.get("keepalive_only_when_due")
+        .and_then(Value::as_bool)
+        .unwrap_or(crate::modules::config::KEEPALIVE_ONLY_WHEN_DUE_DEFAULT)
+}
+
 pub(super) fn last_renewed_at(account: &Value) -> Option<i64> {
     account
         .get("refreshedAt")
@@ -192,11 +209,13 @@ fn keepalive_expiration_is_due(account: &Value, cfg: &Value, now: i64) -> bool {
 /// 闲置超过配置小时数或到期临近时需要续期，不含分片过滤。
 ///
 /// 用户以策略版本 2 或更高版本显式设置 0 时关闭两个维度。旧版本配置由读取迁移处理。
+/// 用户开启「仅在临期时续期」（[`keepalive_only_when_due`]）后**只剩到期维度**。
 pub(crate) fn keepalive_is_due(account: &Value, cfg: &Value, now: i64) -> bool {
     if keepalive_user_disabled(cfg) {
         return false;
     }
-    keepalive_idle_is_due(account, cfg, now) || keepalive_expiration_is_due(account, cfg, now)
+    let idle_due = !keepalive_only_when_due(cfg) && keepalive_idle_is_due(account, cfg, now);
+    idle_due || keepalive_expiration_is_due(account, cfg, now)
 }
 
 /// 本轮是否处理账号。闲置逾期不分片，到期维度仍按原有分片和硬兜底调度。
@@ -205,7 +224,7 @@ pub(crate) fn keepalive_should_process(account: &Value, cfg: &Value, now: i64) -
     if keepalive_user_disabled(cfg) {
         return false;
     }
-    if keepalive_idle_is_due(account, cfg, now) {
+    if !keepalive_only_when_due(cfg) && keepalive_idle_is_due(account, cfg, now) {
         return true;
     }
     if !keepalive_expiration_is_due(account, cfg, now) {
@@ -221,6 +240,69 @@ pub(crate) fn keepalive_should_process(account: &Value, cfg: &Value, now: i64) -
     shard_match || expires_at.saturating_sub(now) < hard_floor
 }
 
+/// 到期判据的结论：`expiresAt - now` 与阈值比较（Q1 起与 Q9 的卡片 / 托盘同源）。
+///
+/// 为什么把「判据」和「分级」放在同一个纯函数里：Q9 的硬要求是「账号卡片与桌面托盘对同一
+/// 账号的结论必须一致」，两边各算一次剩余时间必然漂移（前端算毫秒、托盘算小时、阈值一份取
+/// `keepalive_days` 一份取闲置间隔就是当前的误报来源）。调用方只读字段，不再自己算。
+///
+/// 判据固定为「`expiresAt - now` 小于阈值」，**不再看 `last_renewed_at`**：当前账号由官方
+/// 客户端续期时本工具不会推进 `refreshedAt`，用闲置时长判定会让健康账号永远「逾期」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Overdue {
+    /// 剩余毫秒（负数 = 已过期这么久）。
+    pub(crate) remaining_ms: i64,
+    /// 剩余小时（向下取整；负数表示已过期的小时数）。
+    pub(crate) remaining_hours: i64,
+    /// 是否已过期（`expiresAt <= now`）。
+    pub(crate) expired: bool,
+    /// 触发本次结论的阈值（毫秒）：`keepalive_days` 天与凭据寿命 25% 取小。
+    pub(crate) threshold_ms: i64,
+    /// 展示分级：`warning` / `danger`（已过期恒为 `danger`）。
+    pub(crate) level: &'static str,
+}
+
+/// 「这个账号是否已临期/已过期」的唯一判据（Q1 起供 tray 与后续前端同源使用）。
+///
+/// 返回 `None` 的四种情形都是「不报」：
+/// - 用户关闭了后台保活（`keepalive_days <= 0 && policy_version >= 2`）；
+/// - 账号已被上游吊销（`needs_relogin`，另有独立的「需重新登录」入口）；
+/// - 账号没有可用的 `expiresAt`（算不出到期时间时宁可沉默，也不造一个误报）；
+/// - 剩余时间仍 ≥ 阈值（阈值也含「寿命 25%」的比例兜底，与刷新判据一致）。
+pub(crate) fn overdue_from_expiry(account: &Value, cfg: &Value, now: i64) -> Option<Overdue> {
+    if keepalive_user_disabled(cfg) || has_relogin_marker(account) {
+        return None;
+    }
+    let expires_at = account.get("expiresAt").and_then(Value::as_i64)?;
+    if expires_at <= 0 {
+        return None;
+    }
+    let threshold_ms = keepalive_account_threshold_ms(account, cfg);
+    if threshold_ms <= 0 {
+        return None;
+    }
+    let remaining_ms = expires_at.saturating_sub(now);
+    if remaining_ms >= threshold_ms {
+        return None;
+    }
+    let expired = remaining_ms <= 0;
+    Some(Overdue {
+        remaining_ms,
+        remaining_hours: remaining_ms.div_euclid(HOUR_MS),
+        expired,
+        threshold_ms,
+        level: if expired || remaining_ms < OVERDUE_DANGER_WINDOW_MS {
+            "danger"
+        } else {
+            "warning"
+        },
+    })
+}
+
+/// 旧的闲置维度预警阈值（小时）：闲置间隔的两倍，最低 6 小时。
+///
+/// 只在 `keepalive_only_when_due = false`（出厂口径）时使用；开启「仅在临期时续期」后
+/// 判据换成 [`overdue_from_expiry`]（`expiresAt` 剩余时间）。
 fn keepalive_warning_threshold_hours(cfg: &Value) -> i64 {
     keepalive_idle_threshold_ms(cfg)
         .saturating_mul(2)
@@ -236,6 +318,7 @@ pub(in crate::modules::refresh) fn keepalive_overdue_accounts(
     if keepalive_user_disabled(cfg) {
         return Vec::new();
     }
+    let by_expiry = keepalive_only_when_due(cfg);
     let warning_hours = keepalive_warning_threshold_hours(cfg);
     accounts
         .iter()
@@ -244,8 +327,24 @@ pub(in crate::modules::refresh) fn keepalive_overdue_accounts(
             if has_relogin_marker(account) {
                 return None;
             }
+            // `hours` 的语义**保持不变**（距本工具上次续期多久，通知文案直接用它），
+            // 到期信息放在新增字段里，老的消费者不会因为换了判据而读到错的值。
             let overdue_hours =
                 last_renewed_at(account).map(|at| now.saturating_sub(at).max(0) / HOUR_MS);
+            if by_expiry {
+                // Q1：开了「仅在临期时续期」后，逾期提醒必须与续期判据同源，
+                // 否则数周不刷的账号会被误报「逾期」。
+                let overdue = overdue_from_expiry(account, cfg, now)?;
+                return Some(json!({
+                    "account": index + 1,
+                    "accountKey": crate::modules::notifications::keepalive_account_dedupe_key(account),
+                    "hours": overdue_hours,
+                    "thresholdHours": overdue.threshold_ms / HOUR_MS,
+                    "remainingHours": overdue.remaining_hours,
+                    "expired": overdue.expired,
+                    "level": overdue.level,
+                }));
+            }
             if overdue_hours.is_some_and(|hours| hours < warning_hours) {
                 return None;
             }
@@ -257,6 +356,25 @@ pub(in crate::modules::refresh) fn keepalive_overdue_accounts(
             }))
         })
         .collect()
+}
+
+/// 保活账号间抖动区间（毫秒），来自配置 `keepalive_jitter_min_ms` / `keepalive_jitter_max_ms`。
+///
+/// 收敛规则（与 Q20 的验收一致）：两侧都 clamp 到 `0..=10_000`；写反时交换。
+/// `0` 是合法值（= 不等待），是否允许由 UI 提示，core 不阻断；`min == max` 表示固定等待。
+/// 越界值在**使用处**收敛而不是保存处（沿用配置模块的既有约定：后端不对数字做范围校验，
+/// 这里保证任何越界值都不会让「账号间等待」失效）。
+pub(crate) fn keepalive_jitter_bounds(cfg: &Value) -> (u64, u64) {
+    let min = keepalive_jitter_field(cfg, "keepalive_jitter_min_ms", JITTER_MIN_DEFAULT);
+    let max = keepalive_jitter_field(cfg, "keepalive_jitter_max_ms", JITTER_MAX_DEFAULT);
+    (min.min(max), min.max(max))
+}
+
+fn keepalive_jitter_field(cfg: &Value, key: &str, default: i64) -> u64 {
+    cfg.get(key)
+        .and_then(Value::as_i64)
+        .unwrap_or(default)
+        .clamp(0, crate::modules::config::KEEPALIVE_JITTER_MS_MAX) as u64
 }
 
 /// 最小抖动函数：xorshift64 取一次，映射到 `[min, max]`（含两端）。
@@ -278,13 +396,12 @@ pub(crate) fn jitter_delay_ms(seed: u64, min: u64, max: u64) -> u64 {
     low + state % span
 }
 
-/// 账号之间的抖动（毫秒）。
-pub(crate) fn keepalive_account_delay_ms(seed: u64) -> u64 {
-    jitter_delay_ms(
-        seed,
-        KEEPALIVE_ACCOUNT_JITTER_MIN_MS,
-        KEEPALIVE_ACCOUNT_JITTER_MAX_MS,
-    )
+/// 账号之间的抖动（毫秒）：区间来自配置，缺省 `500–3000`（= 改造前硬编码值）。
+///
+/// 配置为 `0/0` 时恒返回 0（[`keepalive_wait`] 遇到 0 不产生 await 点，即「背靠背发请求」）。
+pub(crate) fn keepalive_account_delay_ms(cfg: &Value, seed: u64) -> u64 {
+    let (min, max) = keepalive_jitter_bounds(cfg);
+    jitter_delay_ms(seed, min, max)
 }
 
 /// 生产路径的 seed：当前时间纳秒再与一个盐异或（同一毫秒内不同账号也不会同值）。
@@ -302,4 +419,251 @@ pub(in crate::modules::refresh) async fn keepalive_wait(delay_ms: u64) {
         return;
     }
     tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const NOW: i64 = 1_765_000_000_000;
+
+    /// 一个「健康但很久没刷」的账号：剩余 609 小时（约 25 天）、无重登标记。
+    ///
+    /// 现场来自 Q9 的实证数据（当前账号由官方客户端续期，`refreshedAt` 停在 63 小时前）：
+    /// 旧的闲置判据会把它报成「已 62 小时未续期」，到期判据必须一个字都不报。
+    fn healthy_account(now: i64) -> Value {
+        json!({
+            "id": "acc-healthy",
+            "expiresAt": now + 609 * HOUR_MS,
+            "refreshedAt": now - 63 * HOUR_MS,
+        })
+    }
+
+    /// 在出厂口径上覆盖若干字段（缺省 = 改造前的配置形状）。
+    fn cfg_with(extra: Value) -> Value {
+        let mut cfg = json!({
+            "keepalive_days": 7,
+            "keepalive_max_idle_hours": 12,
+            "keepalive_shard_days": 7,
+            "keepalive_policy_version": 3,
+        });
+        if let (Some(base), Some(patch)) = (cfg.as_object_mut(), extra.as_object()) {
+            for (key, value) in patch {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+        cfg
+    }
+
+    #[test]
+    fn only_when_due_turns_off_the_idle_dimension() {
+        // 闲置 63h > 12h：出厂口径下该账号是候选。
+        let idle = json!({
+            "id": "acc-idle",
+            "expiresAt": NOW + 600 * HOUR_MS,
+            "refreshedAt": NOW - 63 * HOUR_MS,
+        });
+        let default_cfg = cfg_with(json!({}));
+        assert!(!keepalive_only_when_due(&default_cfg));
+        assert!(keepalive_is_due(&idle, &default_cfg, NOW));
+        assert!(keepalive_should_process(&idle, &default_cfg, NOW));
+
+        // 开启后闲置维度整体关闭：同一个账号一轮 0 请求。
+        let only_due = cfg_with(json!({"keepalive_only_when_due": true}));
+        assert!(keepalive_only_when_due(&only_due));
+        assert!(!keepalive_is_due(&idle, &only_due, NOW));
+        assert!(!keepalive_should_process(&idle, &only_due, NOW));
+
+        // 但「到期」仍然生效：剩余 2 小时 < 有效阈值 7 天。
+        //
+        // `refreshedAt` 必须给得足够早（30 天前）：有效阈值是
+        // `min(keepalive_days 天, 寿命 × 25%)`（见 [`keepalive_effective_threshold_ms`]），
+        // 寿命只有几小时时比例兜底会把阈值压到分钟级，这条用例就测不到「到期维度」了。
+        let urgent = json!({
+            "id": "acc-urgent",
+            "expiresAt": NOW + 2 * HOUR_MS,
+            "refreshedAt": NOW - 30 * DAY_MS,
+        });
+        assert!(keepalive_is_due(&urgent, &only_due, NOW));
+        assert!(
+            !keepalive_is_due(
+                &urgent,
+                &cfg_with(json!({"keepalive_days": 0, "keepalive_policy_version": 3})),
+                NOW
+            ),
+            "用户关闭后台保活后到期维度也必须关"
+        );
+
+        // 缺字段 = 出厂 false = 老行为（升级无感）。
+        let mut legacy = cfg_with(json!({}));
+        legacy
+            .as_object_mut()
+            .expect("配置是对象")
+            .remove("keepalive_only_when_due");
+        assert!(!keepalive_only_when_due(&legacy));
+        assert!(keepalive_is_due(&idle, &legacy, NOW));
+    }
+
+    #[test]
+    fn overdue_from_expiry_reports_remaining_time_not_idle_hours() {
+        let cfg = cfg_with(json!({"keepalive_only_when_due": true}));
+
+        // 剩余 609 小时：阈值 7 天 → 不报（旧判据在这里误报）。
+        assert_eq!(overdue_from_expiry(&healthy_account(NOW), &cfg, NOW), None);
+
+        // 剩余 5 天：warning，未过期。
+        let warning = overdue_from_expiry(
+            &json!({"id": "acc-warn", "expiresAt": NOW + 5 * DAY_MS}),
+            &cfg,
+            NOW,
+        )
+        .expect("剩余 5 天必须报");
+        assert_eq!(warning.level, "warning");
+        assert!(!warning.expired);
+        assert_eq!(warning.remaining_hours, 120);
+        assert_eq!(warning.threshold_ms, 7 * DAY_MS);
+
+        // 剩余 36 小时：danger，仍未过期。
+        let danger = overdue_from_expiry(
+            &json!({"id": "acc-danger", "expiresAt": NOW + 36 * HOUR_MS}),
+            &cfg,
+            NOW,
+        )
+        .expect("剩余 36 小时必须报");
+        assert_eq!(danger.level, "danger");
+        assert!(!danger.expired);
+        assert_eq!(danger.remaining_hours, 36);
+
+        // 已过期 3 小时：danger + expired，剩余小时为负。
+        let expired = overdue_from_expiry(
+            &json!({"id": "acc-expired", "expiresAt": NOW - 3 * HOUR_MS}),
+            &cfg,
+            NOW,
+        )
+        .expect("已过期必须报");
+        assert!(expired.expired);
+        assert_eq!(expired.level, "danger");
+        assert_eq!(expired.remaining_hours, -3);
+        assert_eq!(expired.remaining_ms, -3 * HOUR_MS);
+    }
+
+    #[test]
+    fn overdue_from_expiry_stays_silent_when_it_cannot_judge() {
+        let cfg = cfg_with(json!({"keepalive_only_when_due": true}));
+        // 没有 expiresAt：沉默，不造误报。
+        assert_eq!(
+            overdue_from_expiry(&json!({"id": "acc-no-expiry"}), &cfg, NOW),
+            None
+        );
+        // expiresAt 非正数（历史数据里的 0）：沉默。
+        assert_eq!(
+            overdue_from_expiry(&json!({"id": "acc-zero", "expiresAt": 0}), &cfg, NOW),
+            None
+        );
+        // 需重新登录：由「需重新登录」入口负责，不混进逾期提醒。
+        assert_eq!(
+            overdue_from_expiry(
+                &json!({"id": "acc-revoked", "expiresAt": NOW - HOUR_MS, "needs_relogin": true}),
+                &cfg,
+                NOW
+            ),
+            None
+        );
+        // 用户关闭保活（keepalive_days=0 + policy_version>=2）：整个维度不报。
+        let disabled = cfg_with(json!({"keepalive_days": 0, "keepalive_only_when_due": true}));
+        assert_eq!(
+            overdue_from_expiry(
+                &json!({"id": "acc-off", "expiresAt": NOW - HOUR_MS}),
+                &disabled,
+                NOW
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn overdue_accounts_switch_source_when_only_when_due_is_on() {
+        let accounts = vec![
+            healthy_account(NOW),
+            // 临期账号：剩余 2 天。`refreshedAt` 放在 30 天前，寿命足够长，
+            // 有效阈值才会落到 `keepalive_days` 的 7 天（比例兜底不生效，见上一条用例）。
+            json!({"id": "acc-near", "expiresAt": NOW + 2 * DAY_MS, "refreshedAt": NOW - 30 * DAY_MS}),
+        ];
+
+        // 出厂口径：闲置维度仍在——63 小时与 720 小时都 > 24 小时阈值，两个账号都算「逾期」。
+        let legacy = keepalive_overdue_accounts(&accounts, &cfg_with(json!({})), NOW);
+        assert_eq!(legacy.len(), 2, "{legacy:?}");
+        assert_eq!(legacy[0]["hours"], json!(63));
+        assert_eq!(legacy[0]["thresholdHours"], json!(24));
+
+        // 开启「仅在临期时续期」：只剩真正临期的那个，且带剩余的到期信息。
+        // 健康账号不报（剩余 609 小时 ≥ 阈值 168 小时），这正是 Q9 要消掉的误报。
+        let by_expiry = keepalive_overdue_accounts(
+            &accounts,
+            &cfg_with(json!({"keepalive_only_when_due": true})),
+            NOW,
+        );
+        assert_eq!(by_expiry.len(), 1, "{by_expiry:?}");
+        assert_eq!(by_expiry[0]["account"], json!(2));
+        assert_eq!(by_expiry[0]["remainingHours"], json!(48));
+        assert_eq!(by_expiry[0]["thresholdHours"], json!(168));
+        assert_eq!(by_expiry[0]["expired"], json!(false));
+        assert_eq!(by_expiry[0]["level"], json!("danger"));
+    }
+
+    #[test]
+    fn jitter_bounds_come_from_config_and_stay_ordered() {
+        // 缺字段：改造前硬编码的 500–3000。
+        assert_eq!(keepalive_jitter_bounds(&json!({})), (500, 3_000));
+        // 0/0 = 不等待。
+        assert_eq!(
+            keepalive_jitter_bounds(
+                &json!({"keepalive_jitter_min_ms": 0, "keepalive_jitter_max_ms": 0})
+            ),
+            (0, 0)
+        );
+        for seed in [0u64, 1, 7, 99, u64::MAX] {
+            assert_eq!(
+                keepalive_account_delay_ms(
+                    &json!({"keepalive_jitter_min_ms": 0, "keepalive_jitter_max_ms": 0}),
+                    seed
+                ),
+                0,
+                "0/0 必须完全不等待"
+            );
+            let fixed = keepalive_account_delay_ms(
+                &json!({"keepalive_jitter_min_ms": 2_000, "keepalive_jitter_max_ms": 2_000}),
+                seed,
+            );
+            assert_eq!(fixed, 2_000, "min == max 时是固定等待");
+        }
+        // 越界值 clamp 到 0–10000。
+        assert_eq!(
+            keepalive_jitter_bounds(
+                &json!({"keepalive_jitter_min_ms": -5, "keepalive_jitter_max_ms": 99_999})
+            ),
+            (0, 10_000)
+        );
+        // 写反时交换（读路径与保存路径同一套收敛）。
+        assert_eq!(
+            keepalive_jitter_bounds(
+                &json!({"keepalive_jitter_min_ms": 3_000, "keepalive_jitter_max_ms": 500})
+            ),
+            (500, 3_000)
+        );
+        // 非数字（字符串 / null）按缺省处理，不 panic。
+        assert_eq!(
+            keepalive_jitter_bounds(
+                &json!({"keepalive_jitter_min_ms": "800", "keepalive_jitter_max_ms": null})
+            ),
+            (500, 3_000)
+        );
+        // 默认区间内随机值落在 [min, max] 且可复现。
+        for seed in [0u64, 1, 2, 99, u64::MAX] {
+            let value = keepalive_account_delay_ms(&json!({}), seed);
+            assert!((500..=3_000).contains(&value), "seed={seed} value={value}");
+            assert_eq!(value, keepalive_account_delay_ms(&json!({}), seed));
+        }
+    }
 }

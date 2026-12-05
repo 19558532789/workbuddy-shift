@@ -4272,7 +4272,7 @@ mod tests {
             !has_relogin_marker(&skipped),
             "跳过不是「需重新登录」：账号本身没被吊销"
         );
-        let summary = run_keepalive_now().await;
+        let summary = run_keepalive_now(None).await;
         assert_eq!(summary["accounts"][0]["reason"], "official_client");
         assert_eq!(REFRESH_HTTP_CALLS.load(Ordering::SeqCst), calls_before);
     }
@@ -5677,7 +5677,8 @@ mod tests {
 
         // 实际用于账号间隔的抖动落在 500–3000ms。
         for seed in [0u64, 1, 2, 99, u64::MAX] {
-            let account = keepalive_account_delay_ms(seed);
+            // Q20：账号间抖动改由配置驱动，缺省区间仍是 500–3000ms。
+            let account = keepalive_account_delay_ms(&json!({}), seed);
             assert!((500..=3_000).contains(&account), "seed={seed} {account}");
         }
     }
@@ -5941,11 +5942,11 @@ mod tests {
         let _override_guard = RefreshUrlOverrideGuard::set(&id, url);
         for now in [first_tick, first_tick + HOUR_MS] {
             let lock = auth_file::try_acquire_credential_write_lock().expect("模拟切号持锁");
-            let summary = run_keepalive_cycle_at(false, now).await;
+            let summary = run_keepalive_cycle_at(false, now, None).await;
             drop(lock);
             assert_eq!(summary["skipped"]["lock_busy"], 1);
         }
-        let summary = run_keepalive_cycle_at(false, next_day).await;
+        let summary = run_keepalive_cycle_at(false, next_day, None).await;
         server.abort();
         assert_eq!(summary["processed"], 1);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -6028,7 +6029,7 @@ mod tests {
         let _lock_busy_override = CredentialLockBusyOverrideGuard::set("manual-keepalive-0");
         let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
 
-        let summary = run_keepalive_now().await;
+        let summary = run_keepalive_now(None).await;
         server.abort();
 
         assert_eq!(summary["checked"], json!(12), "{summary}");
@@ -6068,6 +6069,198 @@ mod tests {
             "每个未续期账号都必须有明确结论"
         );
         println!("checked=12 successful=10 lock_busy=1 needsRelogin=1 upstream_mock_requests=10");
+    }
+
+    /// Q19：手动续期的作用范围跟随 `variant` 参数，缺省仍是全量。
+    ///
+    /// 现场：账号库 2 个国内版 + 1 个国际版。三个账号都**没有**刷新凭据，手动轮次会以
+    /// `missing_refresh_token` 跳过它们 —— 这样本用例断言的是「范围过滤」本身，
+    /// 不会因为 mock 服务器/网络把结论搅浑（0 请求、0 写入）。
+    ///
+    /// 两条断言各锁一个方向：
+    /// - `Some(Cn)` 只处理该档位（界面口径：按钮写着「续期当前档位（11）」，明细也必须是 11 行）；
+    /// - `None` 保持全量（旧调用方 —— CLI、未升级的入口、后台 `run_keepalive_cycle` 的口径）。
+    #[tokio::test]
+    async fn manual_keepalive_scope_follows_variant_and_defaults_to_all() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        crate::modules::config::save_checkin_config(&json!({
+            "keepalive_days": 0,
+            "keepalive_max_idle_hours": 12,
+        }))
+        .expect("关闭自动保活，手动续期仍应生效");
+
+        let cn_accounts = [
+            refresh_fixture("acc-scope-cn-1", "AT-cn-1", ""),
+            refresh_fixture("acc-scope-cn-2", "AT-cn-2", ""),
+        ];
+        let mut ai_account = refresh_fixture("acc-scope-ai-1", "AT-ai-1", "");
+        ai_account["variant"] = json!("ai");
+        crate::modules::account::save_accounts(&[
+            cn_accounts[0].clone(),
+            cn_accounts[1].clone(),
+            ai_account,
+        ])
+        .expect("写入沙箱账号库");
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+
+        let cn_only = run_keepalive_now(Some(WbVariant::Cn)).await;
+        assert_eq!(cn_only["variant"], json!("cn"), "{cn_only}");
+        assert_eq!(
+            cn_only["checked"],
+            json!(2),
+            "只处理 2 个国内版账号：{cn_only}"
+        );
+        let cn_rows = cn_only["accounts"].as_array().expect("明细必须是数组");
+        assert_eq!(cn_rows.len(), 2, "{cn_only}");
+        let mut cn_ids: Vec<&str> = cn_rows
+            .iter()
+            .map(|row| row["accountId"].as_str().unwrap_or_default())
+            .collect();
+        cn_ids.sort_unstable();
+        assert_eq!(
+            cn_ids,
+            vec!["acc-scope-cn-1", "acc-scope-cn-2"],
+            "国际版账号不得出现在国内版续期明细里：{cn_only}"
+        );
+
+        let ai_only = run_keepalive_now(Some(WbVariant::Ai)).await;
+        assert_eq!(ai_only["variant"], json!("ai"), "{ai_only}");
+        assert_eq!(
+            ai_only["checked"],
+            json!(1),
+            "只处理 1 个国际版账号：{ai_only}"
+        );
+        assert_eq!(
+            ai_only["accounts"][0]["accountId"],
+            json!("acc-scope-ai-1"),
+            "{ai_only}"
+        );
+
+        // 旧调用方（不传 variant）行为不变：全量 3 个。
+        let full = run_keepalive_now(None).await;
+        assert_eq!(full["variant"], Value::Null, "缺省必须标注为全量：{full}");
+        assert_eq!(full["checked"], json!(3), "不传 variant 仍是全量：{full}");
+        assert_eq!(
+            full["skipped"]["missing_refresh_token"],
+            json!(3),
+            "三个账号都缺刷新凭据，0 请求：{full}"
+        );
+
+        assert_eq!(
+            REFRESH_HTTP_CALLS.load(Ordering::SeqCst),
+            calls_before,
+            "三个账号都没有刷新凭据，任何范围下都不得发出请求"
+        );
+    }
+
+    /// Q6：`keepalive-state.json` 是跨进程的「上一轮刚跑过」契约，坏文件只降级不拒跑。
+    ///
+    /// 三个相位各锁一条验收：
+    /// 1. 本进程真正跑完一轮 → 状态文件按文档形状落盘（`version` / `lastCycle`）；
+    /// 2. 另一个进程 1 秒前刚跑完（`finishedAt` 与本进程记的不是同一个值）→ 整轮跳过，
+    ///    **连账号库都不扫**（`checked == 0`）、0 请求；
+    /// 3. 状态文件被写坏 → 降级为空状态，照常扫描（`checked == 1`，不是 `recent_cycle`）。
+    ///
+    /// 为什么不让相位 2 用「本进程刚跑完」来构造：那条路径由进程内
+    /// `LOCAL_LAST_FINISHED_AT` 放行（同进程的 tick 应该跑），跨进程窗口才是被测契约。
+    #[tokio::test]
+    async fn keepalive_state_file_blocks_duplicate_cross_process_cycle() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let now = now_ms();
+        let id = format!("keepalive-state-{}", uuid::Uuid::new_v4().simple());
+        let mut account = refresh_fixture(
+            &id,
+            &uuid::Uuid::new_v4().simple().to_string(),
+            &uuid::Uuid::new_v4().simple().to_string(),
+        );
+        // 到期时间未知 + 闲置很久：出厂口径下该续期（不依赖分片日）。
+        account["expiresAt"] = Value::Null;
+        account["refreshedAt"] = json!(now - 48 * HOUR_MS);
+        seed_accounts(&account);
+        let cfg = load_checkin_config();
+        assert!(keepalive_should_process(&account, &cfg, now));
+
+        let (url, calls, server) = spawn_mock_refresh_server(
+            vec![(
+                200,
+                json!({"code": 0, "data": {
+                    "accessToken": uuid::Uuid::new_v4().simple().to_string(),
+                    "refreshToken": uuid::Uuid::new_v4().simple().to_string(),
+                    "expiresIn": 7200,
+                }}),
+            )],
+            0,
+        )
+        .await;
+        let _override_guard = RefreshUrlOverrideGuard::set(&id, url);
+        // 状态文件路径是文档契约的一部分（`docs/ARCHITECTURE.md` 数据存储表）。
+        let state_path = crate::modules::config::store_dir().join("keepalive-state.json");
+
+        // 相位 1：真的跑一轮，状态文件必须落盘。
+        let first = run_keepalive_cycle_at(false, now, None).await;
+        assert_eq!(first["processed"], json!(1), "{first}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let raw: Value = serde_json::from_str(
+            &std::fs::read_to_string(&state_path).expect("后台轮次必须写 keepalive-state.json"),
+        )
+        .expect("状态文件必须是 JSON");
+        assert_eq!(raw["version"], json!(1), "{raw}");
+        assert!(
+            raw["lastCycle"]["finishedAt"].as_i64().unwrap_or_default() >= now,
+            "必须记下本轮结束时刻：{raw}"
+        );
+        assert_eq!(raw["lastCycle"]["processed"], json!(1), "{raw}");
+
+        // 相位 2：模拟另一个进程 1 秒前刚跑完。
+        let other_finished = now - 1_000;
+        std::fs::write(
+            &state_path,
+            json!({
+                "version": 1,
+                "lastCycle": {
+                    "startedAt": other_finished - 500,
+                    "finishedAt": other_finished,
+                    "processed": 1,
+                    "elapsedMs": 500,
+                },
+                "retries": {},
+            })
+            .to_string(),
+        )
+        .expect("写入另一进程的状态文件");
+        let blocked = run_keepalive_cycle_at(false, now, None).await;
+        assert_eq!(
+            blocked["skipped"],
+            json!({"recent_cycle": 1}),
+            "跨进程窗口内必须整轮跳过：{blocked}"
+        );
+        assert_eq!(
+            blocked["checked"],
+            json!(0),
+            "跳过的轮次连库都不扫：{blocked}"
+        );
+        assert_eq!(blocked["accounts"], json!([]), "{blocked}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "跳过的一轮不得发请求");
+
+        // 相位 3：状态文件写坏（半截 JSON）→ 空状态降级，照常扫描。
+        std::fs::write(&state_path, "{\"version\": 1, \"lastCycle\": {").expect("写坏状态文件");
+        let recovered = run_keepalive_cycle_at(false, now, None).await;
+        assert_eq!(
+            recovered["skipped"].get("recent_cycle"),
+            None,
+            "坏文件不得挡住本轮：{recovered}"
+        );
+        assert_eq!(
+            recovered["checked"],
+            json!(1),
+            "坏文件降级为空状态后必须照常扫库：{recovered}"
+        );
+        server.abort();
+        println!(
+            "keepalive state: cycle -> recent_cycle blocked -> corrupt degraded; mock requests=1"
+        );
     }
 
     #[tokio::test]

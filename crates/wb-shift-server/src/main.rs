@@ -84,7 +84,8 @@ fn print_usage() {
 /// 限额 hook 信号每秒轮询一次、启动时后台默认接入。
 fn spawn_background_loops() {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(refresh::KEEPALIVE_INTERVAL);
+        // 扫描间隔只在 `config::KEEPALIVE_SCAN_INTERVAL` 定义一次（与桌面端宿主同源）。
+        let mut interval = tokio::time::interval(config::KEEPALIVE_SCAN_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         loop {
