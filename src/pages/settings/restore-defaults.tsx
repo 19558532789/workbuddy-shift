@@ -25,6 +25,12 @@ import {
   DEFAULT_CREDIT_REFRESH_INTERVAL,
   setCreditRefreshInterval,
 } from "@/hooks/use-credit-auto-refresh";
+import {
+  DEFAULT_CREDIT_BATCH_CONCURRENCY,
+  DEFAULT_CREDIT_BATCH_JITTER,
+  setCreditBatchConcurrency,
+  setCreditBatchJitter,
+} from "@/lib/credit-batch";
 import { booleanPreference, writePreference } from "@/lib/persisted-preference";
 import { setThemePreference, type ThemePreference } from "@/lib/theme";
 import {
@@ -69,11 +75,14 @@ export const RESET_ALL_BACKEND_CONFIGS = [
 ] as const;
 
 /**
- * 全局恢复覆盖的 **7 项前端偏好**（附录 A 的最终取值）。
+ * 全局恢复覆盖的 **9 项前端偏好**。
  *
  * 这是「已持久化且属于设置」的全部 key：漏一项就是「恢复了但仍保留旧偏好」，
  * 所以清单写在这里、实际写入也在同一个函数里（`resetFrontendPreferences`），
  * 两处必须一一对应（`restore-defaults.test.ts` 会逐项断言）。
+ *
+ * 最后两项是 Q20 的批量刷新并发数与抖动区间：它们在 Q22 之后才可配，漏进这份清单的话
+ * 「恢复了所有设置」就成了一句假话——用户点完仍在用 1 并发 + 0 抖动的排障档。
  */
 export const RESET_ALL_FRONTEND_PREFERENCES = [
   "主题",
@@ -81,6 +90,8 @@ export const RESET_ALL_FRONTEND_PREFERENCES = [
   "排序",
   "积分条配色",
   "积分刷新间隔",
+  "批量刷新并发数",
+  "批量刷新抖动区间",
   "会话每页",
   "紧急窗口",
 ] as const;
@@ -112,7 +123,7 @@ const COMPACT_MODE_PREFERENCE = booleanPreference(
 );
 
 /**
- * 把 7 项前端偏好逐项写回默认值。
+ * 把 9 项前端偏好逐项写回默认值。
  *
  * 每一项都用各自模块导出的 setter（而不是直接 `localStorage.removeItem`）：
  * setter 会广播同页事件，积分条、会话列表、外观卡在**不刷新页面**的情况下
@@ -124,6 +135,8 @@ export function resetFrontendPreferences(): void {
   writePreference(STORAGE_SORT_PREFERENCE, DEFAULT_SORT_PREFERENCE);
   setCreditBarPalette(DEFAULT_CREDIT_BAR_PALETTE);
   setCreditRefreshInterval(DEFAULT_CREDIT_REFRESH_INTERVAL);
+  setCreditBatchConcurrency(DEFAULT_CREDIT_BATCH_CONCURRENCY);
+  setCreditBatchJitter(DEFAULT_CREDIT_BATCH_JITTER);
   setSessionPageSize(DEFAULT_SESSION_PAGE_SIZE);
   setUrgentWindowDays(DEFAULT_URGENT_WINDOW_DAYS);
 }
@@ -273,7 +286,7 @@ interface SettingsResetAllCardProps {
 /**
  * 「恢复所有设置」卡（Q22 全局恢复）。
  *
- * 范围 = 四份后端配置 + 7 项前端偏好；**不含**账号库、凭据、会话、日志、备份、
+ * 范围 = 四份后端配置 + 9 项前端偏好；**不含**账号库、凭据、会话、日志、备份、
  * 限额台账与页面筛选类偏好。实现方式是顺序调用既有的 `save_*`，不新增批量接口：
  * 批量接口要做「部分成功怎么办」的语义设计，而这个操作一年用一次，
  * 用四条既有命令拼起来最省且与单卡保存的成功/失败口径完全一致。
@@ -309,7 +322,7 @@ export function SettingsResetAllCard({ onRestored }: SettingsResetAllCardProps) 
       // ② 四份后端配置回默认。
       const { reset, skipped } = await resetBackendConfigs();
 
-      // ③ 7 项前端偏好回默认（写回各自模块的 setter，同页订阅者立即同步）。
+      // ③ 9 项前端偏好回默认（写回各自模块的 setter，同页订阅者立即同步）。
       resetFrontendPreferences();
 
       // ④ 让各配置卡重新挂载：它们只在挂载时读一次配置，不重挂会继续显示旧值。
@@ -336,7 +349,7 @@ export function SettingsResetAllCard({ onRestored }: SettingsResetAllCardProps) 
     <SettingsGroup id="settings-reset-all" title="恢复所有设置">
       <CardContent className="space-y-0 p-0">
         <div className="border-b border-border/50 px-4 py-3 text-xs leading-5 text-muted-foreground sm:px-5">
-          把四份自动化配置与 7 项前端偏好一次恢复为出厂默认。确认后会**先自动导出一份设置包备份**，
+          把四份自动化配置与 9 项前端偏好一次恢复为出厂默认。确认后会**先自动导出一份设置包备份**，
           想撤回时用「更新与设置包 → 导入设置包」选那份文件即可。
         </div>
         <SettingsFieldRow

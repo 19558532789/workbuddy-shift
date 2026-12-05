@@ -10,7 +10,7 @@ import {
 } from "./restore-defaults";
 
 /**
- * Q22 全局恢复的「7 项前端偏好」是不是真的被逐项写回默认值。
+ * Q22 全局恢复的「9 项前端偏好」是不是真的被逐项写回默认值。
  *
  * 这一组用例存在的唯一理由：`RESET_ALL_FRONTEND_PREFERENCES` 是给用户看的清单，
  * 真正写入的是 `resetFrontendPreferences()`。两处各写一份必然漂移，而漂移的症状是
@@ -69,15 +69,17 @@ describe("全局恢复的前端偏好", () => {
     Object.defineProperty(globalThis, "document", { value: originalDocument, writable: true, configurable: true });
   });
 
-  it("清单是四份后端配置 + 7 项前端偏好，且不含页面筛选类偏好", () => {
+  it("清单是四份后端配置 + 9 项前端偏好，且不含页面筛选类偏好", () => {
     expect(RESET_ALL_BACKEND_CONFIGS).toEqual(["自动签到", "派猫猫旅行", "自动轮换", "限额监听"]);
-    expect(RESET_ALL_FRONTEND_PREFERENCES).toHaveLength(7);
+    expect(RESET_ALL_FRONTEND_PREFERENCES).toHaveLength(9);
     expect(RESET_ALL_FRONTEND_PREFERENCES).toEqual([
       "主题",
       "紧凑模式",
       "排序",
       "积分条配色",
       "积分刷新间隔",
+      "批量刷新并发数",
+      "批量刷新抖动区间",
       "会话每页",
       "紧急窗口",
     ]);
@@ -88,24 +90,29 @@ describe("全局恢复的前端偏好", () => {
     expect(RESTORE_UNTOUCHED_SUMMARY).toContain("账号库");
   });
 
-  it("先把 7 项偏好都改成非默认值，再 reset 后逐一回到默认（不刷新页面）", () => {
-    // ① 先写一份「用户改过」的现场。
+  it("先把 9 项偏好都改成非默认值，再 reset 后逐一回到默认（不刷新页面）", () => {
+    // ① 先写一份「用户改过」的现场（含 Q20 的 1 并发 + 0 抖动这对排障档）。
     store.set("workbuddy-shift.theme", "dark");
     store.set("workbuddy-shift.compact", "0");
     store.set("workbuddy-shift.storage.sort", "bytes:asc");
     store.set("workbuddy-shift.credit.palette", "traffic");
     store.set("workbuddy-shift.credit.refresh-interval", "off");
+    store.set("workbuddy-shift.credit.batch-concurrency", "1");
+    store.set("workbuddy-shift.credit.batch-jitter", "0-0");
     store.set("workbuddy-shift.sessions.page-size", "all");
     store.set("workbuddy-shift.credit.urgent-window-days", "7");
 
     resetFrontendPreferences();
 
-    // ② 逐项回默认：主题 system / 紧凑开启 / 最近更新降序 / 主题蓝 / 30 分钟 / 每页 8 / 1 天。
+    // ② 逐项回默认：主题 system / 紧凑开启 / 最近更新降序 / 主题蓝 / 30 分钟 /
+    //    3 并发 / 200–600 ms 抖动 / 每页 8 / 1 天。
     expect(store.get("workbuddy-shift.theme")).toBe("system");
     expect(store.get("workbuddy-shift.compact")).toBe("1");
     expect(store.get("workbuddy-shift.storage.sort")).toBe("updatedAt:desc");
     expect(store.get("workbuddy-shift.credit.palette")).toBe("theme");
     expect(store.get("workbuddy-shift.credit.refresh-interval")).toBe("30");
+    expect(store.get("workbuddy-shift.credit.batch-concurrency")).toBe("3");
+    expect(store.get("workbuddy-shift.credit.batch-jitter")).toBe("200-600");
     expect(store.get("workbuddy-shift.sessions.page-size")).toBe("8");
     expect(store.get("workbuddy-shift.credit.urgent-window-days")).toBe("1");
   });
@@ -116,15 +123,22 @@ describe("全局恢复的前端偏好", () => {
     globalThis.window.addEventListener("workbuddy-shift:theme-changed", record);
     globalThis.window.addEventListener("workbuddy-shift:credit-refresh-interval-changed", record);
     globalThis.window.addEventListener("workbuddy-shift:credit-urgent-window-changed", record);
+    globalThis.window.addEventListener("workbuddy-shift:credit-batch-concurrency-changed", record);
+    globalThis.window.addEventListener("workbuddy-shift:credit-batch-jitter-changed", record);
     try {
       resetFrontendPreferences();
       expect(events).toContain("workbuddy-shift:theme-changed");
       expect(events).toContain("workbuddy-shift:credit-refresh-interval-changed");
       expect(events).toContain("workbuddy-shift:credit-urgent-window-changed");
+      // Q20 的两项同样要广播：外观卡那两个下拉在不刷新页面时要立刻显示默认值。
+      expect(events).toContain("workbuddy-shift:credit-batch-concurrency-changed");
+      expect(events).toContain("workbuddy-shift:credit-batch-jitter-changed");
     } finally {
       globalThis.window.removeEventListener("workbuddy-shift:theme-changed", record);
       globalThis.window.removeEventListener("workbuddy-shift:credit-refresh-interval-changed", record);
       globalThis.window.removeEventListener("workbuddy-shift:credit-urgent-window-changed", record);
+      globalThis.window.removeEventListener("workbuddy-shift:credit-batch-concurrency-changed", record);
+      globalThis.window.removeEventListener("workbuddy-shift:credit-batch-jitter-changed", record);
     }
   });
 });
