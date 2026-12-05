@@ -95,7 +95,9 @@ function ActivitySegment({ label, view }: { label: string; view: ActivityView })
       <span className="whitespace-nowrap font-medium tabular-nums text-foreground/80" title={view.title ?? undefined}>
         {view.when}
       </span>
-      <span className={cn("whitespace-nowrap", ACTIVITY_TONE_CLASS[view.tone])}>{view.result}</span>
+      {view.result && view.result !== view.when ? (
+        <span className={cn("whitespace-nowrap", ACTIVITY_TONE_CLASS[view.tone])}>{view.result}</span>
+      ) : null}
     </span>
   );
 }
