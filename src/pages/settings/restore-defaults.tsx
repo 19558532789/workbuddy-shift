@@ -355,7 +355,7 @@ export function SettingsResetAllCard({ onRestored }: SettingsResetAllCardProps) 
         <SettingsFieldRow
           className="border-b-0"
           label="恢复所有设置"
-          description="范围：自动签到、派猫猫旅行、自动轮换、限额监听 + 主题、紧凑模式、排序、积分条配色、积分刷新间隔、会话每页、紧急窗口"
+          description="范围：自动签到、派猫猫旅行、自动轮换、限额监听 + 主题、紧凑模式、排序、积分条配色、积分刷新间隔、批量刷新并发数、批量刷新抖动区间、会话每页、紧急窗口"
           operational
         >
           <Button size="sm" variant="outline" disabled={busy} onClick={() => setConfirming(true)}>

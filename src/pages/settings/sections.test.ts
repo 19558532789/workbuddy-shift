@@ -391,63 +391,55 @@ describe("设置页节注册表", () => {
   });
 
   /**
-   * Q21 的四项参数：三个前端偏好必须搜得到（用户根本不知道它们可配）。
+   * Q21 / Q20 / R14 T24：五项「请求节奏」偏好（刷新间隔 / 并发数 / 抖动区间 / 会话每页 /
+   * 紧急窗口）迁移到独立节后的注册表约束。
    *
-   * R14 T22（2026-12-06）修正：第四项 `active_guard_minutes` 已从 UI 下线，
-   * 它的行标题与口语词也一并从注册表移除——注册表里留着一个页面上不存在的行，
-   * 正是 Q3 治过的「搜得到卡、找不到那一行」漂移。这里改为**反向**断言：
-   * 搜索这个词必须 0 命中（用户不会看到一个点了没用的入口）。
+   * 三件事一起锁：①搜索词仍命中新卡（用户按「多久刷一次」「一页几条」找得到）；
+   * ②行标题逐字进 `rows`（渲染门禁在 `index.test.ts`），顺序 = 卡片渲染顺序；
+   * ③旧「外观与交互」卡（含外观段）一个都不留，不允许两个入口。
+   * T22 另补一条反向断言：已下线的「客户端活跃守卫」必须 0 命中。
    */
-  it("Q21 的三项前端偏好都能搜到；已下线的活跃守卫搜索 0 命中", () => {
+  it("请求节奏节：搜索命中、五行顺序与卡片一致、旧外观卡无重复入口", () => {
     const ids = (query: string) => filterSections(SETTINGS_SECTIONS, query).map((s) => s.id);
-
-    for (const query of ["积分刷新间隔", "刷新间隔", "会话每页", "每页", "紧急窗口", "紧急"]) {
-      expect(ids(query), `关键词「${query}」应命中外观卡`).toContain("settings-desktop-behavior");
+    const queries = [
+      "积分刷新间隔", "刷新间隔", "会话每页", "每页", "紧急窗口", "紧急",
+      "批量刷新", "并发", "并发数", "抖动", "抖动区间", "频率", "背靠背",
+    ];
+    for (const query of queries) {
+      expect(ids(query), `关键词「${query}」应命中请求节奏卡`).toContain("settings-request-rhythm");
     }
 
-    // T22：行标题与口语词都撤了，搜索不该再命中任何一张卡。
+    const section = SETTINGS_SECTIONS.find((entry) => entry.id === "settings-request-rhythm");
+    expect(section).toBeTruthy();
+    expect(section?.title).toBe("请求节奏");
+    expect(section?.group).toBe("automation");
+    // 五项都只写 localStorage：WebUI 与演示页同样可改，必须是 always。
+    expect(section?.availability).toBe("always");
+    // 没有合并段：普通单段卡片（不是从别的卡拆出来的段锚点）。
+    expect(section?.segments).toBeUndefined();
+    // 行清单与顺序：刷新间隔是主旋钮，并发与抖动是它的两个补丁。
+    expect(section?.rows).toEqual([
+      "积分刷新间隔",
+      "批量刷新并发数",
+      "批量刷新抖动区间",
+      "会话每页",
+      "紧急窗口",
+    ]);
+
+    // 旧入口必须消失：父节与外观段都不再登记这五行。
+    const appearance = SETTINGS_SECTIONS.find((entry) => entry.id === "settings-desktop-behavior");
+    const appearanceSegment = appearance?.segments?.find((entry) => entry.id === "settings-appearance");
+    for (const row of section?.rows ?? []) {
+      expect(appearance?.rows, `外观卡不该再有行「${row}」`).not.toContain(row);
+      expect(appearanceSegment?.rows, `外观段不该再有行「${row}」`).not.toContain(row);
+    }
+
+    // T22：下线的「客户端活跃守卫」不再命中任何一张卡，也不在轮换卡的 rows 里。
     expect(ids("客户端活跃守卫")).toEqual([]);
     expect(ids("客户端活跃")).toEqual([]);
     expect(ids("active_guard_minutes")).toEqual([]);
-
-    // 行标题必须真的登记在 `rows`（不是只靠 keywords 兜底）：`index.test.ts` 的渲染门禁
-    // 会逐条比对「rows 是否出现在卡片渲染文本里」，这里锁住注册表这一侧。
-    const rotate = SETTINGS_SECTIONS.find((section) => section.id === "settings-auto-rotate");
+    const rotate = SETTINGS_SECTIONS.find((entry) => entry.id === "settings-auto-rotate");
     expect(rotate?.rows).not.toContain("客户端活跃守卫");
-    const appearance = SETTINGS_SECTIONS.find((section) => section.id === "settings-desktop-behavior");
-    for (const row of ["紧急窗口", "积分刷新间隔", "会话每页"]) {
-      expect(appearance?.rows, `外观卡缺少行「${row}」`).toContain(row);
-      // 段行标题必须是父节 rows 的子集（`settings.test` 的段规则）。
-      const segment = appearance?.segments?.find((entry) => entry.id === "settings-appearance");
-      expect(segment?.rows, `外观段缺少行「${row}」`).toContain(row);
-    }
-  });
-
-  /**
-   * Q20：批量刷新的并发数与抖动也是**外观卡里的两行**（紧随「积分刷新间隔」）。
-   *
-   * 为什么必须同卡：它与刷新间隔是同一件事的三个面（多久刷一次 → 一次刷几个 → 相邻两个
-   * 之间隔多久）。分开放会让用户以为「刷新并发」是另一个功能，而它其实是那个间隔的补丁。
-   * 行标题必须逐字进 `rows`（渲染门禁在 `index.test.ts` 逐条比对），搜索词进 `keywords`。
-   */
-  it("Q20 并发/抖动两行在「外观与交互」卡里，且「并发/抖动/频率」能搜到", () => {
-    const ids = (query: string) => filterSections(SETTINGS_SECTIONS, query).map((s) => s.id);
-    for (const query of ["批量刷新", "并发", "并发数", "抖动", "抖动区间", "频率", "背靠背"]) {
-      expect(ids(query), `关键词「${query}」应命中外观卡`).toContain("settings-desktop-behavior");
-    }
-
-    const appearance = SETTINGS_SECTIONS.find((section) => section.id === "settings-desktop-behavior");
-    const segment = appearance?.segments?.find((entry) => entry.id === "settings-appearance");
-    for (const row of ["批量刷新并发数", "批量刷新抖动区间"]) {
-      expect(appearance?.rows, `外观卡缺少行「${row}」`).toContain(row);
-      expect(segment?.rows, `外观段缺少行「${row}」`).toContain(row);
-    }
-    // 顺序与卡片渲染一致：紧跟「积分刷新间隔」。
-    const refreshAt = appearance?.rows.indexOf("积分刷新间隔") ?? -1;
-    expect(appearance?.rows.slice(refreshAt + 1, refreshAt + 3)).toEqual([
-      "批量刷新并发数",
-      "批量刷新抖动区间",
-    ]);
   });
 
   /**

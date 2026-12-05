@@ -292,6 +292,28 @@ describe("搜索索引与渲染文案一致（防漂移门禁）", () => {
   });
 
   /**
+   * R14 T24：五项「请求节奏」偏好只出现在「请求节奏」卡里。
+   *
+   * `rows` 门禁只保证「索引里的行渲染出来了」，却不保证「旧卡里没有第二份」——
+   * 迁移最典型的遗留就是旧卡忘了删：同一设置两个入口，改一个另一个看着不变。
+   * WebUI 下「外观与交互」是 `desktop-or-demo`（整卡不渲染），所以这条必须在
+   * **桌面环境**下截卡比对，且只比对行标题（描述文案里提到「紧急窗口」是正常的）。
+   */
+  it("请求节奏五项只在请求节奏卡里，外观与交互卡一个都没有（桌面环境）", () => {
+    applyHost(HOST_MATRIX[0]);
+    const html = renderToStaticMarkup(createElement(SettingsPage));
+    const rhythm = cardMarkup(html, "settings-request-rhythm");
+    const appearance = cardMarkup(html, "settings-desktop-behavior");
+    expect(appearance, "桌面环境下外观卡没渲染").not.toBe("");
+    for (const row of ["积分刷新间隔", "批量刷新并发数", "批量刷新抖动区间", "会话每页", "紧急窗口"]) {
+      // 行标题渲染成 `<label>X</label>` / `<div>X</div>`：用「>X<」精确匹配标题节点，
+      // 避免描述文案（如「紧急窗口内到期固定红色」）被误判成第二个入口。
+      expect(rhythm, `请求节奏卡缺少行标题「${row}」`).toContain(`>${row}<`);
+      expect(appearance, `外观与交互卡不该再有行标题「${row}」`).not.toContain(`>${row}<`);
+    }
+  });
+
+  /**
    * `rows` 里不能再混按钮文案（Q3 收紧的语义）。
    *
    * 按钮随平台与状态出现（macOS 才有的「打开 App 管理」、装好 hook 才有的「卸载 hook」），

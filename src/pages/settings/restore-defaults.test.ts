@@ -8,6 +8,7 @@ import {
   resetFrontendPreferences,
   stripDefaults,
 } from "./restore-defaults";
+import { SETTINGS_SECTIONS } from "./sections";
 
 /**
  * Q22 全局恢复的「9 项前端偏好」是不是真的被逐项写回默认值。
@@ -150,5 +151,22 @@ describe("stripDefaults", () => {
     const stripped = stripDefaults(config);
     expect(stripped).toEqual({ enabled: true, keepalive_days: 7 });
     expect("defaults" in stripped).toBe(false);
+  });
+});
+
+/**
+ * R14 T24：五项偏好迁到「请求节奏」节之后，Q22 全局恢复必须仍然覆盖它们。
+ *
+ * 「迁移」最容易漏的不是渲染，而是恢复清单：偏好从外观卡里搬走了，清单若没跟着对，
+ * 用户点「恢复所有设置」后这五项仍是旧值，而界面（新卡）看起来一切正常。
+ * 这里直接拿注册表的行标题比对清单——两处都是用户可见文字，漂移会立刻失败。
+ */
+describe("请求节奏与全局恢复清单", () => {
+  it("请求节奏卡的五项都在「9 项前端偏好」清单里", () => {
+    const section = SETTINGS_SECTIONS.find((entry) => entry.id === "settings-request-rhythm");
+    expect(section?.rows).toHaveLength(5);
+    for (const row of section?.rows ?? []) {
+      expect(RESET_ALL_FRONTEND_PREFERENCES, `「${row}」不在全局恢复清单里`).toContain(row);
+    }
   });
 });

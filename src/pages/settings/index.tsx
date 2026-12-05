@@ -19,6 +19,7 @@ import { ErrorLogContent } from "./error-log-card";
 import { NotificationHistoryContent } from "./notification-history-card";
 import { PermissionCheckContent } from "./permission-check-card";
 import { RateLimitCard } from "./rate-limit-card";
+import { RequestRhythmCard } from "./request-rhythm-card";
 import { SettingsResetAllCard } from "./restore-defaults";
 import { SettingsBundleContent } from "./settings-bundle-card";
 import { SettingsSearch } from "./settings-search";
@@ -130,6 +131,8 @@ export default function SettingsPage() {
       "settings-keepalive": () => <KeepaliveCard />,
       "settings-auto-rotate": () => <AutoRotateCard />,
       "settings-rate-limit": () => <RateLimitCard />,
+      // R14 T24：五项「请求节奏」偏好独立成节（从「外观与交互」迁出，非合并卡）。
+      "settings-request-rhythm": () => <RequestRhythmCard />,
       "settings-desktop-behavior": () => (
         <SettingsMergedCard
           id="settings-desktop-behavior"
