@@ -23,11 +23,18 @@ export function Toaster(props: ToasterProps) {
       }}
       toastOptions={{
         classNames: {
+          /*
+            `!min-w-0` + 下面的 `[overflow-wrap:anywhere]`：toast 默认按 `fit-content` 撑开，
+            长路径 / 长 token / 不带空格的错误原话（如 `raw` 里的 32 位 id）会把提示顶成
+            一条超出屏幕的横幅，关闭按钮也被挤出可视区。`anywhere` 只在必须换行时才断词，
+            正常的英文单词与中文不会被拆得难看。
+          */
           toast:
-            "!gap-2.5 !rounded-lg !border-slate-200/90 !bg-popover !px-3 !py-2.5 !text-popover-foreground !shadow-[0_8px_24px_rgba(15,23,42,.09)]",
-          content: "!gap-0.5",
-          title: "!text-[13px] !font-medium !leading-5",
-          description: "!text-xs !leading-5 !text-muted-foreground",
+            "!min-w-0 !gap-2.5 !rounded-lg !border-slate-200/90 !bg-popover !px-3 !py-2.5 !text-popover-foreground !shadow-[0_8px_24px_rgba(15,23,42,.09)]",
+          content: "!min-w-0 !gap-0.5",
+          title: "!text-[13px] !font-medium !leading-5 [overflow-wrap:anywhere]",
+          description:
+            "!text-xs !leading-5 !text-muted-foreground [overflow-wrap:anywhere]",
           icon: "!mr-0 !self-start !pt-0.5",
           closeButton:
             "!size-5 !border-slate-200 !bg-popover !text-muted-foreground !shadow-sm hover:!bg-accent hover:!text-foreground focus-visible:!ring-2 focus-visible:!ring-brand/30",

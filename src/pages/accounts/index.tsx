@@ -11,6 +11,7 @@ import { AccountListToolbar } from "./components/account-list-toolbar";
 import { CliSetupAlert } from "./components/cli-setup-alert";
 import { DailyActivityPanel } from "./components/daily-activity-panel";
 import { KeepaliveNowConfirm } from "./components/keepalive-now-confirm";
+import { KeepaliveNowPanel } from "./components/keepalive-now-panel";
 import { NoWorkbuddyVariant } from "./components/no-workbuddy-variant";
 import { dailyActivityVisible } from "./daily-activity";
 import { useAccountsPage } from "./hooks/use-accounts-page";
@@ -97,7 +98,7 @@ export default function AccountsPage() {
               busy={page.refreshingCredits || page.checkinAllRunning}
               refreshDisabled={page.visibleAccounts.length === 0}
               refreshLabel={page.refreshCreditsLabel}
-              keepaliveBusy={keepaliveNow.running}
+              keepaliveBusy={keepaliveNow.state.running}
               keepaliveDisabled={page.accounts.length === 0}
               onKeepaliveNow={keepaliveNow.request}
               demoMode={page.demoMode}
@@ -119,6 +120,12 @@ export default function AccountsPage() {
               确认框常驻渲染、开关由控制器持有，避免「关掉按钮就丢掉半开的确认框」。
             */}
             <KeepaliveNowConfirm accounts={page.accounts} controller={keepaliveNow} />
+            {/* 续期结果常驻在工具栏下方（不进 toast）：用户要能逐账号核对跳过原因。 */}
+            <KeepaliveNowPanel
+              accounts={page.accounts}
+              state={keepaliveNow.state}
+              onDismiss={keepaliveNow.dismiss}
+            />
             <AccountsGrid page={page} keepaliveConfig={keepalive.config} />
           </section>
         </>
