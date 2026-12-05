@@ -1,7 +1,13 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { toast } from "sonner";
+
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { KeepaliveNotices } from "@/components/keepalive-notices";
 import { useKeepaliveStatus } from "@/hooks/use-keepalive-status";
 import { useVisibleInterval } from "@/hooks/use-visible-interval";
+import type { AccountMeta, WbVariant } from "@/lib/types";
+import { accountVariant, variantLabel } from "@/lib/variant";
 import { useAccountsStore } from "@/stores/accounts";
 
 import { AccountsHeader } from "./components/accounts-header";
@@ -17,6 +23,154 @@ import { dailyActivityVisible } from "./daily-activity";
 import { useAccountsPage } from "./hooks/use-accounts-page";
 import { useKeepaliveNow } from "./hooks/use-keepalive-now";
 import { useDailyActivity } from "./signals/use-daily-activity";
+
+/**
+ * 定位高亮持续多久：2 秒后自动撤掉。
+ *
+ * 刻意**不做**永久选中态：高亮只回答「你要找的是这一张」，不表达「这个账号被选中了」。
+ * 永久态会和卡片自己的状态色（需重登 / 到期 / 当前登录）抢视觉，而且离开再回来时
+ * 用户会以为它还处于某个操作上下文里。
+ */
+const FOCUS_HIGHLIGHT_MS = 2_000;
+
+interface FocusAccountOptions {
+  /** 已解析好的 `?focus=<accountId>`（`null` = 没有该参数）。由页面层从 Router 取，见 `AccountsPage`。 */
+  focusId: string | null;
+  /** 把 `focus` 从地址栏消费掉（`replace`，不新增历史条目）。 */
+  onConsume: () => void;
+  /** 全量账号库（不是当前档位过滤后的列表）：跨档位定位要先靠它找到目标账号。 */
+  accounts: AccountMeta[];
+  /** 账号库是否在加载（决定「找不到」是真没有，还是还没读到）。 */
+  loading: boolean;
+  /** 当前实际生效的档位；`undefined` = 没有任何档位启用。 */
+  effectiveVariant: WbVariant | undefined;
+  /** 设置里启用的档位（切档位前必须确认目标档位是启用的）。 */
+  availableVariants: readonly WbVariant[];
+  setVariant: (variant: WbVariant) => void;
+}
+
+/**
+ * 账号总览页跳过来的 `?focus=<accountId>` 落地点（Q29）。
+ *
+ * 四步，每一步都有**必须先做**的理由：
+ *
+ * 1. **先找账号**：找不到就明确提示「该账号不存在或已删除」，绝不静默 —— 用户从总览页
+ *    点过来却停在页顶、什么都没发生，是最难自查的一种失败；
+ * 2. **再对齐档位**：账号页只渲染当前档位的卡片，跨档位账号的锚点在 DOM 里根本不存在。
+ *    所以先 `setVariant(该账号的档位)`，等 `effectiveVariant` 变化让这个 effect 再跑一遍
+ *    才滚 —— 在同一轮里既切档位又滚动，滚的是「还没渲染出来的卡片」；
+ * 3. **最后滚 + 高亮**：`scrollIntoView({block:'start'})` 配合卡片容器上的 `scroll-mt-8`
+ *    （见 `accounts-grid.tsx`），高亮 2 秒后自动撤掉；
+ * 4. **用完把 `focus` 从 URL 去掉**（`replace`，不污染历史）：否则刷新 / 返回时又会滚一次。
+ *
+ * `handledRef` 记已处理的 `focus` 值：账号库每 60 秒 reconcile 一次会让 effect 重跑，
+ * 没有它就会在用户已经手动滚走之后又被拽回去。
+ *
+ * # 为什么 `focusId` 是入参而不是在这里读地址栏
+ *
+ * 「读地址 → 消费参数」交给页面层用 `useSearchParams`（Router 原生，BrowserRouter 与演示站点
+ * 的 HashRouter 都成立 —— 后者把查询串放在 `#` 之后，直接读 `window.location.search` 会读空），
+ * 本 hook 只做**不依赖 Router 的定位逻辑**：查找账号、对齐档位、滚动、计时高亮。这样它既能在
+ * 真实页面里工作，也能被单测直接喂一个 `focusId` 驱动，不需要为了渲染一个纯展示页面而包 Router。
+ *
+ * @returns 需要高亮的账号 id（`null` = 无高亮）。
+ */
+function useFocusAccount({
+  focusId,
+  onConsume,
+  accounts,
+  loading,
+  effectiveVariant,
+  availableVariants,
+  setVariant,
+}: FocusAccountOptions): string | null {
+  const [highlightId, setHighlightId] = useState<string | null>(null);
+  const handledRef = useRef<string | null>(null);
+  const highlightTimer = useRef<number | undefined>(undefined);
+  /** 布局稳定后补滚的定时器（见下面 `align` 的说明）。 */
+  const alignTimers = useRef<number[]>([]);
+
+  useEffect(() => {
+    if (!focusId) {
+      // 参数被清掉后复位，允许下一次跳转再次处理（同一个账号点两次也要能定位）。
+      handledRef.current = null;
+      return;
+    }
+    if (handledRef.current === focusId) return;
+    // 账号库还没读到：此时「找不到」不成立，也没有卡片可滚，等下一轮。
+    if (loading && accounts.length === 0) return;
+
+    const account = accounts.find((item) => item.id === focusId);
+    if (!account) {
+      handledRef.current = focusId;
+      toast.error("该账号不存在或已删除", {
+        description: "它可能已被删除，或来自另一个账号库（本机 / 沙箱）。",
+      });
+      onConsume();
+      return;
+    }
+
+    const targetVariant = accountVariant(account);
+    if (effectiveVariant !== targetVariant) {
+      if (!availableVariants.includes(targetVariant)) {
+        handledRef.current = focusId;
+        toast.info(`该账号属于${variantLabel(targetVariant)}，但该档位未启用`, {
+          description: "到「设置 → 支持工具」打开对应档位后再试。",
+        });
+        onConsume();
+        return;
+      }
+      // 切档位：等 `effectiveVariant` 变化后这个 effect 会再跑一次，那时才滚动。
+      setVariant(targetVariant);
+      return;
+    }
+
+    handledRef.current = focusId;
+    /**
+     * 对齐到卡片顶部。
+     *
+     * 为什么要滚三次：账号页的内容是**陆续长出来的**（积分失败提示条、保活提醒、CLI 提示、
+     * 每日活跃面板都在数据回来后插入），第一次滚动时页面往往还只有半屏内容，
+     * `scrollIntoView` 会被「最大可滚距离」夹住（实测 scrollTop 只到 24，卡片停在视口底边）；
+     * 等这些块挂上来，卡片又被推下去了。所以按 rAF → 400ms → 1000ms 各对齐一次：
+     * 已经贴住顶部时 `scrollIntoView` 是空操作，不会出现来回抖动。
+     */
+    const align = () => {
+      if (typeof document === "undefined") return;
+      const element = document.getElementById(`account-${focusId}`);
+      if (!element) return;
+      element.scrollIntoView({ behavior: "smooth", block: "start" });
+    };
+    window.requestAnimationFrame(align);
+    alignTimers.current = [
+      window.setTimeout(align, 400),
+      window.setTimeout(align, 1_000),
+    ];
+    setHighlightId(focusId);
+    window.clearTimeout(highlightTimer.current);
+    highlightTimer.current = window.setTimeout(() => setHighlightId(null), FOCUS_HIGHLIGHT_MS);
+    onConsume();
+  }, [
+    focusId,
+    onConsume,
+    accounts,
+    loading,
+    effectiveVariant,
+    availableVariants,
+    setVariant,
+  ]);
+
+  // 卸载时清定时器：避免对已卸载组件 setState / 滚动一个已经不在的卡片。
+  useEffect(
+    () => () => {
+      window.clearTimeout(highlightTimer.current);
+      for (const timer of alignTimers.current) window.clearTimeout(timer);
+    },
+    [],
+  );
+
+  return highlightId;
+}
 
 export default function AccountsPage() {
   const page = useAccountsPage();
@@ -55,6 +209,35 @@ export default function AccountsPage() {
     page.availableVariants,
     page.effectiveVariant,
   );
+  /**
+   * 账号总览页（Q29）跳转落地：`/?focus=<accountId>` → 对齐档位 → 滚到卡片 → 高亮 2 秒。
+   *
+   * 地址栏这一层走 Router 的 `useSearchParams`（而不是自己读 `window.location`）：演示站点
+   * 用的是 `HashRouter`，查询串在 `#` 后面，`window.location.search` 是空的；`setSearchParams`
+   * 也把「消费掉参数」交给路由，不会再出现「路由记着 `?focus=`、地址栏已经没了」的错位。
+   * 定位/滚动/高亮的判据全部在 `useFocusAccount` 里，本组件只负责取值与消费。
+   */
+  const [searchParams, setSearchParams] = useSearchParams();
+  const focusId = searchParams.get("focus");
+  const consumeFocusParam = useCallback(() => {
+    setSearchParams(
+      (previous) => {
+        const next = new URLSearchParams(previous);
+        next.delete("focus");
+        return next;
+      },
+      { replace: true },
+    );
+  }, [setSearchParams]);
+  const highlightAccountId = useFocusAccount({
+    focusId,
+    onConsume: consumeFocusParam,
+    accounts: page.accounts,
+    loading: page.loading,
+    effectiveVariant: page.effectiveVariant,
+    availableVariants: page.availableVariants,
+    setVariant: page.setVariant,
+  });
 
   return (
     /*
@@ -158,7 +341,11 @@ export default function AccountsPage() {
               state={keepaliveNow.state}
               onDismiss={keepaliveNow.dismiss}
             />
-            <AccountsGrid page={page} keepaliveConfig={keepalive.config} />
+            <AccountsGrid
+              page={page}
+              keepaliveConfig={keepalive.config}
+              highlightAccountId={highlightAccountId}
+            />
           </section>
         </>
       )}

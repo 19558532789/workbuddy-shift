@@ -29,9 +29,17 @@ function isWorkbuddyCurrent(account: AccountMeta, current: AppStatus["current"] 
 export function AccountsGrid({
   page,
   keepaliveConfig,
+  highlightAccountId = null,
 }: {
   page: AccountsPageController;
   keepaliveConfig: CheckinConfig | null;
+  /**
+   * 需要临时高亮的账号 id（Q29：从「账号总览」点行跳过来时的定位提示）。
+   *
+   * 只负责画一圈强调环，2 秒后由调用方撤掉；网格本身不持有这个状态，
+   * 也不表达「选中」语义（账号没有选中态）。
+   */
+  highlightAccountId?: string | null;
 }) {
   const {
     loading,
@@ -119,7 +127,17 @@ export function AccountsGrid({
         /* 锚点容器（Q29）：账号总览页点一行会跳到 `/?focus=<id>`，账号页按这个 id 滚动定位。
            包一层 div 而不是给 AccountCard 加 prop：卡片结构不动，`[&>article]:flex-1` 保证
            article 仍撑满整格（同排卡片高度一致，与改造前一致）。 */
-        <div key={account.id} id={`account-${account.id}`} className="flex min-w-0 scroll-mt-8 [&>article]:flex-1">
+        <div
+          key={account.id}
+          id={`account-${account.id}`}
+          className={cn(
+            "flex min-w-0 scroll-mt-8 [&>article]:flex-1",
+            // 定位高亮（Q29）：只在 `?focus=` 落地后的 2 秒内出现，`ring-offset-*` 让强调环
+            // 与卡片自己的描边分开，不改变卡片本身的任何状态色。
+            highlightAccountId === account.id &&
+              "rounded-[14px] ring-2 ring-primary ring-offset-2 ring-offset-background",
+          )}
+        >
         <AccountCard
           account={account}
           compact={compact}
