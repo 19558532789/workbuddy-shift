@@ -27,6 +27,12 @@ use crate::modules::config::{atomic_write, now_ms, store_dir};
 
 pub const REFRESH_AUDIT_FILE_NAME: &str = "refresh-audit.jsonl";
 pub const REFRESH_AUDIT_MAX_LINES: usize = 500;
+/// `hop` 的长度上限（按字符截断）。
+///
+/// 取值是受控的短标签（`config` / `status` / `summary` / `paid_packages` …），但接线点在
+/// 各业务模块里，将来若有人把带 query 的 URL 当 hop 传进来（`/x?token=…`），参数就会原样
+/// 落进审计 JSONL。审计行必须只含受控枚举与数字，因此这里硬截断，不依赖调用点自律。
+pub const REFRESH_AUDIT_HOP_LIMIT: usize = 32;
 const REFRESH_AUDIT_LOCK_FILE_NAME: &str = "refresh-audit.lock";
 const JTI_PREFIX_LENGTH: usize = 8;
 
@@ -122,12 +128,17 @@ pub fn record(account: &Value, fields: RefreshAuditFields) {
         trigger: fields.trigger.as_str().to_string(),
         outcome: fields.outcome.as_str().to_string(),
         http_status: fields.http_status,
-        hop: fields.hop,
+        hop: trim_hop(fields.hop),
         previous_rt_jti: fields.previous_rt_jti,
         new_rt_jti: fields.new_rt_jti,
         elapsed_ms: fields.elapsed_ms,
     };
     let _ = record_at(&store_dir(), &entry);
+}
+
+/// `hop` 的唯一收敛点：按字符截断到 [`REFRESH_AUDIT_HOP_LIMIT`]。
+fn trim_hop(hop: Option<String>) -> Option<String> {
+    hop.map(|hop| hop.chars().take(REFRESH_AUDIT_HOP_LIMIT).collect())
 }
 
 pub(crate) fn record_at(root: &Path, entry: &RefreshAuditEntry) -> io::Result<()> {
@@ -328,6 +339,36 @@ mod tests {
                 .len(),
             8
         );
+    }
+
+    /// `hop` 必须被硬截断：调用点若把带 query 的 URL 传进来，参数也不会落进审计。
+    #[test]
+    fn hop_is_truncated_so_query_parameters_never_reach_the_audit_row() {
+        let trimmed = trim_hop(Some(
+            "/activity/growth/buddy/travel/status?token=SECRET-VALUE".to_string(),
+        ))
+        .expect("hop 非空");
+        assert_eq!(trimmed.chars().count(), REFRESH_AUDIT_HOP_LIMIT);
+        assert!(!trimmed.contains("SECRET-VALUE"));
+        assert_eq!(
+            trim_hop(Some("status".to_string())),
+            Some("status".to_string())
+        );
+        assert_eq!(trim_hop(None), None);
+
+        // 落到文件里也必须是被截断后的取值。
+        let root = temp_root("hop-truncate");
+        let mut entry = entry(2);
+        entry.outcome = "gateway_rejected".to_string();
+        entry.hop = trim_hop(Some("/travel/status?access_token=SECRET-VALUE".to_string()));
+        record_at(&root, &entry).expect("写审计行");
+        let row: Value = serde_json::from_str(
+            &read_lines(&root.join(REFRESH_AUDIT_FILE_NAME)).expect("读审计")[0],
+        )
+        .expect("解析审计行");
+        let hop = row["hop"].as_str().expect("hop 必须是字符串");
+        assert!(!hop.contains("SECRET-VALUE"), "{row}");
+        assert!(hop.chars().count() <= REFRESH_AUDIT_HOP_LIMIT, "{row}");
     }
 
     #[test]

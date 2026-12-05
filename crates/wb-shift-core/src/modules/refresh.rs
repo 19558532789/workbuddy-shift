@@ -108,13 +108,19 @@
 //!    不再触发刷新；
 //! 4. 结论是 `revoked` 时**不**上锁（那是真要重登，走既有 `needs_relogin` 路径）。
 //!
-//! 断路器状态**只在内存**：进程重启后丢失可接受（代价是重启后再试一次），刻意不写
-//! `accounts.json`——那会与保活/切号的写入互相覆盖，也会把可逆的临时结论固化成账号数据。
+//! 断路器状态**落盘共享**：`<store_dir>/gateway-rejections.json`，形状
+//! `{"<账号身份>": <到期时刻 epoch 毫秒>}`，**以文件为准**。为什么不能只记内存：
+//! 桌面端与 server 是两个进程，各记一份等于同一账号 6 小时内被刷 2 次；崩溃重启循环下
+//! 更是没有上限。判定时读盘并剪掉 `until <= now` 的项；上锁时 `atomic_write` 写入，
+//! 写失败只留一行日志、**不影响刷新**（最坏退化成「没有跨进程记忆」）；条目上限
+//! [`GATEWAY_REJECTION_MAX_ENTRIES`] 条，超出按到期最早者淘汰。刻意**不**写
+//! `accounts.json`：那会与保活/切号的写入互相覆盖，也会把可逆的临时结论固化成账号数据。
+//!
 //! 复核（[`spawn_verify_relogin`]）**不受**断路器约束：它是给带 `needs_relogin` 标记的账号
 //! 做的定时探测，不是 401 触发的踢刷；把它一起掐掉会让账号失去唯一的自愈路径。
 
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
@@ -145,16 +151,11 @@ pub use keepalive::{run_keepalive_cycle, run_keepalive_now, KEEPALIVE_INTERVAL};
 
 static RELOGIN_SWEEP_RUNNING: AtomicBool = AtomicBool::new(false);
 static UNAUTHORIZED_REFRESH_TIMES: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
-/// 「网关拒绝」断路器状态：账号身份 → 上锁时刻。
-///
-/// **只在内存**：进程重启后丢失是可接受的代价——重启只是让该账号再试一次 401 刷新，
-/// 不会造成轮换风暴。刻意**不**写 `accounts.json`：那会与保活/切号的写入互相覆盖，
-/// 而且会把「网关拒绝」这个可逆的临时结论固化成账号数据。
-static UNAUTHORIZED_GATEWAY_REJECTIONS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 /// 「一次由 401 触发的刷新刚拿到新凭据」的候选快照：账号身份 → 快照。
 ///
 /// 用于在「用新凭据重试仍然 401/403」时把审计行补全（trigger / prev-new jti 配对）。
-/// 与断路器同样**只在内存**，并且只活 [`UNAUTHORIZED_REFRESH_COOLDOWN`]。
+/// 只活一轮（[`UNAUTHORIZED_REFRESH_COOLDOWN`]），**只在内存**：它描述的是「刚刚那次刷新」，
+/// 跨进程没有意义（另一个进程根本没有这次刷新的上下文）。
 static UNAUTHORIZED_REFRESH_CANDIDATES: OnceLock<
     Mutex<HashMap<String, GatewayRejectionCandidate>>,
 > = OnceLock::new();
@@ -171,17 +172,61 @@ const UNAUTHORIZED_REFRESH_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 /// 持续轮换正是把账号刷死的机制。断路器把这种形态压到「6 小时一次探测」。
 const UNAUTHORIZED_GATEWAY_REJECTION_COOLDOWN: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// 单测可拨动的时间源（生产不编译）：让「跨轮 401」用例不必真的 sleep 30 分钟。
-#[cfg(test)]
-static UNAUTHORIZED_CLOCK_OVERRIDE: Mutex<Option<Instant>> = Mutex::new(None);
+/// 断路器落盘文件：`{"<账号身份>": <到期时刻 epoch 毫秒>}`。
+///
+/// **以文件为准**：`store_dir/gateway-rejections.json`。桌面端与 server 是两个进程，各自
+/// 只记内存的话同一账号 6 小时内会被两边各刷一次；崩溃重启循环下更是没有上限。落盘后
+/// 两边读到同一份结论，重启也不会忘。
+pub const GATEWAY_REJECTIONS_FILE_NAME: &str = "gateway-rejections.json";
+/// 落盘条目上限：超出时按到期时刻**最早**的优先淘汰（它们最快失效，丢掉代价最小）。
+pub const GATEWAY_REJECTION_MAX_ENTRIES: usize = 200;
+/// 闸门「读改写」的跨进程锁文件名（放在 `<store>/locks/` 下，与其它锁同目录）。
+const GATEWAY_REJECTIONS_LOCK_FILE_NAME: &str = "gateway-rejections.lock";
+/// 闸门「读改写」的进程内串行守卫。
+static GATEWAY_REJECTION_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-/// 401 刷新节流与网关拒绝断路器共用的时间源。
+/// 单测可拨动的时间源（生产不编译）：让「跨轮 401」用例不必真的 sleep。
+///
+/// 同时带 `Instant`（内存态预约/候选用）与 epoch 毫秒（落盘文件用）：两者一起拨动，
+/// 否则「文件里的到期时刻」与「用例假装的时间」会互相矛盾。
+#[cfg(test)]
+static UNAUTHORIZED_CLOCK_OVERRIDE: Mutex<Option<UnauthorizedClock>> = Mutex::new(None);
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct UnauthorizedClock {
+    instant: Instant,
+    epoch_ms: i64,
+}
+
+/// 单测入口：接管/交还 401 刷新节流与断路器的时间源（`None` = 交还给真实时钟）。
+///
+/// 必须在测试里显式拨动，才能证明「窗口是 6 小时」而不是被 10 分钟的预约顺手挡住。
+#[cfg(test)]
+pub(crate) fn set_unauthorized_clock_for_test(at: Option<Instant>) {
+    *crate::modules::locks::recover(&UNAUTHORIZED_CLOCK_OVERRIDE) =
+        at.map(|instant| UnauthorizedClock {
+            instant,
+            epoch_ms: now_ms(),
+        });
+}
+
+/// 401 刷新节流与网关拒绝断路器共用的时间源（内存态）。
 fn unauthorized_now() -> Instant {
     #[cfg(test)]
-    if let Some(at) = *crate::modules::locks::recover(&UNAUTHORIZED_CLOCK_OVERRIDE) {
-        return at;
+    if let Some(clock) = *crate::modules::locks::recover(&UNAUTHORIZED_CLOCK_OVERRIDE) {
+        return clock.instant;
     }
     Instant::now()
+}
+
+/// 同一时间源的 epoch 毫秒形态（落盘文件用；与 [`unauthorized_now`] 同进同退）。
+fn unauthorized_now_ms() -> i64 {
+    #[cfg(test)]
+    if let Some(clock) = *crate::modules::locks::recover(&UNAUTHORIZED_CLOCK_OVERRIDE) {
+        return clock.epoch_ms;
+    }
+    now_ms()
 }
 
 /// 单测里「本进程一共真正发出过多少次刷新请求」的计数器（生产不编译）。
@@ -221,10 +266,10 @@ impl Drop for RefreshUrlOverrideForTest {
     }
 }
 
-/// 单测用的「可拨动时钟」：让「4 轮 × 30 分钟跨轮 401」用例不必真的等 30 分钟。
+/// 单测用的「可拨动时钟」守卫：`Drop` 时把时间源交还真实时钟。
 ///
-/// 只影响 401 刷新节流与网关拒绝断路器共用的时间源 [`unauthorized_now`]；生产的
-/// `now_ms()`（时间戳、审计）仍是真实时间，因此不会把假时间写进任何落盘数据。
+/// 只影响 401 刷新节流与网关拒绝断路器共用的时间源（[`unauthorized_now`] /
+/// [`unauthorized_now_ms`]）；审计行里的 `ts` 等仍用真实 `now_ms()`。
 #[cfg(test)]
 pub(crate) struct UnauthorizedClockForTest {
     previous: Option<Instant>,
@@ -234,16 +279,21 @@ pub(crate) struct UnauthorizedClockForTest {
 impl UnauthorizedClockForTest {
     /// 从 `base` 开始接管时间源。
     pub(crate) fn set(base: Instant) -> Self {
-        let mut guard = crate::modules::locks::recover(&UNAUTHORIZED_CLOCK_OVERRIDE);
-        let previous = guard.replace(base);
+        let previous = crate::modules::locks::recover(&UNAUTHORIZED_CLOCK_OVERRIDE)
+            .as_ref()
+            .map(|clock| clock.instant);
+        set_unauthorized_clock_for_test(Some(base));
         Self { previous }
     }
 
-    /// 把当前（被接管的）时间往前拨 `by`。
+    /// 把当前（被接管的）时间往前拨 `by`（`Instant` 与 epoch 毫秒一起拨）。
     pub(crate) fn advance(&self, by: Duration) {
         let mut guard = crate::modules::locks::recover(&UNAUTHORIZED_CLOCK_OVERRIDE);
-        if let Some(at) = *guard {
-            *guard = Some(at + by);
+        if let Some(clock) = *guard {
+            *guard = Some(UnauthorizedClock {
+                instant: clock.instant + by,
+                epoch_ms: clock.epoch_ms + by.as_millis().min(i64::MAX as u128) as i64,
+            });
         }
     }
 }
@@ -251,7 +301,7 @@ impl UnauthorizedClockForTest {
 #[cfg(test)]
 impl Drop for UnauthorizedClockForTest {
     fn drop(&mut self) {
-        *crate::modules::locks::recover(&UNAUTHORIZED_CLOCK_OVERRIDE) = self.previous;
+        set_unauthorized_clock_for_test(self.previous);
     }
 }
 
@@ -312,7 +362,7 @@ pub fn refresh_outcome(account: &Value) -> Option<&str> {
 pub fn begin_unauthorized_refresh(account: &Value) -> Option<String> {
     let account_id = account_identity(account)?;
     let now = unauthorized_now();
-    if gateway_rejection_active_for(&account_id, now) {
+    if gateway_rejection_active_for(&account_id, unauthorized_now_ms()) {
         return None;
     }
     let reservations = UNAUTHORIZED_REFRESH_TIMES.get_or_init(|| Mutex::new(HashMap::new()));
@@ -382,10 +432,6 @@ struct GatewayRejectionCandidate {
     started: Instant,
 }
 
-fn gateway_rejections() -> &'static Mutex<HashMap<String, Instant>> {
-    UNAUTHORIZED_GATEWAY_REJECTIONS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 fn gateway_rejection_candidates() -> &'static Mutex<HashMap<String, GatewayRejectionCandidate>> {
     UNAUTHORIZED_REFRESH_CANDIDATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -396,31 +442,111 @@ fn gateway_rejection_candidates() -> &'static Mutex<HashMap<String, GatewayRejec
 /// [`should_retry_refresh_on_unauthorized`] 与 [`begin_unauthorized_refresh`]。
 pub fn gateway_rejection_active(account: &Value) -> bool {
     match account_identity(account) {
-        Some(identity) => gateway_rejection_active_for(&identity, unauthorized_now()),
+        Some(identity) => gateway_rejection_active_for(&identity, unauthorized_now_ms()),
         None => false,
     }
 }
 
-fn gateway_rejection_active_for(identity: &str, now: Instant) -> bool {
-    let mut armed = crate::modules::locks::recover(gateway_rejections());
-    armed.retain(|_, at| {
-        now.checked_duration_since(*at)
-            .is_some_and(|elapsed| elapsed < UNAUTHORIZED_GATEWAY_REJECTION_COOLDOWN)
-    });
-    armed.contains_key(identity)
+/// 闸门判定：**以落盘文件为准**（跨进程、跨重启），只保留 `until > now` 的条目。
+///
+/// 读不出来 / 内容损坏一律当作「没上锁」：读失败不该变成「永远不续期」，
+/// 最坏代价只是该账号多刷一次。
+fn gateway_rejection_active_for(identity: &str, now: i64) -> bool {
+    load_gateway_rejections(now).contains_key(identity)
+}
+
+/// 读盘并剪掉已到期项（不写回：写只在真正上锁时发生，避免每次 401 都落盘）。
+fn load_gateway_rejections(now: i64) -> BTreeMap<String, i64> {
+    let text = match std::fs::read_to_string(gateway_rejections_file()) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+        Err(error) => {
+            eprintln!("[refresh] 网关拒绝闸门不可读，本次按未上锁处理：{error}");
+            return BTreeMap::new();
+        }
+    };
+    let parsed: serde_json::Map<String, Value> = match serde_json::from_str(&text) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("[refresh] 网关拒绝闸门内容损坏，本次按未上锁处理：{error}");
+            return BTreeMap::new();
+        }
+    };
+    parsed
+        .into_iter()
+        .filter_map(|(identity, until)| {
+            let until = until.as_i64().or_else(|| {
+                until
+                    .as_str()
+                    .and_then(|text| text.trim().parse::<i64>().ok())
+            })?;
+            (until > now).then_some((identity, until))
+        })
+        .collect()
+}
+
+fn gateway_rejections_file() -> std::path::PathBuf {
+    crate::modules::config::store_dir().join(GATEWAY_REJECTIONS_FILE_NAME)
+}
+
+/// 落盘：按到期时刻保留最近 [`GATEWAY_REJECTION_MAX_ENTRIES`] 条；写失败只留一行日志。
+fn save_gateway_rejections(map: &BTreeMap<String, i64>) {
+    if map.len() > GATEWAY_REJECTION_MAX_ENTRIES {
+        let mut by_until: Vec<(&String, &i64)> = map.iter().collect();
+        by_until.sort_by_key(|(identity, until)| (*until, (*identity).clone()));
+        let keep: BTreeMap<String, i64> = by_until
+            .into_iter()
+            .skip(map.len() - GATEWAY_REJECTION_MAX_ENTRIES)
+            .map(|(identity, until)| (identity.clone(), *until))
+            .collect();
+        return write_gateway_rejections(&keep);
+    }
+    write_gateway_rejections(map);
+}
+
+fn write_gateway_rejections(map: &BTreeMap<String, i64>) {
+    let path = gateway_rejections_file();
+    if let Some(parent) = path.parent() {
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            eprintln!("[refresh] 网关拒绝闸门目录创建失败（不影响刷新）：{error}");
+            return;
+        }
+    }
+    match serde_json::to_string_pretty(map) {
+        Ok(content) => {
+            if let Err(error) = crate::modules::config::atomic_write(&path, &content) {
+                eprintln!("[refresh] 网关拒绝闸门写入失败（不影响刷新）：{error}");
+            }
+        }
+        Err(error) => eprintln!("[refresh] 网关拒绝闸门序列化失败（不影响刷新）：{error}"),
+    }
 }
 
 /// 上锁；返回 `false` 表示**已经锁着**（此时不重复写审计、不重复提醒）。
-fn arm_gateway_rejection(identity: &str, now: Instant) -> bool {
-    let mut armed = crate::modules::locks::recover(gateway_rejections());
-    armed.retain(|_, at| {
-        now.checked_duration_since(*at)
-            .is_some_and(|elapsed| elapsed < UNAUTHORIZED_GATEWAY_REJECTION_COOLDOWN)
-    });
+///
+/// 读改写必须串行：进程内用 [`GATEWAY_REJECTION_WRITE_LOCK`]，跨进程用
+/// `<store>/locks/gateway-rejections.lock`。抢不到锁时**放手**（返回 `false`，只留一行
+/// 日志）：这次不上锁的代价是「该账号可能再刷一次」，而抢锁失败还要写审计/通知会让结论
+/// 与盘上状态不一致。
+fn arm_gateway_rejection(identity: &str, now: i64, until: i64) -> bool {
+    let _process_guard = crate::modules::locks::recover(&GATEWAY_REJECTION_WRITE_LOCK);
+    let _file_guard = match crate::modules::session_link::try_lock_file(
+        &crate::modules::config::store_dir()
+            .join("locks")
+            .join(GATEWAY_REJECTIONS_LOCK_FILE_NAME),
+    ) {
+        Ok(guard) => guard,
+        Err(error) => {
+            eprintln!("[refresh] 网关拒绝闸门写入锁不可用，本次不上锁：{error:?}");
+            return false;
+        }
+    };
+    let mut armed = load_gateway_rejections(now);
     if armed.contains_key(identity) {
         return false;
     }
-    armed.insert(identity.to_string(), now);
+    armed.insert(identity.to_string(), until);
+    save_gateway_rejections(&armed);
     true
 }
 
@@ -522,7 +648,12 @@ pub(crate) fn note_gateway_rejection(
         return false;
     }
     let now = unauthorized_now();
-    if !arm_gateway_rejection(&identity, now) {
+    let now_ms = unauthorized_now_ms();
+    // 到期时刻用**同一时间源**换算，落盘给另一个进程/重启后的自己读。
+    let until = now_ms.saturating_add(
+        i64::try_from(UNAUTHORIZED_GATEWAY_REJECTION_COOLDOWN.as_millis()).unwrap_or(i64::MAX),
+    );
+    if !arm_gateway_rejection(&identity, now_ms, until) {
         return false;
     }
     let status = status.unwrap_or_default();
@@ -6051,6 +6182,231 @@ mod tests {
             "revoked 不得写 gateway_rejected 审计"
         );
         println!("revoked_refresh_requests=1 breaker_armed=false gateway_notices=0");
+    }
+
+    /// 窗口必须**真的是 6 小时**：4 轮排在 t0 / +11m / +22m / +33m（每轮都已经越过 10 分钟
+    /// 预约），只允许刷 1 次；第 5 轮 t0+6h+1s 才放行。
+    ///
+    /// 这条用例是「窗口尺寸」的真红→绿：只缩短预约（10 分钟）挡不住它，必须有一条独立的
+    /// 6 小时闸门。用 11 分钟间隔而不是 30 分钟，就是为了让「>> 预约窗口」这一点无争议。
+    #[tokio::test]
+    async fn gateway_breaker_window_is_six_hours() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let id = "acc-gateway-window";
+        let account = refresh_fixture(id, "AT-win-1", &synthetic_rt("win00001"));
+        seed_accounts(&account);
+
+        let replies = [
+            refresh_success_payload("AT-win-2", &synthetic_rt("win00002")),
+            refresh_success_payload("AT-win-3", &synthetic_rt("win00003")),
+        ];
+        let (url, served, server) =
+            spawn_mock_refresh_server(replies.into_iter().map(|body| (200, body)).collect(), 0)
+                .await;
+        let _url_override = RefreshUrlOverrideGuard::set(id, url);
+        let clock = UnauthorizedClockForTest::set(Instant::now());
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        let rejection = unauthorized_rejection(401);
+
+        let current = crate::modules::account::find_account(id).expect("读取沙箱账号");
+        let refreshed = refresh_after_unauthorized(current, RefreshTrigger::Travel)
+            .await
+            .expect("t0 应允许一次 401 强刷");
+        assert!(note_gateway_rejection(
+            &refreshed,
+            "status",
+            Some(401),
+            &rejection
+        ));
+        let mut hits = REFRESH_HTTP_CALLS.load(Ordering::SeqCst) - calls_before;
+        assert_eq!(hits, 1);
+
+        // +11m / +22m / +33m：每一轮都已越过 10 分钟预约，仍必须被 6 小时窗口挡住。
+        for round in 1..=3 {
+            clock.advance(Duration::from_secs(11 * 60));
+            let current = crate::modules::account::find_account(id).expect("读取沙箱账号");
+            assert!(
+                refresh_after_unauthorized(current, RefreshTrigger::Travel)
+                    .await
+                    .is_none(),
+                "第 {} 轮（t0+{}m）必须被 6 小时窗口挡住",
+                round + 1,
+                (round as u64) * 11
+            );
+        }
+        hits = REFRESH_HTTP_CALLS.load(Ordering::SeqCst) - calls_before;
+        assert_eq!(
+            hits, 1,
+            "t0+33m 仍在窗口内：只允许 1 次刷新（10 分钟预约挡不住这里）"
+        );
+
+        // t0+6h+1s：窗口到期，放行一次。
+        clock.advance(Duration::from_secs(6 * 3600 + 1 - 33 * 60));
+        let current = crate::modules::account::find_account(id).expect("读取沙箱账号");
+        assert!(
+            refresh_after_unauthorized(current, RefreshTrigger::Travel)
+                .await
+                .is_some(),
+            "t0+6h+1s 窗口到期后应放行一次"
+        );
+        hits = REFRESH_HTTP_CALLS.load(Ordering::SeqCst) - calls_before;
+        assert_eq!(hits, 2, "窗口到期后累计 2 次");
+        server.abort();
+        assert_eq!(served.load(Ordering::SeqCst), 2);
+        println!("window_ok: forced_refresh_requests_at_33m=1 at_6h_plus_1s=2");
+    }
+
+    /// 上锁只发生一次：同一账号连续两次判定为网关拒绝时，不重复写审计、不重复发通知，
+    /// 且审计行/通知里不含 URL、令牌、邮箱、账号 id，账号库也不写 `needs_relogin`。
+    #[tokio::test]
+    async fn gateway_rejection_arms_once_and_writes_one_audit_row() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let id = "acc-gateway-arm-once";
+        let account = refresh_fixture(id, "AT-arm-1", &synthetic_rt("arm00001"));
+        seed_accounts(&account);
+
+        let (url, served, server) = spawn_mock_refresh_server(
+            vec![(
+                200,
+                refresh_success_payload("AT-arm-2", &synthetic_rt("arm00002")),
+            )],
+            0,
+        )
+        .await;
+        let _url_override = RefreshUrlOverrideGuard::set(id, url);
+        let _clock = UnauthorizedClockForTest::set(Instant::now());
+
+        let current = crate::modules::account::find_account(id).expect("读取沙箱账号");
+        let refreshed = refresh_after_unauthorized(current, RefreshTrigger::Credits)
+            .await
+            .expect("首轮应允许刷新");
+        // 快照在**刷新落盘之后**才取：刷新本身当然会写账号库；这里要证的是
+        // 「断路器上锁**不**写账号库任何字段」。
+        let accounts_after_refresh =
+            std::fs::read(crate::modules::config::accounts_file()).expect("读取账号库");
+        // 第一次判定：上锁。
+        assert!(note_gateway_rejection(
+            &refreshed,
+            "summary",
+            Some(401),
+            &unauthorized_rejection(401)
+        ));
+        // 第二次判定（同账号、同一轮之外再来一次）：已锁着 ⇒ 不重复写审计/通知。
+        assert!(
+            !note_gateway_rejection(
+                &refreshed,
+                "summary",
+                Some(401),
+                &unauthorized_rejection(401)
+            ),
+            "已上锁时不得重复上锁"
+        );
+        server.abort();
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+
+        let rows = audit_rows();
+        let rejected: Vec<&Value> = rows
+            .iter()
+            .filter(|row| row["outcome"] == "gateway_rejected")
+            .collect();
+        assert_eq!(rejected.len(), 1, "只允许 1 行 gateway_rejected：{rows:?}");
+        let row = rejected[0];
+        assert_eq!(row.as_object().expect("审计对象").len(), 9, "{row}");
+        assert_eq!(row["trigger"], "credits", "{row}");
+        assert_eq!(row["hop"], "summary", "{row}");
+        assert_eq!(row["httpStatus"], 401, "{row}");
+        assert_eq!(row["prevRtJti"], "arm00001", "{row}");
+        assert_eq!(row["newRtJti"], "arm00002", "{row}");
+        let text = row.to_string();
+        for forbidden in [
+            "AT-arm",
+            "RT-arm",
+            "refresh_token",
+            "access_token",
+            "http://",
+            "e30.",
+            "@",
+        ] {
+            assert!(!text.contains(forbidden), "审计行不得含 {forbidden}：{row}");
+        }
+
+        let notices = crate::modules::notifications::list_at(&crate::modules::config::store_dir())
+            .expect("读取沙箱通知存档");
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|notice| {
+                    notice.title
+                        == crate::modules::notifications::GATEWAY_REJECTION_NOTIFICATION_TITLE
+                })
+                .count(),
+            1,
+            "{notices:?}"
+        );
+
+        // 账号库逐字节不变：不写 needs_relogin、不改任何字段。
+        assert_eq!(
+            std::fs::read(crate::modules::config::accounts_file()).expect("读取账号库"),
+            accounts_after_refresh,
+            "断路器不得写账号库（会与保活成功路径互相覆盖）"
+        );
+        let stored = crate::modules::account::find_account(id).expect("重读账号");
+        assert!(
+            stored.get("needs_relogin").is_none(),
+            "断路器不得写 needs_relogin：{stored}"
+        );
+        // 闸门已落盘，且条目数很少（跨进程共享的那一份）。
+        let gate: Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                crate::modules::config::store_dir()
+                    .join(crate::modules::refresh::GATEWAY_REJECTIONS_FILE_NAME),
+            )
+            .expect("读取网关拒绝闸门"),
+        )
+        .expect("解析网关拒绝闸门");
+        assert_eq!(gate.as_object().expect("闸门对象").len(), 1, "{gate}");
+        assert!(gate.get(id).and_then(Value::as_i64).is_some(), "{gate}");
+        println!("armed_once audit_rows=1 notices=1 accounts_unchanged=true gate_entries=1");
+    }
+
+    /// 闸门落盘：另一个进程（这里用「重新读盘」模拟）也能读到同一结论，
+    /// 且到期后自动失效、上限淘汰按到期最早者优先。
+    #[tokio::test]
+    async fn gateway_rejection_gate_is_shared_and_bounded_on_disk() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let now = unauthorized_now_ms();
+
+        assert!(arm_gateway_rejection("acc-shared-a", now, now + 1000));
+        // 已锁着：重复上锁返回 false，且不改写到更晚的时刻。
+        assert!(!arm_gateway_rejection("acc-shared-a", now, now + 999_000));
+        assert!(gateway_rejection_active_for("acc-shared-a", now));
+        assert!(!gateway_rejection_active_for("acc-shared-a", now + 1000));
+        // 到期项被剪掉：再次上锁成功。
+        assert!(arm_gateway_rejection(
+            "acc-shared-a",
+            now + 1000,
+            now + 2000
+        ));
+        assert!(gateway_rejection_active_for("acc-shared-a", now + 1999));
+        assert!(!gateway_rejection_active_for("acc-shared-a", now + 2000));
+
+        // 上限淘汰：写入 200 + 5 条，最终只保留 200 条，且留下的是到期最晚的那批。
+        let base = now + 10_000;
+        for index in 0..(GATEWAY_REJECTION_MAX_ENTRIES + 5) {
+            assert!(arm_gateway_rejection(
+                &format!("acc-cap-{index:03}"),
+                base,
+                base + 1_000 + index as i64
+            ));
+        }
+        let kept = load_gateway_rejections(base);
+        assert_eq!(kept.len(), GATEWAY_REJECTION_MAX_ENTRIES, "{kept:?}");
+        assert!(!kept.contains_key("acc-cap-000"), "到期最早者应被淘汰");
+        assert!(kept.contains_key(&format!("acc-cap-{:03}", GATEWAY_REJECTION_MAX_ENTRIES + 4)));
+        println!("gate_shared=true cap={GATEWAY_REJECTION_MAX_ENTRIES}");
     }
 
     /// 一个账号上锁不影响另一个账号的 401 刷新（断路器是**按账号**的）。
