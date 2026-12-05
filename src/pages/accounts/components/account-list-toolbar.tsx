@@ -131,7 +131,7 @@ export function AccountListToolbar({
   const rateLimitSortDisabled = rateLimitEnabled === false;
 
   /**
-   * 「立即保活」点击后的静默期秒数（Q7）：`0` = 可点击，`> 0` = 还要等这么多秒。
+   * 「续期」点击后的静默期秒数（Q7）：`0` = 可点击，`> 0` = 还要等这么多秒。
    *
    * 为什么要有静默期：抢锁失败时后台那一轮本来就在跑，用户再点一次只会得到同一句话
    * （真实反馈里是连点十几次，每次都重开一遍确认框）。30 秒既挡住连点，也留出读完
@@ -337,28 +337,28 @@ export function AccountListToolbar({
                     onClick={onKeepaliveClick}
                     aria-label={
                       keepaliveBusy
-                        ? "立即保活中…"
+                        ? "续期中…"
                         : keepaliveCoolingDown
-                          ? `立即保活：${cooldownSeconds} 秒后可再次点击`
-                          : `立即保活当前档位（${keepaliveCount} 个账号，逐个写回账号库）${excludedLabel}`
+                          ? `续期：${cooldownSeconds} 秒后可再次点击`
+                          : `续期当前档位（${keepaliveCount} 个账号，逐个写回账号库）${excludedLabel}`
                     }
                     aria-busy={keepaliveBusy || undefined}
                   >
                     {keepaliveBusy ? (
                       <>
                         <KeyRound className="animate-pulse" />
-                        <span>保活中…</span>
+                        <span>续期中…</span>
                       </>
                     ) : (
                       <>
                         <KeyRound />
                         {/*
-                          窄屏只留「立即保活」：数量写在确认框标题里，不挤掉按钮本身。
+                          窄屏只留「续期」：数量写在确认框标题里，不挤掉按钮本身。
                           「已跳过 N 个」（Q5）用 `hidden sm:inline` 挡在窄屏外——`aria-label`
                           里始终带着它，信息不丢；375px 那一排按钮宁可折行，也不许溢出。
                         */}
                         <span>
-                          立即保活
+                          续期
                           <span className="hidden sm:inline">
                             {/* 静默期里把剩余秒数写在按钮上：置灰若没有原因，用户只会反复点。 */}
                             {keepaliveCoolingDown ? (
