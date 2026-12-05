@@ -8743,7 +8743,11 @@ mod relogin_sweep_selection_tests {
                 "刷新失败：网络异常（历史文案，未确认）",
                 Some(now - 10 * 3_600_000),
             ),
-            marked("cooling", "刷新失败：网络异常（历史文案，未确认）", Some(now - 1_000)),
+            marked(
+                "cooling",
+                "刷新失败：网络异常（历史文案，未确认）",
+                Some(now - 1_000),
+            ),
             marked(
                 "revoked",
                 &format!("{REVOKED_REASON_PREFIX}：12153"),
@@ -8766,7 +8770,13 @@ mod relogin_sweep_selection_tests {
     fn sweep_targets_are_capped_by_limit() {
         let now = 1_800_000_000_000_i64;
         let accounts: Vec<Value> = (0..5)
-            .map(|index| marked(&format!("acc-{index}"), "历史文案", Some(now - 10 * 3_600_000)))
+            .map(|index| {
+                marked(
+                    &format!("acc-{index}"),
+                    "历史文案",
+                    Some(now - 10 * 3_600_000),
+                )
+            })
             .collect();
         let targets = relogin_verify_targets(&accounts, now, 2);
         assert_eq!(targets, vec!["acc-0".to_string(), "acc-1".to_string()]);

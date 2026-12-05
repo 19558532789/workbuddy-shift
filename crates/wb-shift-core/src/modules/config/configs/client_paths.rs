@@ -153,10 +153,9 @@ impl ClientPathVerdict {
                 path.display(),
                 expected
             ),
-            Self::NameMismatch => format!(
-                "文件名不像 {expected}（{}），仍要使用吗？",
-                path.display()
-            ),
+            Self::NameMismatch => {
+                format!("文件名不像 {expected}（{}），仍要使用吗？", path.display())
+            }
         }
     }
 }
@@ -377,17 +376,28 @@ mod tests {
     fn slots_have_stable_keys_and_labels() {
         assert_eq!(
             ClientSlot::ALL.map(|slot| slot.key()),
-            ["workbuddyCn", "workbuddyAi", "codebuddyIde", "codebuddyIdeCn"]
+            [
+                "workbuddyCn",
+                "workbuddyAi",
+                "codebuddyIde",
+                "codebuddyIdeCn"
+            ]
         );
         for slot in ClientSlot::ALL {
             assert_eq!(ClientSlot::parse(slot.key()), Some(slot));
             assert!(!slot.label().is_empty());
         }
-        assert_eq!(ClientSlot::parse("  workbuddyCn  "), Some(ClientSlot::WorkbuddyCn));
+        assert_eq!(
+            ClientSlot::parse("  workbuddyCn  "),
+            Some(ClientSlot::WorkbuddyCn)
+        );
         assert_eq!(ClientSlot::parse("workbuddy"), None);
         assert_eq!(ClientSlot::parse(""), None);
         // 档位映射只对 WorkBuddy 两档位成立。
-        assert_eq!(ClientSlot::WorkbuddyAi.workbuddy_variant(), Some(WbVariant::Ai));
+        assert_eq!(
+            ClientSlot::WorkbuddyAi.workbuddy_variant(),
+            Some(WbVariant::Ai)
+        );
         assert_eq!(ClientSlot::CodebuddyIde.workbuddy_variant(), None);
     }
 
@@ -400,8 +410,14 @@ mod tests {
             Some(Path::new(r"D:\Tools\WorkBuddy\WorkBuddy.exe")),
         )
         .expect("save");
-        assert_eq!(saved["workbuddyCn"], json!(r"D:\Tools\WorkBuddy\WorkBuddy.exe"));
-        assert_eq!(mutable_client_path(&saved, ClientSlot::WorkbuddyCn), Some(PathBuf::from(r"D:\Tools\WorkBuddy\WorkBuddy.exe")));
+        assert_eq!(
+            saved["workbuddyCn"],
+            json!(r"D:\Tools\WorkBuddy\WorkBuddy.exe")
+        );
+        assert_eq!(
+            mutable_client_path(&saved, ClientSlot::WorkbuddyCn),
+            Some(PathBuf::from(r"D:\Tools\WorkBuddy\WorkBuddy.exe"))
+        );
 
         // 第二个 slot 不影响第一个。
         let saved = save_client_path_at(
@@ -447,7 +463,14 @@ mod tests {
     fn classify_rejects_hard_errors_and_flags_name_mismatch() {
         // 相对路径 / 空串：直接拒绝（绝对路径是硬要求）。
         assert_eq!(
-            classify_client_path(ClientSlot::WorkbuddyCn, r"Tools\WorkBuddy.exe", false, true, true, false),
+            classify_client_path(
+                ClientSlot::WorkbuddyCn,
+                r"Tools\WorkBuddy.exe",
+                false,
+                true,
+                true,
+                false
+            ),
             ClientPathVerdict::NotAbsolute
         );
         assert_eq!(
@@ -456,12 +479,26 @@ mod tests {
         );
         // 不存在。
         assert_eq!(
-            classify_client_path(ClientSlot::WorkbuddyCn, r"D:\Gone\WorkBuddy.exe", true, false, false, false),
+            classify_client_path(
+                ClientSlot::WorkbuddyCn,
+                r"D:\Gone\WorkBuddy.exe",
+                true,
+                false,
+                false,
+                false
+            ),
             ClientPathVerdict::NotFound
         );
         // 目录（且不是 .app）。
         assert_eq!(
-            classify_client_path(ClientSlot::WorkbuddyCn, r"D:\Tools\WorkBuddy", true, true, false, false),
+            classify_client_path(
+                ClientSlot::WorkbuddyCn,
+                r"D:\Tools\WorkBuddy",
+                true,
+                true,
+                false,
+                false
+            ),
             ClientPathVerdict::NotAFile
         );
         // 名字不对 → 可写但要确认。
@@ -475,15 +512,31 @@ mod tests {
         );
         assert_eq!(mismatch, ClientPathVerdict::NameMismatch);
         assert!(mismatch.writable());
-        assert!(mismatch.message(ClientSlot::WorkbuddyAi, Path::new(r"D:\x\WorkBuddy.exe")).contains("仍要使用吗"));
+        assert!(mismatch
+            .message(ClientSlot::WorkbuddyAi, Path::new(r"D:\x\WorkBuddy.exe"))
+            .contains("仍要使用吗"));
         // 大小写 / 路径分隔符都不敏感。
         assert_eq!(
-            classify_client_path(ClientSlot::WorkbuddyCn, r"c:/apps/workbuddy/WORKBUDDY.EXE", true, true, true, false),
+            classify_client_path(
+                ClientSlot::WorkbuddyCn,
+                r"c:/apps/workbuddy/WORKBUDDY.EXE",
+                true,
+                true,
+                true,
+                false
+            ),
             ClientPathVerdict::Ok
         );
         // macOS `.app` 是目录，但必须认。
         assert_eq!(
-            classify_client_path(ClientSlot::WorkbuddyCn, "/Applications/WorkBuddy.app", true, true, false, true),
+            classify_client_path(
+                ClientSlot::WorkbuddyCn,
+                "/Applications/WorkBuddy.app",
+                true,
+                true,
+                false,
+                true
+            ),
             ClientPathVerdict::Ok
         );
     }
@@ -496,7 +549,10 @@ mod tests {
         assert!(not_found.contains(r"D:\Tools\WorkBuddy"), "{not_found}");
         let not_file = ClientPathVerdict::NotAFile.message(ClientSlot::CodebuddyIde, path);
         assert!(not_file.contains("CodeBuddy.exe"), "{not_file}");
-        assert_eq!(ClientPathVerdict::Ok.message(ClientSlot::WorkbuddyCn, path), "");
+        assert_eq!(
+            ClientPathVerdict::Ok.message(ClientSlot::WorkbuddyCn, path),
+            ""
+        );
         assert_eq!(ClientPathVerdict::Ok.code(), "ok");
         assert_eq!(ClientPathVerdict::NameMismatch.code(), "nameMismatch");
     }
@@ -507,12 +563,15 @@ mod tests {
         // 用 WB_SHIFT_HOME 无法在这里注入，故只断言「不存在的手动值 → None」）。
         let slot = ClientSlot::WorkbuddyAi;
         let path = Path::new(r"D:\Absolutely\Not\Here\WorkBuddyAI.exe");
-        assert_eq!(validate_client_path(slot, path), ClientPathVerdict::NotFound);
-        assert_eq!(is_absolute_client_path(r"D:\x\a.exe"), true);
-        assert_eq!(is_absolute_client_path(r"\\server\share\a.exe"), true);
-        assert_eq!(is_absolute_client_path("/opt/a"), true);
-        assert_eq!(is_absolute_client_path("D:a.exe"), false);
-        assert_eq!(is_absolute_client_path(""), false);
+        assert_eq!(
+            validate_client_path(slot, path),
+            ClientPathVerdict::NotFound
+        );
+        assert!(is_absolute_client_path(r"D:\x\a.exe"));
+        assert!(is_absolute_client_path(r"\\server\share\a.exe"));
+        assert!(is_absolute_client_path("/opt/a"));
+        assert!(!is_absolute_client_path("D:a.exe"));
+        assert!(!is_absolute_client_path(""));
         assert!(is_app_bundle_path("/Applications/WorkBuddy.app"));
         assert!(!is_app_bundle_path("/Applications/WorkBuddy.exe"));
     }

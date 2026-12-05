@@ -457,7 +457,8 @@ pub fn windows_cached_workbuddy_app_path(variant: WbVariant) -> Option<PathBuf> 
     if let Some(manual) = config::manual_workbuddy_path(variant) {
         return Some(manual);
     }
-    config::load_workbuddy_exe_cache(variant).filter(|cached| is_existing_workbuddy_exe(cached, variant))
+    config::load_workbuddy_exe_cache(variant)
+        .filter(|cached| is_existing_workbuddy_exe(cached, variant))
 }
 
 /// 默认安装路径是否存在（`stat` 一次，毫秒级）。

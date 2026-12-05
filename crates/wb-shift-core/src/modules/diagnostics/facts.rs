@@ -711,10 +711,7 @@ pub fn divergence_row(group_id: &str, members: usize, detail: &Value) -> Option<
 /// 各分支多出的条数：优先读平行的 `branchExtraLines`（既有 `branches` 是 `string[][]`，
 /// 改成对象数组属于契约迁移）；只有 `branches` 已经是对象数组时才按 `extraLines` 读。
 fn branch_extra_lines(divergence: &Value) -> Vec<usize> {
-    if let Some(list) = divergence
-        .get("branchExtraLines")
-        .and_then(Value::as_array)
-    {
+    if let Some(list) = divergence.get("branchExtraLines").and_then(Value::as_array) {
         return list
             .iter()
             .map(|item| item.as_u64().unwrap_or(0) as usize)

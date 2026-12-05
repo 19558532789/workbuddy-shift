@@ -128,10 +128,10 @@ pub(crate) fn self_in_job_object() -> bool {
     in_job_from_probe(call_ok, value != 0)
 }
 
-/// `PROCESSENTRY32W` 与 Toolhelp32 的 Win32 声明**不在这里重复**：祖先链只消费
-/// [`super::toolhelp::snapshot_process_rows`] 给出的 `(pid, ppid)`，结构体布局、句柄关闭、
-/// 表尾判定都由那一处实现（同名符号重复声明会让 `-D warnings` 门禁失败，也容易出现两份
-/// 布局漂移）。本模块只保留自己独有的 `IsProcessInJob`。
+// `PROCESSENTRY32W` 与 Toolhelp32 的 Win32 声明**不在这里重复**：祖先链只消费
+// `super::toolhelp::snapshot_process_rows` 给出的 `(pid, ppid)`，结构体布局、句柄关闭、
+// 表尾判定都由那一处实现（同名符号重复声明会让 `-D warnings` 门禁失败，也容易出现两份
+// 布局漂移）。本模块只保留自己独有的 `IsProcessInJob`。
 
 /// 祖先链的**纯**推演：在「pid → ppid」快照上从 `start` 向上走。
 ///

@@ -225,7 +225,9 @@ mod imp {
         // SAFETY: 句柄来自上面的快照调用，且只关闭一次（提前返回前也要关，故此处统一关）。
         unsafe { CloseHandle(snapshot) };
         if code != 0 && code != ERROR_NO_MORE_FILES {
-            return Err(format!("Toolhelp32 进程枚举中途失败（GetLastError={code}）"));
+            return Err(format!(
+                "Toolhelp32 进程枚举中途失败（GetLastError={code}）"
+            ));
         }
         Ok(out)
     }
@@ -289,10 +291,7 @@ mod tests {
             // 本进程自己：即使映像名一模一样也必须排除（否则「运行中」永久为真）。
             image(std::process::id(), "WorkBuddy.exe"),
         ];
-        images.extend([
-            image(9012, "System"),
-            image(9013, "explorer.exe"),
-        ]);
+        images.extend([image(9012, "System"), image(9013, "explorer.exe")]);
 
         let cn = workbuddy_rows_from_images(&images, WbVariant::Cn);
         let cn_pids: Vec<u32> = cn.iter().map(|row| row.pid).collect();

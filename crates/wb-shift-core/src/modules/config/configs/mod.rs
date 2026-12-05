@@ -55,11 +55,11 @@ pub use token_history::{
     load_token_history_config_with_defaults, save_token_history_config,
 };
 // 客户端安装位置（issue #74 / T12）：四类客户端的手动指定，**仅本机**、不进设置包。
+pub(crate) use client_paths::mutable_client_path;
 pub use client_paths::{
     client_path_at, load_client_paths, manual_workbuddy_path, save_client_path,
     valid_manual_client_path, validate_client_path, ClientPathVerdict, ClientSlot,
 };
-pub(crate) use client_paths::mutable_client_path;
 pub(crate) use token_history::{
     load_token_history_config_at, load_token_history_config_with_defaults_at,
     save_token_history_config_at,

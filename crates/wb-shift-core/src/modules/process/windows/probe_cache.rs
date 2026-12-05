@@ -67,7 +67,7 @@ pub(crate) fn failure_window_active(failed_at_ms: Option<i64>, now_ms: i64) -> b
         return false;
     };
     let elapsed = now_ms.saturating_sub(failed_at);
-    elapsed >= 0 && elapsed < PROBE_FAILURE_WINDOW_MS
+    (0..PROBE_FAILURE_WINDOW_MS).contains(&elapsed)
 }
 
 /// 从落盘内容里取某档位的 `failedAt`（毫秒）。损坏 / 缺键 / 非数字一律 `None`。
@@ -87,7 +87,10 @@ pub(crate) fn upsert_failed_at(text: &str, variant: WbVariant, failed_at_ms: i64
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
     if let Some(obj) = root.as_object_mut() {
-        obj.insert(probe_cache_key(variant).to_string(), json!({ "failedAt": failed_at_ms }));
+        obj.insert(
+            probe_cache_key(variant).to_string(),
+            json!({ "failedAt": failed_at_ms }),
+        );
     }
     serde_json::to_string_pretty(&root).unwrap_or_default()
 }
@@ -197,7 +200,11 @@ mod tests {
         assert_eq!(parse_failed_at(&one, WbVariant::Ai), None);
 
         let two = upsert_failed_at(&one, WbVariant::Ai, base + 1_000);
-        assert_eq!(parse_failed_at(&two, WbVariant::Cn), Some(base), "国内版不得被覆盖");
+        assert_eq!(
+            parse_failed_at(&two, WbVariant::Cn),
+            Some(base),
+            "国内版不得被覆盖"
+        );
         assert_eq!(parse_failed_at(&two, WbVariant::Ai), Some(base + 1_000));
 
         // 清除国内版后国际版仍在；再清除国际版 → 整份文件不需要了。
@@ -207,7 +214,10 @@ mod tests {
         assert_eq!(remove_failed_at(&only_ai, WbVariant::Ai), None);
         // 损坏内容按空处理，不 panic。
         assert_eq!(parse_failed_at("not-json", WbVariant::Cn), None);
-        assert_eq!(parse_failed_at(r#"{"workbuddyCn":{"failedAt":"x"}}"#, WbVariant::Cn), None);
+        assert_eq!(
+            parse_failed_at(r#"{"workbuddyCn":{"failedAt":"x"}}"#, WbVariant::Cn),
+            None
+        );
     }
 
     /// 真实落盘：失败 → 窗口内命中 → 窗口外失效 → 成功后清除。
@@ -215,7 +225,10 @@ mod tests {
     fn file_backed_window_lifecycle() {
         let file = temp_file("lifecycle");
         let base = 1_700_000_000_000i64;
-        assert!(!failure_window_active_at(&file, WbVariant::Cn, base), "文件不存在 = 可探测");
+        assert!(
+            !failure_window_active_at(&file, WbVariant::Cn, base),
+            "文件不存在 = 可探测"
+        );
 
         record_probe_failure_at(&file, WbVariant::Cn, base);
         assert!(
@@ -232,6 +245,10 @@ mod tests {
         );
 
         clear_probe_failure_at(&file, WbVariant::Cn);
-        assert!(!failure_window_active_at(&file, WbVariant::Cn, base + 1_000));
+        assert!(!failure_window_active_at(
+            &file,
+            WbVariant::Cn,
+            base + 1_000
+        ));
     }
 }

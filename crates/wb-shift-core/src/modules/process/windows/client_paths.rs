@@ -59,7 +59,7 @@ fn resolve_slot(slot: ClientSlot, manual: Option<&Path>) -> ResolvedSlot {
 fn workbuddy_auto(variant: WbVariant) -> ResolvedSlot {
     #[cfg(target_os = "windows")]
     {
-        return match super::registry::windows_workbuddy_exe_path_with_source(variant) {
+        match super::registry::windows_workbuddy_exe_path_with_source(variant) {
             Some((path, source)) => ResolvedSlot {
                 path: Some(path),
                 source: Some(source),
@@ -68,7 +68,7 @@ fn workbuddy_auto(variant: WbVariant) -> ResolvedSlot {
                 path: None,
                 source: None,
             },
-        };
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -272,9 +272,7 @@ mod tests {
     #[test]
     fn overview_shape_is_stable_and_covers_all_four_slots() {
         let overview = client_paths_overview();
-        let slots = overview["slots"]
-            .as_array()
-            .expect("slots 必须是数组");
+        let slots = overview["slots"].as_array().expect("slots 必须是数组");
         assert_eq!(slots.len(), 4);
         assert_eq!(
             slots

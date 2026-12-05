@@ -74,13 +74,11 @@ pub(crate) use self::windows::wait_windows_pids_gone;
 #[cfg(target_os = "windows")]
 pub use self::windows::windows_default_app_path;
 #[cfg(target_os = "windows")]
-pub use self::windows::{
-    windows_cached_workbuddy_app_path, windows_default_app_path_installed,
-};
-#[cfg(target_os = "windows")]
 pub(crate) use self::windows::windows_tasklist_image_rows;
 #[cfg(target_os = "windows")]
 pub use self::windows::windows_workbuddy_exe_path;
+#[cfg(target_os = "windows")]
+pub use self::windows::{windows_cached_workbuddy_app_path, windows_default_app_path_installed};
 // 客户端安装位置（issue #74 / T12）：手动指定 + 解析链 + 立即生效写入。
 // 两个宿主都无条件调用，因此不按平台收窄；非 Windows 上解析链回落到各自模块。
 pub use self::windows::{

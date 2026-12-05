@@ -69,7 +69,10 @@ fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
 /// （`C:\Program Files\...`）在两种编码下完全一致，因此绝大多数机器不受影响。
 fn cstr_ansi(bytes: &[u8], offset: usize) -> Option<String> {
     let rest = bytes.get(offset..)?;
-    let end = rest.iter().position(|byte| *byte == 0).unwrap_or(rest.len());
+    let end = rest
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(rest.len());
     let text = String::from_utf8_lossy(&rest[..end]).trim().to_string();
     if text.is_empty() {
         None
@@ -112,10 +115,7 @@ fn cstr_wide(bytes: &[u8], offset: usize, byte_len: Option<usize>) -> Option<Str
 /// 认不出（或解析出空值）的变量**原样保留**：宁可让后面的 `is_file()` 失败，也不要把
 /// 路径悄悄截断成另一个真实存在的文件（例如 `%ProgramFiles%` 被删成 `\WorkBuddy\…`，
 /// 在当前盘根下恰好有个同名目录时就会误判）。
-pub(super) fn expand_percent_vars(
-    raw: &str,
-    lookup: impl Fn(&str) -> Option<String>,
-) -> String {
+pub(super) fn expand_percent_vars(raw: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(start) = rest.find('%') {
@@ -280,7 +280,10 @@ pub(super) fn parse_shortcut_fields(bytes: &[u8]) -> Option<ShortcutFields> {
             let consumed = if count == 0 {
                 0
             } else {
-                match bytes.get(cursor..).and_then(|rest| rest.iter().position(|b| *b == 0)) {
+                match bytes
+                    .get(cursor..)
+                    .and_then(|rest| rest.iter().position(|b| *b == 0))
+                {
                     Some(index) => index + 1,
                     None => bytes.len().saturating_sub(cursor),
                 }
@@ -368,8 +371,10 @@ pub(super) fn shortcut_candidates(
         }
         push(base.to_string());
     }
-    if let (Some(dir), Some(relative)) = (fields.working_dir.as_deref(), fields.relative_path.as_deref())
-    {
+    if let (Some(dir), Some(relative)) = (
+        fields.working_dir.as_deref(),
+        fields.relative_path.as_deref(),
+    ) {
         push(join_windows_path(dir, relative));
     }
     out.into_iter().map(PathBuf::from).collect()
@@ -380,7 +385,9 @@ pub(super) fn is_absolute_windows_path(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() >= 3 {
         let drive = bytes[0];
-        if drive.is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/')
+        if drive.is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
         {
             return true;
         }
@@ -420,10 +427,22 @@ pub(super) fn shortcut_search_dirs(
             .map(str::to_string)
     };
     if let Some(appdata) = trimmed(appdata) {
-        push(windows_path(&[&appdata, "Microsoft", "Windows", "Start Menu", "Programs"]));
+        push(windows_path(&[
+            &appdata,
+            "Microsoft",
+            "Windows",
+            "Start Menu",
+            "Programs",
+        ]));
     }
     if let Some(programdata) = trimmed(programdata) {
-        push(windows_path(&[&programdata, "Microsoft", "Windows", "Start Menu", "Programs"]));
+        push(windows_path(&[
+            &programdata,
+            "Microsoft",
+            "Windows",
+            "Start Menu",
+            "Programs",
+        ]));
     }
     if let Some(home) = trimmed(userprofile) {
         push(windows_path(&[&home, "Desktop"]));

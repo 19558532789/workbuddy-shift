@@ -106,10 +106,11 @@ fn build_link_info(spec: &LinkInfoSpec) -> Vec<u8> {
 
     let mut out: Vec<u8> = header;
     out.extend(volume);
-    for part in [ansi_base, ansi_suffix, unicode_base, unicode_suffix] {
-        if let Some(data) = part {
-            out.extend(data);
-        }
+    for data in [ansi_base, ansi_suffix, unicode_base, unicode_suffix]
+        .into_iter()
+        .flatten()
+    {
+        out.extend(data);
     }
     assert_eq!(
         out.len(),

@@ -7,7 +7,6 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
 
-
 use crate::api::*;
 use wb_shift_core::modules::config::ClientSlot;
 use wb_shift_core::modules::process;

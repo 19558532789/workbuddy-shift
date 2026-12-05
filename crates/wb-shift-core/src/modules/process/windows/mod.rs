@@ -12,19 +12,19 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
 use std::time::{Duration, Instant};
 
+/// 客户端安装位置的手动指定与解析链（issue #74 / T12）。
+mod client_paths;
 mod parsing;
-mod processes;
 /// 自动探测的失败负缓存（issue #73 / T14）：探测失败记 `failedAt`，60 秒内不重复探测。
 /// 平台无关（纯函数 + 一份 JSON），因此不加 Windows cfg——单测在三平台都要能跑。
 mod probe_cache;
+mod processes;
 mod registry;
 mod self_guard;
 /// 开始菜单 / 桌面 `.lnk` 探测（issue #74 / T11）：纯解析 + 有界目录遍历。
 mod shortcuts;
 /// Toolhelp32 进程枚举（issue #73 / T15）：不起子进程判运行、取完整路径。
 mod toolhelp;
-/// 客户端安装位置的手动指定与解析链（issue #74 / T12）。
-mod client_paths;
 
 pub(crate) use parsing::{parse_windows_display_icon, parse_windows_process_rows};
 // 关进程前的自我保护（判定 + 拒绝文案 + 日志）：判定是纯函数与平台无关，
