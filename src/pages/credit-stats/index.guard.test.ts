@@ -75,7 +75,10 @@ describe("两边刷新互认", () => {
   )["../../stores/accounts.ts"];
 
   it("头部时间戳走合并函数，不再只认官方采集时刻", () => {
-    expect(SOURCE).toContain("resolveUpdatedAt({");
+    // R14 T27：合并函数升级为 `resolvePageUpdatedAt`（同时合并两个 collectedAt）；
+    // 断言意图不变——头部必须走纯函数，不得在 JSX 里自己取 `official.collectedAt`。
+    expect(SOURCE).toContain("resolvePageUpdatedAt({");
+    expect(SOURCE).toContain("statsOfficialCollectedAt: stats?.officialUsage?.collectedAt,");
     expect(SOURCE).toContain("accountCreditUpdatedAt: creditUpdatedAtMap,");
     expect(SOURCE).not.toContain("formatDateTime(official?.collectedAt ?? stats.generatedAt)");
     // 旧实现把 `generatedAt` 与采集时间同级取 max：一次普通重算就会把「刚更新」推到 now。

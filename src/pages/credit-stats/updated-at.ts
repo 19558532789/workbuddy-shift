@@ -96,6 +96,47 @@ export function latestAccountCreditAt(
 }
 
 /**
+ * 页面级唯一权威时间的来源（R14 T27）。
+ *
+ * 与 [`UpdatedAtSources`] 的区别：这里**同时**收两个 `collectedAt` ——
+ * `stats.officialUsage.collectedAt`（统计投影里的官方采集时刻）与
+ * `official.collectedAt`（当前口径对象上的采集时刻）。两者在账本模式 / 官方不可用
+ * 但仍带 `collectedAt` 时可能不等价（账本对象根本没有该字段，见
+ * `ledgerToOfficialUsage`），页面头部与趋势图各取一个就会出现两个「更新于」。
+ */
+export interface PageUpdatedAtSources extends UpdatedAtSources {
+  /** 当前口径对象上的采集时刻（`official.collectedAt`；账本模式下通常缺失）。 */
+  pageOfficialCollectedAt?: number | null;
+  /** 统计投影里的官方采集时刻（`stats.officialUsage.collectedAt`）。 */
+  statsOfficialCollectedAt?: number | null;
+}
+
+/**
+ * 页面唯一权威时间（R14 T27）：把两个 `collectedAt` 合并成一个，再与账号侧成功采集
+ * 时刻取较晚者，最后才回退投影时刻。
+ *
+ * 口径：
+ * 1. 两个 `collectedAt` 都是「官方数据被采集」的证据，取较晚者（相等时结果相同）；
+ * 2. 再与 `creditUpdatedAtMap` 的最晚成功采集取较晚者（账号页刷新也要认账，PR #67）；
+ * 3. 一个采集时间都没有时才用 `generatedAt`（纯本地口径）；
+ * 4. 全部非法 → `null`（渲染「—」）。
+ *
+ * **同一屏必须只用这个返回值**：页面头部与趋势图的「更新于」都读它，不允许各自再取
+ * `official?.collectedAt ?? stats.generatedAt`——那正是账本模式下两个时间的来源。
+ */
+export function resolvePageUpdatedAt(sources: PageUpdatedAtSources): number | null {
+  let primary = laterOf(
+    trustedTime(sources.pageOfficialCollectedAt),
+    trustedTime(sources.statsOfficialCollectedAt),
+  );
+  for (const value of Object.values(sources.accountCreditUpdatedAt ?? {})) {
+    primary = laterOf(primary, trustedTime(value));
+  }
+  if (primary !== null) return primary;
+  return trustedTime(sources.generatedAt);
+}
+
+/**
  * 页面手里这份统计是否已经落后于账号侧的新数据，需要重新投影一次。
  *
  * ## 为什么不能用 `resolveUpdatedAt` 的结果来比

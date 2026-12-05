@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   latestAccountCreditAt,
   normalizeUpdatedAt,
+  resolvePageUpdatedAt,
   resolveUpdatedAt,
   shouldReprojectForAccountRefresh,
 } from "./updated-at";
@@ -200,5 +201,66 @@ describe("shouldReprojectForAccountRefresh：账号侧更新后是否重新投�
     // 第一次：页面旧 → 要重投影；重投影后基线 = 账号侧时刻 → 不再触发。
     expect(shouldReprojectForAccountRefresh(map, at(17, 24))).toBe(true);
     expect(shouldReprojectForAccountRefresh(map, at(19, 11))).toBe(false);
+  });
+});
+
+/**
+ * R14 T27：账本模式 / 官方不可用但仍带 collectedAt 时，stats.officialUsage.collectedAt
+ * 与 official.collectedAt 可能不等价。页面只能有一个权威时间，且趋势图与头部同源。
+ */
+const pageAt = (h: number, m: number): number => new Date(2026, 11, 2, h, m).getTime();
+
+describe("resolvePageUpdatedAt：两个 collectedAt 合并成一个权威时间", () => {
+  it("两个 collectedAt 不等价时取较晚者（不是各显示一个）", () => {
+    expect(
+      resolvePageUpdatedAt({
+        statsOfficialCollectedAt: pageAt(18, 0),
+        pageOfficialCollectedAt: pageAt(20, 30),
+        generatedAt: pageAt(23, 50),
+      }),
+    ).toBe(pageAt(20, 30));
+    expect(
+      resolvePageUpdatedAt({
+        statsOfficialCollectedAt: pageAt(21, 0),
+        pageOfficialCollectedAt: pageAt(20, 30),
+        generatedAt: pageAt(23, 50),
+      }),
+    ).toBe(pageAt(21, 0));
+  });
+
+  it("账本模式：当前口径对象没有 collectedAt（null）时仍用统计投影里的采集时刻", () => {
+    expect(
+      resolvePageUpdatedAt({
+        pageOfficialCollectedAt: null,
+        statsOfficialCollectedAt: pageAt(19, 45),
+        accountCreditUpdatedAt: {},
+        generatedAt: pageAt(23, 50),
+      }),
+    ).toBe(pageAt(19, 45));
+  });
+
+  it("账号侧成功采集更晚时仍以它为权威（PR #67 的意图不变）", () => {
+    expect(
+      resolvePageUpdatedAt({
+        pageOfficialCollectedAt: pageAt(18, 0),
+        statsOfficialCollectedAt: pageAt(18, 10),
+        accountCreditUpdatedAt: { a: pageAt(21, 5) },
+        generatedAt: pageAt(23, 50),
+      }),
+    ).toBe(pageAt(21, 5));
+  });
+
+  it("一个采集时间都没有才回退 generatedAt；全非法给 null", () => {
+    expect(
+      resolvePageUpdatedAt({
+        pageOfficialCollectedAt: null,
+        statsOfficialCollectedAt: 0,
+        accountCreditUpdatedAt: { a: Number.NaN },
+        generatedAt: pageAt(23, 50),
+      }),
+    ).toBe(pageAt(23, 50));
+    expect(
+      resolvePageUpdatedAt({ pageOfficialCollectedAt: null, statsOfficialCollectedAt: -1 }),
+    ).toBe(null);
   });
 });

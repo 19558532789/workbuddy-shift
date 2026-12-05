@@ -99,7 +99,7 @@ import { buildCreditStatsXlsx, creditStatsXlsxFileName } from "./export-xlsx";
 import { StatMetric, TrendChart } from "./trend-chart";
 import {
   latestAccountCreditAt,
-  resolveUpdatedAt,
+  resolvePageUpdatedAt,
   shouldReprojectForAccountRefresh,
 } from "./updated-at";
 import {
@@ -675,8 +675,10 @@ export default function CreditStatsPage() {
    * 头部「当前数据更新于」：口径见 `./updated-at`（官方采集 / 账号余额成功采集取较晚者，
    * 两者都缺才回退投影时刻）。这里只做接线，不在 JSX 里拼优先级。
    */
-  const updatedAt = resolveUpdatedAt({
-    officialCollectedAt: official?.collectedAt,
+  const updatedAt = resolvePageUpdatedAt({
+    // R14 T27：两个 collectedAt 合并成一个权威时间，页面头部与趋势图共用。
+    pageOfficialCollectedAt: official?.collectedAt,
+    statsOfficialCollectedAt: stats?.officialUsage?.collectedAt,
     accountCreditUpdatedAt: creditUpdatedAtMap,
     generatedAt: stats?.generatedAt,
   });
@@ -1011,6 +1013,7 @@ export default function CreditStatsPage() {
                 stats={filteredStats}
                 officialUsage={officialUsage}
                 range={range}
+                updatedAt={updatedAt}
               />
 
               {/* 次要从属折叠：首次全展开，之后按用户上次的开合恢复 */}
