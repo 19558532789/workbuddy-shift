@@ -21,7 +21,16 @@ import { useDailyActivity } from "./signals/use-daily-activity";
 export default function AccountsPage() {
   const page = useAccountsPage();
   const keepalive = useKeepaliveStatus();
-  const keepaliveNow = useKeepaliveNow(page.accounts, page.refreshingCredits || page.checkinAllRunning);
+  /**
+   * 手动续期跟随**当前档位**（Q19）：`page.accounts` 是全量账号库，页面只展示一个档位，
+   * 手动入口的作用范围必须与用户看得见的列表一致 —— 否则在「国内版」页点续期会把
+   * 国际版账号的凭据也换掉。传 `undefined`（档位还没定）时后端仍按全量处理。
+   */
+  const keepaliveNow = useKeepaliveNow(
+    page.accounts,
+    page.refreshingCredits || page.checkinAllRunning,
+    page.effectiveVariant,
+  );
   const reconcileAccounts = useAccountsStore((state) => state.reconcileAccounts);
   // 桌面与 WebUI 都重读账号元数据，使已打开的页面跟进后台续期结果。
   useVisibleInterval(() => void reconcileAccounts().catch(() => {}), 60_000, true, {
@@ -99,7 +108,8 @@ export default function AccountsPage() {
               refreshDisabled={page.visibleAccounts.length === 0}
               refreshLabel={page.refreshCreditsLabel}
               keepaliveBusy={keepaliveNow.state.running}
-              keepaliveDisabled={page.accounts.length === 0}
+              keepaliveDisabled={page.visibleAccounts.length === 0}
+              keepaliveCount={page.visibleAccounts.length}
               onKeepaliveNow={keepaliveNow.request}
               demoMode={page.demoMode}
               onRefresh={() => void page.onRefreshCredits()}
@@ -119,7 +129,11 @@ export default function AccountsPage() {
               手动续期：按钮只开确认框，请求只挂在「开始」上（误点等于整库凭据轮换）。
               确认框常驻渲染、开关由控制器持有，避免「关掉按钮就丢掉半开的确认框」。
             */}
-            <KeepaliveNowConfirm accounts={page.accounts} controller={keepaliveNow} />
+            <KeepaliveNowConfirm
+              accounts={page.accounts}
+              variant={page.effectiveVariant ?? "cn"}
+              controller={keepaliveNow}
+            />
             {/* 续期结果常驻在工具栏下方（不进 toast）：用户要能逐账号核对跳过原因。 */}
             <KeepaliveNowPanel
               accounts={page.accounts}
@@ -131,7 +145,7 @@ export default function AccountsPage() {
         </>
       )}
 
-      <AccountDialogs page={page} />
+      <AccountDialogs page={page} keepaliveConfig={keepalive.config} />
     </div>
   );
 }
