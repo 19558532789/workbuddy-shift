@@ -15,10 +15,15 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { Separator } from "@/components/ui/separator";
 import { cn } from "@/lib/utils";
 
-import { KEEPALIVE_CLICK_COOLDOWN_MS, keepaliveCooldownSeconds } from "../keepalive-now-result";
+import type { WbVariant } from "@/lib/types";
+
+import { keepaliveButtonState, refreshActionCopy } from "../keepalive-cooldown";
+import { KEEPALIVE_CLICK_COOLDOWN_MS } from "../keepalive-now-result";
 import { type SortKey, type SortState } from "../ordering";
 
 interface Props {
+  /** 当前档位：国内版「签到并刷新」/ 国际版「刷新积分」（R14 T17）。 */
+  variant: WbVariant;
   accountCount: number;
   /** 当前档位名（「国内版」/「国际版」），用于计数徽标的无障碍文案。 */
   accountTypeLabel: string;
@@ -108,6 +113,7 @@ function directionIcon(dir: SortState["dir"]) {
  * 点击当前项只翻转方向且菜单不关闭（方便连点比较两个方向）。
  */
 export function AccountListToolbar({
+  variant,
   accountCount,
   accountTypeLabel,
   compact,
@@ -171,13 +177,37 @@ export function AccountListToolbar({
       ? `当前档位（${keepaliveCount} 个账号，已跳过 ${keepaliveExcludedCount} 个）`
       : `当前档位（${keepaliveCount} 个账号）`;
 
+  /**
+   * 刷新按钮的可见文案（R14 T17）：国内版会顺带签到，写「签到并刷新」才对得上实际行为；
+   * 国际版没有签到接口，保持「刷新积分」。`refreshLabel`（aria）仍由页面按同一判据给全。
+   */
+  const refreshVisibleLabel = refreshActionCopy(variant).visibleLabel;
+
   const onKeepaliveClick = () => {
-    // 先定下静默期，再打开确认框：按钮立刻置灰，连点就进不来了。
-    setCooldownSeconds(
-      keepaliveCooldownSeconds(Date.now() + KEEPALIVE_CLICK_COOLDOWN_MS, Date.now()),
-    );
+    // R14 T18：打开确认框**不**进入冷却（取消后按钮必须立即可用）。
+    // 冷却在「确认后请求真正发出」时开始，见下面监听 `keepaliveBusy` 的 effect。
     onKeepaliveNow();
   };
+
+  /**
+   * 冷却起点 = 请求真正发出（`keepaliveBusy` 由 false 变 true）。
+   *
+   * 只依赖 `keepaliveBusy`：请求进行中反复渲染不会重置倒计时；请求结束后倒计时继续走，
+   * 到 0 自动恢复可点。
+   */
+  useEffect(() => {
+    if (!keepaliveBusy) return;
+    setCooldownSeconds(KEEPALIVE_CLICK_COOLDOWN_MS);
+  }, [keepaliveBusy]);
+
+  const keepaliveButton = keepaliveButtonState({
+    busy: keepaliveBusy,
+    coolingDown: keepaliveCoolingDown,
+    cooldownSeconds,
+    disabled: keepaliveDisabled,
+    otherBusy: busy,
+    scopeLabel,
+  });
 
   return (
     /*
@@ -349,21 +379,15 @@ export function AccountListToolbar({
                     variant="outline"
                     size="sm"
                     className="h-9 gap-1.5 rounded-lg px-2"
-                    disabled={keepaliveDisabled || keepaliveBusy || busy || keepaliveCoolingDown}
+                    disabled={keepaliveButton.disabled}
                     onClick={onKeepaliveClick}
-                    aria-label={
-                      keepaliveBusy
-                        ? "续期中…"
-                        : keepaliveCoolingDown
-                          ? `续期：${cooldownSeconds} 秒后可再次点击`
-                          : `续期${scopeLabel}`
-                    }
-                    aria-busy={keepaliveBusy || undefined}
+                    aria-label={keepaliveButton.ariaLabel}
+                    aria-busy={keepaliveButton.phase === "running" || undefined}
                   >
-                    {keepaliveBusy ? (
+                    {keepaliveButton.phase === "running" ? (
                       <>
                         <KeyRound className="animate-pulse" />
-                        <span>续期中…</span>
+                        <span>{keepaliveButton.label}</span>
                       </>
                     ) : (
                       <>
@@ -376,7 +400,9 @@ export function AccountListToolbar({
                         <span>
                           续期
                           <span className="hidden sm:inline tabular-nums">
-                            {keepaliveCoolingDown ? `（${cooldownSeconds} 秒）` : scopeLabel}
+                            {keepaliveButton.phase === "cooling"
+                              ? `（${Math.max(0, cooldownSeconds)} 秒）`
+                              : scopeLabel}
                           </span>
                         </span>
                       </>
@@ -419,7 +445,7 @@ export function AccountListToolbar({
                     aria-busy={busy || undefined}
                   >
                     <RefreshCw className={busy ? "animate-spin" : undefined} />
-                    <span className="hidden sm:inline">{busy ? "刷新中…" : "刷新积分"}</span>
+                    <span className="hidden sm:inline">{busy ? "刷新中…" : refreshVisibleLabel}</span>
                   </Button>
                 </DemoAction>
               </span>
@@ -427,7 +453,9 @@ export function AccountListToolbar({
             <TooltipContent side="top">
               {demoMode
                 ? "演示模式下不可操作"
-                : "刷新积分，并顺带签到与更新旅行状态；不改登录凭据"}
+                : variant === "cn"
+                  ? "刷新积分，并顺带签到与更新旅行状态；不改登录凭据"
+                  : "刷新积分与到期情况；国际版没有签到接口，不会签到"}
             </TooltipContent>
           </Tooltip>
         </div>

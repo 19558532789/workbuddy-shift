@@ -219,7 +219,7 @@ export function keepaliveNowPanelModel(
       warning: false,
       blocked: true,
       hint: busy
-        ? "后台这一轮会把这批账号续完，稍后点「刷新积分」看新的到期时间；也可以等 30 秒后再点一次「续期」。"
+        ? "后台这一轮会把这批账号续完，稍后点刷新看新的到期时间；也可以等 30 秒后再点一次「续期」。"
         : `请检查数据目录是否可写（${summary.lockError ?? "锁文件创建失败"}），处理好后重新点「续期」。`,
       counts: { successful: 0, skipped: 0, needsRelogin: 0, failed: 0 },
       rows: [],

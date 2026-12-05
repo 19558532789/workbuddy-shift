@@ -176,7 +176,7 @@ export function useAccountsPage() {
     void ensureCredits(visibleAccounts.map((account) => account.id));
   }, [visibleAccounts, ensureCredits]);
 
-  /** 刷新按钮文案：国际版没有签到接口，只刷新积分。 */
+  /** 刷新按钮的可访问名：国内版会顺带签到，国际版没有签到接口只刷新积分。 */
   const refreshCreditsLabel = checkinAvailable
     ? "刷新全部账号积分并签到（仅在签到时间段内签到；忽略已关闭自动签到的账号）"
     : "刷新全部账号积分";
@@ -344,7 +344,7 @@ export function useAccountsPage() {
     const ids = visibleAccounts.map((account) => account.id);
     let summary = "";
     let notify = toast.success;
-    let title = "积分到期情况已刷新";
+    let title = checkinAvailable ? "已签到并刷新" : "积分已刷新";
     // 积分刷新**立刻发起、不等签到**：签到整轮可能跑几十秒（逐账号打接口 + 401 重试），
     // 串行等它跑完再发积分请求，卡片会先整页无反应、最后才一起变（`credit-section.tsx`
     // 的逐张回显只在 `refreshCredits` 开始之后才生效）。并行发起后，卡片先回来的先换。

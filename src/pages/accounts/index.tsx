@@ -314,6 +314,7 @@ export default function AccountsPage() {
           */}
           <section className="mt-10 min-w-0" aria-labelledby="accounts-list-title">
             <AccountListToolbar
+              variant={page.effectiveVariant ?? "cn"}
               accountCount={page.visibleAccounts.length}
               accountTypeLabel={page.accountTypeLabel}
               compact={page.compact}
