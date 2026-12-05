@@ -176,8 +176,12 @@ describe("设置页节注册表", () => {
     // 合并了「未完成的写入」（演示模式没有后端），可见性取更严的那一个。
     const section = SETTINGS_SECTIONS.find((entry) => entry.id === "settings-repair");
     expect(section?.availability).toBe("not-demo");
-    // 行标题必须与卡片里渲染的控件文字一致，否则搜不到眼前这一行。
-    expect(section?.rows).toEqual(["预览诊断包", "导出诊断包", "查看与结束"]);
+    // 这张卡全是动作（预览诊断包 / 导出诊断包 / 修复同步记录 / 结束这次写入 都是按钮），
+    // Q3 收紧 `rows` 语义后不再有行标题，因此是空数组；搜索改由 keywords 承担。
+    expect(section?.rows).toEqual([]);
+    for (const button of ["预览诊断包", "导出诊断包", "结束这次写入", "修复同步记录", "查看与结束"]) {
+      expect(section?.keywords, `按钮「${button}」应进 keywords`).toContain(button);
+    }
   });
 
   /**
@@ -186,18 +190,26 @@ describe("设置页节注册表", () => {
    * 此前一张卡里可能有「组 → 卡 → 段」三层标题，而段标题往往只是父标题的复述
    * （「更新与设置包」下面是「自动更新」「设置包」）。现在段标题一律为空，卡内改用
    * 细分隔线分区；段 `id` 与 `rows` 仍保留——前者让旧深链照常定位，后者让搜索仍能命中。
+   *
+   * 段 `rows` 允许为空（Q3 收紧后）：段里的内容全是按钮时（「诊断与修复」「从旧版导入
+   * 关联」，以及「凭据与权限」的权限段），按钮按分工进了父节的 `keywords`，
+   * 段本身没有行标题可登记。有行标题的段仍然必须逐条出现在父节 `rows` 里。
    */
-  it("合并卡的段不显示小标题，但 id 与行标题仍完整保留", () => {
+  it("合并卡的段不显示小标题，段行标题仍完整保留在父节 rows 里", () => {
     for (const section of SETTINGS_SECTIONS) {
       for (const segment of section.segments ?? []) {
         expect(segment.title, `${segment.id} 不应再有段小标题`).toBe("");
-        // 行标题不能因为去掉小标题而丢：搜索靠它命中。
-        expect(segment.rows.length).toBeGreaterThan(0);
+        // 行标题不能因为去掉小标题而丢：搜索靠它命中（为空的段见上面的说明）。
         for (const row of segment.rows) {
           expect(section.rows, `${section.id} 缺少段行标题「${row}」`).toContain(row);
         }
       }
     }
+    // 全部分段里至少要有一部分真的带行标题，否则这条用例会退化成恒真。
+    const rowsInSegments = SETTINGS_SECTIONS.flatMap((section) =>
+      (section.segments ?? []).flatMap((segment) => segment.rows),
+    );
+    expect(rowsInSegments.length).toBeGreaterThan(15);
   });
 
   it("合并卡的段 id 与父节 id 不重复，且作为锚点仍可深链", () => {
@@ -306,5 +318,66 @@ describe("设置页节注册表", () => {
     // 派猫猫旅行的行标题实际渲染成「启用自动旅行」，旧名只能留在 keywords 里兜底。
     expect(checkin?.rows).not.toContain("派猫猫旅行");
     expect(checkin?.keywords).toContain("派猫猫旅行");
+  });
+
+  /**
+   * Q3：注册表与真实渲染文案系统性漂移的 14 处 + 3 个漏登按钮。
+   *
+   * 这张表就是问题清单里的对照表：左边是用户**会输入**的词（旧索引词 / 页面实际文案 /
+   * 按钮文案），右边是它该命中的卡片。每一条在修之前都是 0 命中——用户搜自己刚在页面上
+   * 看到的字，得到「没有匹配的设置项」，看起来就像那一项被删了。
+   *
+   * `rows` 与渲染文案的「逐字一致」由 `index.test.ts` 的渲染门禁守；这里守的是
+   * 「这些词仍然能被搜到」（行标题改了、按钮挪进 keywords 之后不能让搜索退化）。
+   */
+  const DRIFT_WORDS: Array<[string, string]> = [
+    // 表格第 1–3 行：支持工具按档位拆成两行、两个客户端的真实标题更长。
+    ["WorkBuddy 国际版", "settings-tools"],
+    ["WorkBuddy 国内版", "settings-tools"],
+    ["VS Code 插件", "settings-tools"],
+    ["JetBrains 插件", "settings-tools"],
+    // 第 4 行：行标题是按钮「预览差异」，旧索引写的是「同步预览」。
+    ["同步预览", "settings-account-sync"],
+    ["预览差异", "settings-account-sync"],
+    // 第 5–8 行：凭据三行改名 + 「认证文件路径」只有路径值没有标题。
+    ["只读解密", "settings-credential-permission"],
+    ["写操作解密", "settings-credential-permission"],
+    ["平台探测状态", "settings-credential-permission"],
+    ["认证文件路径", "settings-credential-permission"],
+    // 第 9 行：Q2 拆卡后归「保活与续期」，行标题是「续期间隔」。
+    ["续期间隔", "settings-keepalive"],
+    // 第 10 行：行标题实际是「启用自动旅行」。
+    ["派猫猫旅行", "settings-auto-checkin"],
+    // 第 11 行：按钮实际叫「结束这次写入」。
+    ["查看与结束", "settings-repair"],
+    // 第 12–13 行：检测是自动发起的（页面上是「发现旧版关联记录：N 组」），
+    // 预览按钮实际叫「重新预览」。
+    ["检测旧版关联记录", "settings-legacy-import"],
+    ["预览分类", "settings-legacy-import"],
+    ["重新预览", "settings-legacy-import"],
+    // 另发现：3 个之前完全没登记的按钮。
+    ["打开 App 管理", "settings-credential-permission"],
+    ["在 Finder 中显示", "settings-credential-permission"],
+    ["在资源管理器中显示认证文件", "settings-credential-permission"],
+  ];
+
+  it("Q3 的 14 处失效词与 3 个漏登按钮都能命中对应卡片", () => {
+    for (const [word, expectedId] of DRIFT_WORDS) {
+      const hits = filterSections(SETTINGS_SECTIONS, word).map((section) => section.id);
+      expect(hits, `搜索「${word}」得到空结果`).not.toEqual([]);
+      expect(hits, `搜索「${word}」未命中 ${expectedId}`).toContain(expectedId);
+    }
+  });
+
+  it("「稍后再看」这个页面上从未存在的按钮已从索引里删除", () => {
+    // 清单第 14 行：页面从来没有这个按钮、注释也没有对应功能，直接删，不新增按钮。
+    // 整份注册表（含 keywords）都不该再出现它。
+    const allWords = SETTINGS_SECTIONS.flatMap((section) => [
+      section.title,
+      ...section.rows,
+      ...section.keywords,
+    ]);
+    expect(allWords).not.toContain("稍后再看");
+    expect(filterSections(SETTINGS_SECTIONS, "稍后再看")).toHaveLength(0);
   });
 });
