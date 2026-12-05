@@ -6,7 +6,7 @@ fn sample_binding(group: &LinkGroup) -> PreviewBinding {
     PreviewBinding {
         variant: group.variant,
         group_id: group.id.clone(),
-        group_fingerprint: group_fingerprint(group),
+        group_fingerprint: group_structure_fingerprint(group),
         source: PreviewMemberBinding {
             member_id: "m-a".to_string(),
             account_id: None,
