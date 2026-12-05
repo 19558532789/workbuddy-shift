@@ -7,6 +7,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 // `RunningCache`（两格运行状态缓存）在三个平台上都参与单测，因此时间类型不再按 cfg 收窄。
+// 运行缓存只在 Windows 的生产路径使用；单测在三个平台都要跑，因此用 `any(windows, test)` 收口，
+// 避免 Linux 的 bin 构建把这几项判成 dead_code（CI 的 clippy -D warnings 会直接失败）。
+#[cfg(any(target_os = "windows", test))]
 use std::time::{Duration, Instant};
 
 use wb_shift_core::modules::locks;
@@ -19,9 +22,11 @@ use wb_shift_core::modules::{process, variant::WbVariant};
 /// 新鲜度——旧实现只有一格，国内版与国际版交替查询会互相把对方顶掉，等于两档位都在
 /// 频繁重探。TTL 从 3s 放宽到 15s：页头轮询期间客户端是否在跑不会 3 秒内反复变，
 /// 15s 足够让「刚启动/刚关闭」在两次刷新内跟上，同时把探测频率降到原来的 1/5。
+#[cfg(any(target_os = "windows", test))]
 const RUNNING_CACHE_TTL: Duration = Duration::from_secs(15);
 
 /// 一格缓存：上次探测的时刻与结论。
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy)]
 struct RunningSlot {
     at: Instant,
@@ -29,11 +34,13 @@ struct RunningSlot {
 }
 
 /// 按档位分开的两格运行状态缓存（档位与下标的映射见 [`RunningCache::index`]）。
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Default)]
 struct RunningCache {
     slots: [Option<RunningSlot>; 2],
 }
 
+#[cfg(any(target_os = "windows", test))]
 impl RunningCache {
     /// 档位 → 格位下标（`WbVariant` 只有国内版 / 国际版两档）。
     fn index(variant: WbVariant) -> usize {
@@ -56,6 +63,7 @@ impl RunningCache {
 }
 
 #[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 static RUNNING_CACHE: Mutex<RunningCache> = Mutex::new(RunningCache {
     slots: [None, None],
 });
