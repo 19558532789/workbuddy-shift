@@ -13,8 +13,8 @@ use crate::modules::session_link::{try_lock_file, FileLock, LockError};
 
 use super::{
     has_envelope_credential, has_relogin_marker, is_at_rest_temp,
-    refresh_account_token_with_trigger, refresh_outcome, REFRESH_OUTCOME_ADOPTED,
-    REFRESH_OUTCOME_KEPT_PLAINTEXT, REFRESH_OUTCOME_PERSIST_FAILED,
+    refresh_account_token_with_trigger, refresh_outcome, REFRESH_OUTCOME_ACTIVE_CLIENT,
+    REFRESH_OUTCOME_ADOPTED, REFRESH_OUTCOME_KEPT_PLAINTEXT, REFRESH_OUTCOME_PERSIST_FAILED,
     REFRESH_OUTCOME_SKIPPED_AT_REST, REFRESH_OUTCOME_SKIPPED_CREDENTIAL_LOCK,
     REFRESH_OUTCOME_SKIPPED_ENCRYPTED, REFRESH_OUTCOME_SKIPPED_LIVE_UNREADABLE,
 };
@@ -57,6 +57,9 @@ impl Conclusion {
             Some(REFRESH_OUTCOME_SKIPPED_LIVE_UNREADABLE) => Self::Skipped("live_unreadable"),
             Some(REFRESH_OUTCOME_KEPT_PLAINTEXT) => Self::Skipped("official_client"),
             Some(REFRESH_OUTCOME_SKIPPED_AT_REST) => Self::Skipped("at_rest"),
+            // Q23：账号正被官方客户端使用 —— 本轮 0 请求、0 写入，结论单列一档，
+            // 便于结果面板与日志区分「因为激活态跳过」和「因为其它原因跳过」。
+            Some(REFRESH_OUTCOME_ACTIVE_CLIENT) => Self::Skipped("active_client"),
             _ if has_relogin_marker(account) => Self::Skipped("revoked"),
             Some(REFRESH_OUTCOME_PERSIST_FAILED) => Self::Skipped("persist_failed"),
             Some(REFRESH_OUTCOME_ADOPTED) => Self::Processed("adopted"),
