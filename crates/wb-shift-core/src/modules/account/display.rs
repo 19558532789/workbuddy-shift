@@ -378,8 +378,10 @@ pub fn update_account_display_in(
 pub fn envelope_token_error(account: &Value) -> Option<String> {
     if is_envelope(account, "access_token") {
         return Some(
-            "该账号凭据为 WorkBuddy 加密信封态，无法直接调用签到 / 积分 / Token 统计等接口；\
-             切换功能不受影响，如需上述功能请删除该账号后改用「OAuth 扫码添加」获取明文凭据。"
+            "该账号凭据是客户端加密信封，Shift 会在本机内存里解密后再调用签到 / 积分 / Token 统计等接口；\
+             这次没有解开。请确认本机 WorkBuddy 客户端正在运行、且当前登录的就是这个账号（客户端只保留\
+             一个登录态）；仍不行就在账号菜单里「重新登录」，并在「设置 → 凭据与权限」开启「只读解密」。\
+             切换账号不受影响。"
                 .to_string(),
         );
     }

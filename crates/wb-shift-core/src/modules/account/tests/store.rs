@@ -8,7 +8,11 @@
         });
         let err = envelope_token_error(&envelope).expect("信封 access_token 应返回错误");
         assert!(err.contains("信封"), "错误文案应可读：{err}");
-        assert!(err.contains("OAuth"), "应给出扫码重新添加的指引：{err}");
+        assert!(err.contains("重新登录"), "应给出原位重新登录的指引：{err}");
+        assert!(
+            !err.contains("删除该账号") && !err.contains("扫码"),
+            "不得再建议删号重扫：{err}"
+        );
 
         let plain = json!({"id": "a2", "access_token": "SECRET", "refresh_token": "R"});
         assert!(envelope_token_error(&plain).is_none(), "明文凭据不应报错");
