@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, CircleAlert, Copy, ExternalLink } from "lucide-react";
 import { toast } from "sonner";
 
@@ -19,11 +19,37 @@ import { DEFAULT_VARIANT, variantAppName, variantLabel } from "@/lib/variant";
 import type { AccountMeta, WbVariant } from "@/lib/types";
 import { useAccountsStore } from "@/stores/accounts";
 
+/**
+ * 「这次登录真的成功了」的回执（Q27）。
+ *
+ * 在**凭据已写回**的那一处产生（轮询拿到 `result`），而不是在弹窗开关变化时——
+ * 后者会把「点开弹窗」「点完成」当成登录事件，调用方据此重取账号库只会白跑请求。
+ */
+export interface OAuthLoggedInReport {
+  /** 后端返回的账号快照（新增 = 入库后的记录；重登 = 写回后的记录）。 */
+  account: AccountMeta;
+  /** `true` = 原位重登（凭据写回已有记录）；`false` = 添加账号。 */
+  relogin: boolean;
+}
+
 interface Props {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** 登录目标档位；缺省国内版（零回归）。 */
   variant?: WbVariant;
+  /**
+   * 登录成功（凭据已写回）后的回调（Q27）。
+   *
+   * 提供它之后，**账号库的重读交给调用方**（账号页用它复用页面自己的 `fetchAll`，
+   * 顺带同步状态卡与「续期时间」等元数据）；不提供时退回组件内部原有的
+   * `reconcileAccounts()`，因此其它调用点的行为逐字不变。
+   *
+   * 为什么必须有这条回调：弹窗自己只知道「登录成了」，它不清楚页面还有多少派生状态
+   * （卡片红字 / 积分失败记录 / 「已 N 小时未续期」chip）依赖账号库快照。以前登录成功后
+   * 页面收不到任何信号，卡片停在旧快照上，用户必须手动点一次「刷新全部账号积分并签到」
+   * 才变正常——这正是本回调要消灭的动作。
+   */
+  onLoggedIn?: (report: OAuthLoggedInReport) => void;
   /**
    * 原位重登（R13 T1.4）：非空时把这次扫码采到的凭据写回**这个**账号记录。
    *
@@ -62,6 +88,7 @@ export function OAuthLoginDialog({
   variant = DEFAULT_VARIANT,
   reloginAccountId,
   reloginAccountName,
+  onLoggedIn,
 }: Props) {
   const reconcileAccounts = useAccountsStore((s) => s.reconcileAccounts);
   const copy = LOGIN_COPY[variant];
@@ -86,6 +113,26 @@ export function OAuthLoginDialog({
   const [failure, setFailure] = useState<api.ApiFailure | null>(null);
   const [result, setResult] = useState<AccountMeta | null>(null);
   const [copied, setCopied] = useState(false);
+  /**
+   * 回调放 ref 里：调用方（账号页控制器）每次渲染都可能给出新的函数身份，
+   * 若进 `useEffect` 依赖，轮询会跟着重建——每渲染一次就多发一条 `oauth_status`。
+   * ref 让轮询只依赖 `loginId`，回调永远是最新那一份。
+   */
+  const onLoggedInRef = useRef(onLoggedIn);
+  /**
+   * 本次登录是不是「原位重登」——同样只走 ref。
+   *
+   * 重登成功后调用方会立刻清掉 `reloginTarget`（弹窗随之关闭），若把 `relogin` 放进轮询
+   * 依赖，那一刻会白白重建一次轮询、多发一条 `oauth_status`。用 ref 就让「登录是哪种模式」
+   * 冻结在发起登录的那一刻。
+   */
+  const reloginRef = useRef(relogin);
+  /** 一次登录只上报一次：轮询可能重复落到 `done`，回调重复触发会重取多轮账号库。 */
+  const reportedRef = useRef(false);
+  useEffect(() => {
+    onLoggedInRef.current = onLoggedIn;
+    reloginRef.current = relogin;
+  }, [onLoggedIn, relogin]);
 
   // 打开时重置
   useEffect(() => {
@@ -97,6 +144,8 @@ export function OAuthLoginDialog({
       setFailure(null);
       setResult(null);
       setCopied(false);
+      // 重新打开 = 新的一次登录，上报闸门跟着复位。
+      reportedRef.current = false;
     }
   }, [open]);
 
@@ -111,8 +160,23 @@ export function OAuthLoginDialog({
         const res = await api.oauthStatus(loginId);
         if (res.done) {
           if (res.result) {
-            await reconcileAccounts();
-            if (!cancelled) setResult(res.result);
+            const account = res.result;
+            /*
+              Q27：凭据已写回 = 页面必须立刻知道。两条路径（添加账号 / 原位重登）同一个
+              出口，差别只在 `relogin` 标记（文案与「关掉重登弹窗」由调用方决定）。
+
+              有回调就交给调用方重读账号库（账号页复用自己的 `fetchAll`，一次请求同时带回
+              `needsRelogin` / 续期时间等元数据）；没有回调的调用点退回组件内部的原行为。
+            */
+            if (onLoggedInRef.current) {
+              if (!reportedRef.current) {
+                reportedRef.current = true;
+                onLoggedInRef.current({ account, relogin: reloginRef.current });
+              }
+            } else {
+              await reconcileAccounts();
+            }
+            if (!cancelled) setResult(account);
           } else if (!cancelled) {
             // 采集失败：后端只给文案，没有结构化字段 → 只显示红字，不渲染动作行。
             setError(res.error || "登录失败");

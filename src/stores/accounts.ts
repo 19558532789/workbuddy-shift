@@ -173,6 +173,15 @@ interface AccountsState {
   fetchAll: () => Promise<void>;
   refreshStatus: (signal?: AbortSignal) => Promise<void>;
   deleteAccount: (id: string) => Promise<void>;
+  /**
+   * 丢掉一个账号的积分失败记录（Q27）。
+   *
+   * 用途唯一：重新登录成功后调用。`creditFailureMap[id]` 记的是**上一代凭据**的结论
+   * （401 / `login_expired` → 「登录状态异常，需要重新登录」，且 `nextRetryAt = 0` 表示
+   * 不再自动重试）。凭据已经换了，这条记录描述的对象不存在了——留着它，卡片会继续显示
+   * 那条红字，而清理它只有「用户手动点刷新并强制取数」一条路。
+   */
+  forgetCreditFailure: (id: string) => void;
   /** Fetch credits only for ids not already cached. */
   ensureCredits: (accountIds: string[]) => Promise<void>;
   /** Force-refresh credits. `silent` skips toolbar/card loading flicker (timer). */
@@ -263,6 +272,13 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
 
   async ensureCredits(accountIds) {
     await loadCredits(accountIds, { force: false, silent: false });
+  },
+
+  forgetCreditFailure(id) {
+    const { creditFailureMap } = get();
+    // 键不存在时不产生新对象：调用方（登录成功回调）每次都会调，不能白白触发一次重渲染。
+    if (!(id in creditFailureMap)) return;
+    set({ creditFailureMap: omitFailure(creditFailureMap, id) });
   },
 
   async refreshCredits(accountIds, opts) {

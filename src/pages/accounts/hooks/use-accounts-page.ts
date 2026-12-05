@@ -7,6 +7,7 @@ import { type PersistedPreferenceOptions, usePersistedPreferenceState } from "@/
 import { refreshResultToast } from "@/lib/refresh-result";
 import { toolEntryEnabled, useSupportedTools } from "@/lib/supported-tools";
 import type { AccountMeta, WbVariant } from "@/lib/types";
+import type { OAuthLoggedInReport } from "@/components/oauth-login-dialog";
 import {
   accountVariant,
   variantLabel,
@@ -16,6 +17,8 @@ import {
 import { useAccountsStore } from "@/stores/accounts";
 
 import { DEFAULT_SORT, nextSortState, parseSort, serializeSort, sortAccounts, type SortKey, type SortState } from "../ordering";
+import { refreshAfterCredentialWrite, refreshWroteCredentials } from "../credential-refresh";
+import { applyOAuthLoginSuccess } from "../oauth-login-success";
 import { useClientOpen } from "./use-client-open";
 import { useCredentialConfig } from "./use-credential-config";
 import { fetchTodayCheckinMap } from "../signals/fetch-maps";
@@ -63,6 +66,7 @@ export function useAccountsPage() {
     refreshingCredits,
     ensureCredits,
     refreshCredits,
+    forgetCreditFailure,
   } = useAccountsStore();
   const [oauthOpen, setOauthOpen] = useState(false);
   /**
@@ -220,6 +224,55 @@ export function useAccountsPage() {
     setDeleteTarget(account);
   }
 
+  /**
+   * 登录成功（凭据已写回）后的账号页收尾（Q27）。
+   *
+   * `OAuthLoginDialog` 的两条路径（添加账号 / 原位重登）都回调这里，原因见
+   * {@link applyOAuthLoginSuccess}：卡片上的「需重新登录」、续期时间、上一代凭据的积分
+   * 失败记录全都来自账号库快照，不重读就会停在旧快照上，用户得手动点一次全量刷新。
+   *
+   * 刻意只复用 `fetchAll`（`get_accounts` + `get_status`）：**不**走 `onRefreshCredits`
+   * ——那条路径会连带签到与整库积分强刷，与「刚登录完」没有因果关系。
+   */
+  /**
+   * 「凭据写回后要补的刷新」的唯一装配点（Q27）。
+   *
+   * 两个入口共享同一份依赖：重登成功回调（`onOAuthLoggedIn`）与单账号「立即续期」成功
+   * （`onRefresh`）。实现本体在 `../credential-refresh`，这里只是把页面既有的入口接上：
+   * - `reloadAccounts` = `fetchAll`（`get_accounts` + `get_status`，页面原有的加载入口）；
+   * - `refreshAccountCredits` = `refreshCredits([id])`（`onCheckin` 用的同一条链路，
+   *   只刷这一个账号、不碰签到）；
+   * - `forgetCreditFailure` = store 里「丢掉上一代凭据的失败记录」。
+   */
+  const credentialRefreshEffects = useMemo(
+    () => ({
+      reloadAccounts: fetchAll,
+      refreshAccountCredits: (accountId: string) => refreshCredits([accountId]),
+      forgetCreditFailure,
+    }),
+    [fetchAll, refreshCredits, forgetCreditFailure],
+  );
+
+  /**
+   * 登录成功（凭据已写回）后的账号页收尾（Q27）。
+   *
+   * `OAuthLoginDialog` 的两条路径（添加账号 / 原位重登）都回调这里，原因见
+   * {@link applyOAuthLoginSuccess}：卡片上的「需重新登录」、续期时间、上一代凭据的积分
+   * 失败记录全都来自账号库快照，不重读就会停在旧快照上，用户得手动点一次全量刷新。
+   *
+   * 刷新复用 `credentialRefreshEffects`：**不**走 `onRefreshCredits`
+   * ——那条路径会连带签到与整库积分强刷，与「刚登录完」没有因果关系。
+   */
+  const onOAuthLoggedIn = useCallback(
+    (report: OAuthLoggedInReport) =>
+      applyOAuthLoginSuccess(report, {
+        ...credentialRefreshEffects,
+        closeRelogin: () => setReloginTarget(null),
+        notify: (notice) => toast[notice.level](notice.title, { description: notice.description }),
+      }),
+    [credentialRefreshEffects],
+  );
+
   async function confirmDelete() {
     if (!deleteTarget) return;
     const target = deleteTarget;
@@ -266,7 +319,19 @@ export function useAccountsPage() {
       const res = await api.refreshAccountToken(account.id);
       const notice = refreshResultToast(account, res);
       toast[notice.level](notice.title, { description: notice.description });
-      void fetchAll();
+      /*
+        Q27：真的换到新凭据时，光重读账号库还不够——这个账号的积分也要复查一次。
+        上一代凭据留下的 401（「登录状态异常，需要重新登录」）`retryable = false`，
+        自动重试永远不会来，不在这里补一发就会一直挂在卡片上，直到用户手动点全量刷新。
+
+        凭据**没换**的形态（`kept_plaintext` / `skipped_encrypted` / 抢不到锁 / 落盘失败…）
+        只重读元数据：拿旧 token 去查积分只会再吃一次 401，白白多一条失败记录。
+      */
+      if (refreshWroteCredentials(res)) {
+        await refreshAfterCredentialWrite(account.id, credentialRefreshEffects);
+      } else {
+        void fetchAll();
+      }
     } catch (e) {
       toast.error("续期失败", { description: api.asError(e) });
     }
@@ -501,6 +566,11 @@ export function useAccountsPage() {
     // 动作
     onExported,
     onImported,
+    /**
+     * 登录成功回调（Q27）：`OAuthLoginDialog` 的 `onLoggedIn` 直接接它。
+     * 页面不再需要用户手动点全量刷新来同步重登后的卡片状态。
+     */
+    onOAuthLoggedIn,
     onDelete,
     confirmDelete,
     onCheckin,
