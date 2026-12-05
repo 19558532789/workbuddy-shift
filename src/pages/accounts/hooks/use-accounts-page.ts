@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import * as api from "@/lib/api";
@@ -16,7 +16,7 @@ import {
 } from "@/lib/variant";
 import { useAccountsStore } from "@/stores/accounts";
 
-import { DEFAULT_SORT, nextSortState, parseSort, serializeSort, sortAccounts, type SortKey, type SortState } from "../ordering";
+import { applyFrozenOrder, DEFAULT_SORT, isCreditReadyDependent, nextSortState, parseSort, serializeSort, shouldFreezeOrder, sortAccounts, type SortKey, type SortState } from "../ordering";
 import { refreshAfterCredentialWrite, refreshWroteCredentials } from "../credential-refresh";
 import { applyOAuthLoginSuccess } from "../oauth-login-success";
 import { useClientOpen } from "./use-client-open";
@@ -345,6 +345,12 @@ export function useAccountsPage() {
     let summary = "";
     let notify = toast.success;
     let title = "积分到期情况已刷新";
+    // 积分刷新**立刻发起、不等签到**：签到整轮可能跑几十秒（逐账号打接口 + 401 重试），
+    // 串行等它跑完再发积分请求，卡片会先整页无反应、最后才一起变（`credit-section.tsx`
+    // 的逐张回显只在 `refreshCredits` 开始之后才生效）。并行发起后，卡片先回来的先换。
+    // 提前挂空 catch：签到分支若提前抛错，不能让这条 Promise 变成 unhandled rejection。
+    const creditsRun = refreshCredits(ids);
+    creditsRun.catch(() => {});
     try {
       if (checkinAvailable) {
         try {
@@ -384,13 +390,20 @@ export function useAccountsPage() {
           if (Object.keys(next).length > 0) {
             setCheckinMap((prev) => ({ ...prev, ...next }));
           }
+          // 签到**成功**会改积分：上面那轮并行刷新可能在签到落账前就回来了，
+          // 这里只补刷真正签到成功的账号（`already` / 失败 / 跳过都不改积分）。
+          // 乱序由 `claimCreditRequest` 兜住：更晚发起的这次会让先前那轮响应直接作废。
+          const checkedIn = entries
+            .filter((e) => e.result === "success")
+            .map((e) => e.accountId);
+          if (checkedIn.length > 0) await refreshCredits(checkedIn);
         } catch (e) {
           notify = toast.error;
           title = "积分已刷新，签到出现错误";
           summary = api.asError(e);
         }
       }
-      await refreshCredits(ids);
+      await creditsRun;
       if (autoTravelEnabled) await loadTravelMap(ids);
       notify(title, { description: summary || undefined });
     } finally {
@@ -465,7 +478,7 @@ export function useAccountsPage() {
    * 「最近更新」用的是 `creditUpdatedAtMap`（卡片右下「18:33 更新」的同一时间戳），
    * 「额度恢复时间」用的是限额台账里尚未恢复的最近 `resetAt`。
    */
-  const { ordered: orderedAccounts, priorityAccountId } = useMemo(
+  const sorted = useMemo(
     () =>
       sortAccounts(visibleAccounts, sort, {
         creditMap,
@@ -475,6 +488,32 @@ export function useAccountsPage() {
       }),
     [visibleAccounts, sort, creditMap, creditLoadingMap, creditUpdatedAtMap, rateLimitMap],
   );
+
+  /**
+   * 刷新期间冻结卡片顺序，避免点「刷新」的瞬间整页跳回后端顺序。
+   *
+   * 判据与重排都在 `./ordering` 的纯函数里（`shouldFreezeOrder` / `applyFrozenOrder`），
+   * 这里只负责记住「上一次就绪时的顺序」并在就绪时更新它。
+   */
+  const frozenOrderRef = useRef<string[] | null>(null);
+  const orderedAccounts = useMemo(() => {
+    const currentIds = visibleAccounts.map((account) => account.id);
+    if (sorted.ready) {
+      frozenOrderRef.current = sorted.ordered.map((account) => account.id);
+      return sorted.ordered;
+    }
+    // 不依赖积分就绪的维度（名称 / 最近更新 / 最后使用…）本来就稳定：清掉快照，
+    // 免得用户切回积分类维度时拿到一个陈旧顺序。
+    if (!isCreditReadyDependent(sort.key)) {
+      frozenOrderRef.current = null;
+      return sorted.ordered;
+    }
+    if (!shouldFreezeOrder(sorted.ready, sort.key, frozenOrderRef.current, currentIds)) {
+      return sorted.ordered;
+    }
+    return applyFrozenOrder(visibleAccounts, frozenOrderRef.current ?? []) ?? sorted.ordered;
+  }, [sorted, sort.key, visibleAccounts]);
+  const priorityAccountId = sorted.priorityAccountId;
 
   return {
     // 账号库与档位
