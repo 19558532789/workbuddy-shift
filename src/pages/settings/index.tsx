@@ -5,12 +5,13 @@ import { cn } from "@/lib/utils";
 import { AboutCard } from "./about-card";
 import { AppearanceContent } from "./appearance-card";
 import { ArchiveSyncContent } from "./archive-sync-card";
-import { AutoCheckinCard } from "./auto-checkin-card";
+import { AutoCheckinCard, CheckinConfigScope } from "./auto-checkin-card";
 import { AutoRotateCard } from "./auto-rotate-card";
 import { AutomationSyncCard } from "./automation-sync-card";
 import { CompanionContent } from "./companion-card";
 import { CredentialContent } from "./credential-card";
 import { DiagnosticsContent } from "./diagnostics-card";
+import { KeepaliveCard } from "./keepalive-card";
 import { LegacyImportContent } from "./legacy-import-card";
 import { PendingWritesContent } from "./pending-writes-card";
 import { ErrorLogContent } from "./error-log-card";
@@ -96,6 +97,9 @@ export default function SettingsPage() {
         />
       ),
       "settings-auto-checkin": () => <AutoCheckinCard />,
+      // 保活与续期：Q2 从「自动签到」卡拆出的独立卡。两张卡**必须**共用同一个
+      // `CheckinConfigScope` 提供的 autosave（整份配置写回，两个实例会互相覆盖）。
+      "settings-keepalive": () => <KeepaliveCard />,
       "settings-auto-rotate": () => <AutoRotateCard />,
       "settings-rate-limit": () => <RateLimitCard />,
       "settings-desktop-behavior": () => (
@@ -155,66 +159,74 @@ export default function SettingsPage() {
   const webuiLimited = api.isWebui() && !api.isDemoMode();
 
   return (
-    <div className="mx-auto min-w-0 w-full max-w-5xl px-4 py-6 sm:px-6 sm:py-8">
-      <header className="mb-8 flex flex-col gap-4 sm:mb-10 sm:flex-row sm:items-start sm:justify-between">
-        <div className="min-w-0">
-          <h1 className="text-2xl font-semibold tracking-tight">设置</h1>
-          <p className="mt-2 text-sm leading-6 text-muted-foreground">
-            自动化、账号同步、桌面行为与本机维护的配置都在这里。
-          </p>
-          {webuiLimited ? (
-            <p className="mt-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-xs leading-5 text-muted-foreground">
-              会话悬浮窗、开机自启和自动更新由桌面端提供。服务进程常驻时，后台保活、自动签到、派猫猫旅行和自动轮换可无人值守运行。
+    /*
+     * `CheckinConfigScope`：「自动签到」与「保活与续期」两卡共用一份配置控制器。
+     * 提升到页面主体而不是各自持有，是因为 `saveAutoCheckinConfig` 是整份配置写回，
+     * 两个 autosave 实例各持旧快照会互相覆盖（详见 `auto-checkin-card.tsx` 的注释）。
+     * 它只提供状态，不改变渲染结构——每张卡的锚点与顺序仍由注册表决定。
+     */
+    <CheckinConfigScope>
+      <div className="mx-auto min-w-0 w-full max-w-5xl px-4 py-6 sm:px-6 sm:py-8">
+        <header className="mb-8 flex flex-col gap-4 sm:mb-10 sm:flex-row sm:items-start sm:justify-between">
+          <div className="min-w-0">
+            <h1 className="text-2xl font-semibold tracking-tight">设置</h1>
+            <p className="mt-2 text-sm leading-6 text-muted-foreground">
+              自动化、账号同步、桌面行为与本机维护的配置都在这里。
             </p>
+            {webuiLimited ? (
+              <p className="mt-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-xs leading-5 text-muted-foreground">
+                会话悬浮窗、开机自启和自动更新由桌面端提供。服务进程常驻时，后台保活、自动签到、派猫猫旅行和自动轮换可无人值守运行。
+              </p>
+            ) : null}
+          </div>
+          <SettingsSearch
+            value={query}
+            onChange={setQuery}
+            matched={matched.length}
+            total={allSections.length}
+          />
+        </header>
+
+        <div className={settingsBodyClass(groups.length > 0)}>
+          {groups.length > 0 ? (
+            <SettingsToc groups={groups} className="hidden xl:block" />
           ) : null}
-        </div>
-        <SettingsSearch
-          value={query}
-          onChange={setQuery}
-          matched={matched.length}
-          total={allSections.length}
-        />
-      </header>
 
-      <div className={settingsBodyClass(groups.length > 0)}>
-        {groups.length > 0 ? (
-          <SettingsToc groups={groups} className="hidden xl:block" />
-        ) : null}
-
-        <div className={cn("min-w-0 max-w-3xl space-y-10", groups.length === 0 && "mx-auto")}>
-          {groups.length === 0 ? (
-            <div className="rounded-xl border border-border/60 bg-muted/25 px-4 py-6 text-center text-sm text-muted-foreground">
-              没有匹配的设置项。换个词，或清空搜索查看全部。
-            </div>
-          ) : (
-            groups.map(({ group, sections }) => (
-              <section
-                key={group.id}
-                aria-labelledby={`settings-group-${group.id}`}
-                className="min-w-0 space-y-6"
-              >
-                <h2
-                  id={`settings-group-${group.id}`}
-                  className="px-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground/70"
+          <div className={cn("min-w-0 max-w-3xl space-y-10", groups.length === 0 && "mx-auto")}>
+            {groups.length === 0 ? (
+              <div className="rounded-xl border border-border/60 bg-muted/25 px-4 py-6 text-center text-sm text-muted-foreground">
+                没有匹配的设置项。换个词，或清空搜索查看全部。
+              </div>
+            ) : (
+              groups.map(({ group, sections }) => (
+                <section
+                  key={group.id}
+                  aria-labelledby={`settings-group-${group.id}`}
+                  className="min-w-0 space-y-6"
                 >
-                  {group.title}
-                </h2>
-                <div className="space-y-9">
-                  {sections.map((section) => {
-                    const render = renderers[section.id];
-                    if (!render) return null;
-                    return (
-                      <div key={`${section.id}-${reloadKey}`} className="min-w-0">
-                        {render()}
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
-            ))
-          )}
+                  <h2
+                    id={`settings-group-${group.id}`}
+                    className="px-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground/70"
+                  >
+                    {group.title}
+                  </h2>
+                  <div className="space-y-9">
+                    {sections.map((section) => {
+                      const render = renderers[section.id];
+                      if (!render) return null;
+                      return (
+                        <div key={`${section.id}-${reloadKey}`} className="min-w-0">
+                          {render()}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              ))
+            )}
+          </div>
         </div>
       </div>
-    </div>
+    </CheckinConfigScope>
   );
 }

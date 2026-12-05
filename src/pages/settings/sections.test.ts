@@ -91,11 +91,17 @@ describe("设置页节注册表", () => {
     const boot = filterSections(sections, "开机").map((section) => section.id);
     expect(boot).toContain("settings-desktop-behavior");
 
+    // 「令牌」反映的是保活/续期这件事（Q2 拆卡后归「保活与续期」）：
+    // 断言意图是「用户按这个概念搜索要落在**讲这件事**的那张卡上」，
+    // 不是「必须命中签到卡」。
     const token = filterSections(sections, "令牌").map((section) => section.id);
-    expect(token).toContain("settings-auto-checkin");
+    expect(token).toContain("settings-keepalive");
+    expect(token).not.toContain("settings-auto-checkin");
 
     const checkin = filterSections(sections, "签到").map((section) => section.id);
     expect(checkin).toContain("settings-auto-checkin");
+    // 搜「签到」不该冒出保活卡：两张卡已经解耦，同时命中会被读成「还是一件事」。
+    expect(checkin).not.toContain("settings-keepalive");
 
     // 清空（含纯空白）搜索 = 全部恢复。
     expect(filterSections(sections, "")).toHaveLength(sections.length);
@@ -250,5 +256,55 @@ describe("设置页节注册表", () => {
   it("「支持工具」归入账号与同步（它控制账号页的档位开关）", () => {
     const section = SETTINGS_SECTIONS.find((entry) => entry.id === "settings-tools");
     expect(section?.group).toBe("account");
+  });
+
+  /**
+   * Q2（2026-12-05）：保活与签到解耦，从「自动签到」卡里拆出「保活与续期」。
+   *
+   * 拆的理由是事实层面的：`keepalive_user_disabled` 只看 `keepalive_days`、**不看**
+   * `enabled`，所以「关掉自动签到」本来就不停保活；两条并列在一张卡里，用户会以为
+   * 签到开关是保活总开关，而保活停掉的代价是掉登录。这里锁住拆卡后的四条约束。
+   */
+  it("保活与续期是独立一节：位置紧随签到、可见性与签到一致、id 为追加", () => {
+    const ids = SETTINGS_SECTIONS.map((section) => section.id);
+    const keepaliveIndex = ids.indexOf("settings-keepalive");
+    expect(keepaliveIndex, "缺少 settings-keepalive 节").toBeGreaterThan(-1);
+    // 紧随「自动签到」之后：用户在签到卡里找不到保活参数时会顺着往下看。
+    expect(ids[keepaliveIndex - 1]).toBe("settings-auto-checkin");
+
+    const keepalive = SETTINGS_SECTIONS[keepaliveIndex];
+    expect(keepalive.title).toBe("保活与续期");
+    expect(keepalive.group).toBe("automation");
+    // 与签到卡一致：读写真实账号配置，演示模式没有后端。
+    expect(keepalive.availability).toBe("not-demo");
+    // 行标题必须与「保活与续期」卡渲染的三行逐字一致（渲染门禁在 index.test.ts）。
+    expect(keepalive.rows).toEqual(["保活阈值", "续期间隔", "惰性刷新"]);
+    // 已发布的深链 id 一个都不能改名：签到卡还在，保活卡是**追加**。
+    expect(ids).toContain("settings-auto-checkin");
+  });
+
+  it("搜「续期」「间隔」「频率」「保活」只命中「保活与续期」一张卡", () => {
+    const ids = (query: string) => filterSections(SETTINGS_SECTIONS, query).map((s) => s.id);
+    for (const query of ["续期", "自动续期", "续期间隔", "间隔", "频率", "保活", "闲置", "分摊", "refresh", "keepalive"]) {
+      expect(ids(query), `关键词「${query}」应命中保活卡`).toContain("settings-keepalive");
+      expect(ids(query), `关键词「${query}」不该命中签到卡`).not.toContain("settings-auto-checkin");
+    }
+    // 用户搜「续期」后要能在卡里看到「续期间隔」这一行（Q2 的直接症状是
+    // 「匹配 0 项」；修好之后至少要能搜到卡、并在卡里看到对应的行）。
+    const keepalive = SETTINGS_SECTIONS.find((section) => section.id === "settings-keepalive");
+    expect(keepalive?.rows).toContain("续期间隔");
+  });
+
+  it("签到卡不再索引保活相关词（否则同一个词会命中两张卡）", () => {
+    const checkin = SETTINGS_SECTIONS.find((section) => section.id === "settings-auto-checkin");
+    expect(checkin?.keywords).toEqual(expect.arrayContaining(["签到", "旅行", "派猫猫", "积分"]));
+    for (const word of ["保活", "令牌", "刷新"]) {
+      expect(checkin?.keywords, `签到卡不该再索引「${word}」`).not.toContain(word);
+      // 行标题同样不该留着保活的三行（它们已经搬走）。
+      expect(checkin?.rows, `签到卡不该再有「${word}」相关行`).not.toContain(word);
+    }
+    // 派猫猫旅行的行标题实际渲染成「启用自动旅行」，旧名只能留在 keywords 里兜底。
+    expect(checkin?.rows).not.toContain("派猫猫旅行");
+    expect(checkin?.keywords).toContain("派猫猫旅行");
   });
 });

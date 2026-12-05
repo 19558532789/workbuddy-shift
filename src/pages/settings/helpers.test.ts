@@ -53,8 +53,10 @@ describe("settings helpers", () => {
 
   it("numberInputHint 按是否有上限给出不同提示", () => {
     expect(numberInputHint(CHECKIN_NUMBER_FIELDS.keepalive_days)).toContain("0–90");
+    // Q2（2026-12-05）：label 从「最大闲置续期间隔」改为「续期间隔」——它是
+    // 「每个账号多久续一次」的主旋钮，旧名字把实现细节写进了用户可见标题。
     expect(CHECKIN_NUMBER_FIELDS.keepalive_max_idle_hours).toEqual({
-      label: "最大闲置续期间隔",
+      label: "续期间隔",
       min: 1,
       max: 720,
     });
