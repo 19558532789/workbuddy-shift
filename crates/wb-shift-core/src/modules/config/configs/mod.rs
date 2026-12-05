@@ -45,6 +45,7 @@ pub(crate) fn with_defaults(mut cfg: Value, defaults: Value) -> Value {
 mod automation;
 mod bundle;
 mod checkin;
+mod client_paths;
 mod credential;
 mod token_history;
 mod travel;
@@ -52,6 +53,19 @@ mod travel;
 pub use token_history::{
     default_token_history_config, keep_deleted_enabled, load_token_history_config,
     load_token_history_config_with_defaults, save_token_history_config,
+};
+// 客户端安装位置（issue #74 / T12）：四类客户端的手动指定，**仅本机**、不进设置包。
+pub use client_paths::{
+    client_path_at, load_client_paths, manual_workbuddy_path, save_client_path,
+    valid_manual_client_path, validate_client_path, ClientPathVerdict, ClientSlot,
+};
+pub(crate) use client_paths::mutable_client_path;
+// 下面几个只在 `client_paths` 自己的单测里用；与其它配置模块一样，用 `allow(unused_imports)`
+// 把它们留在同一处导出，避免测试模块反过来逐条写 `super::configs::client_paths::…` 长路径。
+#[allow(unused_imports)]
+pub(crate) use client_paths::{
+    classify_client_path, is_absolute_client_path, is_app_bundle_path, resolve_client_paths_json,
+    save_client_path_at,
 };
 pub(crate) use token_history::{
     load_token_history_config_at, load_token_history_config_with_defaults_at,

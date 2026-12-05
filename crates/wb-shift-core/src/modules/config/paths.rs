@@ -171,6 +171,15 @@ pub fn workbuddy_exe_cache_file() -> PathBuf {
     store_dir().join("workbuddy_exe.json")
 }
 
+/// 手动指定的客户端安装位置（issue #74 / T12）：`<store_root>/client_paths.json`。
+///
+/// **仅本机**：不进设置包（换机后那台机器的安装目录几乎一定不同，照搬过去只会让
+/// 每个客户端都变成「上次指定的路径已不存在」）。键名是四类客户端的 slot
+/// （`workbuddyCn` / `workbuddyAi` / `codebuddyIde` / `codebuddyIdeCn`）。
+pub fn client_paths_file() -> PathBuf {
+    store_dir().join("client_paths.json")
+}
+
 /// Token 历史库（R9-01）：`<store_root>/token_history.db`。
 ///
 /// 与 `credit_ledger.db` 同级。SQLite + WAL：统计页读它时不会阻塞下一次扫描的批量写。

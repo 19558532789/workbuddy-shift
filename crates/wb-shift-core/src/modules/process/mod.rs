@@ -76,6 +76,12 @@ pub use self::windows::windows_default_app_path;
 pub(crate) use self::windows::windows_tasklist_image_rows;
 #[cfg(target_os = "windows")]
 pub use self::windows::windows_workbuddy_exe_path;
+// 客户端安装位置（issue #74 / T12）：手动指定 + 解析链 + 立即生效写入。
+// 两个宿主都无条件调用，因此不按平台收窄；非 Windows 上解析链回落到各自模块。
+pub use self::windows::{
+    client_paths_overview, reset_client_path, set_client_path, ClientPathSource,
+    MANUAL_STALE_MESSAGE, MANUAL_UNUSABLE_MESSAGE,
+};
 // 行结构在非 Windows 上也参与解析单测，必须无条件导出。
 pub(crate) use self::windows::WindowsProcessRow;
 // 关进程前的自我保护（fail-closed）：三条 CodeBuddy 关闭路径与 WorkBuddy 共用同一份判定。
