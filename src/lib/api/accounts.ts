@@ -125,8 +125,19 @@ export function previewImportAccounts(
   return call("preview_import_accounts", { fileText });
 }
 
-export function importAccounts(fileText: string, indexes: number[]): Promise<ImportResult> {
-  return call("import_accounts", { fileText, indexes });
+/**
+ * 按选中索引导入账号。
+ *
+ * Q25：后端默认在写库前对每个账号做一次只读探活（每个账号一次请求、绝不刷新），
+ * 结论在 `ImportResult.probes` 里逐账号返回，**不影响导入本身**。
+ * `skipProbe = true` 时行为与改造前逐字一致（离线导入 / 不想等探活）。
+ */
+export function importAccounts(
+  fileText: string,
+  indexes: number[],
+  skipProbe?: boolean,
+): Promise<ImportResult> {
+  return call("import_accounts", { fileText, indexes, skipProbe });
 }
 
 /**

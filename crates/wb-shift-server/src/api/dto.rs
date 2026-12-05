@@ -159,11 +159,17 @@ pub(crate) struct ImportFileRequest {
 }
 
 /// `POST /api/import`。
+///
+/// `skip_probe`（camelCase `skipProbe`，Q25 新增，**可选**）：跳过导入前的只读探活。
+/// 缺失 / `false` = 探活（默认）；`true` = 离线导入，行为与改造前逐字一致。
+/// 字段名必须与 Tauri command `import_accounts` 的参数逐字对应
+/// （`scripts/check-api-contract.mjs` 会拦两侧漂移）。
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct ImportAccountsRequest {
     pub(crate) file_text: String,
     pub(crate) indexes: Vec<usize>,
+    pub(crate) skip_probe: Option<bool>,
 }
 
 /// `POST /api/accounts/export-encrypted`。

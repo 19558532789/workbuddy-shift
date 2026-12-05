@@ -134,6 +134,10 @@ pub(crate) async fn api_preview_import(
     }
 }
 
+/// `POST /api/import` —— 按选中索引导入账号，返回计数与逐账号探活结论（Q25）。
+///
+/// 探活在 core 里完成（`import_accounts_probed`）：每个账号一次只读请求、绝不刷新、
+/// 失败/未知不阻止导入。这里只转发参数与整形响应，形状与 Tauri command 逐字一致。
 pub(crate) async fn api_import(
     body: Result<Json<ImportAccountsRequest>, JsonRejection>,
 ) -> Response {
@@ -141,12 +145,19 @@ pub(crate) async fn api_import(
         Ok(request) => request,
         Err(rejection) => return invalid_body(rejection),
     };
-    match export_import::import_accounts(&request.file_text, &request.indexes) {
+    match export_import::import_accounts_probed(
+        &request.file_text,
+        &request.indexes,
+        request.skip_probe.unwrap_or(false),
+    )
+    .await
+    {
         Ok(result) => json_ok(json!({
             "ok": true,
             "imported": result.imported,
             "skipped": result.skipped,
             "overwritten": result.overwritten,
+            "probes": result.probes,
         })),
         Err(e) => json_err(e, StatusCode::BAD_REQUEST),
     }

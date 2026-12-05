@@ -210,9 +210,349 @@ pub fn merge_import_records(
 }
 
 /// 导入：读账号库 → 合并 → 写回，返回计数。
+///
+/// **不做探活**（Q25 之前的既有行为）：离线导入、旧调用方、以及"只想先备份账号"的
+/// 场景都走这条路径。要带探活请用 [`import_accounts_probed`]。
 pub fn import_accounts(text: &str, indexes: &[usize]) -> Result<ImportResult, String> {
     let mut accounts = account::load_accounts();
     let result = merge_import_records(&mut accounts, text, indexes)?;
+    account::save_accounts(&accounts).map_err(|e| format!("保存账号库失败：{e}"))?;
+    Ok(result)
+}
+
+// ---------------------------------------------------------------------------
+// Q25：导入前的只读探活
+//
+// 现象：导入 11 个账号后 11 秒内 4 个直接 `invalid_grant`——旧实现只做格式校验，
+// 已被服务端消耗/吊销的 token 照样写进账号库，失败要等下一次切换或续期才暴露。
+//
+// 三条硬约束（执行总纲附录 A 已拍板，不要自选）：
+//
+// 1. **只发一次请求、绝不触发续期**。这里刻意**不用** `credits::http::authenticated_post*`
+//    与 `official_usage::fetch_account_usage`：它们内部都会走 `ensure_fresh_token_with_trigger`
+//    并在 401 时调一次刷新接口。刷新本身就是一次轮换（会引爆 Q23/Q24 治的病），
+//    拿它当探活等于用一颗炸弹去测另一颗炸弹。因此这里自写最小请求：直接用
+//    `account::build_auth_headers` 构造 Bearer，配 `config::http_request_with_status` 发一次，
+//    只按**传输层状态码**判定结论，失败也不重试、不刷新。
+// 2. **结论只做标记与提示，不阻止导入**（已拍板）：用户可能只想先备份账号。废票由
+//    Q23/Q24 在刷新路径上拦住，不靠导入拦截。
+// 3. **网络失败按"未知"**：TLS/超时/DNS 失败都不能把一个可用账号标成失效。
+//
+// 判定口径：200 = 有效；401 = 失效（需重新登录）；403 = 未知（权限不足 ≠ 失效）；
+// 其它状态码 / 网络失败 / 超时 = 未知。
+//
+// 请求方法说明（与"只发一次 GET"的字面差异，已登记）：官方用量接口
+// `billing/meter/get-user-request-usage` 是 **POST 查询**接口（全仓既有取数路径
+// `official_usage` 也只用 POST）。对它发 GET 会拿到 405/404，探活结论会一律落成
+// "未知"，等于让这条止血措施失效——那比方法名不一致严重得多。所以这里用 POST +
+// 最小 body（`pageSize: 1`），**不变量仍是"每个账号只发一次、绝不刷新"**。
+// ---------------------------------------------------------------------------
+
+/// 探活结论：token 有效。
+pub const PROBE_STATUS_VALID: &str = "valid";
+/// 探活结论：服务端明确拒绝（401），账号需重新登录。
+pub const PROBE_STATUS_INVALID: &str = "invalid";
+/// 探活结论：无法判定（403 / 其它状态码 / 网络失败 / 超时 / 未探活）。
+pub const PROBE_STATUS_UNKNOWN: &str = "unknown";
+
+/// 探活并发上限（附录 A：请求节奏池默认 3）。
+const PROBE_CONCURRENCY: usize = 3;
+/// 单个账号探活的抖动下界（毫秒，附录 A：200–600ms）。
+const PROBE_JITTER_MIN_MS: u64 = 200;
+/// 单个账号探活的抖动上界（毫秒）。
+const PROBE_JITTER_MAX_MS: u64 = 600;
+/// 单个账号探活的超时：必须远小于全局 30s 客户端超时，一个慢账号不能拖住整批导入。
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 单账号探活结论。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ProbeOutcome {
+    /// `valid` / `invalid` / `unknown`（见 `PROBE_STATUS_*`）。
+    pub(super) status: &'static str,
+    /// 传输层状态码；未发出请求或网络失败时为 `None`。
+    pub(super) http_status: Option<u16>,
+    /// 可读原因（未知态必填，用于"为什么不判定"）。
+    pub(super) reason: Option<String>,
+}
+
+impl ProbeOutcome {
+    fn new(status: &'static str, http_status: Option<u16>, reason: Option<String>) -> Self {
+        Self {
+            status,
+            http_status,
+            reason,
+        }
+    }
+
+    /// 未发出请求（凭据不可用于探活）。
+    fn not_probed(reason: &str) -> Self {
+        Self::new(PROBE_STATUS_UNKNOWN, None, Some(reason.to_string()))
+    }
+
+    /// 已发出请求但无法判定。
+    fn unknown(http_status: Option<u16>, reason: String) -> Self {
+        Self::new(PROBE_STATUS_UNKNOWN, http_status, Some(reason))
+    }
+}
+
+/// 单测用：把探活目标 URL 指到本地桩（默认按档位走官方用量接口）。
+#[cfg(test)]
+static PROBE_URL_OVERRIDE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// 单测用：设置/清除探活 URL 覆盖。
+#[cfg(test)]
+pub(super) fn set_probe_url_override(url: Option<String>) {
+    // 仅测试夹具使用；中毒只可能来自用例 panic，可安全恢复。
+    *crate::modules::locks::recover(&PROBE_URL_OVERRIDE) = url;
+}
+
+/// 取本次探活的目标 URL。
+///
+/// 默认按档位选官方用量接口（与 `official_usage::official_usage_url_for` 同一对常量，
+/// 不在这里另写一份域名）。**不做路径候选回落**：探活只允许发一次请求，
+/// 404 也只落"未知"。
+fn probe_url(account: &Value) -> String {
+    #[cfg(test)]
+    if let Some(url) = crate::modules::locks::recover(&PROBE_URL_OVERRIDE).clone() {
+        return url;
+    }
+    match account::variant_of(account) {
+        crate::modules::variant::WbVariant::Cn => {
+            crate::modules::official_usage::OFFICIAL_USAGE_URL.to_string()
+        }
+        crate::modules::variant::WbVariant::Ai => {
+            crate::modules::official_usage::AI_OFFICIAL_USAGE_URL.to_string()
+        }
+    }
+}
+
+/// 从 URL 里取出 `scheme://host[:port]`，用作 `Origin` / `Referer`。
+///
+/// 必须跟着**本次请求的 host** 走：网关会校验 Origin 与 Host 的一致性，
+/// 国际版账号带上国内 Origin 会被直接拒（与 `credits::http::request_origin` 同口径）。
+fn origin_of(url: &str) -> &str {
+    let Some(scheme_end) = url.find("://") else {
+        return url;
+    };
+    let rest = &url[scheme_end + 3..];
+    match rest.find('/') {
+        Some(index) => &url[..scheme_end + 3 + index],
+        None => url,
+    }
+}
+
+/// 探活请求头：与 `credits::http::resource_auth_headers` 同一组（后者是 `pub(super)`，
+/// 跨模块取不到，这里按同一口径复制一份；改一处必须同步另一处）。
+///
+/// `Authorization` 由 `account::build_auth_headers` 产出；调用前必须确认
+/// access token 是**明文**——信封态会产出空 `Bearer`，那种请求必然 401，
+/// 会把"无法探活"误判成"已失效"。
+fn probe_headers(account: &Value, origin: &str) -> std::collections::HashMap<String, String> {
+    let mut headers = account::build_auth_headers(account);
+    headers.insert("X-Client-Platform".to_string(), "web".to_string());
+    headers.insert(
+        "Accept".to_string(),
+        "application/json, text/plain, */*".to_string(),
+    );
+    headers.insert("Origin".to_string(), origin.to_string());
+    headers.insert(
+        "Referer".to_string(),
+        format!("{origin}/profile/plans-usage"),
+    );
+    headers
+}
+
+/// 探活请求体：官方用量接口的最小查询（当天窗口、只取 1 条）。
+fn probe_body() -> Value {
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    json!({
+        "startTime": format!("{today} 00:00:00"),
+        "endTime": format!("{today} 23:59:59"),
+        "pageNum": 1,
+        "pageSize": 1,
+    })
+}
+
+/// 单次探活的抖动（200–600ms）：避免 N 个账号在同一毫秒打同一个网关。
+///
+/// 不引入 `rand` 依赖（新依赖要改 Cargo.lock，收益不抵成本）：纳秒位足以把同批请求
+/// 打散到毫秒级不同时刻，抖动本身只是"别撞一起"，不需要密码学随机。
+fn probe_jitter_ms() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let span = PROBE_JITTER_MAX_MS - PROBE_JITTER_MIN_MS + 1;
+    PROBE_JITTER_MIN_MS + nanos % span
+}
+
+/// 响应体里的业务码（`code` 或 `data.code`，数字或数字串）。
+fn probe_business_code(response: &Value) -> Option<i64> {
+    fn parse_code(value: &Value) -> Option<i64> {
+        value
+            .as_i64()
+            .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+    }
+    response
+        .get("code")
+        .and_then(parse_code)
+        .or_else(|| response.get("data")?.get("code").and_then(parse_code))
+}
+
+/// 状态码 + 响应体 → 探活结论。
+///
+/// 传输层状态码优先：网关的 401/403 是权威信号，响应体可能只是被净化的错误页。
+/// 2xx 时再看业务码兜底（部分网关先回 200 再在 body 里写 401）。
+pub(super) fn classify_probe(status: Option<u16>, response: &Value) -> ProbeOutcome {
+    match status {
+        None => ProbeOutcome::unknown(
+            None,
+            "网络失败或请求未完成，无法判定（未标记为失效）".to_string(),
+        ),
+        Some(401) => ProbeOutcome::new(
+            PROBE_STATUS_INVALID,
+            Some(401),
+            Some("服务端返回 401：凭据已被消耗或吊销，需重新登录".to_string()),
+        ),
+        Some(403) => ProbeOutcome::unknown(
+            Some(403),
+            "服务端返回 403（权限不足），不等于凭据失效".to_string(),
+        ),
+        Some(code) if (200..300).contains(&code) => match probe_business_code(response) {
+            Some(401) => ProbeOutcome::new(
+                PROBE_STATUS_INVALID,
+                Some(code),
+                Some("接口业务码 401：凭据已失效，需重新登录".to_string()),
+            ),
+            Some(403) => ProbeOutcome::unknown(
+                Some(code),
+                "接口业务码 403（权限不足），不等于凭据失效".to_string(),
+            ),
+            _ => ProbeOutcome::new(PROBE_STATUS_VALID, Some(code), None),
+        },
+        Some(code) => {
+            ProbeOutcome::unknown(Some(code), format!("接口返回 {code}，无法判定凭据是否有效"))
+        }
+    }
+}
+
+/// 探活单条导入记录：**最多发一次请求，绝不刷新、绝不重试**。
+async fn probe_record(record: &Value) -> ProbeOutcome {
+    // 凭据不可用于探活时一个字节都不发：信封态（`$wbEncrypted`）与第三方 `enc:v1:`
+    // 密文本机解不开，发出去只会得到"空 Bearer + 401"这种假结论。
+    let Some(token) = account::secret_value(record, "access_token") else {
+        return ProbeOutcome::not_probed("凭据缺失，无法探活（未标记为失效）");
+    };
+    if account::is_envelope_value(&token) {
+        return ProbeOutcome::not_probed("凭据为 WorkBuddy 加密信封，无法探活（未标记为失效）");
+    }
+    if is_foreign_ciphertext(&token) {
+        return ProbeOutcome::not_probed("凭据为第三方加密池密文，本机无法探活（未标记为失效）");
+    }
+
+    let url = probe_url(record);
+    let headers = probe_headers(record, origin_of(&url));
+
+    tokio::time::sleep(std::time::Duration::from_millis(probe_jitter_ms())).await;
+    let request = crate::modules::config::http_request_with_status(
+        &url,
+        "POST",
+        Some(probe_body()),
+        Some(&headers),
+    );
+    match tokio::time::timeout(PROBE_TIMEOUT, request).await {
+        Ok((response, status)) => classify_probe(status, &response),
+        Err(_) => ProbeOutcome::unknown(
+            None,
+            format!(
+                "探活超时（{}s），无法判定（未标记为失效）",
+                PROBE_TIMEOUT.as_secs()
+            ),
+        ),
+    }
+}
+
+/// 把一条探活结论投影成导入结果里的逐账号条目（脱敏：不含 token）。
+fn probe_value(index: usize, record: &Value, outcome: &ProbeOutcome) -> Value {
+    json!({
+        "index": index,
+        "accountId": account::get_str(record, "id"),
+        "uid": account::display_value(record, "uid"),
+        "nickname": account::display_value(record, "nickname"),
+        "email": account::display_value(record, "email"),
+        "status": outcome.status,
+        "httpStatus": outcome.http_status,
+        "reason": outcome.reason,
+    })
+}
+
+/// 并发（上限 [`PROBE_CONCURRENCY`]）探活选中记录，按 `indexes` 顺序返回逐账号条目。
+///
+/// 单个账号失败（网络 / 超时 / 异常状态码）只影响它自己那一条，不会中断其它账号，
+/// 也不会让整次导入失败。
+async fn probe_records(records: &[Value], indexes: &[usize]) -> Vec<Value> {
+    // 去重但保序：同一个索引被重复勾选时不该探两次（每次都是一次真实请求）。
+    let mut unique: Vec<usize> = Vec::with_capacity(indexes.len());
+    for &index in indexes {
+        if records.get(index).is_some() && !unique.contains(&index) {
+            unique.push(index);
+        }
+    }
+
+    let mut probes: Vec<Value> = Vec::with_capacity(unique.len());
+    // 用 `chunks` + `tokio::join!` 而不是 `spawn`：并发度固定为 3，不依赖调用方一定在
+    // tokio runtime 的 `spawn` 上下文里，也不引入 JoinSet 的错误分支。
+    for chunk in unique.chunks(PROBE_CONCURRENCY) {
+        match chunk {
+            [first] => {
+                let outcome = probe_record(&records[*first]).await;
+                probes.push(probe_value(*first, &records[*first], &outcome));
+            }
+            [first, second] => {
+                let (a, b) = tokio::join!(
+                    probe_record(&records[*first]),
+                    probe_record(&records[*second])
+                );
+                probes.push(probe_value(*first, &records[*first], &a));
+                probes.push(probe_value(*second, &records[*second], &b));
+            }
+            [first, second, third] => {
+                let (a, b, c) = tokio::join!(
+                    probe_record(&records[*first]),
+                    probe_record(&records[*second]),
+                    probe_record(&records[*third])
+                );
+                probes.push(probe_value(*first, &records[*first], &a));
+                probes.push(probe_value(*second, &records[*second], &b));
+                probes.push(probe_value(*third, &records[*third], &c));
+            }
+            // `PROBE_CONCURRENCY == 3` 且 `chunks` 的块长 ∈ 1..=3，其余分支不可达。
+            _ => {}
+        }
+    }
+    probes
+}
+
+/// 导入（带探活）：解析 → **先探活** → 合并 → 写回。
+///
+/// - `skip_probe = true` 时行为与改造前**逐字一致**（`import_accounts` 那条路径），
+///   离线导入、旧调用方都靠它；
+/// - 探活结论只进 `ImportResult::probes`，**不改变** imported / skipped / overwritten，
+///   也不会因为"已失效"就拒绝导入（已拍板：用户可能只想先备份）；
+/// - 探活在写账号库**之前**完成，所以"探活期间被用户关掉进程"不会留下半条账号。
+pub async fn import_accounts_probed(
+    text: &str,
+    indexes: &[usize],
+    skip_probe: bool,
+) -> Result<ImportResult, String> {
+    if skip_probe {
+        return import_accounts(text, indexes);
+    }
+    let records = parse_accounts_json(text)?;
+    let probes = probe_records(&records, indexes).await;
+    let mut accounts = account::load_accounts();
+    let mut result = merge_import_records(&mut accounts, text, indexes)?;
+    result.probes = probes;
     account::save_accounts(&accounts).map_err(|e| format!("保存账号库失败：{e}"))?;
     Ok(result)
 }

@@ -211,12 +211,44 @@ export interface ImportPreviewAccount {
   foreignEncrypted?: boolean;
 }
 
+/**
+ * 单个账号的导入探活结论（Q25）。
+ *
+ * - `valid`：只读接口返回 200，凭据可用；
+ * - `invalid`：返回 401，凭据已被消耗/吊销，**需要重新登录**；
+ * - `unknown`：403 / 其它状态码 / 网络失败 / 超时 / 未探活（信封凭据）——**不等于失效**。
+ */
+export type ImportProbeStatus = "valid" | "invalid" | "unknown";
+
+/** 导入结果里的逐账号探活条目（脱敏：不含 token）。 */
+export interface ImportProbeResult {
+  /** 文件内索引，与预览里的 `index` 同源。 */
+  index: number;
+  /** 账号 id（备份自带时才有）。 */
+  accountId: string | null;
+  uid: string | null;
+  nickname: string | null;
+  email: string | null;
+  status: ImportProbeStatus;
+  /** 传输层状态码；未发出请求或网络失败时为 null。 */
+  httpStatus: number | null;
+  /** 可读原因（`unknown` 时必填，说明为什么不判定）。 */
+  reason: string | null;
+}
+
 /** 导入结果计数。 */
 export interface ImportResult {
   ok: boolean;
   imported: number;
   skipped: number;
   overwritten: number;
+  /**
+   * 逐账号探活结论（Q25）。
+   *
+   * **可选**：跳过探活、加密导入或旧后端都不会带这个字段，缺失时按「未探活」处理，
+   * 不要当成「全部有效」。探活结论只做提示，不影响 `imported` / `skipped`。
+   */
+  probes?: ImportProbeResult[];
 }
 
 /**

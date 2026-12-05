@@ -131,14 +131,27 @@ pub fn preview_import_accounts(file_text: String) -> Result<Value, String> {
 }
 
 /// POST /api/import —— 按选中索引把账号导入账号库，返回导入/跳过/覆盖计数。
+///
+/// Q25：默认在写库**之前**对每个选中账号做一次只读探活（官方用量接口，只发一次请求、
+/// 绝不刷新），结论随 `probes` 逐账号返回；`skipProbe = true` 时行为与改造前逐字一致
+/// （离线导入）。探活失败/未知**不阻止导入**，也不改变三个计数。
+///
+/// 改成 `async` 是因为探活要发网络请求；命令名、路径与其余参数都不变。
 #[tauri::command]
-pub fn import_accounts(file_text: String, indexes: Vec<usize>) -> Result<Value, String> {
-    let result = export_import::import_accounts(&file_text, &indexes)?;
+pub async fn import_accounts(
+    file_text: String,
+    indexes: Vec<usize>,
+    skip_probe: Option<bool>,
+) -> Result<Value, String> {
+    let result =
+        export_import::import_accounts_probed(&file_text, &indexes, skip_probe.unwrap_or(false))
+            .await?;
     Ok(json!({
         "ok": true,
         "imported": result.imported,
         "skipped": result.skipped,
         "overwritten": result.overwritten,
+        "probes": result.probes,
     }))
 }
 
