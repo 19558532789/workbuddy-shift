@@ -34,14 +34,14 @@
 //! 原位重登只改本工具自己的账号库：不调用 `process::close_*`、不重启客户端、不写官方认证
 //! 文件。用户下次切到这个账号时，既有切号路径才会把凭据写进认证文件。
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::Path;
 
 use crate::modules::account::{
     account_meta, get_str, load_accounts_at, save_accounts_at, variant_of,
 };
 use crate::modules::auth_file;
-use crate::modules::config::accounts_file;
+use crate::modules::config::{accounts_file, now_ms};
 use crate::modules::refresh;
 
 /// 整代替换的凭据 / 官方资料字段：**取新登录结果里的值**（缺失则从记录里删掉）。
@@ -87,6 +87,20 @@ const CLEARED_FIELDS: [&str; 8] = [
     "refresh_failed_reason",
 ];
 
+/// 重登成功后写回的「最近一次成功续期时刻」字段名。
+///
+/// 与 `refresh::refresh_account_token` 的成功路径（`refresh.rs` 里 `account["refreshedAt"]
+/// = json!(now_ms())`）**同一语义**：本工具最后一次拿到可用凭据的时刻。
+///
+/// # 为什么必须在这里也写一次（Q27）
+///
+/// 以前只清 `needs_relogin*`、不动 `refreshedAt`，于是刚重登完的账号在卡片上被算成
+/// 「已 66 小时未续期」（甚至更久）——徽标按旧时间戳走，用户看到的是「我明明刚登录过」。
+/// 他唯一的出路是再点一次「刷新全部账号积分并签到」：那条路径真的续期一次、顺带把
+/// 时间戳推到当下，于是看起来「点一下才好」。重登本身就是比续期更强的事件（换了一整代
+/// 凭据），时间戳必须跟着走。
+const REFRESHED_AT_FIELD: &str = "refreshedAt";
+
 /// 原位重登的写回：校验 UID / 档位后，用 `collected` 的凭据替换 `target_account_id`
 /// 这条记录，返回更新后的账号元信息。
 ///
@@ -117,6 +131,16 @@ fn apply_relogin_at(
     target_account_id: &str,
     collected: &Value,
 ) -> Result<Value, String> {
+    apply_relogin_at_with_now(accounts_path, target_account_id, collected, now_ms())
+}
+
+/// [`apply_relogin_at`] + 可注入的「当前时刻」（单测钉住写回的 `refreshedAt`）。
+fn apply_relogin_at_with_now(
+    accounts_path: &Path,
+    target_account_id: &str,
+    collected: &Value,
+    refreshed_at: i64,
+) -> Result<Value, String> {
     let collected_uid = get_str(collected, "uid")
         .ok_or_else(|| "登录结果里没有账号 UID，无法确认是同一个账号，未覆盖".to_string())?;
     let mut accounts = load_accounts_at(accounts_path);
@@ -131,7 +155,7 @@ fn apply_relogin_at(
     let target = accounts[index].clone();
     verify_same_account(&target, collected, &collected_uid)?;
 
-    let next = build_relogin_record(&target, collected)?;
+    let next = build_relogin_record(&target, collected, refreshed_at)?;
     accounts[index] = next.clone();
     save_accounts_at(accounts_path, &accounts)
         .map_err(|error| format!("新凭据写入账号库失败：{error}"))?;
@@ -169,12 +193,20 @@ fn verify_same_account(
     Ok(())
 }
 
-/// 用新登录结果构造写回记录：**以目标记录为基底**，只替换凭据与官方资料，清认证标记。
+/// 用新登录结果构造写回记录：**以目标记录为基底**，只替换凭据与官方资料，清认证标记，
+/// 并把 `refreshedAt` 推到本次登录时刻。
 ///
 /// 以目标记录为基底（而不是用 `collected` 重建）是有意的：本地字段（备注 / 标记 /
 /// 最近切换 / 显示偏好）不在 `collected` 里，重建等于把它们全冲掉——这正是
 /// `LOCAL_ACCOUNT_FIELDS` 要防的那类事故。
-fn build_relogin_record(target: &Value, collected: &Value) -> Result<Value, String> {
+///
+/// `refreshed_at` 由调用方给（生产路径是 [`now_ms`]）：写盘记录与返回给前端的 meta 必须是
+/// **同一个**时刻，卡片上的「已 N 小时未续期」才不会再按上一代凭据的旧时间戳计算。
+fn build_relogin_record(
+    target: &Value,
+    collected: &Value,
+    refreshed_at: i64,
+) -> Result<Value, String> {
     let mut next = target.clone();
     let object = next
         .as_object_mut()
@@ -204,6 +236,8 @@ fn build_relogin_record(target: &Value, collected: &Value) -> Result<Value, Stri
     for key in CLEARED_FIELDS {
         object.remove(key);
     }
+    // 最后写：即使目标记录里有旧的 `refreshedAt`，也必须被本次登录时刻覆盖（见常量注释）。
+    object.insert(REFRESHED_AT_FIELD.to_string(), json!(refreshed_at));
     Ok(next)
 }
 
