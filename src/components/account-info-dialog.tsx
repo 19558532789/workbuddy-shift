@@ -244,13 +244,13 @@ export function AccountInfoDialog({
         弹窗最多占 85vh，中间内容区自己滚动：头部与「保存/取消」始终在视野内，
         375×667 的小屏也不会把主操作挤出屏幕（Q10 / Q18 的共同风险项）。
       */}
-      <DialogContent className="max-h-[85vh] sm:max-w-md">
+      <DialogContent className="flex max-h-[85vh] min-w-0 flex-col overflow-hidden sm:max-w-md">
         <DialogHeader>
           <DialogTitle>账号信息</DialogTitle>
           <DialogDescription>备注与显示字段仅保存在本机。</DialogDescription>
         </DialogHeader>
 
-        <div className="min-h-0 space-y-4 overflow-y-auto pr-1">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
           {/* 基本信息：身份区与卡片同一视觉语言。 */}
           <div className="flex items-center gap-3">
             <div

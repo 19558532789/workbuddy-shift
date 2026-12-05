@@ -85,7 +85,7 @@ export function AccountCard(props: AccountCardProps) {
           }
         />
         {props.decryptWriteHint ? (
-          <div className={compact ? "px-3.5 pb-3" : "px-5 pb-3"}>{props.decryptWriteHint}</div>
+          <div className={compact ? "px-3.5 pb-3 pt-2" : "px-5 pb-3 pt-1"}>{props.decryptWriteHint}</div>
         ) : null}
         <AccountCreditSection
           account={account}
