@@ -121,7 +121,6 @@ pub fn group_structure_fingerprint(group: &LinkGroup) -> String {
     to_hex(&hasher.finalize())
 }
 
-
 /// 凭据 id 必须是本模块生成的 UUID：拒绝路径穿越等构造值。
 pub fn valid_preview_id(preview_id: &str) -> bool {
     uuid::Uuid::parse_str(preview_id.trim()).is_ok()

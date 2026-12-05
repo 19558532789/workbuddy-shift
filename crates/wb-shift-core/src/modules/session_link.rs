@@ -91,8 +91,8 @@ pub(crate) use operation_log::{
 // 锁语义（try_lock + Busy/Unavailable 分类 + Drop 释放）仍只有本模块一份实现。
 pub use operation_log::{try_lock_file, FileLock, LockError};
 pub(crate) use preview::{
-    group_structure_fingerprint, load_preview_token, save_preview_token, verify_preview, PreviewBinding,
-    PreviewMemberBinding,
+    group_structure_fingerprint, load_preview_token, save_preview_token, verify_preview,
+    PreviewBinding, PreviewMemberBinding,
 };
 // 旧公开路径：其它模块的单测仍按 `session_link::X` 取该常量（生产路径不直接使用）。
 pub use preview::PREVIEW_TOKEN_VERSION;
