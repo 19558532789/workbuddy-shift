@@ -16,11 +16,11 @@
     "scripts"
   ],
   "optionalDependencies": {
-    "workbuddy-shift-darwin-arm64": "0.8.0",
-    "workbuddy-shift-darwin-x64": "0.8.0",
-    "workbuddy-shift-win32-x64": "0.8.0",
-    "workbuddy-shift-linux-x64": "0.8.0",
-    "workbuddy-shift-linux-arm64": "0.8.0"
+    "workbuddy-shift-darwin-arm64": "0.8.1",
+    "workbuddy-shift-darwin-x64": "0.8.1",
+    "workbuddy-shift-win32-x64": "0.8.1",
+    "workbuddy-shift-linux-x64": "0.8.1",
+    "workbuddy-shift-linux-arm64": "0.8.1"
   },
   "scripts": {
     "postinstall": "node scripts/install.js"
