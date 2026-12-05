@@ -42,10 +42,19 @@ export default function AccountsPage() {
   /**
    * 有没有「真的能跑」的国际版账号：决定每日活跃的按钮 / 确认框 / 结果面板是否出现。
    *
-   * 判据见 `dailyActivityVisible`：国际版档位启用 **且** 库里有凭据可用的国际版账号。
-   * 只看 `page.accounts` 不够——账号库是全量的，关掉国际版开关后账号仍在库里。
+   * 判据见 `dailyActivityVisible`：**当前档位是国际版**（`page.effectiveVariant`）**且** 国际版
+   * 档位启用 **且** 库里有凭据可用的国际版账号。注意别传错：
+   * - 传 `page.effectiveVariant`（当前选中的档位），不是 `page.availableVariants`（哪些档位被启用）——
+   *   后者会让国内版界面也显示按钮（Q11）；
+   * - 第一个参数仍要 `page.accounts`（全量库）：结果面板按 `accountId` 在全库里查显示名。
+   *
+   * 按钮、确认框、结果面板三处共用这一个布尔值，不允许出现「按钮藏了但面板还在」。
    */
-  const dailyActivityAvailable = dailyActivityVisible(page.accounts, page.availableVariants);
+  const dailyActivityAvailable = dailyActivityVisible(
+    page.accounts,
+    page.availableVariants,
+    page.effectiveVariant,
+  );
 
   return (
     <div className="mx-auto w-full max-w-[1180px] px-6 py-8 sm:px-8 sm:py-9">
@@ -121,7 +130,11 @@ export default function AccountsPage() {
               dailyActivityDisabled={page.accounts.length === 0}
               onRunDailyActivity={dailyActivity.request}
             />
-            {/* 没有可跑账号时按钮已不渲染：确认框与结果面板一并收掉，避免残留空面板。 */}
+            {/*
+              没有可跑账号、或当前不在国际版界面时按钮已不渲染：确认框与结果面板用同一个
+              `dailyActivityAvailable` 一并收掉，避免「按钮藏了但面板还挂在页面上」。
+              任务进行中切到国内版只是**隐藏**这一块，不取消后台任务；切回国际版时结果仍在。
+            */}
             {dailyActivityAvailable && (
               <DailyActivityPanel accounts={page.accounts} controller={dailyActivity} />
             )}
