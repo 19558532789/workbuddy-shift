@@ -151,4 +151,9 @@ mod tests {
     include!("tests/failure.rs");
     include!("tests/missing_credentials.rs");
     include!("tests/unauthorized_refresh.rs");
+    // QA 独立验收（断路器 A/B/C + 三条防误伤边界）；依赖 `failure.rs` 里的
+    // `CreditsSandboxHome` / `CreditsApiBaseGuard`，因此必须排在它之后。
+    include!("tests/qa_brake_support.rs");
+    include!("tests/qa_brake_acceptance.rs");
+    include!("tests/qa_brake_boundaries.rs");
 }
