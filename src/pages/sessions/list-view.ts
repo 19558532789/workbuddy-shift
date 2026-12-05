@@ -1,6 +1,12 @@
 import type { SessionGroupClient, SessionGroupSummary } from "@/lib/types";
 
-import { PAGE_SIZE, PAGINATION_HIDE_MAX, PROJECT_SECTIONS_PER_PAGE } from "./constants";
+import {
+  DEFAULT_SESSION_PAGE_SIZE,
+  PAGE_SIZE,
+  PAGINATION_HIDE_MAX,
+  PROJECT_SECTIONS_PER_PAGE,
+  type SessionPageSize,
+} from "./constants";
 
 /** 列表的呈现方式：平铺（默认）或按项目折叠成节。 */
 export type SessionGroupMode = "none" | "project";
@@ -96,24 +102,46 @@ export interface ListPage {
 }
 
 /**
+ * 每页条数 → 分组模式下一屏放几个「项目节」。
+ *
+ * 默认 8 条对应 4 节（`PROJECT_SECTIONS_PER_PAGE`，1440 宽两列正好 8 张卡）。
+ * 用户把每页改成 16 / 24 条时按同一比例放大（8→4、16→8、24→12），
+ * 这样「每页条数」一个旋钮同时管平铺与分组两种模式，不需要第二个设置项。
+ *
+ * `"all"` 返回节总数（由调用方传入当前节数），等价于「不分页」。
+ */
+export function sectionsPerPage(pageSize: SessionPageSize, sectionCount: number): number {
+  if (pageSize === "all") return Math.max(1, sectionCount);
+  // `PAGE_SIZE` 是「原写死的 8 条」，用它当比例基数与 `PROJECT_SECTIONS_PER_PAGE` 配对。
+  const ratio = pageSize / PAGE_SIZE;
+  return Math.max(1, Math.round(PROJECT_SECTIONS_PER_PAGE * ratio));
+}
+
+/**
  * 按当前模式切出一页。
  *
  * 两种模式的分页单位不同：
- * - 平铺：按**条目**分页，每页 `PAGE_SIZE` 个；
- * - 分组：按**节**分页，每页 `PROJECT_SECTIONS_PER_PAGE` 节、节内条目全给。
+ * - 平铺：按**条目**分页，每页 `pageSize` 个（`"all"` = 不分页）；
+ * - 分组：按**节**分页，每页 [`sectionsPerPage`] 节、节内条目全给。
  *   这样同一项目永远落在同一页的同一节里，节头的「N 个会话」始终是该项目的全部会话数。
  *
  * 分页条的显隐也在这里定：平铺沿用「条目太少就不显示」的老规则（`PAGINATION_HIDE_MAX`），
  * 分组则只有真的不止一页时才显示（否则会出现一个只能点「1」的分页条）。
+ * 选「全部」时永远不显示分页条——页面上没有第二页可翻。
  */
 export function paginateList(
   filteredGroups: SessionGroupSummary[],
   sections: SessionGroupSection[],
   grouped: boolean,
   page: number,
+  pageSize: SessionPageSize = DEFAULT_SESSION_PAGE_SIZE,
 ): ListPage {
   const unitCount = grouped ? sections.length : filteredGroups.length;
-  const unitSize = grouped ? PROJECT_SECTIONS_PER_PAGE : PAGE_SIZE;
+  const unitSize = grouped
+    ? sectionsPerPage(pageSize, sections.length)
+    : pageSize === "all"
+      ? Math.max(1, unitCount)
+      : pageSize;
   const pageCount = Math.max(1, Math.ceil(unitCount / unitSize));
   const currentPage = Math.min(Math.max(1, Math.trunc(page) || 1), pageCount);
   const pageStart = (currentPage - 1) * unitSize;
@@ -121,6 +149,8 @@ export function paginateList(
   const visibleGroups = grouped
     ? visibleSections.flatMap((section) => section.groups)
     : filteredGroups.slice(pageStart, pageStart + unitSize);
-  const showPagination = grouped ? pageCount > 1 : unitCount > PAGINATION_HIDE_MAX;
+  const showPagination = grouped
+    ? pageCount > 1 && pageSize !== "all"
+    : pageSize !== "all" && unitCount > PAGINATION_HIDE_MAX;
   return { pageCount, currentPage, visibleGroups, visibleSections, showPagination };
 }
