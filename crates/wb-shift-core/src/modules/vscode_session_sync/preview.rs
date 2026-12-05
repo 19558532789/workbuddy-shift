@@ -208,7 +208,7 @@ pub(super) fn live_preview_binding(
     PreviewBinding {
         variant: group.variant,
         group_id: group.id.clone(),
-        group_fingerprint: session_link::group_fingerprint(group),
+        group_fingerprint: session_link::group_structure_fingerprint(group),
         source: member_binding(source_member, source_content),
         target: member_binding(target_member, target_content),
         baseline_ref: session_link::find_pair_base(
