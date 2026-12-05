@@ -60,9 +60,9 @@ pub use client_paths::{
     valid_manual_client_path, validate_client_path, ClientPathVerdict, ClientSlot,
 };
 pub(crate) use client_paths::mutable_client_path;
-// 下面几个只在 `client_paths` 自己的单测里用；与其它配置模块一样，用 `allow(unused_imports)`
-// 把它们留在同一处导出，避免测试模块反过来逐条写 `super::configs::client_paths::…` 长路径。
-#[allow(unused_imports)]
+// 下面几个只在 `client_paths` 自己的单测里用：用 `#[cfg(test)]` 收口，
+// 不新增任何 lint 抑制（AGENTS 第 9 节）。
+#[cfg(test)]
 pub(crate) use client_paths::{
     classify_client_path, is_absolute_client_path, is_app_bundle_path, resolve_client_paths_json,
     save_client_path_at,
