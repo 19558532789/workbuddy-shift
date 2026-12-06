@@ -6,7 +6,9 @@ use super::AppStatus;
 use serde_json::json;
 use serde_json::Value;
 use wb_shift_core::modules::variant::WbVariant;
-use wb_shift_core::modules::{account, auth_file, config, export_import, oauth, process, update};
+use wb_shift_core::modules::{
+    account, auth_file, config, export_import, oauth, process, refresh_activity, update,
+};
 
 /// GET /api/status —— WorkBuddy 运行状态 + 当前账号。
 ///
@@ -47,12 +49,13 @@ fn build_app_status(variant: WbVariant) -> AppStatus {
 /// GET /api/accounts —— 账号列表（account_meta，不含 token）。
 ///
 /// 返回全部档位的账号；每行 meta 自带 `variant`，由前端按当前档位过滤。
+///
+/// 与 HTTP 宿主共用 `refresh_activity::account_metas_with_last_checked`：比 `account_meta`
+/// 多一个 `lastCheckedAt`（最近一次真正检查的时刻，来自只读审计聚合）。两个宿主必须同源，
+/// 否则 WebUI 与桌面端会看到不一样的「最近检查」。
 #[tauri::command]
 pub fn get_accounts() -> Value {
-    let metas: Vec<Value> = account::load_accounts()
-        .iter()
-        .map(account::account_meta)
-        .collect();
+    let metas = refresh_activity::account_metas_with_last_checked();
     json!({ "accounts": metas })
 }
 

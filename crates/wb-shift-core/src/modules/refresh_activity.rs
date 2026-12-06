@@ -20,10 +20,12 @@
 //!   「从未」在数据上无法区分（环形日志会裁掉旧行），所以前端只能显示「无记录」。
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use crate::modules::account::{accounts_file_in, load_accounts_at};
+use crate::modules::account::{account_meta, accounts_file_in, load_accounts_at};
 use crate::modules::config::store_dir;
 use crate::modules::refresh_audit::REFRESH_AUDIT_FILE_NAME;
 
@@ -135,6 +137,66 @@ pub(crate) fn snapshot_at(root: &Path) -> RefreshActivitySnapshot {
         })
         .collect();
     RefreshActivitySnapshot { accounts }
+}
+
+/// 账号列表端点用：账号 meta + `lastCheckedAt`（最近一次**真正检查**的时刻）。
+///
+/// # 为什么从审计日志派生，而不是在账号库里加字段
+///
+/// 「检查过」这件事本来就会落一行 `refresh-audit.jsonl`（refreshed / revoked /
+/// skipped_envelope / 失败…），所以读侧直接取最新一行的 `ts` 即可，**不需要新的写盘**：
+/// 加字段意味着每次检查都要 upsert 账号库，而信封 / 已吊销 / 客户端在用这几条路径
+/// 刻意「不 upsert、不改库」（见 `refresh.rs` 文件头），在那里补写会破坏这条不变量，
+/// 也会给凭据写入引入新的并发写者。
+///
+/// # 语义边界（与 `refresh.rs` 的跳过分支对齐）
+///
+/// - 只有真正走到结论的检查才有审计行；被 `keepalive_skip_reason` 挡掉（未到期 /
+///   分片未命中 / 已排除）的账号不会刷新时间——那本来就不是「检查过凭据」；
+/// - 审计是 500 行环形，老行被裁掉后对应账号不再有记录 → 不下发该键，前端退回
+///   「续期时间未知」，**不编造**时间。
+pub fn account_metas_with_last_checked() -> Vec<Value> {
+    metas_with_last_checked_at(&store_dir())
+}
+
+/// 可注入存储根的实现（单测用临时目录，绝不读写真实账号库）。
+pub(crate) fn metas_with_last_checked_at(root: &Path) -> Vec<Value> {
+    let checked = last_checked_by_id_at(root);
+    load_accounts_at(&accounts_file_in(root))
+        .iter()
+        .map(|account| {
+            let mut meta = account_meta(account);
+            let at = account
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| checked.get(id));
+            if let Some(at) = at {
+                meta["lastCheckedAt"] = json!(at);
+            }
+            meta
+        })
+        .collect()
+}
+
+/// 「账号 id → 最近一次手动 / 后台检查时刻」；没有记录的账号不在表里。
+///
+/// 按 **id** 而不是按账号序号对齐：总览页那条链路按 1-based 序号聚合（审计行自带序号），
+/// 但账号库条目可能没有 `id`（`snapshot_at` 会把它们过滤掉），一旦过滤，序号就会错位。
+/// 列表端点要贴到具体的卡片上，错位等于把 A 的检查时间挂到 B 上，所以这里走 id。
+pub(crate) fn last_checked_by_id_at(root: &Path) -> HashMap<String, i64> {
+    let snapshot = snapshot_at(root);
+    let mut checked = HashMap::new();
+    for account in snapshot.accounts {
+        let latest = [account.last_manual.as_ref(), account.last_auto.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.at)
+            .max();
+        if let Some(at) = latest {
+            checked.insert(account.account_id, at);
+        }
+    }
+    checked
 }
 
 /// 审计行里本模块关心的字段；其余字段（jti、elapsedMs、hop）不读。
@@ -355,6 +417,65 @@ mod tests {
             reason, "临时失败（HTTP 503）",
             "审计行的 httpStatus 必须被读进原因（camelCase）"
         );
+    }
+
+    /// `lastCheckedAt` 取 manual / auto 里**较新**的一条，并按账号 id 贴回对应 meta。
+    ///
+    /// 现场（2026-12-06）：信封账号没有 `expiresAt`，`refreshedAt` 也从不推进，卡片只能显示
+    /// 「续期时间未知」。有了这条时间戳，卡片才能说「最近检查：N 小时前」而不是一片空白。
+    #[test]
+    fn metas_carry_last_checked_at_from_the_newest_audit_row() {
+        let root = temp_root("last-checked");
+        write_accounts(&root, &["acc-a", "acc-b"]);
+        write_audit(
+            &root,
+            &[
+                row(1_000, 1, "keepalive", "skipped_envelope"),
+                row(2_000, 1, "keepalive", "skipped_envelope"),
+                row(1_500, 2, "manual", "refreshed"),
+                row(3_000, 2, "keepalive", "revoked"),
+            ],
+        );
+
+        let metas = metas_with_last_checked_at(&root);
+        assert_eq!(metas.len(), 2);
+        assert_eq!(metas[0]["lastCheckedAt"], json!(2_000), "取较新的一条");
+        assert_eq!(
+            metas[1]["lastCheckedAt"],
+            json!(3_000),
+            "manual 更旧也要被覆盖"
+        );
+        // 原有 meta 字段必须还在：这条改动是加法式的。
+        assert_eq!(metas[0]["id"], json!("acc-a"));
+        assert_eq!(metas[1]["id"], json!("acc-b"));
+    }
+
+    /// 审计里没有该账号（新账号 / 被 500 行环形裁掉）→ **不下发** `lastCheckedAt`。
+    ///
+    /// 前端据此退回「续期时间未知」；下发 `0` 或 `null` 都会被误读成「很久以前检查过」。
+    #[test]
+    fn metas_omit_last_checked_at_when_audit_has_no_row() {
+        let root = temp_root("last-checked-missing");
+        write_accounts(&root, &["acc-a", "acc-b"]);
+        write_audit(&root, &[row(1_000, 1, "keepalive", "refreshed")]);
+
+        let metas = metas_with_last_checked_at(&root);
+        assert_eq!(metas[0]["lastCheckedAt"], json!(1_000));
+        assert!(
+            metas[1].get("lastCheckedAt").is_none(),
+            "没有审计行时不能凭空给时间：{metas:?}"
+        );
+    }
+
+    /// 非 manual / keepalive 的 trigger（积分、签到…）不算「检查凭据」。
+    #[test]
+    fn metas_ignore_non_credential_triggers() {
+        let root = temp_root("last-checked-trigger");
+        write_accounts(&root, &["acc-a"]);
+        write_audit(&root, &[row(1_000, 1, "credits", "refreshed")]);
+
+        let metas = metas_with_last_checked_at(&root);
+        assert!(metas[0].get("lastCheckedAt").is_none(), "{metas:?}");
     }
 
     #[test]

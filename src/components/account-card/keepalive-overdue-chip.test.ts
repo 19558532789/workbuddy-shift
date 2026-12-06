@@ -9,7 +9,11 @@ import { describe, expect, it } from "vitest";
 
 import type { AccountMeta, CheckinConfig } from "@/lib/types";
 
-import { KEEPALIVE_OVERDUE_HINT, keepaliveOverdueChip } from "./keepalive-overdue-chip";
+import {
+  KEEPALIVE_LAST_CHECKED_HINT,
+  KEEPALIVE_OVERDUE_HINT,
+  keepaliveOverdueChip,
+} from "./keepalive-overdue-chip";
 
 const NOW = 1_800_000_000_000;
 const HOUR = 3_600_000;
@@ -184,6 +188,47 @@ describe("keepaliveOverdueChip 退化判据（expiresAt 缺失）", () => {
     );
     expect(chip).toMatchObject({ label: "续期时间未知", level: "warning" });
     expect(chip?.label).not.toMatch(/408|小时未续期/);
+  });
+
+  it("says when the account was last checked instead of a bare unknown", () => {
+    // 现场（2026-12-06）：信封账号没有 expiresAt，refreshedAt 永远为空，但后台每 15 分钟
+    // 都会检查它一次。旧文案只说「续期时间未知」，用户看不出后台还在不在管这个号。
+    const chip = keepaliveOverdueChip(
+      account({ refreshedAt: null, lastCheckedAt: NOW - 3 * HOUR }),
+      config(),
+      NOW,
+    );
+    expect(chip).toEqual({
+      label: "最近检查：3 小时前",
+      hint: KEEPALIVE_LAST_CHECKED_HINT,
+      level: "warning",
+      criterion: "idle",
+    });
+  });
+
+  it("formats the last-check age in minutes, hours and days", () => {
+    const label = (offsetMs: number) =>
+      keepaliveOverdueChip(
+        account({ refreshedAt: null, lastCheckedAt: NOW - offsetMs }),
+        config(),
+        NOW,
+      )?.label;
+    expect(label(30_000)).toBe("最近检查：刚刚");
+    expect(label(5 * 60_000)).toBe("最近检查：5 分钟前");
+    expect(label(47 * HOUR)).toBe("最近检查：47 小时前");
+    expect(label(50 * HOUR)).toBe("最近检查：2 天前");
+    // 时间戳在未来（时钟回拨）：压成「刚刚」，不出现负数。
+    expect(label(-2 * HOUR)).toBe("最近检查：刚刚");
+  });
+
+  it("prefers the renewal timestamp over the check timestamp", () => {
+    // refreshedAt 可用时它才是「闲置多久」的正解，不能被检查时间顶替。
+    const chip = keepaliveOverdueChip(
+      account({ refreshedAt: NOW - 6 * HOUR, lastCheckedAt: NOW - HOUR }),
+      config({ keepalive_max_idle_hours: 1 }),
+      NOW,
+    );
+    expect(chip?.label).toBe("已 6 小时未续期");
   });
 
   it("does not fall back when only-when-due is on", () => {

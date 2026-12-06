@@ -96,6 +96,17 @@ export interface AccountMeta {
   refreshExpiresAt: number | null;
   refreshedAt: number | null;
   createdAt: number | null;
+  /**
+   * 最近一次**真正检查**这个账号的时刻（epoch 毫秒，来自只读的续期审计聚合）。
+   *
+   * 用途：信封 / 已吊销这类账号既没有 `expiresAt`、`refreshedAt` 也从不推进，卡片上只剩
+   * 「续期时间未知」这一句废话。有了它就能说「最近检查：N 小时前」——用户至少知道后台
+   * 还在看这个账号，只是没得出可续期的结论。
+   *
+   * **可选**：旧后端、审计被 500 行环形裁掉、或该账号从未被检查过时都不下发。缺省不等于
+   * 「刚检查过」，只等于「不知道」，卡片必须退回「续期时间未知」，不能编造时间。
+   */
+  lastCheckedAt?: number | null;
   needsRelogin: boolean;
   needsReloginReason: string | null;
   /**

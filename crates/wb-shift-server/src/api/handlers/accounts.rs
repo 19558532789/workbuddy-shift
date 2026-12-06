@@ -42,13 +42,14 @@ pub(crate) async fn api_status(RawQuery(query): RawQuery) -> Response {
 }
 
 /// GET /api/accounts —— 返回全部档位的账号，`current` 取请求档位的登录态。
+///
+/// meta 由 `refresh_activity::account_metas_with_last_checked` 产出：比 `account_meta` 多一个
+/// `lastCheckedAt`（最近一次真正检查的时刻，来自只读审计聚合）。列表端点每次请求只读一次
+/// `refresh-audit.jsonl`，不写盘。
 pub(crate) async fn api_accounts(RawQuery(query): RawQuery) -> Response {
     let variant = query_variant(query.as_deref());
     json_ok(json!({
-        "accounts": account::load_accounts()
-            .iter()
-            .map(account::account_meta)
-            .collect::<Vec<_>>(),
+        "accounts": refresh_activity::account_metas_with_last_checked(),
         "current": auth_file::read_auth_file(variant)
             .and_then(|a| a.get("account").and_then(|x| x.get("uid")).and_then(|x| x.as_str()).map(String::from)),
         "variant": variant.as_str(),
