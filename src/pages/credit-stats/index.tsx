@@ -23,8 +23,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { DemoAction } from "@/components/demo-action";
 import { ExportMenu } from "@/components/export-menu";
-import { InfoHint } from "@/components/info-hint";
 import { OAuthLoginDialog } from "@/components/oauth-login-dialog";
+import { StatsCaliberLine } from "@/components/stats-caliber-line";
 import { StatsRangeControl } from "@/components/stats-range";
 import * as api from "@/lib/api";
 import { formatAmount, formatDateTime } from "@/lib/format";
@@ -713,6 +713,28 @@ export default function CreditStatsPage() {
 
   const coverageHint = consumption?.absenceReason ?? null;
   const officialRangeText = official ? `${official.rangeStart} ~ ${official.rangeEnd}` : "";
+  /**
+   * 页头那行的动态口径串：账本优先，其次明细汇总，最后官方 / 本地观察。
+   *
+   * 抽成变量（而不是写在 JSX 里）是为了让页头那行能**无条件渲染**：`stats === null`
+   * （首屏加载中 / 取数失败）时这一串没有内容，由 `StatsCaliberLine` 退回兜底标签
+   * 「口径说明」；而「本月退化成近 30 天」「本次取数耗时」两条诊断仍然点得开——失败态
+   * 恰恰最需要看耗时，原先整行挂在 `stats` 上，一失败连诊断也一起消失了。
+   *
+   * 位置在 `officialRangeText` 之后：口径串要用它拼「官方口径：…」，提前声明会读到未初始化。
+   */
+  const caliberText: string | null = stats
+    ? ledgerCaliber ??
+      (clientDetail
+        ? `据明细汇总（${CLIENT_VIEW_LABELS[clientView]}）· ${clientDetail.records} 条 · ${
+            clientDetail.truncated ? "部分截断（数字为下限）" : "未截断"
+          }${rangeFallbackText ? ` · ${rangeFallbackText}` : ""}`
+        : official
+          ? `官方口径：${officialRangeText} · 明细上限 ${official.detailLimitPerAccount} 条/账号${
+              rangeFallbackText ? ` · ${rangeFallbackText}` : ""
+            }`
+          : `本地观察口径：${localCoverageText(coverage)}`)
+    : null;
   // 失败原因取**未过滤**的官方响应：档位过滤会按 accountId 收紧 `errors`，
   // 而归一化出来的「整页不可用」没有任何账号行，过滤后会把原因一起丢掉。
   const failureSource = stats?.officialUsage ?? officialUsage;
@@ -754,29 +776,16 @@ export default function CreditStatsPage() {
             {formatDateTime(updatedAt ?? undefined)}
           </p>
           {/*
-            页头只有这一行 11px 灰字：动态口径摘要 + 「口径说明」入口。
+            页头只有这一行 11px 灰字：动态口径摘要 + 「口径说明」入口（`StatsCaliberLine`）。
             静态解释、月份退化说明、三段取数耗时都在浮层里，避免首屏被解释性文字占满。
+
+            这一行**不依赖 `stats`**：浮层与静态口径都跟取数结果无关。本页页头没有骨架屏分支
+            （骨架只在页体，见下面的 `loading && !stats`），所以首屏加载中 / 取数失败时它确实
+            照常渲染、照常点得开——失败态最需要看的就是耗时与月份退化说明；原先整行挂在
+            `stats` 上，一失败连诊断也一起消失。没有动态口径可写时由组件退回兜底标签，
+            避免页头出现「没有任何上下文的孤立图标」。
           */}
-          {stats ? (
-            <p className="mt-1 flex max-w-2xl flex-wrap items-center gap-x-1.5 text-[11px] leading-5 text-muted-foreground">
-              <span>
-                {ledgerCaliber ??
-                  (clientDetail
-                    ? `据明细汇总（${CLIENT_VIEW_LABELS[clientView]}）· ${clientDetail.records} 条 · ${
-                        clientDetail.truncated ? "部分截断（数字为下限）" : "未截断"
-                      }${rangeFallbackText ? ` · ${rangeFallbackText}` : ""}`
-                    : official
-                      ? `官方口径：${officialRangeText} · 明细上限 ${official.detailLimitPerAccount} 条/账号${
-                          rangeFallbackText ? ` · ${rangeFallbackText}` : ""
-                        }`
-                      : `本地观察口径：${localCoverageText(coverage)}`)}
-              </span>
-              <InfoHint
-                label="统计口径说明"
-                lines={[...CALIBER_NOTES, monthNote, timingNote]}
-              />
-            </p>
-          ) : null}
+          <StatsCaliberLine text={caliberText} lines={[...CALIBER_NOTES, monthNote, timingNote]} />
         </div>
         <div className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2">
           <StatsRangeControl

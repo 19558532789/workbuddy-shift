@@ -4,9 +4,11 @@ import { describe, expect, it } from "vitest";
  * 积分页的**源码级回归锁**。
  *
  * 为什么不是渲染测试：本仓 vitest 是 `environment: "node"`、`include: ["src/**\*.test.ts"]`，
- * 没有 jsdom / happy-dom / @testing-library，`CreditStatsPage`（含 store、effect、Radix
- * 弹窗）无法在这里挂载。真正能跑的断言只有「纯逻辑」与「源码形状」，这一组锁的是两条
- * **已经发生过**的回归，字符串级断言足够稳定（要么在、要么不在）。
+ * 没有 jsdom / happy-dom / @testing-library。整页渲染技术上可以做（外层套 `TooltipProvider`
+ * 就能 `renderToStaticMarkup` 成功），但很脆——`CreditStatsPage` 依赖 zustand store 与多个
+ * effect，渲染结果随数据与副作用漂移，只适合锁「某个片段长什么样」。
+ * 所以这里仍用源码级锁（要么在、要么不在，稳）；页头那种**纯展示片段**则抽成组件单独渲染，
+ * 见 `src/components/stats-caliber-line.test.tsx`。这一组锁的是下面两条**已经发生过**的回归。
  *
  * 两条回归：
  * 1. **陈旧 `creditMap`**：曾经在每次加载时从全局 store 的 `creditMap` 重算失败，

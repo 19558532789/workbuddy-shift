@@ -5,7 +5,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { DemoAction } from "@/components/demo-action";
 import { ExportMenu } from "@/components/export-menu";
-import { InfoHint } from "@/components/info-hint";
+import { StatsCaliberLine } from "@/components/stats-caliber-line";
 import { StatsRangeControl } from "@/components/stats-range";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -218,6 +218,18 @@ function TokenStatsContent({ sourceTabs }: { sourceTabs: SourceTab[] }) {
     [source, selection],
   );
   const scopeLabel = selectionLabel(selection, accounts);
+  /**
+   * 页头摘要那一行：只跟「当前来源 + 账号筛选」有关。
+   *
+   * 取数没回来、或该来源本身没有数据时为 `null`，由 `StatsCaliberLine` 退回兜底标签
+   * ——摘要与静态口径必须能各自独立消失，不能共用一个条件。
+   */
+  const coverageSummary = source
+    ? `本地日志口径（不是官方账单）· 覆盖 ${formatDate(source.coverageStartAt)} ~ ` +
+      `${formatDate(source.coverageEndAt)} · 账号：${scopeLabel}` +
+      // 这句是全仓唯一在明面上给出「重叠不是重复计费」结论的文案，删掉用户会以为重复计费。
+      `${merged ? " · 与「CodeBuddy CLI」标签页数字重叠" : ""}`
+    : null;
   // R10-02a：CLI 也有账号归因（`codebuddy.db` 的 `conversations.user_id`），只有
   // 读不到库时才会出现「未归属」用量——提示跟着数据走，不再按来源无条件显示。
   const accountNotice = accountAttributionNotice(active, source?.accounts);
@@ -317,30 +329,26 @@ function TokenStatsContent({ sourceTabs }: { sourceTabs: SourceTab[] }) {
                 当前数据更新于 {stats ? formatDateTime(stats.generatedAt) : "—"}
               </p>
               {/*
-                页头只留一行摘要 + 一个「口径说明」入口：原先这里是 4 行长灰字，
-                合并说明、「未归属」说明、历史行说明全铺在首屏。文案本身不能删
+                页头只留一行摘要 + 一个「口径说明」入口（`StatsCaliberLine`）：原先这里是
+                4 行长灰字，合并说明、「未归属」说明、历史行说明全铺在首屏。文案本身不能删
                 （见 `header-notes.ts` 文件头），只是折进浮层。
                 「与 CLI 标签页数字重叠」留在摘要里，因为它是唯一会让用户把正常
                 现象当成重复计费的结论，藏起来成本最高。
+
+                这一行**不依赖 `source`**：该来源缺失 / 取数失败时（`!loading && source ===
+                undefined`，本页首屏扫盘走上面的骨架屏分支，那时整块页头都还没渲染）仍要能
+                点开口径说明——「逐请求明细仅 CodeBuddy CLI 提供」这类静态口径跟数据无关，
+                跟着摘要一起消失只会让失败态更难判断。没有摘要可写时由组件退回兜底标签。
               */}
-              {source ? (
-                <p className="mt-1 flex max-w-2xl flex-wrap items-center gap-x-1.5 text-[11px] leading-5 text-muted-foreground">
-                  <span>
-                    本地日志口径（不是官方账单）· 覆盖 {formatDate(source.coverageStartAt)} ~{" "}
-                    {formatDate(source.coverageEndAt)} · 账号：{scopeLabel}
-                    {merged ? " · 与「CodeBuddy CLI」标签页数字重叠" : ""}
-                  </span>
-                  <InfoHint
-                    label="统计口径说明"
-                    lines={[
-                      "逐请求明细仅 CodeBuddy CLI 提供；日志轮转或删除会低估用量。",
-                      notes.mergeNote,
-                      notes.unassignedNote,
-                      notes.historyNote,
-                    ]}
-                  />
-                </p>
-              ) : null}
+              <StatsCaliberLine
+                text={coverageSummary}
+                lines={[
+                  "逐请求明细仅 CodeBuddy CLI 提供；日志轮转或删除会低估用量。",
+                  notes.mergeNote,
+                  notes.unassignedNote,
+                  notes.historyNote,
+                ]}
+              />
               {notes.staleNote ? (
                 <p className="mt-1 flex max-w-2xl items-start gap-1.5 text-[11px] leading-5 text-muted-foreground">
                   <Info className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-500" aria-hidden="true" />

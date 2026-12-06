@@ -7,6 +7,18 @@ import { staleLogDays } from "./data";
 import { STALE_HINT_DAYS, sourceNotes, type SourceNoteInput } from "./header-notes";
 import { mergeTokenSources } from "./merge-sources";
 
+/**
+ * 读页面源码：用 Vite 的 `?raw` 导入（本仓 `src/vite-env.d.ts` 已引 `vite/client` 类型），
+ * 避免依赖 `node:fs` 的 `@types`（本仓没装 `@types/node`，直接 import 会挂 typecheck）。
+ * 写法与 `src/pages/credit-stats/index.guard.test.ts` 一致。
+ */
+const PAGE_SOURCE = (
+  import.meta.glob("./index.tsx", { query: "?raw", import: "default", eager: true }) as Record<
+    string,
+    string
+  >
+)["./index.tsx"];
+
 const ideUpgrade = new Date(2026, 10, 26, 23, 22).getTime();
 const threeDaysAgo = new Date(2026, 10, 25, 8, 0).getTime();
 
@@ -67,9 +79,11 @@ describe("sourceNotes 断更提示", () => {
 describe("sourceNotes 合并说明", () => {
   it("合并过的 IDE 来源写明重叠与「未归属」的 CLI 用量", () => {
     const notes = sourceNotes(input());
-    expect(notes.mergeNote).toContain("旧索引历史 + CLI 共用日志（含终端 CLI）合并显示");
-    expect(notes.mergeNote).toContain("与「CodeBuddy CLI」标签页数字重叠");
-    expect(notes.mergeNote).toContain("终端 CLI 的历史用量也会计入本标签");
+    expect(notes.mergeNote).toContain("旧索引历史与 CLI 共用日志（含终端 CLI）合并显示");
+    // 结论「会重叠」已在页头摘要行，浮层只解释机制：同一批日志被两个视图各算一次。
+    expect(notes.mergeNote).toContain("两处数字因此必然重叠");
+    expect(notes.mergeNote).toContain("不是重复计费");
+    expect(notes.mergeNote).toContain("终端 CLI 的历史用量也计入本标签");
     // R10-02a：CLI 已有账号归因，只剩「读不到账号库」的用量落「未归属」。
     expect(notes.unassignedNote).toBe(
       "「未归属」包含 CLI 共用日志里读不到会话归属的用量（CodeBuddy 账号库被占用或版本较旧），" +
@@ -94,6 +108,20 @@ describe("sourceNotes 合并说明", () => {
   it("没有旧索引覆盖信息时不写升级时点", () => {
     expect(sourceNotes(input({ upgradeAt: null })).mergeNote).not.toContain("旧索引最后一条日志");
     expect(sourceNotes(input({ upgradeAt: undefined })).mergeNote).toContain("合并显示");
+  });
+
+  /**
+   * 页头摘要行里的「重叠」结论是**明面契约**，浮层只讲机制（见 `header-notes.ts` 文件头）。
+   *
+   * 这条用源码级断言而不是渲染断言：页头要在整页里才渲染得出来（依赖 store / effect），
+   * 而 `mergeNote` 的单测只覆盖浮层那一半——把摘要里这句话删掉，1620+ 个用例没有一个会红，
+   * 用户却会立刻把正常重叠当成重复计费。字符串断言在这里足够稳定（要么在、要么不在）。
+   */
+  it("页头摘要行保留「与 CLI 标签页数字重叠」这个结论（浮层只讲机制）", () => {
+    expect(PAGE_SOURCE).toContain("与「CodeBuddy CLI」标签页数字重叠");
+    // 带引号的那一条锁的是**真实字符串字面量**（`coverageSummary` 里 `merged` 的分支），
+    // 不是上面注释里的转述——注释写再多也不该让这条测试变绿。
+    expect(PAGE_SOURCE).toContain('" · 与「CodeBuddy CLI」标签页数字重叠"');
   });
 
   it("非 IDE 来源与未合并的 IDE 来源都没有合并说明", () => {
