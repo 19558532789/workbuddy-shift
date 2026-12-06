@@ -11,6 +11,10 @@
 ///
 /// 本函数只负责第一条：**默认行为不变**（没有参数就一个字节都不改），也不做常驻 UI
 /// 开关。返回合并后的值；`None` = 不需要改动。
+///
+/// 只有 Windows 的生产路径与跨平台单测会用到；其它平台编译 lib 时整段省略，
+/// 否则 macOS 的 `-D dead-code` 会把「仅 Windows 调用」判成死代码。
+#[cfg(any(target_os = "windows", test))]
 fn merged_webview_args(
     existing: Option<&str>,
     args: impl IntoIterator<Item = String>,
