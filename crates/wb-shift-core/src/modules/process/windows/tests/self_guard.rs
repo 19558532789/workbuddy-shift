@@ -251,6 +251,36 @@
         );
     }
 
+    /// `inspect_self` 在**当前进程**上自洽（只读，不关任何进程）。
+    ///
+    /// 不断言「一定是 Clear」：从工作台 / 终端 / IDE 里跑测试时本来就可能命中宿主，
+    /// 断言成环境相关只会让本机与 CI 互相打架。这里守住的是「结论的形状」：
+    /// 命中宿主时必须给出真实 PID + 宿主家族映像名，否则文案会指错人。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn real_snapshot_inspect_self_is_consistent() {
+        let far = u32::MAX - 1;
+        let guard = inspect_self(&[far]);
+        println!("inspect_self 结论={:?}", guard.risk);
+
+        match &guard.risk {
+            SelfTreeRisk::InHostTree {
+                host_pid,
+                host_name,
+            } => {
+                assert_ne!(*host_pid, 0, "宿主 PID 不能是 0");
+                assert!(
+                    is_host_process_name(host_name),
+                    "点名的宿主必须真的属于宿主家族：{host_name}"
+                );
+            }
+            SelfTreeRisk::InTargetTree { target_pid } => {
+                assert_eq!(*target_pid, far, "目标只有一个，命中的只能它")
+            }
+            SelfTreeRisk::Clear | SelfTreeRisk::Unknown { .. } => {}
+        }
+    }
+
     /// 宿主判定按传入顺序取**第一个**命中，且跳过快照里没有名字的 PID。
     #[test]
     fn host_hit_is_ordered_and_skips_unknown_names() {
