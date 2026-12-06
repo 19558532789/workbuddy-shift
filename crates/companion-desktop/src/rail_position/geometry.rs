@@ -53,14 +53,15 @@ pub fn clamp_into_view(window: Rect, areas: &[Rect]) -> Option<(f64, f64)> {
         .map(|area| intersection(window, *area).area())
         .sum();
     // 顶部留白是硬约束：即使窗口完整可见，只要顶边压进 48px 安全带内也要上提。
+    // 顶部安全只按「窗口顶边下方的那块工作区」判断；窗口横跨两块并排屏幕时，
+    // 不能被要求整窗落在其中一块里，否则两屏之间会被误判为不可见。
     let top_safe = |area: Rect| area.y + MIN_TOP_INSET.min(area.height);
-    let inside_top = areas.iter().any(|area| {
-        window.y >= top_safe(*area) - COVERAGE_EPSILON
-            && window.y <= area.y + area.height - window.height.max(0.0) + COVERAGE_EPSILON
-            && window.x >= area.x - COVERAGE_EPSILON
-            && window.x <= area.x + area.width - window.width.max(0.0) + COVERAGE_EPSILON
+    let top_ok = areas.iter().any(|area| {
+        intersection(window, *area).width > COVERAGE_EPSILON
+            && window.y >= top_safe(*area) - COVERAGE_EPSILON
+            && window.y <= area.y + area.height - COVERAGE_EPSILON
     });
-    if covered >= window.area() - COVERAGE_EPSILON && inside_top {
+    if covered >= window.area() - COVERAGE_EPSILON && top_ok {
         return None;
     }
     let target = areas

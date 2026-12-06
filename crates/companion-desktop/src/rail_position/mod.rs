@@ -148,7 +148,7 @@ mod tests {
         };
         assert_eq!(
             clamp_into_view(window_at(500.0, 500.0), &[tiny]),
-            Some((0.0, 0.0))
+            Some((0.0, MIN_TOP_INSET))
         );
     }
 
@@ -215,22 +215,22 @@ mod tests {
             x: 0.0,
             y: 0.0,
             width: 1024.0,
-            height: 1.0,
+            height: 100.0,
         };
         let within = Rect {
-            x: 1.0 / 1024.0,
-            y: 0.0,
+            x: 1e-5,
+            y: MIN_TOP_INSET,
             width: 1024.0,
-            height: 1.0,
+            height: 50.0,
         };
         assert_eq!(clamp_into_view(within, &[area]), None);
         let beyond = Rect {
-            x: 1.0 / 512.0,
-            y: 0.0,
+            x: 1e-2,
+            y: MIN_TOP_INSET,
             width: 1024.0,
-            height: 1.0,
+            height: 50.0,
         };
-        assert_eq!(clamp_into_view(beyond, &[area]), Some((0.0, 0.0)));
+        assert_eq!(clamp_into_view(beyond, &[area]), Some((0.0, MIN_TOP_INSET)));
     }
 
     #[test]
@@ -243,11 +243,11 @@ mod tests {
         };
         let window = Rect {
             x: 50.0,
-            y: 0.0,
+            y: MIN_TOP_INSET,
             width: 100.0,
-            height: 100.0,
+            height: 52.0,
         };
-        assert_eq!(clamp_into_view(window, &[area]), Some((0.0, 0.0)));
+        assert_eq!(clamp_into_view(window, &[area]), Some((0.0, MIN_TOP_INSET)));
         assert_eq!(clamp_into_view(window, &[area, area]), None);
     }
 
@@ -261,7 +261,7 @@ mod tests {
         };
         assert_eq!(
             clamp_into_view(window_at(0.0, 0.0), &[tiny]),
-            Some((0.0, 0.0))
+            Some((0.0, MIN_TOP_INSET))
         );
     }
 
