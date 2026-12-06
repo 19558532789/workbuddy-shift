@@ -145,6 +145,15 @@ pub(super) fn terminate_codebuddy_cli_pids(pids: &[u32]) {
                 eprintln!("[codebuddy-cli] close skipped: {message}");
                 return;
             }
+            process::SelfTreeRisk::InHostTree {
+                host_pid,
+                host_name,
+            } => {
+                let message = process::in_host_tree_message("CodeBuddy CLI", host_name, *host_pid);
+                crate::modules::error_log::record("backend", "跳过关闭 CodeBuddy CLI", &message);
+                eprintln!("[codebuddy-cli] close skipped: {message}");
+                return;
+            }
             process::SelfTreeRisk::Unknown { reason } => {
                 let message = process::unknown_ancestors_message("CodeBuddy CLI", reason);
                 crate::modules::error_log::record("backend", "跳过关闭 CodeBuddy CLI", &message);

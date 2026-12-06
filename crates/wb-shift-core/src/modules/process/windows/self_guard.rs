@@ -60,6 +60,12 @@ pub(crate) enum SelfTreeRisk {
     Clear,
     /// 某个待关目标就是本进程的祖先（可证明）→ 关它会把本进程一起收掉。
     InTargetTree { target_pid: u32 },
+    /// 本进程挂在**宿主家族**（WorkBuddy / CodeBuddy / companion 系）的进程树下，
+    /// 或与该家族成员同处一个 Job（可证明）→ 关客户端会连带把本进程收掉。
+    ///
+    /// 与 [`SelfTreeRisk::InTargetTree`] 分开：这里命中的宿主**不是**本次要关的目标
+    /// （例如从宿主的终端 / agent 进程里把本工具拉起来），文案必须点名宿主而不是目标。
+    InHostTree { host_pid: u32, host_name: String },
     /// 拿不到祖先链 → **无法证明安全**，按 fail-closed 处理。
     Unknown { reason: String },
 }
@@ -91,6 +97,62 @@ pub(crate) fn self_tree_risk(pids: &[u32], ancestors: Option<&[u32]>) -> SelfTre
         Some(pid) => SelfTreeRisk::InTargetTree { target_pid: *pid },
         None => SelfTreeRisk::Clear,
     }
+}
+
+/// 宿主家族的映像名主干（小写、去掉 `.exe` 与目录后比较）。
+///
+/// 只列**会持有 Job / 控制台、并有可能把本工具拉起来的宿主**：WorkBuddy 两个档位的
+/// 安装名与运行名、CodeBuddy IDE 与 CLI。**刻意不含**两类名字：
+///
+/// - `workbuddy-shift*`：本工具自身。算进来会让「自己重启自己」永远切不了号；
+/// - `companion-runtime`：本工具自己的悬浮窗伴生进程，它是**子进程**而不是宿主；
+///   只在「从悬浮窗里反过来拉起主程序」这种极端路径下才会成为祖先，那时宿主家族
+///   （WorkBuddy / CodeBuddy）仍会同时出现在链上或 Job 成员里。
+pub(crate) const HOST_IMAGE_STEMS: &[&str] = &[
+    "workbuddy",
+    "workbuddy-app",
+    "workbuddyai",
+    "workbuddyai-app",
+    "codebuddy",
+    "codebuddy cn",
+    "codebuddy-cli",
+];
+
+/// 映像名归一化：去目录、去 `.exe`、转小写（只用于宿主家族比较，不参与路径解析）。
+///
+/// 用 `strip_suffix` 而不是字节切片：映像名来自外部进程列表，末 4 字节落在多字节字符
+/// 中间时切片会 panic（与 `process::image_stem` 同一条教训）。
+pub(crate) fn host_name_stem(name: &str) -> String {
+    let file = name.rsplit(['\\', '/']).next().unwrap_or(name).trim();
+    let lower = file.to_ascii_lowercase();
+    lower
+        .strip_suffix(".exe")
+        .unwrap_or(&lower)
+        .trim()
+        .to_string()
+}
+
+/// 某个映像名是不是宿主家族成员（本工具自身永远不算）。
+pub(crate) fn is_host_process_name(name: &str) -> bool {
+    if crate::modules::process::is_self_image_name(name) {
+        return false;
+    }
+    let stem = host_name_stem(name);
+    HOST_IMAGE_STEMS.iter().any(|host| stem == *host)
+}
+
+/// 在给定 PID 集合里找**第一个**宿主家族成员（顺序与传入顺序一致，可复现）。
+///
+/// `names` 只需包含待判 PID 的「pid → 映像名」，由调用方从同一次 Toolhelp32 快照里取。
+/// 找不到名字的 PID 直接跳过：没有名字就证明不了它是宿主，不能因此判成风险。
+pub(crate) fn host_hit(pids: &[u32], names: &[(u32, String)]) -> Option<(u32, String)> {
+    pids.iter().find_map(|pid| {
+        let name = names
+            .iter()
+            .find(|(named_pid, _)| named_pid == pid)
+            .map(|(_, name)| name)?;
+        is_host_process_name(name).then(|| (*pid, name.clone()))
+    })
 }
 
 /// 本次关闭是否允许用 `taskkill /T`（连子树一起收）。
@@ -165,31 +227,37 @@ pub(crate) fn ancestor_chain(start: u32, snapshot: &[(u32, u32)]) -> Vec<u32> {
     chain
 }
 
-/// 一次 Toolhelp32 快照 → 「pid → ppid」对，覆盖全系统进程。
+/// 本进程的祖先链（父 → 祖父 → …，不含自身），每一项带该祖先的映像名。
 ///
-/// `None` **只**表示探测本身失败（快照句柄无效 / 遍历中途真错误）。实现委托给
-/// [`super::toolhelp::snapshot_process_rows`]：那里已经处理了 `dwSize` 重填、表尾与真错误的
-/// 区分、句柄关闭，本模块不再维护第二份同样的 Win32 代码。
-#[cfg(target_os = "windows")]
-fn process_parent_pairs() -> Option<Vec<(u32, u32)>> {
-    let rows = super::toolhelp::snapshot_process_rows().ok()?;
-    Some(rows.into_iter().map(|row| (row.pid, row.ppid)).collect())
-}
-
-/// 本进程的祖先 PID 链（父 → 祖父 → …，不含自身）。
-///
-/// `None` = **探测失败**（见 [`process_parent_pairs`]），调用方必须按 fail-closed 处理；
-/// 「走到没有父进程了」是正常链尾，返回**已收集的链**，不是 `None`。
+/// `None` = **探测失败**（快照句柄无效 / 首条读不到 / 遍历出错），调用方必须按
+/// fail-closed 处理；「走到没有父进程了」是正常链尾，返回**已收集的链**，不是 `None`。
 ///
 /// 用进程内快照而不是逐级查 `Win32_Process`：一次读完整张进程表（本机 debug 实测 9.2 ms，
 /// 同一个问题改用 CIM 查询是 1220–1478 ms），
 /// 不依赖 PowerShell 是否可用、也不会被组策略/杀软拦掉。
 /// 注意 `th32ParentProcessID` 在父进程退出后**不会**被清空，PID 复用会让这条链在边界情形下
 /// 失真 —— 因此命中时把整条链写进日志，事后可据日志分辨「真的在子树里」还是「PID 复用」。
+///
+/// 名字与 PID 一起返回（而不是只回 PID 再查一遍快照）：宿主家族判定要用名字，多抓一次
+/// 快照不仅多 9 ms，两份快照之间进程还可能变化，导致「链上命中的 PID 在新快照里没有名字」。
 #[cfg(target_os = "windows")]
-pub(crate) fn own_ancestor_pids() -> Option<Vec<u32>> {
-    let snapshot = process_parent_pairs()?;
-    Some(ancestor_chain(std::process::id(), &snapshot))
+pub(crate) fn own_ancestor_rows() -> Option<Vec<(u32, String)>> {
+    let rows = super::toolhelp::snapshot_process_rows().ok()?;
+    let pairs: Vec<(u32, u32)> = rows.iter().map(|row| (row.pid, row.ppid)).collect();
+    let chain = ancestor_chain(std::process::id(), &pairs);
+    Some(
+        chain
+            .into_iter()
+            .map(|pid| {
+                let name = rows
+                    .iter()
+                    .find(|row| row.pid == pid)
+                    .map(|row| row.name.clone())
+                    .unwrap_or_default();
+                (pid, name)
+            })
+            .collect(),
+    )
 }
 
 /// 祖先链的日志/文案表示（空集合也要能读懂，不能只留一个空白）。
@@ -216,6 +284,20 @@ pub(crate) fn in_target_tree_message(product: &str, target_pid: u32) -> String {
     )
 }
 
+/// 「本进程挂在宿主家族进程树下 / 同一 Job 内」的拒绝文案。
+///
+/// 与 [`in_target_tree_message`] 的区别只有一个：**被点名的不是本次要关的目标**，而是
+/// 把本工具拉起来的宿主（终端、agent 宿主、客户端本体）。所以文案要说明「是它启动的」，
+/// 而不是「目标是我们的祖先」——否则用户会以为自己点的账号就是祖先，无从判断。
+pub(crate) fn in_host_tree_message(product: &str, host_name: &str, host_pid: u32) -> String {
+    format!(
+        "已取消切换：WorkBuddy Shift 是由 {host_name}（PID {host_pid}）启动的，处在它（或它所属客户端）\
+的进程 / Job 内。关闭 {product} 时该 Job 会一起关闭，WorkBuddy Shift 会被系统连带结束，\
+切换必然停在中途。本次未关闭 {product}、未改动认证文件。\
+请从开始菜单或桌面快捷方式重新启动 WorkBuddy Shift 后再切号。"
+    )
+}
+
 /// 「拿不到祖先链」的拒绝文案（fail-closed）。
 pub(crate) fn unknown_ancestors_message(product: &str, reason: &str) -> String {
     format!(
@@ -236,6 +318,25 @@ pub(crate) fn record_refusal_in_target_tree(target_pid: u32, ancestors: &[u32], 
         "取消切号：WorkBuddy Shift 处在待关闭客户端的进程树内",
         &format!(
             "target_pid={target_pid}；祖先链={}；in_job={in_job}；\
+未执行任何关闭动作（含 SC_CLOSE），客户端仍在运行",
+            chain_text(ancestors)
+        ),
+    );
+}
+
+/// 记录「本进程挂在宿主家族（或与其同 Job）→ 已在动手前取消」。
+#[cfg(target_os = "windows")]
+pub(crate) fn record_refusal_in_host_tree(
+    host_pid: u32,
+    host_name: &str,
+    ancestors: &[u32],
+    in_job: bool,
+) {
+    crate::modules::error_log::record(
+        "backend",
+        "取消切号：WorkBuddy Shift 挂在宿主家族的进程树 / Job 内",
+        &format!(
+            "host_pid={host_pid}；host_name={host_name}；祖先链={}；in_job={in_job}；\
 未执行任何关闭动作（含 SC_CLOSE），客户端仍在运行",
             chain_text(ancestors)
         ),
@@ -272,6 +373,16 @@ pub(crate) fn record_in_job_degrade(ancestors: &[u32]) {
 extern "system" {
     /// 查询本进程是否属于某个 Job 对象（本模块独有；Toolhelp32 的符号全在 `toolhelp`）。
     fn IsProcessInJob(process: isize, job: isize, result: *mut i32) -> i32;
+    /// 查询 Job 信息；`job` 传 0（NULL）= 查询**调用进程所属**的匿名 Job（本模块独有）。
+    fn QueryInformationJobObject(
+        job: isize,
+        class: i32,
+        info: *mut std::ffi::c_void,
+        len: u32,
+        returned: *mut u32,
+    ) -> i32;
+    /// 取线程最后错误码（缓冲区不足时是 `ERROR_MORE_DATA`）。
+    fn GetLastError() -> u32;
 }
 
 /// 供调用方判定「该不该继续关进程」的最小上下文。
@@ -298,15 +409,131 @@ impl SelfGuard {
 }
 
 /// 采集一次自检（唯一会抓进程快照 / 问 Job 的入口）。
+///
+/// 判定顺序（**先能点名目标的，再点名宿主的，最后才认「安全」**）：
+///
+/// 1. 目标本身在祖先链上 → [`SelfTreeRisk::InTargetTree`]（既有语义，不变）；
+/// 2. 祖先链上有宿主家族进程 → [`SelfTreeRisk::InHostTree`]。典型现场：从 WorkBuddy 的
+///    终端 / agent 进程里把本工具拉起来；关客户端时宿主的 Job 一关，本工具跟着消失。
+/// 3. 本进程所在 Job 的**成员**里有宿主家族进程 → [`SelfTreeRisk::InHostTree`]。这一条
+///    补的是「祖先链断了但 Job 没断」：2026-12-06 的现场里祖先链只剩 1 个已经退出的
+///    shell，宿主名字已不在链上，但 Job 里仍有客户端进程——只靠名字查祖先链会漏掉。
+/// 4. 都不命中 → 维持原判定（`Clear` / `Unknown`）。
 #[cfg(target_os = "windows")]
 pub(crate) fn inspect_self(pids: &[u32]) -> SelfGuard {
-    let ancestors = own_ancestor_pids();
-    let risk = self_tree_risk(pids, ancestors.as_deref());
+    let ancestor_rows = own_ancestor_rows();
+    let ancestors = ancestor_rows
+        .as_ref()
+        .map(|rows| rows.iter().map(|(pid, _)| *pid).collect::<Vec<u32>>());
+    let mut risk = self_tree_risk(pids, ancestors.as_deref());
     let in_job = self_in_job_object();
+    if matches!(risk, SelfTreeRisk::Clear) {
+        if let Some(rows) = ancestor_rows.as_ref() {
+            let chain: Vec<u32> = rows.iter().map(|(pid, _)| *pid).collect();
+            if let Some((host_pid, host_name)) = host_hit(&chain, rows) {
+                risk = SelfTreeRisk::InHostTree {
+                    host_pid,
+                    host_name,
+                };
+            }
+        }
+    }
+    if matches!(risk, SelfTreeRisk::Clear) && in_job {
+        if let Some(members) = self_job_process_ids() {
+            // 名字要第二次快照才拿得到（`own_ancestor_rows` 只带祖先那几个）。这条分支只在
+            // 「已在 Job 内且祖先链干净」时走，切换账号一次，9 ms 的代价可以接受。
+            let names: Vec<(u32, String)> = super::toolhelp::snapshot_image_rows()
+                .map(|images| {
+                    images
+                        .into_iter()
+                        .filter(|(pid, _)| members.contains(pid))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some((host_pid, host_name)) = host_hit(&members, &names) {
+                risk = SelfTreeRisk::InHostTree {
+                    host_pid,
+                    host_name,
+                };
+            }
+        }
+    }
     SelfGuard {
         risk,
         ancestors,
         in_job,
+    }
+}
+
+/// 本进程所在 **Job** 的成员 PID 列表；不在 Job 内 / 查询失败返回 `None`。
+///
+/// `QueryInformationJobObject` 传 `NULL` 句柄 = 查「调用进程所属的那个 Job」（匿名 Job 拿不到
+/// 句柄，这是唯一的读取方式）。`JobObjectBasicProcessIdList` 的回包是
+/// `{ DWORD NumberOfAssignedProcesses; DWORD NumberOfProcessIdsInList; ULONG_PTR ids[]; }`，
+/// 缓冲区不够时调用返回 0 且 `GetLastError() == ERROR_MORE_DATA`，按头里的总人数扩容重试。
+#[cfg(target_os = "windows")]
+pub(crate) fn self_job_process_ids() -> Option<Vec<u32>> {
+    /// `JOBOBJECTINFOCLASS::JobObjectBasicProcessIdList`
+    const JOB_OBJECT_BASIC_PROCESS_ID_LIST: i32 = 3;
+    /// 结构体头两个 DWORD（人数 + 有效条数）。
+    const HEADER_BYTES: usize = 8;
+    /// PID 用 `ULONG_PTR` 存放：x64 是 8 字节。
+    const PID_BYTES: usize = std::mem::size_of::<usize>();
+    /// 上限只用于防坏数据无限扩容（4096 个进程已远超任何真实 Job）。
+    const MAX_PIDS: usize = 4096;
+    /// `ERROR_MORE_DATA`：缓冲区不够，头里已填好需要的人数。
+    const ERROR_MORE_DATA: u32 = 234;
+
+    let mut capacity: usize = 64;
+    loop {
+        let mut buf = vec![0u8; HEADER_BYTES + capacity * PID_BYTES];
+        let mut returned: u32 = 0;
+        // SAFETY: `buf` 是本次分配的连续内存，长度按字节数如实传入；句柄传 0 = 查询本进程
+        // 所属 Job；`returned` 是栈上有效指针。返回值只当成功标志用。
+        let ok = unsafe {
+            QueryInformationJobObject(
+                0,
+                JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                buf.as_mut_ptr().cast(),
+                u32::try_from(buf.len()).ok()?,
+                &mut returned,
+            )
+        };
+        if ok != 0 {
+            let count = u32::from_ne_bytes(buf.get(4..8)?.try_into().ok()?);
+            let count = usize::try_from(count).ok()?.min(capacity);
+            let mut out = Vec::with_capacity(count);
+            for index in 0..count {
+                let start = HEADER_BYTES + index * PID_BYTES;
+                let raw = usize::from_ne_bytes(buf.get(start..start + PID_BYTES)?.try_into().ok()?);
+                // 0 是 Idle 伪进程，没有可比较的映像名。
+                if let Ok(pid) = u32::try_from(raw) {
+                    if pid != 0 {
+                        out.push(pid);
+                    }
+                }
+            }
+            return Some(out);
+        }
+        // SAFETY: 无参数、无副作用，只读线程最后错误码。
+        let code = unsafe { GetLastError() };
+        let needed = usize::try_from(u32::from_ne_bytes(buf.get(0..4)?.try_into().ok()?)).ok()?;
+        if code != ERROR_MORE_DATA && needed <= capacity {
+            // 不在任何 Job 内（最常见）/ 无权限：都不是「有 Job 但读不出来」，交给调用方。
+            return None;
+        }
+        if needed <= capacity || needed > MAX_PIDS {
+            capacity = if needed > MAX_PIDS {
+                capacity
+            } else {
+                capacity * 2
+            };
+            if capacity > MAX_PIDS {
+                return None;
+            }
+            continue;
+        }
+        capacity = needed;
     }
 }
 

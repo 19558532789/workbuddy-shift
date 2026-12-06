@@ -36,7 +36,7 @@
 
     /// **守住 fail-closed 的主用例**：拿不到祖先链 / 拿到空集都不能当成「安全」。
     ///
-    /// 第一条正是 `own_ancestor_pids()` 返回 `None`（快照句柄无效 / `Process32FirstW`
+    /// 第一条正是 `own_ancestor_rows()` 返回 `None`（快照句柄无效 / `Process32FirstW`
     /// 失败 / 遍历出错）时的分支：必须落 `Unknown` 而不是 `Clear`，`inspect_self` 据此
     /// 拒绝切号，而不是像旧实现那样静默按 `/T` 去杀。
     #[test]
@@ -142,10 +142,11 @@
     /// 实现换回 PowerShell（本机实测 1220–1478 ms），1s 预算会直接失败。
     #[cfg(target_os = "windows")]
     #[test]
-    fn own_ancestor_pids_reads_real_snapshot_in_milliseconds() {
+    fn own_ancestor_rows_reads_real_snapshot_in_milliseconds() {
         let started = std::time::Instant::now();
-        let chain = own_ancestor_pids();
+        let rows = own_ancestor_rows();
         let elapsed = started.elapsed();
+        let chain = rows.map(|rows| rows.into_iter().map(|(pid, _)| pid).collect::<Vec<u32>>());
         println!(
             "Toolhelp32 祖先链耗时 {elapsed:?}，链={:?}",
             chain.as_deref().unwrap_or(&[])
@@ -190,6 +191,108 @@
         assert_ne!(in_tree, unknown, "两种失败必须能区分");
     }
 
+    // ------------------------------------------------------------------
+    // 宿主家族（2026-12-06 现场）：从工作台/宿主的终端里拉起本工具后切号，
+    // 客户端退出时 Job 关闭，本工具被系统连带结束。判定必须能点名宿主。
+    // ------------------------------------------------------------------
+
+    /// 宿主家族只认客户端本身，**不认本工具与它的伴生进程**。
+    ///
+    /// 负向样本是这条用例的重点：把 `workbuddy-shift*` 或 `companion-runtime` 算成宿主，
+    /// 「自己启动自己」「悬浮窗拉起主程序」这类合法场景就会永远切不了号。
+    #[test]
+    fn host_family_excludes_self_and_companion() {
+        for host in [
+            "WorkBuddy.exe",
+            "WorkBuddy-app.exe",
+            r"C:\Program Files\WorkBuddy\WorkBuddyAI.exe",
+            "CodeBuddy.exe",
+            "CodeBuddy CN.exe",
+            "codebuddy.exe",
+            "WORKBUDDY-APP.EXE",
+        ] {
+            assert!(is_host_process_name(host), "应判为宿主：{host}");
+        }
+        for other in [
+            "workbuddy-shift.exe",
+            "workbuddy-shift-desktop.exe",
+            r"D:\WorkBuddy Shift\workbuddy-shift-desktop.exe",
+            "companion-runtime.exe",
+            "powershell.exe",
+            "explorer.exe",
+            "workbuddy-cu.exe",
+            "crashpad_handler.exe",
+            "",
+        ] {
+            assert!(!is_host_process_name(other), "不应判为宿主：{other}");
+        }
+    }
+
+    /// 真实快照上的宿主判定（只读）：打印本进程的「pid:父映像名」，并证明分层正确。
+    ///
+    /// 断言的是一条**结构**事实：`self_tree_risk` 只回答「目标在不在链上」，宿主层由
+    /// `inspect_self` 叠加。所以「目标不在链上」时纯函数必须仍给 `Clear` —— 宿主判定
+    /// 不能被塞进纯函数里（那样每个调用方都得自己再判一次宿主）。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn real_snapshot_host_probe_is_read_only_and_stays_layered() {
+        let rows = own_ancestor_rows().expect("进程内快照应可用（否则已是 fail-closed）");
+        println!("祖先链（pid:name）={rows:?}");
+        let chain: Vec<u32> = rows.iter().map(|(pid, _)| *pid).collect();
+        let hit = host_hit(&chain, &rows);
+        println!("宿主命中={hit:?}；Job 成员={:?}", self_job_process_ids());
+
+        assert!(!chain.is_empty(), "测试进程一定有父进程");
+        let far = u32::MAX - 1;
+        assert_eq!(
+            self_tree_risk(&[far], Some(&chain)),
+            SelfTreeRisk::Clear,
+            "目标不在链上时纯函数必须仍给 Clear：宿主层不在这里"
+        );
+    }
+
+    /// 宿主判定按传入顺序取**第一个**命中，且跳过快照里没有名字的 PID。
+    #[test]
+    fn host_hit_is_ordered_and_skips_unknown_names() {
+        let names = vec![
+            (11u32, "powershell.exe".to_string()),
+            (22u32, "WorkBuddy-app.exe".to_string()),
+            (33u32, "CodeBuddy.exe".to_string()),
+        ];
+        assert_eq!(
+            host_hit(&[11, 22, 33], &names),
+            Some((22, "WorkBuddy-app.exe".to_string()))
+        );
+        // 99 不在 names 里（快照没有它）：跳过，不能靠「没名字」判成宿主。
+        assert_eq!(
+            host_hit(&[99, 33], &names),
+            Some((33, "CodeBuddy.exe".to_string()))
+        );
+        assert_eq!(host_hit(&[11, 99], &names), None);
+        assert_eq!(host_hit(&[], &names), None);
+    }
+
+    /// `InHostTree` 必须像其它非 `Clear` 结论一样禁止 `/T`，文案点名宿主并给出修法。
+    #[test]
+    fn in_host_tree_refuses_and_explains() {
+        let risk = SelfTreeRisk::InHostTree {
+            host_pid: 4242,
+            host_name: "WorkBuddy-app.exe".to_string(),
+        };
+        assert!(!allow_tree_kill(&risk, false));
+        assert!(!allow_tree_kill(&risk, true));
+
+        let message = in_host_tree_message("WorkBuddy", "WorkBuddy-app.exe", 4242);
+        assert!(message.contains("已取消切换"), "{message}");
+        assert!(message.contains("WorkBuddy-app.exe"), "{message}");
+        assert!(message.contains("4242"), "{message}");
+        assert!(message.contains("未关闭 WorkBuddy"), "{message}");
+        assert!(message.contains("未改动认证文件"), "{message}");
+        assert!(message.contains("桌面快捷方式"), "{message}");
+        // 与「目标就是祖先」的文案必须能区分：那条说的是「父链命中」。
+        assert!(!message.contains("父链命中"), "{message}");
+    }
+
     // ==================================================================
     // QA 补充（严过关）：独立设计的**证伪**用例。
     //
@@ -200,13 +303,17 @@
 
     /// QA-1（对应 A①）：**用真实快照**构造「本进程就在某个待关目标的子树内」。
     ///
-    /// 不像工程师那样只喂人造数组：这里取 `own_ancestor_pids()` 的**真实**结果当祖先链，
+    /// 不像工程师那样只喂人造数组：这里取 `own_ancestor_rows()` 的**真实**结果当祖先链，
     /// 再把链上的真实祖先进 PID 当作「待关目标」，必须落 `InTargetTree` —— 也就是
     /// `close_workbuddy_windows` 里 `return Err` 的那条分支。只读，不碰任何进程。
     #[cfg(target_os = "windows")]
     #[test]
     fn qa_real_ancestor_used_as_target_is_in_target_tree() {
-        let chain = own_ancestor_pids().expect("进程内快照应可用（否则已是 fail-closed）");
+        let chain: Vec<u32> = own_ancestor_rows()
+            .expect("进程内快照应可用（否则已是 fail-closed）")
+            .into_iter()
+            .map(|(pid, _)| pid)
+            .collect();
         assert!(!chain.is_empty(), "测试进程一定有父进程：{chain:?}");
         for target in chain.iter().take(3) {
             let risk = self_tree_risk(&[*target], Some(&chain));

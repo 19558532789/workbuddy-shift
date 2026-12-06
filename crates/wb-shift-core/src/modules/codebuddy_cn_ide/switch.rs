@@ -80,6 +80,16 @@ pub(super) fn close_codebuddy_cn_windows(timeout_secs: i64) -> Result<(), String
         process::SelfTreeRisk::InTargetTree { target_pid } => {
             return Err(process::in_target_tree_message("CodeBuddy CN", *target_pid));
         }
+        process::SelfTreeRisk::InHostTree {
+            host_pid,
+            host_name,
+        } => {
+            return Err(process::in_host_tree_message(
+                "CodeBuddy CN",
+                host_name,
+                *host_pid,
+            ));
+        }
         process::SelfTreeRisk::Unknown { reason } => {
             return Err(process::unknown_ancestors_message("CodeBuddy CN", reason));
         }

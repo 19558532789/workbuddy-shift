@@ -414,6 +414,18 @@ pub(crate) fn close_workbuddy_windows(variant: WbVariant, timeout_secs: i64) -> 
             record_refusal_in_target_tree(*target_pid, ancestors, guard.in_job);
             return Err(in_target_tree_message(product, *target_pid));
         }
+        SelfTreeRisk::InHostTree {
+            host_pid,
+            host_name,
+        } => {
+            record_refusal_in_host_tree(
+                *host_pid,
+                host_name,
+                guard.ancestors_or_empty(),
+                guard.in_job,
+            );
+            return Err(in_host_tree_message(product, host_name, *host_pid));
+        }
         SelfTreeRisk::Unknown { reason } => {
             record_refusal_unknown(reason, guard.in_job);
             return Err(unknown_ancestors_message(product, reason));

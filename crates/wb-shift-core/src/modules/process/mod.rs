@@ -92,7 +92,8 @@ pub(crate) use self::windows::WindowsProcessRow;
 // 关闭路径会用到；非 Windows 上无条件重导出会被判 `unused_imports`，在 `-D warnings` 下直接失败。
 #[cfg(target_os = "windows")]
 pub(crate) use self::windows::{
-    in_target_tree_message, inspect_self, unknown_ancestors_message, SelfTreeRisk,
+    in_host_tree_message, in_target_tree_message, inspect_self, unknown_ancestors_message,
+    SelfTreeRisk,
 };
 
 /// 创建子进程命令。Windows 上加 CREATE_NO_WINDOW，避免每次执行 tasklist/powershell
