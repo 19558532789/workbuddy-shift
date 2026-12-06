@@ -17,6 +17,7 @@ import {
   hydratedAccounts,
 } from "./accounts";
 import type { DemoContext } from "./accounts";
+import { DEMO_APP_VERSION } from "./app-version";
 import { creditsDemoResponse, CREDIT_DEMO_COMMANDS } from "./credits";
 import { buildDemoSessionGroups, sessionsDemoResponse, SESSION_DEMO_COMMANDS } from "./sessions";
 import { storageDemoResponse, STORAGE_DEMO_COMMANDS } from "./storage";
@@ -34,7 +35,7 @@ export const SCREENSHOT_DEMO_COMMANDS: readonly string[] = [
 /** 组装一次请求的演示上下文：账号快照、各客户端状态与按客户端生成的会话组。 */
 function buildDemoContext(args?: Record<string, unknown>): DemoContext {
   const demoAccounts = hydratedAccounts();
-  const appStatus: AppStatus = { running: true, authFile: "/demo/workbuddy/auth.json", current: { uid: demoAccounts[0].uid, nickname: demoAccounts[0].nickname, email: demoAccounts[0].email }, appPath: "/demo/WorkBuddy.app", version: "0.1.24" };
+  const appStatus: AppStatus = { running: true, authFile: "/demo/workbuddy/auth.json", current: { uid: demoAccounts[0].uid, nickname: demoAccounts[0].nickname, email: demoAccounts[0].email }, appPath: "/demo/WorkBuddy.app", version: DEMO_APP_VERSION };
   const activeIndex = Math.max(0, demoAccounts.findIndex((account) => account.id === getDemoActiveCliAccountId()));
   const activeAccount = demoAccounts[activeIndex] ?? demoAccounts[0];
   const cliStatus: CodeBuddyCliStatus = { configured: true, settingsPresent: true, helperPresent: true, helperSupportsAccountIds: true, activeIndex, activeAccountId: activeAccount.id, activeAccountName: activeAccount.nickname, activeAccountVariant: accountVariant(activeAccount), accountCount: demoAccounts.length, statePath: "/demo/codebuddy-cli-state.json" };

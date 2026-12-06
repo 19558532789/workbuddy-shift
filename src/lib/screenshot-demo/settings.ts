@@ -3,6 +3,7 @@ import type {
   AutoRotateConfig,
   CheckinConfig,
   CheckinLog,
+  CredentialConfig,
   KeepaliveStateSnapshot,
   RateLimitHookStatus,
   RateLimitsPayload,
@@ -13,6 +14,7 @@ import type {
 import { accountVariant, variantSupportsCheckin } from "../variant";
 import { accounts, atLocalTime, hydratedAccounts } from "./accounts";
 import type { DemoContext } from "./accounts";
+import { DEMO_APP_VERSION } from "./app-version";
 
 /**
  * 设置页演示数据：签到 / 旅行 / 限额 / 轮换配置与日志，以及更新与启动项状态。
@@ -22,6 +24,8 @@ export const SETTINGS_DEMO_COMMANDS = [
   "get_checkin_status",
   "get_auto_checkin_config",
   "get_checkin_logs",
+  // 设置页「凭据与权限」：只读解密开、写解密关、平台探测已通过。
+  "get_credential_config",
   // Q15：后台保活状态（只读）。演示数据必须自洽：`lastCycle` 落在「刚跑过」的窗口里，
   // 否则截图上的「轮次健康」会是一条假警告。
   "get_keepalive_state",
@@ -43,8 +47,8 @@ function checkinConfig(): CheckinConfig {
   return {
     enabled: true,
     excluded_account_ids: [],
-    // Q5：保活排除名单与签到那份**独立**，演示数据里给空名单（全部参与保活）。
-    keepalive_excluded_account_ids: [],
+    // 保活排除名单与签到那份独立：把 B（需重新登录）排除，设置页因此有「已排除 1 个」可看。
+    keepalive_excluded_account_ids: [accounts[1].id],
     checkin_start: "",
     checkin_end: "",
     keepalive_days: 7,
@@ -57,6 +61,24 @@ function checkinConfig(): CheckinConfig {
 
 function travelConfig(): TravelConfig {
   return { enabled: true };
+}
+
+/** 凭据与权限：只读解密开启、写操作解密关闭、平台探测通过；开关同屏可见两种状态。 */
+function credentialConfig(): CredentialConfig {
+  return {
+    decryptReadOnly: true,
+    decryptWrite: false,
+    firstPromptShown: true,
+    platformProbe: "ok",
+    platformProbeVersion: DEMO_APP_VERSION,
+    defaults: {
+      decryptReadOnly: true,
+      decryptWrite: false,
+      firstPromptShown: false,
+      platformProbe: "unknown",
+      platformProbeVersion: "",
+    },
+  };
 }
 
 function travelStatus(accountId: string): TravelStatus {
@@ -119,10 +141,15 @@ function rateLimitHookStatus(): RateLimitHookStatus {
   };
 }
 
-/** 签到日志只覆盖支持签到的档位；A/B/C 的索引与取值不变，企业版 D 追加在国际版之后。 */
+/** 签到日志只覆盖支持签到的档位；B 今天 already、F 今天 failed，其余 success。 */
 function checkinLogs(): CheckinLog[] {
   return hydratedAccounts().flatMap((account, accountIndex) => variantSupportsCheckin(accountVariant(account))
-    ? [0, 1, 2].map((daysAgo) => ({ ts: atLocalTime(daysAgo, 8, 6 + accountIndex * 9), accountId: account.id, email: displayName(account), result: accountIndex === 1 && daysAgo === 0 ? "already" : "success" }))
+    ? [0, 1, 2].map((daysAgo) => ({
+        ts: atLocalTime(daysAgo, 8, 6 + accountIndex * 9),
+        accountId: account.id,
+        email: displayName(account),
+        result: daysAgo === 0 && accountIndex === 1 ? "already" : daysAgo === 0 && accountIndex === 5 ? "failed" : "success",
+      }))
     : []);
 }
 
@@ -146,7 +173,7 @@ function keepaliveState(): KeepaliveStateSnapshot {
     lastCycle: {
       startedAt: finishedAt - 1_400,
       finishedAt,
-      processed: 4,
+      processed: 8,
       elapsedMs: 1_400,
       ageMs,
     },
@@ -163,9 +190,14 @@ export function settingsDemoResponse(
 ): unknown | undefined {
   const { config, rotateStatus, githubConfig } = ctx;
   switch (command) {
-    case "get_checkin_status": return { ok: true, todayCheckedIn: true };
+    case "get_checkin_status": {
+      const index = accounts.findIndex((account) => account.id === String(args?.accountId ?? ""));
+      // F 今天签到失败（false）；其余可签到账号都算已签（B 是 already）。
+      return { ok: true, todayCheckedIn: index !== 5 };
+    }
     case "get_auto_checkin_config": return checkinConfig();
     case "get_checkin_logs": return { logs: checkinLogs() };
+    case "get_credential_config": return credentialConfig();
     case "get_travel_status": return travelStatus(String(args?.accountId ?? ""));
     case "get_rate_limits": return rateLimits();
     case "get_rate_limit_hook_status": return rateLimitHookStatus();
@@ -175,7 +207,7 @@ export function settingsDemoResponse(
     case "rotate_status": return rotateStatus;
     case "get_rotate_logs": return { logs: rotateLogs() };
     case "get_github_config": return githubConfig;
-    case "check_update": return { ok: true, current: "0.1.24", latest: "0.1.25", latestTag: "v0.1.25", hasUpdate: true, releaseName: "更新提示演示", releaseUrl: "https://github.com/magicapple123/workbuddy-shift/releases/tag/v0.1.25" };
+    case "check_update": return { ok: true, current: DEMO_APP_VERSION, latest: DEMO_APP_VERSION, latestTag: `v${DEMO_APP_VERSION}`, hasUpdate: false, releaseName: "演示模式" };
     case "get_launch_at_login_enabled": return true;
     case "get_keepalive_state": return keepaliveState();
     case "switch_progress": return { running: false, progress: null };

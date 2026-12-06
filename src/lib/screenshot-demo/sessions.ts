@@ -6,6 +6,7 @@ import type {
   SessionLinksPreview,
   SessionGroupClient,
   SessionGroupDetail,
+  SessionGroupDivergenceDiff,
   SessionGroupList,
   SessionGroupPairPreview,
   SessionGroupSummary,
@@ -32,6 +33,7 @@ export const SESSION_DEMO_COMMANDS = [
   "list_account_sessions",
   "list_session_groups",
   "get_session_group",
+  "get_group_divergence_diff",
   "preview_session_group_pair",
   "list_vscode_sessions",
   "list_codebuddy_ide_sessions",
@@ -130,7 +132,8 @@ function demoTokenSource(source: TokenStatsSource["source"], scale: number): Tok
   return {
     source, summary, models, projects, sessions, daily, hours,
     filesScanned: source === "workbuddy" ? 63 : source === "codebuddy-ide" ? 17 : 41,
-    parseErrors: 0,
+    // WorkBuddy 源留 2 条无法解析的记录：页面会显示“已跳过 2 条”的提示，而不是永远全绿。
+    parseErrors: source === "workbuddy" ? 2 : 0,
     coverageStartAt: now - 29 * 86_400_000,
     coverageEndAt: now,
     // 只有 CodeBuddy CLI 来源返回请求明细，与真实后端行为一致。
@@ -252,7 +255,7 @@ export function buildDemoSessionGroups(
     const sharedBaseScenario = client === "workbuddy" && item.status === "diverge" && selectedAccounts.length === 5;
     const members = selectedAccounts.map((account, memberIndex) => {
       let versionStatus: SessionMemberVersionStatus = "latest";
-      let contentState: "ready" | "missing" | "unavailable" = "ready";
+      let contentState: "ready" | "damaged" | "missing" | "unavailable" = "ready";
       let reason = "内容与操作来源一致";
       if (item.status === "behind" && memberIndex > 0) {
         versionStatus = "behind";
@@ -267,6 +270,12 @@ export function buildDemoSessionGroups(
         contentState = "missing";
         reason = "目标会话正文不存在，无法确认或同步";
       }
+      // 分歧分支里再放一个「部分损坏」成员：正文可读但做过修复，弹窗会显示合并/跳过计数。
+      const damaged = sharedBaseScenario && memberIndex === 3;
+      if (damaged) {
+        contentState = "damaged";
+        reason = "从共同旧版新增了内容；正文有 2 处跨行合并、1 行无法解析已跳过";
+      }
       return {
         memberId: `${groupId}-member-${memberIndex + 1}`,
         accountId: account.id,
@@ -279,14 +288,15 @@ export function buildDemoSessionGroups(
         title: item.title,
         projectLabel: client === "workbuddy" ? "项目 workbuddy-shift" : "工作区 3c1f8a92",
         updatedAt: Date.now() - (sharedBaseScenario ? memberIndex < 3 ? 8 + memberIndex : memberIndex - 3 : memberIndex + groupIndex * 2) * 1000 * 60 * 37,
-        recordCount: contentState === "ready" ? (sharedBaseScenario ? memberIndex < 3 ? 14 : memberIndex === 3 ? 17 : 19 : item.status === "latest" ? 14 : Math.max(4, 14 - memberIndex * 3)) : null,
-        contentPreview: contentState === "ready" ? [
+        recordCount: contentState === "ready" || contentState === "damaged" ? (sharedBaseScenario ? memberIndex < 3 ? 14 : memberIndex === 3 ? 17 : 19 : item.status === "latest" ? 14 : Math.max(4, 14 - memberIndex * 3)) : null,
+        contentPreview: contentState === "ready" || contentState === "damaged" ? [
           { speaker: "用户", text: item.excerpt },
           { speaker: "助手", text: sharedBaseScenario ? memberIndex < 3 ? "已整理共同旧版的待跟进事项。" : memberIndex === 3 ? "已补充国内版分支的处理记录。" : "已补充国际版分支的处理记录。" : item.status === "diverge" ? (memberIndex === 0 ? "已整理待跟进事项，建议先处理账号同步与会话列表。" : "已补充测试和发布前检查，建议先核对剩余问题。") : "已记录当前进度。" },
         ] : [],
         contentState,
+        contentRepairs: damaged ? { merged: 2, dropped: 1 } : undefined,
         reason,
-        canBeSource: contentState === "ready",
+        canBeSource: contentState === "ready" || contentState === "damaged",
       };
     });
     const summary: SessionGroupSummary = {
@@ -315,7 +325,7 @@ export function buildDemoSessionGroups(
       ...summary,
       members,
       addTargets: candidates.filter((account) => !linkedAccountIds.has(account.id)),
-      ...(sharedBaseScenario ? { divergence: { commonMemberIds: members.slice(0, 3).map((member) => member.memberId), branches: members.slice(3).map((member) => [member.memberId]) } } : {}),
+      ...(sharedBaseScenario ? { divergence: { commonMemberIds: members.slice(0, 3).map((member) => member.memberId), commonLines: 14, branches: members.slice(3).map((member) => [member.memberId]), branchExtraLines: [3, 5] } } : {}),
     };
   });
 }
@@ -352,6 +362,40 @@ export function sessionsDemoResponse(
       const selected = demoGroups.find((group) => group.groupId === groupId);
       if (!selected) throw new Error("演示会话组不存在");
       return selected satisfies SessionGroupDetail;
+    }
+    case "get_group_divergence_diff": {
+      if (!groupClient || (groupClient === "codebuddyIde" && !groupScope) || (groupClient !== "codebuddyIde" && groupScope)) {
+        throw new Error("会话客户端或档位参数无效");
+      }
+      const group = demoGroups.find((item) => item.groupId === args?.groupId);
+      const memberId = String(args?.memberId ?? "");
+      const member = group?.members.find((item) => item.memberId === memberId);
+      if (!group || !member || !group.divergence) throw new Error("演示会话组没有分歧数据");
+      const isCommonBase = group.divergence.commonMemberIds.includes(memberId);
+      const branchIndex = isCommonBase
+        ? null
+        : group.divergence.branches.findIndex((branch) => branch.includes(memberId));
+      const extraLines = branchIndex === null ? 0 : group.divergence.branchExtraLines?.[branchIndex] ?? 0;
+      const records = isCommonBase
+        ? []
+        : Array.from({ length: extraLines }, (_, index) => ({
+            speaker: index % 2 === 0 ? "用户" : "助手",
+            text: branchIndex === 0
+              ? `国内版分支新增的第 ${index + 1} 条：补充分支处理记录与下一步安排。`
+              : `国际版分支新增的第 ${index + 1} 条：补充国际版差异与待确认项。`,
+          }));
+      return {
+        client: groupClient,
+        groupId: group.groupId,
+        memberId,
+        isCommonBase,
+        branchIndex,
+        commonLines: group.divergence.commonLines ?? 0,
+        extraLines,
+        records,
+        truncated: false,
+        ...(isCommonBase ? { reason: "该账号就是共同旧版，没有多出的记录" } : {}),
+      } satisfies SessionGroupDivergenceDiff;
     }
     case "preview_session_group_pair": {
       if (!groupClient || (groupClient === "codebuddyIde" && !groupScope) || (groupClient !== "codebuddyIde" && groupScope)) {

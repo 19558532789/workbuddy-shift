@@ -11,6 +11,8 @@ import type {
   DisplayField,
   GithubConfig,
   JetbrainsStatus,
+  RefreshActivityOutcome,
+  RefreshActivitySnapshot,
   RotateStatus,
   SessionGroupClient,
   SessionGroupDetail,
@@ -41,6 +43,7 @@ export interface DemoContext {
 export const ACCOUNT_DEMO_COMMANDS = [
   "get_status",
   "get_accounts",
+  "get_refresh_activity",
   "get_codebuddy_cli_status",
   "get_codebuddy_cn_ide_status",
   "get_codebuddy_ide_status",
@@ -50,29 +53,29 @@ export const ACCOUNT_DEMO_COMMANDS = [
   "update_account_display",
 ] as const;
 
-// 演示数据按档位分组：前三行是国内版 fixture，后两行是国际版；D 是企业版（国内）演示账号，
-// 只覆盖账号页卡片形态（「企业版」标注 + 企业配额 / 不限量）；最后一条是「资源包矩阵」，
-// 只用于积分明细的取证（18 个资源包 / 四态），形态与个人版一致。
-// 国际版只覆盖账号页（及数据同源的积分统计视图）；Token 统计的 workbuddy-ai 源、
-// 限额台账、签到、旅行、轮换保持原有空态，见 `emptyTokenSource` 与各档位能力函数。
-export const intlAccountA: AccountMeta = { id: "demo-account-ai-a", uid: "demo-intl-001", email: "intl-a@example.com", nickname: "国际版 A", enterpriseName: "Demo Workspace", expiresAt: 0, refreshExpiresAt: 0, refreshedAt: 0, createdAt: 0, needsRelogin: false, needsReloginReason: null, variant: "ai" };
-const intlAccountB: AccountMeta = { id: "demo-account-ai-b", uid: "demo-intl-002", email: "intl-b@example.com", nickname: "国际版 B", enterpriseName: "Demo Workspace", expiresAt: 0, refreshExpiresAt: 0, refreshedAt: 0, createdAt: 0, needsRelogin: false, needsReloginReason: null, variant: "ai" };
+// 演示数据按档位分组：前七条是国内版 fixture，后两条是国际版。国内版刻意覆盖“正常 /
+// 需重新登录 / 已确认吊销 / 企业不限量 / 企业配额 + 令牌过期 / 积分取数失败 / 多积分包”
+// 七种卡片形态；国际版补“7 天内到期 / 正常”两态，供账号页与总览页同时演示。
+export const intlAccountA: AccountMeta = { id: "demo-account-ai-a", uid: "demo-intl-001", email: "intl-a@example.com", nickname: "国际版 A", enterpriseName: "Demo Workspace", expiresAt: 0, refreshExpiresAt: 0, refreshedAt: 0, createdAt: 0, lastUsedAt: Date.now() - 5 * 3_600_000, lastUsedClient: "codebuddy-ide", needsRelogin: false, needsReloginReason: null, variant: "ai" };
+const intlAccountB: AccountMeta = { id: "demo-account-ai-b", uid: "demo-intl-002", email: "intl-b@example.com", nickname: "国际版 B", enterpriseName: "Demo Workspace", expiresAt: 0, refreshExpiresAt: 0, refreshedAt: 0, createdAt: 0, lastUsedAt: Date.now() - 2 * 86_400_000, lastUsedClient: "jetbrains", needsRelogin: false, needsReloginReason: null, variant: "ai" };
 
 export const accounts: AccountMeta[] = [
-  // 演示账号 A 带一条 2 小时后到期的标记（R5-04）：截图上能看到状态区首位的标签图标，
-  // 悬停显示「即将限额 / 至 … · 剩 2 小时 / 创建于 …」。
-  { id: "demo-account-a", uid: "demo-user-001", email: "test-a@example.com", nickname: "测试 A", phoneNumber: "138 0013 8001", note: "主力账号", enterpriseName: "Demo Workspace", expiresAt: 0, refreshExpiresAt: 0, refreshedAt: 0, createdAt: 0, needsRelogin: false, needsReloginReason: null, variant: "cn", mark: { text: "即将限额", color: "warning", createdAt: Date.now(), expiresAt: Date.now() + 2 * 3_600_000 } },
-  { id: "demo-account-b", uid: "demo-user-002", email: "test-b@example.com", nickname: "测试 B", phoneNumber: "138 0013 8002", note: "备用号", displayField: "note", enterpriseName: "Demo Workspace", expiresAt: 0, refreshExpiresAt: 0, refreshedAt: 0, createdAt: 0, needsRelogin: false, needsReloginReason: null, variant: "cn" },
-  // 企业版有限配额：卡片应显示「企业版」徽标 + 单条「企业配额」。
-  { id: "demo-account-c", uid: "demo-user-003", email: "test-c@example.com", nickname: "测试 C", enterpriseName: "Demo Workspace", expiresAt: 0, refreshExpiresAt: 0, refreshedAt: 0, createdAt: 0, needsRelogin: false, needsReloginReason: null, variant: "cn", isEnterprise: true },
+  // A：正常主力号，带一条 2 小时后到期的标记（R5-04）与「官方客户端在用」的跳过原因。
+  { id: "demo-account-a", uid: "demo-user-001", email: "test-a@example.com", nickname: "测试 A", phoneNumber: "138 0013 8001", note: "主力账号", enterpriseName: "Demo Workspace", expiresAt: 0, refreshExpiresAt: 0, refreshedAt: 0, createdAt: 0, lastUsedAt: Date.now() - 3 * 86_400_000, lastUsedClient: "workbuddy", needsRelogin: false, needsReloginReason: null, variant: "cn", refreshOutcome: "active_client", mark: { text: "即将限额", color: "warning", createdAt: Date.now(), expiresAt: Date.now() + 2 * 3_600_000 } },
+  // B：未确认的需重登（灰徽标），同时被排除在保活名单外。
+  { id: "demo-account-b", uid: "demo-user-002", email: "test-b@example.com", nickname: "测试 B", phoneNumber: "138 0013 8002", note: "备用号", displayField: "note", enterpriseName: "Demo Workspace", expiresAt: 0, refreshExpiresAt: 0, refreshedAt: 0, createdAt: 0, lastUsedAt: Date.now() - 26 * 3_600_000, lastUsedClient: "codebuddy-ide", needsRelogin: true, needsReloginReason: "刷新令牌已失效，请重新登录", variant: "cn" },
+  // C：已确认吊销（红徽标 + 不再重试）。
+  { id: "demo-account-c", uid: "demo-user-003", email: "test-c@example.com", nickname: "测试 C", enterpriseName: "Demo Workspace", expiresAt: 0, refreshExpiresAt: 0, refreshedAt: 0, createdAt: 0, lastUsedAt: Date.now() - 9 * 3_600_000, lastUsedClient: "vscode", needsRelogin: true, needsReloginConfirmed: true, needsReloginReason: "续期被拒（code=12153）", refreshOutcome: "revoked", variant: "cn" },
+  // D：企业版不限量（limitNum=-1），无积分包。
+  { id: "demo-account-d", uid: "demo-user-004", email: "test-d@example.com", nickname: "测试 D", enterpriseName: "Demo Workspace", expiresAt: 0, refreshExpiresAt: 0, refreshedAt: 0, createdAt: 0, lastUsedAt: Date.now() - 4 * 86_400_000, lastUsedClient: "cli", needsRelogin: false, needsReloginReason: null, variant: "cn", isEnterprise: true },
+  // E：企业版有限配额 + 令牌已过期（同一张卡演示“企业配额”与“已过期”两态）。
+  { id: "demo-account-e", uid: "demo-user-006", email: "test-e@example.com", nickname: "企业账号 E", enterpriseName: "Demo Workspace", expiresAt: 0, refreshExpiresAt: 0, refreshedAt: 0, createdAt: 0, lastUsedAt: Date.now() - 2 * 86_400_000, lastUsedClient: "jetbrains", needsRelogin: false, needsReloginReason: null, variant: "cn", isEnterprise: true, refreshOutcome: "gateway_rejected" },
+  // F：积分取数失败（503），卡片显示失败原因与重试入口；签到也失败。
+  { id: "demo-account-f", uid: "demo-user-007", email: "test-f@example.com", nickname: "新同事账号", enterpriseName: "Demo Workspace", expiresAt: 0, refreshExpiresAt: 0, refreshedAt: 0, createdAt: 0, lastUsedAt: Date.now() - 5 * 3_600_000, lastUsedClient: "codebuddy-ide", needsRelogin: false, needsReloginReason: null, variant: "cn" },
+  // G：18 个积分包 / 四态齐全（未使用灰、正常、临期橙、过期红），并演示“抢锁跳过”。
+  { id: "demo-account-matrix", uid: "demo-user-005", email: "test-g@example.com", nickname: "项目备用号", enterpriseName: "Demo Workspace", expiresAt: 0, refreshExpiresAt: 0, refreshedAt: 0, createdAt: 0, lastUsedAt: Date.now() - 12 * 3_600_000, lastUsedClient: "workbuddy", needsRelogin: false, needsReloginReason: null, variant: "cn" },
   intlAccountA,
   intlAccountB,
-  // 企业版不限量（limitNum=-1）：卡片应显示「不限量」+「企业配额」，无积分包。
-  { id: "demo-account-d", uid: "demo-user-004", email: "test-d@example.com", nickname: "测试 D", enterpriseName: "Demo Workspace", expiresAt: 0, refreshExpiresAt: 0, refreshedAt: 0, createdAt: 0, needsRelogin: false, needsReloginReason: null, variant: "cn", isEnterprise: true },
-  // 资源包矩阵（R7-T09）：只承载「积分明细」的取证数据（18 个资源包 + 四态）。
-  // 独立成账号而不是塞进 A/B：A 的「1 行卡片」、B 的「2 个积分包」是既有演示形态，
-  // 改它们会让账号卡截图基线整体失效。昵称/邮箱都是演示占位，不含真实账号信息。
-  { id: "demo-account-matrix", uid: "demo-user-005", email: "test-e@example.com", nickname: "演示账号 · 资源包矩阵", enterpriseName: "Demo Workspace", expiresAt: 0, refreshExpiresAt: 0, refreshedAt: 0, createdAt: 0, needsRelogin: false, needsReloginReason: null, variant: "cn" },
 ];
 
 /** 演示模式中的临时 CLI 当前账号，仅存在于本次页面会话。 */
@@ -111,14 +114,34 @@ export function futureAt(daysAhead: number, hour = 23, minute = 59): number {
   return date.getTime();
 }
 
+/**
+ * 每个演示账号的登录凭据时间线。`expiresInHours` 允许为负（令牌已过期）；
+ * `refreshedInHours` 同时也是总览页「最近一次成功续期」的输入，刻意让个别账号超过 12h / 72h。
+ */
+const credentialSeeds: Record<string, { expiresInHours: number; refreshInDays: number; refreshedInHours: number; createdDaysAgo: number }> = {
+  "demo-account-a": { expiresInHours: 20 * 24, refreshInDays: 45, refreshedInHours: 2, createdDaysAgo: 45 },
+  "demo-account-b": { expiresInHours: 10 * 24, refreshInDays: 30, refreshedInHours: 26, createdDaysAgo: 62 },
+  "demo-account-c": { expiresInHours: 30 * 24, refreshInDays: 55, refreshedInHours: 72, createdDaysAgo: 90 },
+  "demo-account-d": { expiresInHours: 40 * 24, refreshInDays: 70, refreshedInHours: 6, createdDaysAgo: 120 },
+  "demo-account-e": { expiresInHours: -50, refreshInDays: 20, refreshedInHours: 5, createdDaysAgo: 150 },
+  "demo-account-f": { expiresInHours: 15 * 24, refreshInDays: 35, refreshedInHours: 0.5, createdDaysAgo: 8 },
+  "demo-account-matrix": { expiresInHours: 60 * 24, refreshInDays: 80, refreshedInHours: 8, createdDaysAgo: 180 },
+  "demo-account-ai-a": { expiresInHours: 6 * 24 + 1, refreshInDays: 30, refreshedInHours: 11, createdDaysAgo: 50 },
+  "demo-account-ai-b": { expiresInHours: 25 * 24, refreshInDays: 60, refreshedInHours: 4, createdDaysAgo: 100 },
+};
+
 export function hydratedAccounts(): AccountMeta[] {
-  return accounts.map((account, index) => ({
-    ...account,
-    expiresAt: futureAt(12 + index * 5, 18, 30),
-    refreshExpiresAt: futureAt(40 + index * 7),
-    refreshedAt: atLocalTime(0, 9, 12 + index * 7),
-    createdAt: atLocalTime(45 + index * 19, 10, 0),
-  }));
+  const now = Date.now();
+  return accounts.map((account, index) => {
+    const seed = credentialSeeds[account.id];
+    return {
+      ...account,
+      expiresAt: seed ? now + seed.expiresInHours * 3_600_000 : futureAt(12 + index * 5, 18, 30),
+      refreshExpiresAt: seed ? now + seed.refreshInDays * 86_400_000 : futureAt(40 + index * 7),
+      refreshedAt: seed ? now - seed.refreshedInHours * 3_600_000 : atLocalTime(0, 9, 12 + index * 7),
+      createdAt: seed ? now - seed.createdDaysAgo * 86_400_000 : atLocalTime(45 + index * 19, 10, 0),
+    };
+  });
 }
 
 /** 演示模式中的临时 CLI 当前账号，仅存在于本次页面会话。 */
@@ -153,6 +176,39 @@ export function accountsDemoResponse(
       return { ...appStatus, variant };
     }
     case "get_accounts": return { accounts: demoAccounts };
+
+    // 总览页「最近一次手动 / 后台续期」：九行覆盖成功、吊销、网关拒绝、抢锁跳过与「只有后台记录」，
+    // 让只读演示也能看到真实行形态，而不是清一色“成功”。
+    case "get_refresh_activity": {
+      const now = Date.now();
+      const minute = 60_000;
+      const hour = 60 * minute;
+      type Row = {
+        manual: { ago: number; outcome: RefreshActivityOutcome; reason: string | null } | null;
+        auto: { ago: number; outcome: RefreshActivityOutcome; reason: string | null };
+      };
+      const rows: Row[] = [
+        { manual: { ago: 2 * hour, outcome: "refreshed", reason: null }, auto: { ago: 26 * minute, outcome: "refreshed", reason: null } },
+        { manual: { ago: 25 * hour, outcome: "refreshed", reason: null }, auto: { ago: 1 * hour, outcome: "revoked", reason: "刷新令牌已失效" } },
+        { manual: { ago: 25 * hour, outcome: "revoked", reason: "续期被拒（code=12153）" }, auto: { ago: 3 * hour, outcome: "revoked", reason: "续期被拒（code=12153）" } },
+        { manual: null, auto: { ago: 6 * hour, outcome: "refreshed", reason: null } },
+        { manual: { ago: 5 * hour, outcome: "gateway_rejected", reason: "网关拒绝（401）" }, auto: { ago: 40 * minute, outcome: "gateway_rejected", reason: "网关拒绝（401）" } },
+        { manual: null, auto: { ago: 30 * minute, outcome: "refreshed", reason: null } },
+        { manual: { ago: 8 * hour, outcome: "refreshed", reason: null }, auto: { ago: 8 * hour, outcome: "skipped_lock", reason: "另一个进程正在续期，本轮跳过" } },
+        { manual: { ago: 11 * hour, outcome: "refreshed", reason: null }, auto: { ago: 16 * hour, outcome: "refreshed", reason: null } },
+        { manual: null, auto: { ago: 4 * hour, outcome: "refreshed", reason: null } },
+      ];
+      return {
+        accounts: demoAccounts.map((account, index) => {
+          const row = rows[index] ?? rows[0];
+          return {
+            accountId: account.id,
+            lastManual: row.manual === null ? null : { at: now - row.manual.ago, outcome: row.manual.outcome, reason: row.manual.reason },
+            lastAuto: { at: now - row.auto.ago, outcome: row.auto.outcome, reason: row.auto.reason },
+          };
+        }),
+      } satisfies RefreshActivitySnapshot;
+    }
 
     case "get_codebuddy_cli_status": return cliStatus;
     // 让演示里存在一个「CodeBuddy IDE 当前账号」：否则 IDE 标记与选中态染色（淡紫）在演示里永远不可见。
@@ -213,8 +269,8 @@ export function accountsDemoResponse(
           secretPath: "/demo/JetBrains/PyCharm2026.2/options/secret-storage.xml",
         },
       ],
-      activeAccountId: demoAccounts[2]?.id ?? null,
-      activeAccountName: demoAccounts[2] ? displayName(demoAccounts[2]) : null,
+      activeAccountId: demoAccounts[3]?.id ?? null,
+      activeAccountName: demoAccounts[3] ? displayName(demoAccounts[3]) : null,
       detectedFrom: "secret-storage",
       statePath: "/demo/jetbrains_ext.json",
     } satisfies JetbrainsStatus;

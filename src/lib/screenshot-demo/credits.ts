@@ -54,6 +54,33 @@ const usageSeeds: AccountUsageSeed[] = [
       { model: "hy3", requestCount: 9, credit: 0 },
     ],
   },
+  // 企业版 D：轻量用量，让统计页的企业版账号也有可读数据。
+  {
+    requestCount: 156,
+    models: [
+      { model: "deepseek-v4-flash", requestCount: 148, credit: 268.4 },
+      { model: "hy3", requestCount: 8, credit: 0 },
+    ],
+  },
+  // 企业配额 E：令牌已过期，但历史用量仍应计入统计。
+  {
+    requestCount: 96,
+    models: [
+      { model: "deepseek-v4-flash", requestCount: 92, credit: 184.25 },
+      { model: "glm-5.2", requestCount: 4, credit: 12.6 },
+    ],
+  },
+  // F：官方用量取数失败（503），没有可展示的请求明细；统计页用黄条标 partial。
+  { requestCount: 0, models: [] },
+  // 资源包矩阵：用量与它的 18 个积分包无关（包只用于明细取证）。
+  {
+    requestCount: 412,
+    models: [
+      { model: "deepseek-v4-flash", requestCount: 380, credit: 742.35 },
+      { model: "kimi-k3-1", requestCount: 22, credit: 318.6 },
+      { model: "hy3", requestCount: 10, credit: 0 },
+    ],
+  },
   // 国际版 A：用量集中在主力模型，国际版演示视图因此有可读的曲线与模型占比。
   {
     requestCount: 1420,
@@ -69,24 +96,6 @@ const usageSeeds: AccountUsageSeed[] = [
     models: [
       { model: "deepseek-v4-flash", requestCount: 240, credit: 482.9 },
       { model: "hy3", requestCount: 28, credit: 0 },
-    ],
-  },
-  // 企业版 D：轻量用量，让统计页的企业版账号也有可读数据。
-  {
-    requestCount: 156,
-    models: [
-      { model: "deepseek-v4-flash", requestCount: 148, credit: 268.4 },
-      { model: "hy3", requestCount: 8, credit: 0 },
-    ],
-  },
-  // 资源包矩阵：用量与它的 18 个积分包无关（包只用于明细取证），给一份中等规模、
-  // 与其它账号不成比例的稳定数字，避免账号消耗构成里出现并列。
-  {
-    requestCount: 412,
-    models: [
-      { model: "deepseek-v4-flash", requestCount: 380, credit: 742.35 },
-      { model: "kimi-k3-1", requestCount: 22, credit: 318.6 },
-      { model: "hy3", requestCount: 10, credit: 0 },
     ],
   },
 ];
@@ -124,24 +133,19 @@ const creditPackages: readonly (readonly CreditPackageSeed[])[] = [
     ["CodeBuddy 个人版积分包", 1800, 905.5, 42],
     ["CodeBuddy 签到赠送积分", 240, 174.35, 15],
   ],
-  // 账号 C（企业版有限配额）：单条「企业配额」，总量 2000 / 剩余 1500 / 30 天重置
+  // 账号 C（已确认吊销）：保留一条余额，卡片仍能显示剩余积分，只是登录态报警。
   [
-    ["企业配额", 2000, 1500, 30],
-  ],
-  // 国际版账号：合成码不会命中官方商品码映射，因此展示的就是这里自造的名字；
-  // 沿用官方命名口径，覆盖「试用 / 赠送 / 购买」三类国际版语义。
-  [
-    ["试用版基础用量", 2000, 1340.8, 30],
-    ["版本赠送用量", 600, 402.35, 75],
-  ],
-  [
-    ["购买积分", 3000, 2180.6, 12],
-    ["试用版基础用量", 500, 318.75, 60],
-    ["平台奖励积分", 800, 512.4, 90],
+    ["CodeBuddy 个人版积分包", 1000, 421.6, 28],
   ],
   // 账号 D（企业版不限量）：无积分包，creditExpiry 返回 unlimited 形态
   [],
-  // 「演示账号 · 资源包矩阵」：18 条 → 一屏 18 行 + 四态齐全（R7-T09 证据）。
+  // 账号 E（企业版有限配额 + 令牌过期）：单条「企业配额」，总量 2000 / 剩余 1500 / 30 天重置
+  [
+    ["企业配额", 2000, 1500, 30],
+  ],
+  // 账号 F：积分接口 503，包列表不返回；卡片显示失败原因与重试。
+  [],
+  // 「项目备用号」：18 条 → 一屏 18 行 + 四态齐全（R7-T09 证据）。
   // 获取时间（第 5 列）铺在 2–28 天前，默认「近 30 天」即可见齐全；过期包的获取时间
   // 必须显式给值，否则按 `30 - expireDays` 推到 33 天前，会被日期范围筛掉。
   [
@@ -169,11 +173,25 @@ const creditPackages: readonly (readonly CreditPackageSeed[])[] = [
     ["补充包 · 周度", 250, 41.3, 8, 17],
     ["平台奖励积分", 700, 700, 52, 22],
   ],
+  // 国际版账号：合成码不会命中官方商品码映射，因此展示的就是这里自造的名字。
+  [
+    ["试用版基础用量", 2000, 1340.8, 30],
+    ["版本赠送用量", 600, 402.35, 75],
+  ],
+  [
+    ["购买积分", 3000, 2180.6, 12],
+    ["试用版基础用量", 500, 318.75, 60],
+    ["平台奖励积分", 800, 512.4, 90],
+  ],
 ];
 
 function creditExpiry(accountId: string): CreditExpiry {
   const index = Math.max(0, accounts.findIndex((account) => account.id === accountId));
   const account = accounts[index] ?? accounts[0];
+  // F：模拟上游 503。账号卡与总览都会显示「积分异常」，统计页是 partial 黄条。
+  if (account.id === "demo-account-f") {
+    return { ok: false, accountId: account.id, accountName: displayName(account), error: "请求失败 (503)" };
+  }
   const packages = creditPackages[index] ?? [];
   const resources = packages.map(([packageName, total, remaining, expireDays, startDaysAgo], packageIndex) => {
     // 过期由到期天数推导：负数 = 到期时间已在过去（演示「过期红」的唯一来源）。
@@ -361,20 +379,39 @@ function buildStatistics(): CreditStatistics {
   const sumMonth = (rows: { date: string; usage: number }[]) => Number(rows.filter((row) => row.date.startsWith(monthPrefix)).reduce((sum, row) => sum + row.usage, 0).toFixed(2));
   const generatedAt = Date.now() - 3 * 60 * 1000;
   const creditRows = accounts.map((account) => creditExpiry(account.id));
-  const officialAccounts = demoAccounts.map((account, index) => ({
-    accountId: account.id,
-    accountName: displayName(account),
-    ok: true,
-    requestCount: usageSeeds[index].requestCount,
-    detailTruncated: true,
-    usageToday: accountDaily[index][accountDaily[index].length - 1]?.usage ?? 0,
-    usage7Days: sumRecent(accountDaily[index], 7),
-    usageThisMonth: sumMonth(accountDaily[index]),
-    reportedTotal: usageSeeds[index].requestCount,
-    fetchedCount: usageSeeds[index].requestCount,
-    models: sumModels(accountDaily[index]),
-    daily: accountDaily[index],
-  }));
+  const officialAccounts = demoAccounts.map((account, index) => {
+    const rows = accountDaily[index] ?? accountDaily[0];
+    const usageTodayRow = rows[rows.length - 1]?.usage ?? 0;
+    // F：官方用量接口 503。数值置空、进 errors，`status` 因此是 partial。
+    if (account.id === "demo-account-f") {
+      return {
+        accountId: account.id,
+        accountName: displayName(account),
+        ok: false,
+        requestCount: 0,
+        detailTruncated: false,
+        usageToday: null,
+        usage7Days: null,
+        usageThisMonth: null,
+        error: "请求失败 (503)",
+      };
+    }
+    return {
+      accountId: account.id,
+      accountName: displayName(account),
+      ok: true,
+      requestCount: usageSeeds[index].requestCount,
+      detailTruncated: true,
+      usageToday: usageTodayRow,
+      usage7Days: sumRecent(rows, 7),
+      usageThisMonth: sumMonth(rows),
+      reportedTotal: usageSeeds[index].requestCount,
+      fetchedCount: usageSeeds[index].requestCount,
+      models: sumModels(rows),
+      daily: rows,
+    };
+  });
+  const officialFailures = officialAccounts.filter((account) => !account.ok);
   const usageToday = daily[daily.length - 1]?.usage ?? 0;
   const usage7Days = sumRecent(daily, 7);
   const usageThisMonth = sumMonth(daily);
@@ -386,13 +423,13 @@ function buildStatistics(): CreditStatistics {
     retentionDays: 90,
     coverageStartAt: atLocalTime(29, 0, 0),
     // 签到计数与 `checkinLogs()` / `events` 的构造规则保持一致：
-    // 支持签到的账号共 5 个（国内版 A/B/C/D + 资源包矩阵），其中 B 为 already、其余为 success。
-    summary: { currentRemaining: Number(totalRemaining.toFixed(2)), currentCapacity: totalCapacity, usageToday, usage7Days, usageThisMonth, todayCheckedInAccounts: 5, todaySuccess: 4, todayAlready: 1, todayFailed: 0 },
+    // 国内版 7 个账号，B 为 already、F 为 failed，其余 success。
+    summary: { currentRemaining: Number(totalRemaining.toFixed(2)), currentCapacity: totalCapacity, usageToday, usage7Days, usageThisMonth, todayCheckedInAccounts: 7, todaySuccess: 5, todayAlready: 1, todayFailed: 1 },
     daily,
     accounts: demoAccounts.map((account, index) => {
       // 国际版没有签到接口：签到态一律留空，与 `variantSupportsCheckin` 一致。
       const checkinSupported = variantSupportsCheckin(accountVariant(account));
-      const checkinResult = index === 1 ? "already" : "success";
+      const checkinResult = index === 1 ? "already" : index === 5 ? "failed" : "success";
       return {
         accountId: account.id,
         accountName: displayName(account),
@@ -403,14 +440,14 @@ function buildStatistics(): CreditStatistics {
         usageToday: officialAccounts[index].usageToday ?? 0,
         usage7Days: officialAccounts[index].usage7Days ?? 0,
         usageThisMonth: officialAccounts[index].usageThisMonth ?? 0,
-        checkedInToday: checkinSupported ? true : null,
+        checkedInToday: checkinSupported ? index !== 5 : null,
         checkinStatusToday: checkinSupported ? checkinResult : null,
         lastCheckinAt: checkinSupported ? atLocalTime(0, 8, 6 + index * 9) : null,
         lastCheckinResult: checkinSupported ? checkinResult : null,
         daily: accountDaily[index],
       };
     }),
-    // 签到事件按档位能力生成：国际版没有签到接口，不构造事件（国内版索引与取值不变）。
+    // 签到事件按档位能力生成：国际版没有签到接口，不构造事件。
     events: demoAccounts.flatMap((account, index) => variantSupportsCheckin(accountVariant(account))
       ? [{
           kind: "checkin" as const,
@@ -418,21 +455,27 @@ function buildStatistics(): CreditStatistics {
           date: localDate(0),
           accountId: account.id,
           accountName: displayName(account),
-          result: index === 1 ? "already" : "success",
+          result: index === 1 ? "already" : index === 5 ? "failed" : "success",
         }]
       : []),
     officialUsage: {
-      status: "complete",
+      status: officialFailures.length > 0 ? "partial" : "complete",
       rangeStart: localDate(29),
       rangeEnd: localDate(0),
       collectedAt: generatedAt,
       summary: { usageToday, usage7Days, usageThisMonth },
       daily,
       accounts: officialAccounts,
-      requests: accounts.flatMap((_, index) => visibleRequests(index)),
+      requests: officialAccounts.flatMap((account, index) => (account.ok ? visibleRequests(index) : [])),
       models: sumModels(daily),
       detailLimitPerAccount: 100,
-      errors: [],
+      errors: officialFailures.map((account) => ({
+        accountId: account.accountId,
+        accountName: account.accountName,
+        error: account.error ?? "请求失败",
+        failureKind: "upstream" as const,
+        httpStatus: 503,
+      })),
     },
   };
 }

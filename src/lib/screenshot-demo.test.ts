@@ -5,7 +5,7 @@ import type { AccountMeta, CreditExpiry, CreditStatistics, JetbrainsStatus } fro
 
 /**
  * 企业版 demo 数据（issue #167）：
- * - C 为企业版有限配额、D 为企业版不限量，卡片数据与后端企业形态一致；
+ * - E 为企业版有限配额、D 为企业版不限量，卡片数据与后端企业形态一致；
  * - 个人版账号 mock 不回归；
  * - 统计页 mock 覆盖全部演示账号（`usageSeeds` / `creditPackages` 与 `accounts` 同索引，
  *   新增账号后索引错位会在这里直接抛错）。
@@ -16,8 +16,8 @@ function creditExpiry(accountId: string): CreditExpiry {
 }
 
 describe("企业版 demo 数据", () => {
-  it("demo-account-c：企业版有限配额（单条「企业配额」）", () => {
-    const credit = creditExpiry("demo-account-c");
+  it("demo-account-e：企业版有限配额（单条「企业配额」）", () => {
+    const credit = creditExpiry("demo-account-e");
     expect(credit.ok).toBe(true);
     expect(credit.unlimited).toBe(false);
     expect(credit.totalRemaining).toBe(1500);
@@ -42,7 +42,7 @@ describe("企业版 demo 数据", () => {
 
   it("统计页 mock 覆盖全部演示账号", () => {
     const stats = screenshotDemoResponse("get_credit_statistics") as CreditStatistics;
-    expect(stats.accounts).toHaveLength(7);
+    expect(stats.accounts).toHaveLength(9);
     const enterprise = stats.accounts.find((row) => row.accountId === "demo-account-d");
     expect(enterprise).toBeDefined();
     expect(enterprise?.currentRemaining).toBeNull();
@@ -57,10 +57,12 @@ describe("企业版 demo 数据", () => {
 
   it("账号列表对企业版下发 isEnterprise，个人版不下发", () => {
     const payload = screenshotDemoResponse("get_accounts") as { accounts: AccountMeta[] };
-    expect(payload.accounts).toHaveLength(7);
-    expect(payload.accounts.find((row) => row.id === "demo-account-c")?.isEnterprise).toBe(true);
+    expect(payload.accounts).toHaveLength(9);
+    expect(payload.accounts.find((row) => row.id === "demo-account-e")?.isEnterprise).toBe(true);
     expect(payload.accounts.find((row) => row.id === "demo-account-d")?.isEnterprise).toBe(true);
     expect(payload.accounts.find((row) => row.id === "demo-account-a")?.isEnterprise).toBeUndefined();
+    // C 是已确认吊销的个人版账号：只负责登录态报警，不再承担企业配额形态。
+    expect(payload.accounts.find((row) => row.id === "demo-account-c")?.isEnterprise).toBeUndefined();
     // 资源包矩阵是普通个人版账号：只承载积分明细取证数据，不带企业标记。
     expect(payload.accounts.find((row) => row.id === "demo-account-matrix")?.isEnterprise).toBeUndefined();
   });
