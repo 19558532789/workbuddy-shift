@@ -77,6 +77,7 @@ fn tray_menu_structure_when_pending() {
             "▸ 会话悬浮窗 (enabled=true)".to_string(),
             "  [companion-toggle] 显示 / 隐藏悬浮窗 (enabled=true)".to_string(),
             "  [companion-settings] 悬浮窗设置 (enabled=true)".to_string(),
+            "  [companion-reset-position] 重置悬浮栏位置 (enabled=true)".to_string(),
             "[lightweight-mode] 轻量模式 (enabled=true, checked=Some(false))".to_string(),
             "----".to_string(),
             "▸ 更多 (enabled=true)".to_string(),
