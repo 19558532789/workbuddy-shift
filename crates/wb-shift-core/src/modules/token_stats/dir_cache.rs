@@ -18,6 +18,21 @@ pub(super) const DIR_CACHE_ENV: &str = "WB_SHIFT_TOKEN_STATS_DIR_CACHE";
 /// 入缓存，已缓存的照旧命中、也照旧允许覆盖（与 [`super::cache::FileCache`] 同一口径）。
 pub(super) const DIR_CACHE_MAX_DIRS: usize = 2_048;
 
+/// 目录 mtime 至少「稳定」这么久才允许入缓存。
+///
+/// 目录 mtime 是缓存失效的唯一信号，但部分文件系统（FAT、部分网络盘）的时间戳分辨率
+/// 只有 2 秒：刚创建文件后目录 mtime 可能仍与上一次相同，若此时写入缓存，下一次扫描
+/// 会把新文件漏掉。因此「最近 2 秒内改过的目录」一律不缓存，等它稳定后再走缓存；
+/// 稳定目录后续再新增文件，mtime 必然跳到新的时间，缓存自然失效。
+pub(super) const DIR_CACHE_STABLE_AGE: Duration = Duration::from_secs(2);
+
+/// `stamp` 是否已稳定到可以信任目录 mtime。时钟回拨 / 未来时间一律视为不稳定。
+pub(super) fn stamp_is_stable(stamp: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(stamp)
+        .map(|age| age >= DIR_CACHE_STABLE_AGE)
+        .unwrap_or(false)
+}
+
 /// 一个目录项：路径 + 是否目录。
 ///
 /// `is_dir` 优先用目录项自带的文件类型（`entry.file_type()`，不产生额外 stat）；
@@ -149,7 +164,12 @@ fn dir_stamp(dir: &Path) -> Option<SystemTime> {
 ///
 /// `stamp` 由调用方取好（测试可注入 `None` 模拟取不到 mtime 的目录）；取不到 mtime
 /// 时**不缓存**，每次都走真实枚举，宁可多扫也不漏新文件。
-fn list_children(dir: &Path, enabled: bool, stamp: Option<SystemTime>) -> Vec<DirChild> {
+fn list_children_with_now(
+    dir: &Path,
+    enabled: bool,
+    stamp: Option<SystemTime>,
+    now: SystemTime,
+) -> Vec<DirChild> {
     let Some(stamp) = stamp.filter(|_| enabled) else {
         return read_dir_children(dir);
     };
@@ -160,7 +180,8 @@ fn list_children(dir: &Path, enabled: bool, stamp: Option<SystemTime>) -> Vec<Di
     }
     let children = read_dir_children(dir);
     // 读取期间目录被改动：前后 mtime 不一致就不入缓存，避免把半份列表固化成「最新」。
-    if dir_stamp(dir) == Some(stamp) {
+    // 刚改过的目录（mtime 还在稳定窗口内）也不缓存：时间戳分辨率可能让新旧 mtime 相等。
+    if dir_stamp(dir) == Some(stamp) && stamp_is_stable(stamp, now) {
         dir_cache().store(dir, stamp, children.clone(), DIR_CACHE_MAX_DIRS);
     }
     children
@@ -172,21 +193,37 @@ pub(super) fn list_children_for_test(
     dir: &Path,
     enabled: bool,
     stamp: Option<SystemTime>,
+    now: SystemTime,
 ) -> Vec<DirChild> {
-    list_children(dir, enabled, stamp)
+    list_children_with_now(dir, enabled, stamp, now)
 }
 
 /// 递归收集根下所有 `.jsonl` 文件路径（`subagents/` 子目录不递归）。
 ///
 /// `enabled = false` 时完全走真实 `read_dir`，与缓存引入前的行为逐字一致。
 pub(super) fn collect_files(root: &Path, output: &mut Vec<PathBuf>, enabled: bool) {
-    let children = list_children(root, enabled, dir_stamp(root));
+    collect_files_with_now(root, output, enabled, SystemTime::now());
+}
+
+/// 测试入口：注入统一的 `now`，让「目录已稳定」与「目录刚改过」两条分支都可确定复现。
+#[cfg(test)]
+pub(super) fn collect_files_at(
+    root: &Path,
+    output: &mut Vec<PathBuf>,
+    enabled: bool,
+    now: SystemTime,
+) {
+    collect_files_with_now(root, output, enabled, now);
+}
+
+fn collect_files_with_now(root: &Path, output: &mut Vec<PathBuf>, enabled: bool, now: SystemTime) {
+    let children = list_children_with_now(root, enabled, dir_stamp(root), now);
     for child in children {
         if child.is_dir {
             // Subagent logs duplicate parent-session context and are not part
             // of either product's primary usage accounting.
             if child.path.file_name().and_then(|name| name.to_str()) != Some("subagents") {
-                collect_files(&child.path, output, enabled);
+                collect_files_with_now(&child.path, output, enabled, now);
             }
         } else if child
             .path

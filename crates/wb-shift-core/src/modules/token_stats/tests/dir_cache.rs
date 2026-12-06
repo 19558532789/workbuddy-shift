@@ -31,6 +31,11 @@
         total_read_dir_count()
     }
 
+    /// 把 `now` 推到稳定窗口之后，让测试目录被判定为「已稳定」。
+    fn stable_now() -> SystemTime {
+        SystemTime::now() + DIR_CACHE_STABLE_AGE + Duration::from_secs(1)
+    }
+
     /// 目录内容不变：第二次扫描 `read_dir` 次数为 0，文件列表逐字一致。
     #[test]
     fn second_scan_without_changes_hits_cache_zero_read_dirs() {
@@ -46,13 +51,14 @@
         fs::create_dir_all(&subagents).expect("create subagents dir");
         write_fixture_jsonl(&subagents, "session-c.jsonl");
 
+        let now = stable_now();
         let mut first = Vec::new();
-        collect_files(&root, &mut first, true);
+        collect_files_at(&root, &mut first, true, now);
         assert_eq!(first.len(), 2, "只收两层 jsonl，排除 note.txt 与 subagents");
 
         clear_dir_read_counts();
         let mut second = Vec::new();
-        collect_files(&root, &mut second, true);
+        collect_files_at(&root, &mut second, true, now);
 
         assert_eq!(
             total_read_dirs(),
@@ -65,6 +71,9 @@
     }
 
     /// 新增文件后父目录 mtime 变化 → 缓存自然失效，新文件必须仍能被发现。
+    ///
+    /// 这里刻意走真实 `SystemTime::now()`：目录刚创建时还在稳定窗口内，本就不该入缓存；
+    /// 这条用例覆盖的正是「时间戳分辨率可能让新旧 mtime 相等」的现场。
     #[test]
     fn newly_created_file_after_cache_is_discovered() {
         let root = unique_dir_cache_root("newfile");
@@ -105,8 +114,8 @@
         clear_dir_read_counts();
 
         // 注入 `None` 模拟取不到 mtime：两次都必须真实 read_dir。
-        let first = list_children_for_test(&project, true, None);
-        let second = list_children_for_test(&project, true, None);
+        let first = list_children_for_test(&project, true, None, SystemTime::now());
+        let second = list_children_for_test(&project, true, None, SystemTime::now());
         assert_eq!(first, second);
         assert_eq!(
             read_dir_count(&project),
@@ -114,14 +123,41 @@
             "无 mtime 的目录不得入缓存"
         );
 
-        // 对照：有 mtime 时第二次命中缓存，read_dir 为 0。
+        // 对照：有 mtime 且目录已稳定时第二次命中缓存，read_dir 为 0。
         let stamp = std::fs::metadata(&project)
             .ok()
             .and_then(|metadata| metadata.modified().ok());
+        let now = stable_now();
         clear_dir_read_counts();
-        let _ = list_children_for_test(&project, true, stamp);
-        let _ = list_children_for_test(&project, true, stamp);
+        let _ = list_children_for_test(&project, true, stamp, now);
+        let _ = list_children_for_test(&project, true, stamp, now);
         assert_eq!(read_dir_count(&project), 1, "有 mtime 时只在首次真实枚举");
+
+        fs::remove_dir_all(&root).expect("remove dir-cache fixture");
+    }
+
+    /// 刚改过的目录不缓存：时间戳分辨率可能让新旧 mtime 相等，宁可多扫一次。
+    #[test]
+    fn freshly_modified_directory_is_not_cached() {
+        let root = unique_dir_cache_root("fresh");
+        let project = root.join("fixture-project");
+        fs::create_dir_all(&project).expect("create fixture dirs");
+        write_fixture_jsonl(&project, "session-a.jsonl");
+
+        let stamp = std::fs::metadata(&project)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .expect("fixture directory must have mtime");
+        // 固定为 mtime 之后 100ms：无论 CI 多慢，都不会滑出 2s 稳定窗口。
+        let now = stamp + Duration::from_millis(100);
+        clear_dir_read_counts();
+        let _ = list_children_for_test(&project, true, Some(stamp), now);
+        let _ = list_children_for_test(&project, true, Some(stamp), now);
+        assert_eq!(
+            read_dir_count(&project),
+            2,
+            "稳定窗口内的目录不得入缓存"
+        );
 
         fs::remove_dir_all(&root).expect("remove dir-cache fixture");
     }
@@ -192,13 +228,14 @@
 
         clear_dir_read_counts();
 
+        let now = stable_now();
         let mut first = Vec::new();
-        collect_files(&root1, &mut first, true);
+        collect_files_at(&root1, &mut first, true, now);
         assert_eq!(first.len(), 1);
 
         clear_dir_read_counts();
         let mut second = Vec::new();
-        collect_files(&root2, &mut second, true);
+        collect_files_at(&root2, &mut second, true, now);
 
         assert_eq!(second.len(), 1);
         assert_eq!(read_dir_count(&root2), 1, "不同根不得共用缓存条目");
