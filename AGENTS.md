@@ -82,6 +82,10 @@ companion-core → companion-runtime → companion-desktop → src-tauri（仅�
 - **crate 级禁令**：`wb-shift-server` 已在 `src/main.rs` 用
   `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]` 把宿主层的
   “零 panic”变成编译门禁；其它 crate 的历史 `Option::unwrap` 尚未清零，新增代码不得扩大债务。
+- **Tauri command 的主线程预算**：会碰磁盘 / SQLite / 网络的 command 必须是 `async` 并用
+  `tauri::async_runtime::spawn_blocking` 把同步工作挪出主线程；同步 command 只允许纯内存、
+  微秒级操作。主线程被阻塞会让窗口拖拽、最小化、关闭全部失去响应——历史事故与看门狗日志
+  （`src-tauri/src/watchdog.rs`，`logs/main-thread-watchdog.log`）都以此为准。
 - **共享可变状态**：只允许有文档说明的缓存/锁；跨进程用 fs2 文件锁并遵守既有锁顺序
   （见 `session_link` 注释）。凭据写入（切号写回 ↔ 令牌刷新回写）另有一把
   `locks/credentials.lock`：顺序为 `credentials.lock → session-ops-{variant} → session-links`，

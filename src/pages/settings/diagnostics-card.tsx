@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Copy, Download, Loader2, Wrench } from "lucide-react";
+import { Check, Copy, Download, Eraser, Loader2, TriangleAlert, Wrench } from "lucide-react";
 import { toast } from "sonner";
 
 import { DemoAction } from "@/components/demo-action";
@@ -29,6 +29,11 @@ function sizeLabel(bytes: number): string {
   return `${(bytes / 1024).toFixed(1)} KB`;
 }
 
+/** WAL 体积按 MB 展示（A16 告警阈值即 512 MB，超限场景量级固定在 MB 以上）。 */
+function walSizeLabel(bytes: number): string {
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
 /**
  * 诊断包：一键得到「能直接贴进 issue 的脱敏信息」。
  *
@@ -47,6 +52,8 @@ export function DiagnosticsContent() {
   // R12：修复同步记录（危险操作，执行前确认）。
   const [repairOpen, setRepairOpen] = useState(false);
   const [repairing, setRepairing] = useState(false);
+  // D5：清空列表磁盘缓存（派生结果，可随时重算）。
+  const [clearingCache, setClearingCache] = useState(false);
   // 用 ref 防重复：预热与用户点击可能并发触发，不能各发一次。
   const inflight = useRef(false);
 
@@ -169,8 +176,30 @@ export function DiagnosticsContent() {
     }
   }
 
-  const busy = loading || exporting;
-  const phase = previewPhase(previewOpen, loading, Boolean(report?.text));
+  /**
+   * D5：清空关联组列表的磁盘缓存。只删派生结果，不碰关联表 / 基线 / 会话内容；
+   * 下一次打开列表会按需重算，因此不需要二次确认。
+   */
+  async function clearListCache() {
+    setClearingCache(true);
+    try {
+      const outcome = await api.clearSessionGroupCache();
+      toast.success("已清空列表缓存", {
+        description: `释放 ${sizeLabel(outcome.freedBytes)}；下次打开关联组列表会重新生成。`,
+      });
+    } catch (e) {
+      toast.error("清空缓存失败", { description: api.asError(e) });
+    } finally {
+      setClearingCache(false);
+    }
+  }
+
+  const busy = loading || exporting;  const phase = previewPhase(previewOpen, loading, Boolean(report?.text));
+  // A16：仅后端判定超限且体积可读时才渲染；未超限 / 读不到 / 旧版后端不下发都不占位。
+  const walWarningBytes =
+    report && report.walOverThreshold === true && typeof report.walSizeBytes === "number"
+      ? report.walSizeBytes
+      : null;
 
   return (
     <CardContent className="space-y-0 p-0">
@@ -178,6 +207,15 @@ export function DiagnosticsContent() {
           反馈问题前先导出一份诊断包：含版本、宿主、客户端安装情况与最近错误日志，
           路径 / 令牌 / 邮箱等已自动脱敏，可直接粘贴到 issue。
         </div>
+        {walWarningBytes !== null && (
+          <div className="flex items-start gap-2 border-b border-warning-border bg-warning-soft px-4 py-3 text-[11px] leading-5 text-warning sm:px-5">
+            <TriangleAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+            <span>
+              workbuddy.db-wal 已达 {walSizeLabel(walWarningBytes)}，建议重启 WorkBuddy
+              客户端以触发 checkpoint；本工具不会改动或删除该 WAL 文件。
+            </span>
+          </div>
+        )}
         <div className="flex flex-wrap gap-2 px-4 py-3 sm:px-5">
           <DemoAction>
             <Button size="sm" variant="outline" disabled={busy} onClick={() => openPreview()}>
@@ -205,6 +243,22 @@ export function DiagnosticsContent() {
             >
               {repairing ? <Loader2 className="animate-spin" /> : <Wrench />}
               修复同步记录
+            </Button>
+          </DemoAction>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 px-4 py-3 sm:px-5">
+          <div className="text-xs leading-5 text-muted-foreground">
+            清空关联组列表的磁盘缓存（只删派生结果，下次打开会重新生成；不碰关联记录与会话内容）。
+          </div>
+          <DemoAction>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={busy || clearingCache}
+              onClick={() => void clearListCache()}
+            >
+              {clearingCache ? <Loader2 className="animate-spin" /> : <Eraser />}
+              清理列表缓存
             </Button>
           </DemoAction>
         </div>

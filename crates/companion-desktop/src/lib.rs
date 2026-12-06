@@ -20,6 +20,23 @@ pub const RAIL: &str = "companion-rail";
 
 pub const SETTINGS: &str = "companion-settings";
 
+/// 托盘「重置悬浮栏位置」入口（D3）：与设置页 `rail_reset_position` 同一条路径。
+///
+/// 调用方必须从**阻塞线程**调用（本函数内部会等主线程读一次工作区），不要在 async
+/// 线程或主线程上直接调。返回 `Err` 表示悬浮窗未开启 / 工作区读不出来。
+pub fn reset_rail_position(app: &tauri::AppHandle) -> Result<(), String> {
+    let rail = app.get_webview_window(RAIL).ok_or("悬浮窗未开启")?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let read_rail = rail.clone();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(rail_position::reset_plan(&read_rail));
+    })
+    .map_err(|error| error.to_string())?;
+    let target = rx.recv().map_err(|error| error.to_string())??;
+    rail_position::glide(&rail, target);
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub assets: String,

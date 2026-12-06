@@ -322,6 +322,13 @@ pub(crate) fn tray_menu_rows(state: &TrayMenuState) -> Vec<MenuRow> {
                     enabled: state.companion_enabled,
                     checked: None,
                 },
+                MenuItemSpec {
+                    // D3：拖到屏幕外/被 DPI 变化挤掉后的兜底复位。
+                    id: ID_COMPANION_RESET,
+                    label: "重置悬浮栏位置".to_string(),
+                    enabled: state.companion_enabled,
+                    checked: None,
+                },
             ],
         },
         MenuRow::Item(MenuItemSpec {

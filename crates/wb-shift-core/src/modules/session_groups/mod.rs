@@ -112,6 +112,7 @@ use members::*;
 use sync::*;
 use view::*;
 
+mod disk_cache;
 mod graph;
 mod jetbrains_guard;
 mod legacy_import;
@@ -122,6 +123,7 @@ mod sync;
 mod sync_all;
 mod view;
 
+pub use disk_cache::clear as clear_disk_cache;
 pub use graph::{sync_safe_batch, sync_unify_batch, GroupUnifyTarget};
 /// 旧版关联导入（issue #58）：一次性迁移入口，只导 WorkBuddy 命名空间。
 pub use legacy_import::{

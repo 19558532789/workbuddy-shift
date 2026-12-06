@@ -1,3 +1,9 @@
+use super::file_cache::cache_enabled_from;
+use super::file_cache::clear_global;
+use super::file_cache::file_full_read_count;
+use super::file_cache::FileParseCache;
+use super::file_cache::ParsedFile;
+use super::file_cache::MAX_CACHE_FILES;
 use super::ledger::cached_scan;
 use super::ledger::cli_logs_root;
 use super::ledger::cli_state_path;
@@ -38,6 +44,7 @@ use super::scan::agent_log_candidates;
 use super::scan::agent_log_files;
 use super::scan::agent_log_roots_from;
 use super::scan::collect_events;
+use super::scan::collect_events_with_cache;
 use super::scan::contains;
 use super::scan::dedupe;
 use super::scan::ide_log_files;
@@ -2414,4 +2421,222 @@ fn agent_source_scope_follows_the_ide_log_switch() {
         "关掉「扫描 IDE 日志」后插件来源也不扫（否则关开关反而多扫一棵树）"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---------------------------------------------------------------------------
+// A13：limits 日志按文件缓存（file_cache.rs）
+// ---------------------------------------------------------------------------
+
+const A13_RESET: &str = "2026-09-17 17:59:27";
+const A13_MODEL: &str = "deepseek-v4.1-flash";
+
+/// 写一条 WorkBuddy 格式限额日志到 `<root>/2026-09-16/<name>`（mtime 为当前时刻，落在 2 天窗口内）。
+fn write_workbuddy_quota_log(
+    root: &Path,
+    name: &str,
+    session: &str,
+    request: &str,
+    model: &str,
+) -> PathBuf {
+    let dir = root.join("2026-09-16");
+    std::fs::create_dir_all(&dir).expect("日期目录");
+    let lines = [
+        business_line("9/16/2026, 12:20:03 AM.349", &config_line(session, model)),
+        business_line("9/16/2026, 12:20:30 AM.838", &provider_line(request, model)),
+        business_line(
+            "9/16/2026, 12:20:31 AM.232",
+            &cn_quota_with(session, request, A13_RESET),
+        ),
+    ];
+    let path = dir.join(name);
+    std::fs::write(&path, lines.join("\n")).expect("写入业务日志");
+    path
+}
+
+/// 逐字段比对两组事件（`Event` 未派生 `PartialEq`）。
+fn events_match(a: &[Event], b: &[Event]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.session_id == y.session_id
+                && x.model == y.model
+                && x.reset_at == y.reset_at
+                && x.first_seen_at == y.first_seen_at
+                && x.hit_count == y.hit_count
+                && x.uid == y.uid
+        })
+}
+
+/// 未变化的文件二次扫描 0 次整份读盘，事件结果与全量读逐字一致。
+#[test]
+fn file_cache_second_scan_reads_nothing_and_result_matches() {
+    clear_global();
+    let root = temp_dir("file-cache-hit");
+    let _path = write_workbuddy_quota_log(&root, "event.log", CN_SESSION, CN_REQUEST, A13_MODEL);
+
+    let before = file_full_read_count();
+    let first = collect_events(&root, LogFormat::WorkBuddy, AuthMarker::None);
+    let first_reads = file_full_read_count() - before;
+    assert_eq!(first.len(), 1);
+    assert!(first_reads >= 1, "首扫必须真实整份读盘");
+
+    let before = file_full_read_count();
+    let second = collect_events(&root, LogFormat::WorkBuddy, AuthMarker::None);
+    let second_reads = file_full_read_count() - before;
+    assert_eq!(second_reads, 0, "未变化文件二次扫描 0 次整份读盘");
+    assert!(
+        events_match(&second, &first),
+        "缓存命中结果必须与全量读逐字一致"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// 日志追加后（长度 + mtime 变化）缓存未命中，新事件必须出现。
+#[test]
+fn file_cache_reparses_after_append_and_new_event_appears() {
+    clear_global();
+    let root = temp_dir("file-cache-append");
+    let path = write_workbuddy_quota_log(&root, "event.log", CN_SESSION, CN_REQUEST, A13_MODEL);
+    let first = collect_events(&root, LogFormat::WorkBuddy, AuthMarker::None);
+    assert_eq!(first.len(), 1);
+
+    // 追加第二条会话的限额行：长度与 mtime 同时变化 → 旧条目判为陈旧，回退整份重读。
+    let extra = [
+        business_line(
+            "9/16/2026, 12:30:03 AM.349",
+            &config_line(EN_SESSION, A13_MODEL),
+        ),
+        business_line(
+            "9/16/2026, 12:30:30 AM.838",
+            &provider_line(EN_REQUEST, A13_MODEL),
+        ),
+        business_line(
+            "9/16/2026, 12:30:31 AM.232",
+            &cn_quota_with(EN_SESSION, EN_REQUEST, A13_RESET),
+        ),
+    ]
+    .join("\n");
+    let mut existing = std::fs::read_to_string(&path).expect("读回原日志");
+    existing.push('\n');
+    existing.push_str(&extra);
+    std::fs::write(&path, existing).expect("追加日志");
+
+    let before = file_full_read_count();
+    let third = collect_events(&root, LogFormat::WorkBuddy, AuthMarker::None);
+    let reads = file_full_read_count() - before;
+    assert!(reads >= 1, "追加后快照变化必须回退整份重读");
+    assert_eq!(third.len(), 2, "追加的新事件必须出现");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// 文件变短后旧条目不得沿用（长度失配即未命中，回退重读）。
+#[test]
+fn file_cache_drops_entry_when_file_shrinks() {
+    clear_global();
+    let root = temp_dir("file-cache-shrink");
+    let path = write_workbuddy_quota_log(&root, "event.log", CN_SESSION, CN_REQUEST, A13_MODEL);
+    let first = collect_events(&root, LogFormat::WorkBuddy, AuthMarker::None);
+    assert_eq!(first.len(), 1);
+
+    // 缩短为只剩配置行：无限额文案。
+    std::fs::write(
+        &path,
+        business_line(
+            "9/16/2026, 12:20:03 AM.349",
+            &config_line(CN_SESSION, A13_MODEL),
+        ),
+    )
+    .expect("缩短日志");
+    let second = collect_events(&root, LogFormat::WorkBuddy, AuthMarker::None);
+    assert!(second.is_empty(), "变短后不得沿用旧条目里的事件");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// 条目数超上限时按 LRU 淘汰最久未用条目，容量不无限增长。
+#[test]
+fn file_cache_evicts_lru_when_over_file_cap() {
+    let mut cache = FileParseCache::new();
+    let format = LogFormat::WorkBuddy;
+    let auth = AuthMarker::None;
+    for index in 0..=MAX_CACHE_FILES {
+        let path = PathBuf::from(format!("/tmp/wb-shift-dummy-{index}.log"));
+        cache.store(
+            path,
+            100 + index as u64,
+            1_700_000_000_000_000 + index as i64,
+            format,
+            auth,
+            ParsedFile {
+                marker_hit: false,
+                hits: Vec::new(),
+            },
+        );
+    }
+    assert_eq!(cache.len(), MAX_CACHE_FILES, "条目数不得超过上限");
+    assert!(
+        !cache.contains_path(&PathBuf::from("/tmp/wb-shift-dummy-0.log")),
+        "最早写入的条目应被 LRU 淘汰"
+    );
+    assert!(
+        cache.contains_path(&PathBuf::from(format!(
+            "/tmp/wb-shift-dummy-{MAX_CACHE_FILES}.log"
+        ))),
+        "最近写入的条目必须保留"
+    );
+}
+
+/// 回退开关取值解析：`0/false/off/no` 关闭，缺省与其它取值开启。
+#[test]
+fn cache_switch_parser_treats_only_explicit_off_as_disabled() {
+    for off in ["0", "false", "OFF", "no", " No "] {
+        assert!(!cache_enabled_from(Some(off)), "{off} 应关闭缓存");
+    }
+    for on in ["1", "true", "yes", ""] {
+        assert!(cache_enabled_from(Some(on)), "{on} 应开启缓存");
+    }
+    assert!(cache_enabled_from(None), "缺省环境变量默认开启");
+}
+
+/// 关闭缓存（显式注入 `None` 句柄）时，每次扫描都走原全量读路径。
+#[test]
+fn disabled_cache_scans_full_file_each_time() {
+    let root = temp_dir("file-cache-off");
+    let _path = write_workbuddy_quota_log(&root, "event.log", CN_SESSION, CN_REQUEST, A13_MODEL);
+
+    let first = collect_events_with_cache(&root, LogFormat::WorkBuddy, AuthMarker::None, None);
+    assert_eq!(first.len(), 1);
+
+    let before = file_full_read_count();
+    let second = collect_events_with_cache(&root, LogFormat::WorkBuddy, AuthMarker::None, None);
+    let reads = file_full_read_count() - before;
+    assert!(reads >= 1, "关闭缓存后二次扫描仍整份重读");
+    assert!(events_match(&second, &first));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// 扫描 scope（根目录 / 格式 / 鉴权标记）变化时整体清空旧条目。
+#[test]
+fn cache_clears_when_scope_changes() {
+    let root_a = temp_dir("file-cache-scope-a");
+    let root_b = temp_dir("file-cache-scope-b");
+    let mut cache = FileParseCache::new();
+    let path_a = write_workbuddy_quota_log(&root_a, "a.log", CN_SESSION, CN_REQUEST, A13_MODEL);
+
+    let events = collect_events_with_cache(
+        &root_a,
+        LogFormat::WorkBuddy,
+        AuthMarker::None,
+        Some(&mut cache),
+    );
+    assert_eq!(events.len(), 1);
+    assert!(cache.contains_path(&path_a));
+
+    // 换日志根目录 → scope 变化，旧条目整体作废。
+    cache.reset_scope(
+        std::slice::from_ref(&root_b),
+        LogFormat::WorkBuddy,
+        AuthMarker::None,
+    );
+    assert!(cache.is_empty(), "scope 变化后缓存必须整体清空");
+    std::fs::remove_dir_all(&root_a).ok();
+    std::fs::remove_dir_all(&root_b).ok();
 }

@@ -130,6 +130,8 @@ const ROUTES: Record<string, Route> = {
   // R11 / issue #54：批量删除关联组（整批一次锁、一次写盘）。
   delete_session_groups: { method: "POST", path: "/api/session-groups/delete-batch" },
   prune_session_groups: { method: "POST", path: "/api/session-groups/prune-dead" },
+  // D5：清空关联组列表的冷启动磁盘缓存（只删派生结果，不碰关联表与客户端数据）。
+  clear_session_group_cache: { method: "POST", path: "/api/session-groups/clear-disk-cache" },
   // R12 / #54：修复同步记录（只摘失效基线，不动会话内容）。
   repair_session_links: { method: "POST", path: "/api/session-links/repair" },
   // issue #58：旧版关联导入。检测是只读 GET（启动时问一次），预览与落盘是 POST。

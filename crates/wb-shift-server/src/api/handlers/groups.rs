@@ -352,6 +352,19 @@ pub(crate) async fn api_prune_session_groups(
     }
 }
 
+/// 清空关联组列表的冷启动磁盘缓存（D5）：只删 `cache/session-groups-v1/` 下的派生结果。
+pub(crate) async fn api_clear_session_group_cache(
+    body: Result<Json<SessionGroupClearCacheRequest>, JsonRejection>,
+) -> Response {
+    if let Err(rejection) = parse_body(body) {
+        return invalid_body(rejection);
+    }
+    match session_groups::clear_disk_cache() {
+        Ok(freed_bytes) => json_ok(serde_json::json!({ "freedBytes": freed_bytes })),
+        Err(error) => json_err(error, StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
 /// 修复关联主表：摘除引用了不存在成员的配对基线并落盘（只清理同步进度）。
 ///
 /// 结构性损坏不猜，返回明确错误；没有可修条目时不写盘。

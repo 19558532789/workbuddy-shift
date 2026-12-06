@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { memo, useMemo } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -68,6 +69,7 @@ export function TreeCheckbox({
   onChange: () => void;
   ariaLabel: string;
 }) {
+  // 三态勾选：`indeterminate` 只能通过 DOM 属性写，React 没有对应 prop。
   return (
     <input
       type="checkbox"
@@ -100,7 +102,7 @@ export function sessionProjectLabel(session: Session): string {
   return session.projectPath ? `项目：${session.projectPath}` : "项目：未打开项目";
 }
 
-export function SessionPickRow({
+export const SessionPickRow = memo(function SessionPickRow({
   session,
   checked,
   indentClass,
@@ -143,7 +145,7 @@ export function SessionPickRow({
       {trailing}
     </label>
   );
-}
+});
 
 /** WorkBuddy 侧栏文件夹名：cwd 最后一段（没有空间时的回退标签）。 */
 export function sessionFolderLabel(cwd: string): string {
@@ -294,9 +296,12 @@ export function SessionTreeList({
   renderTrailing?: (session: Session) => ReactNode;
   className?: string;
 }) {
+  // A8：分组/排序是 O(n) 的纯派生，1000+ 会话时每次勾选都重算是主要卡顿源。
+  // 只在 `sessions` 变化时重建；勾选/展开只改 `selected` / `expanded`，不触发这里。
+  const tree = useMemo(() => buildSessionTree(sessions), [sessions]);
   return (
     <div className={className}>
-      {buildSessionTree(sessions).map((kind) => {
+      {tree.map((kind) => {
         const kindOpen = expanded.has(kind.key);
         const kindSel = selectionState(kind.sessions, selected);
         return (

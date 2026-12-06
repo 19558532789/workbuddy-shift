@@ -13,11 +13,14 @@ use wb_shift_core::modules::session::SessionPaths;
 /// 入参只要 `uid`：任务属于**源账号**（当前登录），而前端手上的档位是目标账号的，
 /// 由 core 按 uid 自动在两个档位库里查（见 `automation_sync::summary_any`）。
 #[tauri::command(rename_all = "camelCase")]
-pub fn automation_tasks_summary(uid: String) -> Result<Value, String> {
+pub async fn automation_tasks_summary(uid: String) -> Result<Value, String> {
     if uid.trim().is_empty() {
         return Err("缺少 uid".to_string());
     }
-    Ok(automation_sync::summary_any(&uid))
+    // 读两个档位的客户端库（阻塞 IO）：进 `spawn_blocking`，不占主线程（A1）。
+    tauri::async_runtime::spawn_blocking(move || Ok(automation_sync::summary_any(&uid)))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// 同步开关状态（默认关闭）。

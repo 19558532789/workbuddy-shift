@@ -10,6 +10,7 @@ use crate::modules::session_backup;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// 配对基线记录格式版本。
 pub const BASELINE_VERSION: u32 = 1;
@@ -92,6 +93,8 @@ pub fn save_baseline(
     let content = serde_json::to_string_pretty(&record).map_err(|error| error.to_string())?;
     // 基线属于业务完成门禁：必须走会话专用持久化写（design §4）。
     session_backup::durable_write_str(&path, &content).map_err(|error| error.to_string())?;
+    // 进程级备忘里可能还留着这份 ref 的旧摘要：写完立刻清掉，下一次判定必须回读。
+    invalidate_shared_memo();
     Ok(record)
 }
 
@@ -190,8 +193,8 @@ fn unreadable_state() -> BaselineState {
 // ---------------------------------------------------------------------------
 // 基线读取备忘
 
-/// 备忘的条目上限：一组成员的成员对数量有限（本机最大 26 份），留一倍余量。
-const MEMO_MAX_ENTRIES: usize = 64;
+/// 备忘的条目上限：进程级常驻后要覆盖多个组，仍按「小缓存」控制（字节上限才是硬约束）。
+const MEMO_MAX_ENTRIES: usize = 256;
 /// 备忘的字节上限：单份基线平均 120 KB，16 MB 可装下任何一组，且保证内存不随组数增长。
 const MEMO_MAX_BYTES: usize = 16 * 1024 * 1024;
 
@@ -307,6 +310,74 @@ impl BaselineMemo {
         self.entries
             .insert(stamp, BaselineState::Ready(record.clone()));
     }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 进程级基线备忘（A10）
+
+/// 开关：`WB_SHIFT_BASELINE_MEMO=0` 回到「每次组载荷装配新建备忘」（0.9.0 行为）。
+fn memo_enabled() -> bool {
+    !matches!(
+        std::env::var("WB_SHIFT_BASELINE_MEMO").as_deref(),
+        Ok("0") | Ok("false") | Ok("FALSE")
+    )
+}
+
+/// 进程级备忘：组列表连续刷新时，同一份基线文件不再反复读盘 + 解析 + 自洽校验。
+///
+/// 正确性由**读前身份探测**保证（见 [`BaselineMemo::state_of`]）：每次命中前都先 `metadata`，
+/// 文件被改写 / 删除后旧键自然不命中；写路径另外主动失效（[`invalidate_shared_memo`]），
+/// 不把「刚写完基线」的窗口留给下一次判定。
+fn shared_memo() -> &'static Mutex<BaselineMemo> {
+    static MEMO: OnceLock<Mutex<BaselineMemo>> = OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(BaselineMemo::new()))
+}
+
+/// 组载荷装配拿到的备忘句柄：进程级共享，或（开关关闭时）本次调用的局部备忘。
+///
+/// `Deref` 到 [`BaselineMemo`]，调用方无需关心是共享还是局部。
+pub enum BaselineMemoHandle {
+    Shared(MutexGuard<'static, BaselineMemo>),
+    Local(BaselineMemo),
+}
+
+impl std::ops::Deref for BaselineMemoHandle {
+    type Target = BaselineMemo;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Shared(guard) => guard,
+            Self::Local(memo) => memo,
+        }
+    }
+}
+
+impl std::ops::DerefMut for BaselineMemoHandle {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Shared(guard) => guard,
+            Self::Local(memo) => memo,
+        }
+    }
+}
+
+/// 取本次装配用的备忘。共享锁中毒按「可重建缓存」恢复（AGENTS.md 第 4 节）。
+pub fn baseline_memo() -> BaselineMemoHandle {
+    if memo_enabled() {
+        BaselineMemoHandle::Shared(crate::modules::locks::recover(shared_memo()))
+    } else {
+        BaselineMemoHandle::Local(BaselineMemo::new())
+    }
+}
+
+/// 写基线后主动失效进程级备忘：下一次判定必须回读刚写下的内容。
+pub(crate) fn invalidate_shared_memo() {
+    let mut memo = crate::modules::locks::recover(shared_memo());
+    memo.clear();
 }
 
 // ---------------------------------------------------------------------------

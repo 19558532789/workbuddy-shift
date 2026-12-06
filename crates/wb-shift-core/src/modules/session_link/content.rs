@@ -454,8 +454,21 @@ pub struct NormalizedContent {
     pub line_digests: Vec<String>,
     /// 判定用的行摘要：只把带「末条归一签名」的 assistant 行改写成确定性形式，
     /// 其余行与 `line_digests` 逐字相同；没有签名时两者完全相等。
-    pub comparable_line_digests: Vec<String>,
+    ///
+    /// A18：`None` 表示「与 `line_digests` 完全相同」，不再复制一份（500MB 正文下
+    /// 这份重复曾占峰值内存的一半）。读取时只在**真的出现差异**时才克隆前序行摘要
+    /// 并转入 `Some`，因此常见路径的内存只有一份。
+    pub comparable_line_digests: Option<Vec<String>>,
     pub total_digest: String,
+}
+
+impl NormalizedContent {
+    /// 比较口径的行摘要；没有差异时直接借用存储口径，不复制。
+    pub fn comparable(&self) -> &[String] {
+        self.comparable_line_digests
+            .as_deref()
+            .unwrap_or(&self.line_digests)
+    }
 }
 
 /// 一次成功读取的正文快照。
@@ -783,7 +796,8 @@ pub fn normalize_jsonl_masking_with_latest(
     }
 
     let mut line_digests = Vec::with_capacity(lines.len());
-    let mut comparable_line_digests = Vec::with_capacity(lines.len());
+    // A18：比较口径与存储口径相同是常态，先不复制；第一次出现差异时才回填前序行。
+    let mut comparable_line_digests: Option<Vec<String>> = None;
     let mut latest_at: Option<i64> = None;
     for (index, raw) in lines.iter().enumerate() {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
@@ -808,7 +822,14 @@ pub fn normalize_jsonl_masking_with_latest(
                 None => digest.clone(),
             },
         };
-        comparable_line_digests.push(comparable);
+        if let Some(existing) = comparable_line_digests.as_mut() {
+            existing.push(comparable);
+        } else if comparable != digest {
+            // 第一次出现差异：把此前「两者相同」的行补齐，再进入双写模式。
+            let mut diff = line_digests.clone();
+            diff.push(comparable);
+            comparable_line_digests = Some(diff);
+        }
         line_digests.push(digest);
     }
     let total_digest = total_digest_of(&line_digests);
@@ -986,6 +1007,157 @@ pub fn read_content_snapshot_masking(
     sibling_ids: &[String],
 ) -> ContentState {
     read_content_snapshot_masking_diag(path, own_session_id, sibling_ids, ReadPolicy::Strict).0
+}
+
+// ---------------------------------------------------------------------------
+// 大文件流式摘要（A7 / D7）
+// ---------------------------------------------------------------------------
+
+/// 流式写后校验的起始阈值：≥ 64MB 的正文不再整份读回内存，改成逐行哈希。
+///
+/// 阈值是**任务卡给定**的：小文件整份读回更快（一次 `read` + 顺序解析），大文件才是内存
+/// 问题。开关 [`stream_verify_enabled`] 关闭时任何大小都回到整份读回，行为与 0.9.0 一致。
+pub const STREAM_VERIFY_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 流式校验开关：`WB_SHIFT_STREAM_VERIFY=0` 关闭（回到整份回读校验），缺省开启。
+pub fn stream_verify_enabled() -> bool {
+    !matches!(
+        std::env::var("WB_SHIFT_STREAM_VERIFY").as_deref(),
+        Ok("0") | Ok("false") | Ok("FALSE")
+    )
+}
+
+/// 只保留摘要的正文读取结果（不含正文文本）：写后校验与「目标正文是哪一版」分类用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentDigests {
+    pub full_digest: String,
+    pub normalized: NormalizedContent,
+}
+
+/// 读取正文并只保留摘要；≥ [`STREAM_VERIFY_THRESHOLD_BYTES`] 且开关开启时逐行流式读取。
+///
+/// 返回的 `ContentState::Ready` 里 `text` 为空（这是刻意的：本入口只服务「要摘要、不要
+/// 正文」的调用点，例如写后校验与同步前的目标版本分类）。需要正文的调用方仍必须走
+/// [`read_content_snapshot`]。
+pub fn read_content_digests(path: &Path, own_session_id: &str) -> ContentState {
+    let large = match std::fs::metadata(path) {
+        Ok(meta) => meta.len() >= STREAM_VERIFY_THRESHOLD_BYTES,
+        Err(error) if error.kind() == ErrorKind::NotFound => return ContentState::Missing,
+        Err(error) => {
+            return ContentState::Unavailable(format!("内容无法读取：{error}"));
+        }
+    };
+    if large && stream_verify_enabled() {
+        return match stream_digests(path, own_session_id) {
+            Ok(digests) => ContentState::Ready(ContentSnapshot {
+                text: String::new(),
+                full_digest: digests.full_digest,
+                normalized: digests.normalized,
+                latest_at: None,
+                list_facts: None,
+                repairs: RepairSummary::default(),
+            }),
+            Err(reason) => ContentState::Unavailable(reason),
+        };
+    }
+    match read_content_snapshot(path, own_session_id) {
+        ContentState::Ready(mut snapshot) => {
+            // 小文件走整份读回；仍然把文本清掉，保证本入口的返回值形状一致。
+            snapshot.text = String::new();
+            ContentState::Ready(snapshot)
+        }
+        other => other,
+    }
+}
+
+/// 逐行流式计算 [`ContentDigests`]，不把全文载入内存。
+///
+/// 口径与 [`normalize_jsonl`] 必须逐字一致（parity test 守着）：空正文 / 中间空行 / 非法
+/// JSON 都返回 `Err`，末尾空行忽略，`\r\n` 按 `\r` 剥离。唯一差别是诊断里的「是否末行」：
+/// 流式读取在报错时不知道后面还有没有内容，统一按「非末行」描述——只有 ≥64MB 的损坏文件
+/// 才会走到这里，错误类型本身不变。
+pub(crate) fn stream_digests(path: &Path, own_session_id: &str) -> Result<ContentDigests, String> {
+    use std::io::{BufRead, BufReader};
+
+    let own_session_id = own_session_id.trim();
+    if own_session_id.is_empty() {
+        return Err("缺少会话 id，无法读取内容".to_string());
+    }
+    note_real_read();
+    let file = std::fs::File::open(path).map_err(|error| format!("内容读取失败：{error}"))?;
+    let mut reader = BufReader::with_capacity(1024 * 1024, file);
+    let mask = ComparableMask::of(own_session_id, &[]);
+    let runtime = MaskRuntime::new(&mask);
+    let mut hasher = Sha256::new();
+    let mut line_digests: Vec<String> = Vec::new();
+    // A18：同 [`normalize_jsonl`]，常见路径不复制比较口径。
+    let mut comparable_line_digests: Option<Vec<String>> = None;
+    // 末尾空行不算记录：先记下「连续空行」的行号，遇到下一条非空行才算中间空行。
+    let mut pending_empty_line: Option<usize> = None;
+    let mut line_no = 0usize;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        buf.clear();
+        let read = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|error| format!("内容读取失败：{error}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf);
+        line_no += 1;
+        let mut bytes = &buf[..];
+        if bytes.last() == Some(&b'\n') {
+            bytes = &bytes[..bytes.len() - 1];
+        }
+        let raw = std::str::from_utf8(bytes)
+            .map_err(|_| format!("第 {line_no} 行不是合法 UTF-8，内容可能不完整"))?;
+        // 只有「原始字节为空」的行才是可忽略的末尾空行；`\r` 单独成行在整份读取里会被
+        // 剥成空串后判为中间空行，这里必须同口径（parity 用例守着）。
+        if raw.is_empty() {
+            pending_empty_line.get_or_insert(line_no);
+            continue;
+        }
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.trim().is_empty() {
+            return Err(format!("第 {line_no} 行为空，内容可能不完整"));
+        }
+        if let Some(empty) = pending_empty_line.take() {
+            return Err(format!("第 {empty} 行为空，内容可能不完整"));
+        }
+        // 与 normalize_jsonl 同一趟校验：合法 JSON 才算一行记录。
+        let _ = probe_line_timestamp(line, line_no, false)?;
+        let forms = runtime.forms(line);
+        let digest = line_digest_of(&forms.storage);
+        let comparable = match comparable_normalized_line(line, own_session_id) {
+            Some(rewritten) => line_digest_of(&runtime.apply(&rewritten)),
+            None => match forms.comparable.as_deref() {
+                Some(masked) => line_digest_of(masked),
+                None => digest.clone(),
+            },
+        };
+        if let Some(existing) = comparable_line_digests.as_mut() {
+            existing.push(comparable);
+        } else if comparable != digest {
+            let mut diff = line_digests.clone();
+            diff.push(comparable);
+            comparable_line_digests = Some(diff);
+        }
+        line_digests.push(digest);
+    }
+    if line_digests.is_empty() {
+        return Err("内容为空".to_string());
+    }
+    let total_digest = total_digest_of(&line_digests);
+    Ok(ContentDigests {
+        full_digest: to_hex(&hasher.finalize()),
+        normalized: NormalizedContent {
+            record_count: line_digests.len(),
+            line_digests,
+            comparable_line_digests,
+            total_digest,
+        },
+    })
 }
 
 /// 按策略读取正文快照，并在失败时同时给出可操作诊断。
@@ -1591,7 +1763,7 @@ struct BoundedCacheInner<K, V> {
     capacity: usize,
 }
 
-impl<K, V> BoundedCache<K, V> {
+impl<K: Eq + Hash, V> BoundedCache<K, V> {
     /// `capacity` 至少为 1：淘汰一次至少移除一条，否则永远缩不回去。
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -1606,6 +1778,30 @@ impl<K, V> BoundedCache<K, V> {
     /// 锁中毒时继续使用现有数据：缓存里只有整条插入的值，没有半写入状态。
     fn lock(&self) -> MutexGuard<'_, BoundedCacheInner<K, V>> {
         self.inner.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// 调整容量：扩容保留全部条目；缩容立即按插入序淘汰到新容量（A12 的「超上限回退固定容量」）。
+    pub(crate) fn set_capacity(&self, capacity: usize) {
+        let mut inner = self.lock();
+        let capacity = capacity.max(1);
+        if capacity == inner.capacity {
+            return;
+        }
+        inner.capacity = capacity;
+        while inner.entries.len() > capacity {
+            match inner.order.pop_front() {
+                Some(oldest) => {
+                    inner.entries.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// 当前容量（单测断言动态扩容用）。
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.lock().capacity
     }
 }
 

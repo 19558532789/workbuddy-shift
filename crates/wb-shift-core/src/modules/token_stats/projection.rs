@@ -455,25 +455,12 @@ pub(super) fn thinking_from(raw_usage: Option<&Value>) -> u64 {
         .unwrap_or(0)
 }
 
+/// 递归收集根下的 `.jsonl` 文件；目录枚举的 mtime 缓存见 [`super::dir_cache`]。
+///
+/// 本包装只保留旧签名与路径语义：缓存开关、子项列表与递归口径都在
+/// [`super::dir_cache::collect_files`] 里，便于单测注入开关与计数。
 pub(super) fn files(root: &Path, output: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        // `file_type()` 直接来自目录项，不需要额外 stat；`is_dir()` 在 Windows 上
-        // 每个条目都要多一次系统调用。软链接仍按目录跟随，与原实现一致。
-        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-        let path = entry.path();
-        if is_dir || path.is_dir() {
-            // Subagent logs duplicate parent-session context and are not part
-            // of either product's primary usage accounting.
-            if path.file_name().and_then(|name| name.to_str()) != Some("subagents") {
-                files(&path, output);
-            }
-        } else if path.extension().and_then(|extension| extension.to_str()) == Some("jsonl") {
-            output.push(path);
-        }
-    }
+    collect_files(root, output, cache_enabled_from_env());
 }
 
 pub(super) fn project_name(root: &Path, file: &Path) -> String {

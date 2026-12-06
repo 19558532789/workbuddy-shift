@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Check, ChevronDown, Ellipsis, Folder, MessageCircle, Trash2 } from "lucide-react";
 import { CodeBuddyCnIdeMark, JetbrainsMark, VscodeExtMark, WorkBuddyAiMark, WorkBuddyMark } from "@/components/product-marks";
 import { Button } from "@/components/ui/button";
@@ -16,6 +16,9 @@ import type {
 } from "@/lib/types";
 import type { SessionGroupSection } from "./hooks/use-session-groups";
 import { emptyBucketHint } from "./list-view";
+
+/** A15：单节首屏渲染上限；「显示更多」每次追加同样数量。 */
+export const RENDER_LIMIT = 200;
 
 export function ClientMark({ client, variantScope }: { client: SessionGroupClient; variantScope?: WbVariant }) {
   if (client === "workbuddy") return variantScope === "ai" ? <WorkBuddyAiMark size={34} /> : <WorkBuddyMark size={34} />;
@@ -120,6 +123,14 @@ export function ProjectSection({ section, columns, selectedGroupId, onSelectGrou
   selection: GroupSelection;
 }) {
   const [open, setOpen] = useState(true);
+  // A15：一个项目下上千个组时，一次全量挂载会让整页失去交互。只渲染前 RENDER_LIMIT 个，
+  // 余下按「显示更多」分批追加；组数不足时 UI 与改造前完全一致（不出现按钮）。
+  const [limit, setLimit] = useState(RENDER_LIMIT);
+  useEffect(() => {
+    setLimit(RENDER_LIMIT);
+  }, [section.groups]);
+  const visibleGroups = section.groups.length > limit ? section.groups.slice(0, limit) : section.groups;
+  const remaining = section.groups.length - visibleGroups.length;
   const projectLabel = section.project || "未归属项目";
   // 空桶的成因只有 WorkBuddy 说得清（临时工作区没保存到项目空间），判定见 `emptyBucketHint`。
   // 节来自 `listSessionGroups(client)` 的单客户端列表，取首条会话的 client 即代表本节。
@@ -136,7 +147,14 @@ export function ProjectSection({ section, columns, selectedGroupId, onSelectGrou
       </CollapsibleTrigger>
       <CollapsibleContent className="min-w-0">
         <div className={`mt-2 grid min-w-0 gap-3 ${columns}`}>
-          {section.groups.map((group) => <SessionGroupCard key={group.key} group={group} selected={group.groupId === selectedGroupId} onSelect={() => onSelectGroup(group.groupId)} onRequestDelete={() => onRequestDelete(group)} selection={selection} />)}
+          {visibleGroups.map((group) => <SessionGroupCard key={group.key} group={group} selected={group.groupId === selectedGroupId} onSelect={() => onSelectGroup(group.groupId)} onRequestDelete={() => onRequestDelete(group)} selection={selection} />)}
+          {remaining > 0 && (
+            <div className="col-span-full flex justify-center">
+              <Button variant="outline" size="sm" onClick={() => setLimit((current) => current + RENDER_LIMIT)}>
+                显示更多（剩余 {remaining} 个）
+              </Button>
+            </div>
+          )}
         </div>
       </CollapsibleContent>
     </section>

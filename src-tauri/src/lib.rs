@@ -6,12 +6,15 @@ mod instance_lock;
 #[cfg(desktop)]
 mod tray;
 mod update_service;
+mod watchdog;
+mod webview_env;
 #[cfg(target_os = "windows")]
 mod windows_autostart;
 
 use std::time::Duration;
 use tauri::Emitter;
 use wb_shift_core::modules;
+use webview_env::apply_disable_gpu_flag;
 
 const SCREENSHOT_DEMO_ENV: &str = "WB_SHIFT_SCREENSHOT_DEMO";
 
@@ -213,6 +216,7 @@ fn sandbox_dev_home() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    apply_disable_gpu_flag();
     sandbox_dev_home();
 
     let mut builder = tauri::Builder::default();
@@ -267,6 +271,8 @@ pub fn run() {
                     app.handle(),
                     tray::is_silent_startup(std::env::args()),
                 );
+                // 主线程停顿心跳（A2）：每秒投一拍，>5 秒无消费写 `[watchdog]` 日志。
+                watchdog::spawn(app.handle().clone());
                 // 发版后验收专用：`--smoke-self-update` + `WB_SHIFT_SMOKE_SELF_UPDATE=1`
                 // 双闸门满足时后台跑一遍真实的应用内升级（仅 CI 使用，不进任何用户文档）。
                 // 闸门不满足时 `maybe_spawn` 的第一条语句即返回，默认启动零行为变化。
@@ -351,6 +357,7 @@ pub fn run() {
             commands::delete_session_groups,
             commands::prune_session_groups,
             commands::repair_session_links,
+            commands::clear_session_group_cache,
             commands::legacy_link_import_status,
             commands::legacy_link_import_preview,
             commands::legacy_link_import_apply,

@@ -11,6 +11,13 @@ pub(crate) const RIGHT_MARGIN: f64 = 12.0;
 
 pub(crate) const TOP_MARGIN: f64 = 80.0;
 
+/// 顶部最小留白（D3）：悬浮栏顶边距工作区顶边不得小于 48px。
+///
+/// 48px 是任务卡给的硬阈值：Windows 上托盘/标题栏区域与 macOS 菜单栏都在这条线以上，
+/// 贴顶会让拖拽抓手被系统 UI 盖住。工作区本身比「窗口高 + 48」还矮时无法满足，
+/// 退化为贴工作区顶边（这是唯一可用的位置，不能把窗口推出屏幕）。
+pub(crate) const MIN_TOP_INSET: f64 = 48.0;
+
 /// A rectangle in logical points, the coordinate space the saved position file
 /// and `set_position` both use.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,7 +52,15 @@ pub fn clamp_into_view(window: Rect, areas: &[Rect]) -> Option<(f64, f64)> {
         .iter()
         .map(|area| intersection(window, *area).area())
         .sum();
-    if covered >= window.area() - COVERAGE_EPSILON {
+    // 顶部留白是硬约束：即使窗口完整可见，只要顶边压进 48px 安全带内也要上提。
+    let top_safe = |area: Rect| area.y + MIN_TOP_INSET.min(area.height);
+    let inside_top = areas.iter().any(|area| {
+        window.y >= top_safe(*area) - COVERAGE_EPSILON
+            && window.y <= area.y + area.height - window.height.max(0.0) + COVERAGE_EPSILON
+            && window.x >= area.x - COVERAGE_EPSILON
+            && window.x <= area.x + area.width - window.width.max(0.0) + COVERAGE_EPSILON
+    });
+    if covered >= window.area() - COVERAGE_EPSILON && inside_top {
         return None;
     }
     let target = areas
@@ -69,7 +84,12 @@ pub fn clamp_into_view(window: Rect, areas: &[Rect]) -> Option<(f64, f64)> {
     };
     Some((
         axis(window.x, target.x, target.width, window.width),
-        axis(window.y, target.y, target.height, window.height),
+        axis(
+            window.y,
+            top_safe(target),
+            (target.y + target.height - top_safe(target)).max(0.0),
+            window.height,
+        ),
     ))
 }
 

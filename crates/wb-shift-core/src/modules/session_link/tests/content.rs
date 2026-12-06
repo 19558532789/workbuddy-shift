@@ -501,6 +501,27 @@ fn bounded_cache_evicts_oldest_half_when_full() {
     assert_eq!(cache.get(&5), Some(50));
 }
 
+/// A12：容量可随库规模调整；扩容保留条目，缩容立即裁掉多余条目。
+#[test]
+fn bounded_cache_capacity_can_grow_and_shrink() {
+    let cache: BoundedCache<u32, u32> = BoundedCache::with_capacity(4);
+    for index in 1..=4u32 {
+        cache.insert(index, index);
+    }
+    cache.set_capacity(8);
+    assert_eq!(cache.capacity(), 8);
+    assert_eq!(cache.len(), 4, "扩容不得丢条目");
+    for index in 5..=8u32 {
+        cache.insert(index, index);
+    }
+    assert_eq!(cache.len(), 8);
+    cache.set_capacity(3);
+    assert_eq!(cache.capacity(), 3);
+    assert_eq!(cache.len(), 3, "缩容必须立刻裁到新容量");
+    assert_eq!(cache.get(&1), None);
+    assert_eq!(cache.get(&8), Some(8), "保留的是最新插入的条目");
+}
+
 // ---------------------------------------------------------------------------
 // 正文记录的毫秒时间戳（`sessions.last_activity_at` 的来源，不参与分歧判定）
 // ---------------------------------------------------------------------------

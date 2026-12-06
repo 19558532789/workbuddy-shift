@@ -142,7 +142,9 @@ fn derive_from_member(
         ));
     }
     let line_digests = normalized.line_digests[..records].to_vec();
-    let comparable_line_digests = normalized.comparable_line_digests[..records].to_vec();
+    let comparable = normalized.comparable()[..records].to_vec();
+    // A18：两者一致时保持 `None`，不复制第二份摘要。
+    let comparable_line_digests = (comparable != line_digests).then_some(comparable);
     let total_digest = total_digest_of(&line_digests);
     Ok(NormalizedContent {
         record_count: records,

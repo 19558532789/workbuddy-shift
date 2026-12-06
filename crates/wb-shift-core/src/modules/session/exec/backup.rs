@@ -375,21 +375,38 @@ pub(in crate::modules::session) fn create_sync_backup(
     backup_file_with_digest(
         target_body_path,
         &dir.join(&original_rel),
-        &plan.target_snapshot.full_digest,
+        &plan.target.full_digest,
     )?;
     // 2) 待写入正文备份 + 摘要核验（写入与恢复都只写这份字节）。
+    //
+    // `StatusOnly` 正文零写入：待写入的字节就是目标原文，直接复用 original 备份，
+    // 不再复制一遍（GB 级会话下这一份复制就是 1× 内存与 1× 磁盘，A6）。
     let incoming_rel = format!("bodies/incoming-{}.jsonl", plan.target_member.session_id);
-    let incoming_raw = plan.incoming_text.as_bytes();
-    std::fs::write(dir.join(&incoming_rel), incoming_raw)
-        .map_err(|error| format!("待保存内容备份失败：{error}"))?;
-    let incoming_raw_digest = full_digest_of(incoming_raw);
-    if full_digest_of(
-        &std::fs::read(dir.join(&incoming_rel))
-            .map_err(|error| format!("待保存内容回读失败：{error}"))?,
-    ) != incoming_raw_digest
-    {
-        return Err("待保存内容备份保存后核验不一致，未按备份成功处理".to_string());
-    }
+    let (incoming_body_file, incoming_raw_digest, incoming_record_count) =
+        if plan.mode == SyncMode::StatusOnly {
+            (
+                original_rel.clone(),
+                plan.target.full_digest.clone(),
+                plan.target.record_count,
+            )
+        } else {
+            let incoming_raw = plan.incoming_text.as_bytes();
+            std::fs::write(dir.join(&incoming_rel), incoming_raw)
+                .map_err(|error| format!("待保存内容备份失败：{error}"))?;
+            let incoming_raw_digest = full_digest_of(incoming_raw);
+            if full_digest_of(
+                &std::fs::read(dir.join(&incoming_rel))
+                    .map_err(|error| format!("待保存内容回读失败：{error}"))?,
+            ) != incoming_raw_digest
+            {
+                return Err("待保存内容备份保存后核验不一致，未按备份成功处理".to_string());
+            }
+            (
+                incoming_rel,
+                incoming_raw_digest,
+                plan.incoming.record_count,
+            )
+        };
     // 3) 数据库一致性快照。
     let db_rel = "workbuddy.db".to_string();
     snapshot_workbuddy_db(&paths.workbuddy_db(), &dir.join(&db_rel))?;
@@ -416,8 +433,8 @@ pub(in crate::modules::session) fn create_sync_backup(
             uid: plan.source_member.uid.clone(),
             session_id: plan.source_member.session_id.clone(),
             body_file: None,
-            body_raw_digest: plan.source_snapshot.full_digest.clone(),
-            body_normalized_digest: plan.source_snapshot.normalized.total_digest.clone(),
+            body_raw_digest: plan.source.full_digest.clone(),
+            body_normalized_digest: plan.source.normalized_total_digest.clone(),
             record_count: plan.source_records(),
         },
         target: SyncBackupMember {
@@ -425,18 +442,18 @@ pub(in crate::modules::session) fn create_sync_backup(
             uid: plan.target_member.uid.clone(),
             session_id: plan.target_member.session_id.clone(),
             body_file: Some(original_rel),
-            body_raw_digest: plan.target_snapshot.full_digest.clone(),
-            body_normalized_digest: plan.target_snapshot.normalized.total_digest.clone(),
-            record_count: plan.target_snapshot.normalized.record_count,
+            body_raw_digest: plan.target.full_digest.clone(),
+            body_normalized_digest: plan.target.normalized_total_digest.clone(),
+            record_count: plan.target.record_count,
         },
         incoming: SyncBackupPayload {
-            body_file: incoming_rel,
+            body_file: incoming_body_file,
             body_raw_digest: incoming_raw_digest,
             body_normalized_digest: plan.incoming.total_digest.clone(),
-            record_count: plan.incoming.record_count,
-            // 与上面写入备份的字节同源（同一个 `incoming_text`），恢复重放直接用它，
-            // 不必（也不得）回读目标正文。
-            latest_activity_at: session_link::latest_record_timestamp(&plan.incoming_text),
+            record_count: incoming_record_count,
+            // 与写入备份的字节同源：正文模式取自 `incoming_text` 的同一次解析，
+            // 状态模式沿用目标正文自己的时间戳。恢复重放直接用它，不（也不得）回读目标正文。
+            latest_activity_at: plan.incoming_latest_at,
         },
         db: SyncBackupDb {
             snapshot_file: db_rel,

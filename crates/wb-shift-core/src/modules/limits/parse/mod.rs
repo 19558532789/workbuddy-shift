@@ -127,6 +127,7 @@ pub(crate) enum AuthMarker {
 }
 
 /// 去重前的原始命中行。
+#[derive(Clone)]
 pub(crate) struct Hit {
     /// 事件 id：WorkBuddy/CLI 是 `sessionId`，IDE 是 `conversationId`。
     pub(super) session_id: Option<String>,

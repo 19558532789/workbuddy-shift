@@ -54,8 +54,13 @@ pub fn save_auto_checkin_config(config: Value) -> Result<Value, String> {
 
 /// GET /api/checkin/logs —— 签到日志（每行带 `variant`，便于前端按档位过滤）。
 #[tauri::command]
-pub fn get_checkin_logs() -> Value {
-    json!({ "logs": checkin::load_checkin_logs_with_variant() })
+pub async fn get_checkin_logs() -> Value {
+    // 日志按行读取 + 解析（阻塞 IO）：进 `spawn_blocking`（A1）。
+    tauri::async_runtime::spawn_blocking(
+        || json!({ "logs": checkin::load_checkin_logs_with_variant() }),
+    )
+    .await
+    .unwrap_or_else(|_| json!({ "logs": [] }))
 }
 
 // ---------------------------------------------------------------------------
@@ -130,8 +135,11 @@ pub async fn run_rotate(app: tauri::AppHandle) -> Value {
 
 /// GET /api/rotate/logs —— 最近轮换日志。
 #[tauri::command]
-pub fn get_rotate_logs() -> Value {
-    json!({ "logs": rotate::rotate_logs() })
+pub async fn get_rotate_logs() -> Value {
+    // 轮换日志读取同属阻塞 IO：进 `spawn_blocking`（A1）。
+    tauri::async_runtime::spawn_blocking(|| json!({ "logs": rotate::rotate_logs() }))
+        .await
+        .unwrap_or_else(|_| json!({ "logs": [] }))
 }
 
 // ---------------------------------------------------------------------------

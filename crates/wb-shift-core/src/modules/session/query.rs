@@ -7,10 +7,12 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::modules::account;
 use crate::modules::auth_file;
+use crate::modules::locks;
 use crate::modules::variant::WbVariant;
 
 use super::paths::SessionPaths;
@@ -24,6 +26,150 @@ pub(crate) fn open_db(path: &Path, read_only: bool) -> Option<Connection> {
     };
     let _ = conn.busy_timeout(Duration::from_secs(5));
     Some(conn)
+}
+
+// ---------------------------------------------------------------------------
+// 只读连接复用（A9）
+// ---------------------------------------------------------------------------
+
+/// 连接复用开关：`WB_SHIFT_DB_CONN_REUSE=0` 回到「每次查询重开连接」（0.9.0 行为）。
+fn db_conn_reuse_enabled() -> bool {
+    !matches!(
+        std::env::var("WB_SHIFT_DB_CONN_REUSE").as_deref(),
+        Ok("0") | Ok("false") | Ok("FALSE")
+    )
+}
+
+/// 连接空闲多久后主动关闭：读连接会阻止客户端在「最后一个连接关闭」时删 WAL，
+/// 长时间挂着会把 `workbuddy.db-wal` 留在盘上（A16 的提示场景）。30 秒没有查询就释放，
+/// 下一次查询重开一条（成本毫秒级），既不长期钉住 WAL，也能吃到连续查询的页缓存。
+const READ_CONN_IDLE: Duration = Duration::from_secs(30);
+
+/// 只读连接缓存：数据库文件 → 单条连接（每库一条，互不竞争）。
+///
+/// 为什么用全局静态：`list_sessions_for_user_at` 等入口是纯函数签名，没有可传的会话上下文；
+/// 连接本身不持有业务数据，只缓存 SQLite 页缓存，属于「可重建缓存」，锁中毒按
+/// [`locks::recover`] 取回（见 AGENTS.md 第 4 节）。
+/// 一个库的连接槽；`None` = 空闲超时被释放，下次查询重开。
+type ReadConnSlot = Arc<Mutex<Option<CachedReadConn>>>;
+/// 只读连接缓存：数据库文件 → 单条连接。
+type ReadConnCache = Mutex<HashMap<PathBuf, ReadConnSlot>>;
+
+fn read_conn_cache() -> &'static ReadConnCache {
+    static CACHE: OnceLock<ReadConnCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct CachedReadConn {
+    conn: Connection,
+    stamp: DbStamp,
+    last_used: Instant,
+}
+
+/// 数据库身份：主库与 `-wal` 的 (len, mtime_ns)。任一变化都重建连接。
+///
+/// WAL 必须进指纹：客户端切号 / 写入时会先改 WAL，主库 mtime 可能还没动；只认主库会
+/// 让复用连接读到旧快照（SQLite 连接自己的快照在每次查询开始时刷新，但页缓存与 schema
+/// 仍可能滞后）。宁可多重开一次，也不读到旧数据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DbStamp {
+    main: Option<(u64, i128)>,
+    wal: Option<(u64, i128)>,
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, i128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos() as i128;
+    Some((meta.len(), mtime_ns))
+}
+
+fn db_stamp(path: &Path) -> DbStamp {
+    DbStamp {
+        main: file_stamp(path),
+        wal: file_stamp(&wal_path(path)),
+    }
+}
+
+fn wal_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push("-wal");
+    PathBuf::from(name)
+}
+
+impl CachedReadConn {
+    fn open(path: &Path, stamp: DbStamp) -> Option<Self> {
+        #[cfg(test)]
+        note_db_open();
+        let conn = open_db(path, true)?;
+        let _ = conn.execute_batch(
+            "PRAGMA query_only=ON; PRAGMA cache_size=-65536; PRAGMA temp_store=MEMORY;",
+        );
+        Some(Self {
+            conn,
+            stamp,
+            last_used: Instant::now(),
+        })
+    }
+}
+
+/// 借一条只读连接执行查询；`None` = 库打不开（与 [`open_db`] 同语义）。
+///
+/// 复用开启时按 `variant + 库路径 + 主库/-wal 指纹` 命中同一条连接；关闭时每次重开，
+/// 行为与 0.9.0 逐字一致。
+pub(crate) fn with_read_db<T>(path: &Path, f: impl FnOnce(&Connection) -> T) -> Option<T> {
+    with_read_db_mode(path, db_conn_reuse_enabled(), f)
+}
+
+/// 释放某个库的复用只读连接。
+///
+/// Windows 上 SQLite 打开的库文件会持有句柄，**重命名 / 删除库文件前必须先释放**，
+/// 否则会得到「另一个程序正在使用此文件」。测试里替换库文件、以及任何需要挪动库文件的
+/// 维护路径都要先调用它。
+#[cfg(test)]
+pub(crate) fn close_read_conn(path: &Path) {
+    let mut cache = locks::recover(read_conn_cache());
+    cache.remove(path);
+}
+
+fn with_read_db_mode<T>(path: &Path, reuse: bool, f: impl FnOnce(&Connection) -> T) -> Option<T> {
+    if !reuse {
+        #[cfg(test)]
+        note_db_open();
+        let conn = open_db(path, true)?;
+        return Some(f(&conn));
+    }
+    let cell = {
+        let mut cache = locks::recover(read_conn_cache());
+        // 顺手释放已过空闲期的连接：连接不释放会一直占着库文件句柄（Windows 上会挡住
+        // 重命名/删除），测试每个用例一个临时库时尤其明显。
+        cache.retain(|_, cell| {
+            let guard = locks::recover(cell.as_ref());
+            guard
+                .as_ref()
+                .is_some_and(|cached| cached.last_used.elapsed() < READ_CONN_IDLE)
+        });
+        Arc::clone(
+            cache
+                .entry(path.to_path_buf())
+                .or_insert_with(|| Arc::new(Mutex::new(None))),
+        )
+    };
+    let mut entry = locks::recover(&cell);
+    let stamp = db_stamp(path);
+    let stale = entry
+        .as_ref()
+        .is_none_or(|cached| cached.stamp != stamp || cached.last_used.elapsed() >= READ_CONN_IDLE);
+    if stale {
+        *entry = Some(CachedReadConn::open(path, stamp)?);
+    }
+    let cached = entry.as_mut()?;
+    cached.last_used = Instant::now();
+    Some(f(&cached.conn))
 }
 
 pub(crate) fn table_exists(conn: &Connection, name: &str) -> bool {
@@ -66,7 +212,89 @@ pub fn current_user_uid_at(auth_file: &Path) -> Option<String> {
 /// `title` 为 WorkBuddy 侧栏同款展示名；`isPlayground` 对应侧栏「任务」，
 /// 其余按空间（`spaces.name`，缺失时前端回退 `cwd` 最后一段）归入「空间」。
 pub fn list_sessions_for_user(variant: WbVariant, uid: &str) -> Value {
-    list_sessions_for_user_at(&SessionPaths::for_variant(variant), uid)
+    let paths = SessionPaths::for_variant(variant);
+    list_sessions_cached(variant, &paths, uid)
+}
+
+// ---------------------------------------------------------------------------
+// 会话列表短缓存（A5 / D4）
+// ---------------------------------------------------------------------------
+
+/// 列表缓存有效期：5 秒（任务卡给定）。切换/复制/同步之后另有主动失效。
+const LIST_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct ListCacheEntry {
+    stamp: DbStamp,
+    at: Instant,
+    value: Value,
+}
+
+/// 键 = `variant|uid`：不同档位/账号的列表互不串。
+fn list_cache() -> &'static Mutex<HashMap<String, ListCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, ListCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn list_cache_enabled() -> bool {
+    !matches!(
+        std::env::var("WB_SHIFT_LIST_CACHE").as_deref(),
+        Ok("0") | Ok("false") | Ok("FALSE")
+    )
+}
+
+/// 主动失效：复制 / 同步 / 切换 / 删除之后调用（写库后 5 秒窗口不再被旧值占住）。
+pub fn invalidate_list_cache() {
+    locks::recover(list_cache()).clear();
+}
+
+/// 作用域失效器：在写操作入口创建，函数**任何**返回路径（含错误）都会清缓存。
+pub(crate) struct ListCacheInvalidator;
+
+impl ListCacheInvalidator {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+}
+
+impl Drop for ListCacheInvalidator {
+    fn drop(&mut self) {
+        invalidate_list_cache();
+    }
+}
+
+fn list_sessions_cached(variant: WbVariant, paths: &SessionPaths, uid: &str) -> Value {
+    if !list_cache_enabled() {
+        return list_sessions_for_user_at(paths, uid);
+    }
+    let db = paths.workbuddy_db();
+    if !db.is_file() {
+        return json!([]);
+    }
+    let key = format!("{}|{uid}", variant.as_str());
+    let stamp = db_stamp(&db);
+    {
+        let cache = locks::recover(list_cache());
+        if let Some(entry) = cache.get(&key) {
+            if entry.stamp == stamp && entry.at.elapsed() < LIST_CACHE_TTL {
+                return entry.value.clone();
+            }
+        }
+    }
+    let value = list_sessions_for_user_at(paths, uid);
+    let mut cache = locks::recover(list_cache());
+    // 小缓存：只保留最近使用的 16 个账号，避免长期运行后无界增长。
+    if cache.len() >= 16 && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(
+        key,
+        ListCacheEntry {
+            stamp,
+            at: Instant::now(),
+            value: value.clone(),
+        },
+    );
+    value
 }
 
 /// 指定账号名下的会话列表（会话管理页的源账号视角）。
@@ -91,26 +319,28 @@ pub(crate) fn list_sessions_for_user_at(paths: &SessionPaths, uid: &str) -> Valu
     if !db.is_file() {
         return json!([]);
     }
-    let Some(conn) = open_db(&db, true) else {
-        return json!([]);
-    };
-    if !table_exists(&conn, "sessions") {
+    // 只读连接复用（A9）：连续打开切号弹窗时命中同一条连接与页缓存。
+    with_read_db(&db, |conn| list_sessions_with_conn(conn, paths, uid)).unwrap_or_else(|| json!([]))
+}
+
+fn list_sessions_with_conn(conn: &Connection, paths: &SessionPaths, uid: &str) -> Value {
+    if !table_exists(conn, "sessions") {
         return json!([]);
     }
     // 列组合按探测结果**拼装**而不是枚举：`custom_title` / `is_playground` 各自缺省为
     // 常量表达式，空间字段（`sessions.space_id` + `spaces` 表）再拼一段可选列 + JOIN。
     // 这样历史库的 4 种列组合行为与改造前逐字一致，而不会与空间可用性相乘成 8 条 SQL。
-    let custom_expr = if column_exists(&conn, "sessions", "custom_title") {
+    let custom_expr = if column_exists(conn, "sessions", "custom_title") {
         "s.custom_title"
     } else {
         "NULL"
     };
-    let playground_expr = if column_exists(&conn, "sessions", "is_playground") {
+    let playground_expr = if column_exists(conn, "sessions", "is_playground") {
         "s.is_playground"
     } else {
         "0"
     };
-    let with_space = spaces_join_supported(&conn);
+    let with_space = spaces_join_supported(conn);
     let (space_columns, space_join) = if with_space {
         (
             ", s.space_id, sp.name",
@@ -237,8 +467,12 @@ fn project_session_ids(paths: &SessionPaths) -> HashSet<String> {
 /// 跨档预览（源读源档、目标读目标档）与单测注入路径都按真实库文件区分才不会串档。
 #[derive(Debug, Default)]
 pub(crate) struct LiveSessionRows {
-    /// 数据库文件 → 存活会话索引；`None` = 该库没有判定依据（库/表/列不可用）。
-    by_db: HashMap<PathBuf, Option<HashMap<String, HashSet<String>>>>,
+    /// `(数据库文件, uid)` → 该账号的存活会话 id 集合；`None` = 该库没有判定依据。
+    ///
+    /// A17：按 uid 过滤后再查（`WHERE user_id = ?`），不再把整库所有账号的 id 一次性读进
+    /// 内存。组内成员通常分属少数账号，按 uid 命中同一格；`组存活判定` 的口径与逐条
+    /// `session_row_owner` 完全不变（行存在 + 未删除 + 归属仍是该账号）。
+    by_db: HashMap<(PathBuf, String), Option<HashSet<String>>>,
 }
 
 impl LiveSessionRows {
@@ -259,51 +493,45 @@ impl LiveSessionRows {
         let db = paths.workbuddy_db();
         let cached = self
             .by_db
-            .entry(db)
-            .or_insert_with(|| read_live_session_ids(paths));
-        let index = cached.as_mut()?;
-        Some(index.entry(uid.to_string()).or_default())
+            .entry((db, uid.to_string()))
+            .or_insert_with(|| read_live_session_ids_for(paths, uid));
+        cached.as_ref()
     }
 }
 
-/// 读取一个库下所有未删除会话，按 `user_id` 归集 id（一次查询）。
+/// 读取一个库下**指定账号**的未删除会话 id（A17：只读当前组需要的 uid）。
 ///
-/// 返回 `None` 表示**没有判定依据**（库/表/列不可用），与「查到了但一条都没有」（`Some(空表)`）
+/// 返回 `None` 表示**没有判定依据**（库/表/列不可用），与「查到了但一条都没有」（`Some(空集)`）
 /// 严格区分，见 [`LiveSessionRows::live_ids`] 的 fail-open 约定。
-/// 缺 `deleted_at` 列的历史库没有软删除标记，按「全部存活」读（不额外过滤），
-/// 只有 `user_id` 缺失才无法归属任何账号（视为无判定依据）。
-fn read_live_session_ids(paths: &SessionPaths) -> Option<HashMap<String, HashSet<String>>> {
+/// 缺 `deleted_at` 列的历史库没有软删除标记，按「全部存活」读（不额外过滤）。
+fn read_live_session_ids_for(paths: &SessionPaths, uid: &str) -> Option<HashSet<String>> {
     // 插件命名空间没有档位数据根（`data_root` 为空）：会话不在 `workbuddy.db` 里，
     // 没有判定依据；这里必须早退，否则会退化成读「当前工作目录下的 workbuddy.db」。
     if paths.data_root.as_os_str().is_empty() {
         return None;
     }
     let db = paths.workbuddy_db();
-    let conn = open_db(&db, true)?;
-    if !table_exists(&conn, "sessions") || !column_exists(&conn, "sessions", "user_id") {
+    with_read_db(&db, |conn| read_live_session_index_for(conn, uid))?
+}
+
+fn read_live_session_index_for(conn: &Connection, uid: &str) -> Option<HashSet<String>> {
+    if !table_exists(conn, "sessions") || !column_exists(conn, "sessions", "user_id") {
         return None;
     }
-    let sql = if column_exists(&conn, "sessions", "deleted_at") {
-        "SELECT id, user_id FROM sessions WHERE deleted_at IS NULL"
+    let sql = if column_exists(conn, "sessions", "deleted_at") {
+        "SELECT id FROM sessions WHERE user_id = ?1 AND deleted_at IS NULL"
     } else {
-        "SELECT id, user_id FROM sessions"
+        "SELECT id FROM sessions WHERE user_id = ?1"
     };
     let mut stmt = conn.prepare(sql).ok()?;
     let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<String>>(1)?,
-            ))
-        })
+        .query_map([uid], |row| row.get::<_, Option<String>>(0))
         .ok()?;
-    let mut index: HashMap<String, HashSet<String>> = HashMap::new();
-    for (id, uid) in rows.flatten() {
-        if let (Some(id), Some(uid)) = (id, uid) {
-            index.entry(uid).or_default().insert(id);
-        }
+    let mut ids: HashSet<String> = HashSet::new();
+    for id in rows.flatten().flatten() {
+        ids.insert(id);
     }
-    Some(index)
+    Some(ids)
 }
 
 /// 在 `{档位数据根}/projects/{workspace}/{cid}.jsonl` 定位会话正文。
@@ -451,8 +679,114 @@ pub fn session_copy_supported_at(root: &Path) -> bool {
     if !db.is_file() {
         return false;
     }
-    let Some(conn) = open_db(&db, true) else {
-        return false;
-    };
-    table_exists(&conn, "sessions")
+    with_read_db(&db, |conn| table_exists(conn, "sessions")).unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// 单测：只读连接复用（A9）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+thread_local! {
+    static DB_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_db_open() {
+    DB_OPENS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+fn db_open_count() -> usize {
+    DB_OPENS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+mod conn_reuse_tests {
+    use super::*;
+
+    fn temp_db(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wb_shift_conn_{}_{name}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("临时目录");
+        dir.join("workbuddy.db")
+    }
+
+    fn create_db(path: &Path) {
+        let conn = Connection::open(path).expect("建库");
+        conn.execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY, user_id TEXT)")
+            .expect("建表");
+    }
+
+    #[test]
+    fn reuse_hits_one_open_for_repeated_queries() {
+        let path = temp_db("reuse");
+        create_db(&path);
+        let before = db_open_count();
+        for _ in 0..10 {
+            let value = with_read_db_mode(&path, true, |conn| {
+                conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .expect("查询")
+            })
+            .expect("连接");
+            assert_eq!(value, 0);
+        }
+        assert_eq!(
+            db_open_count() - before,
+            1,
+            "复用开启时连续 10 次查询只应打开一次连接"
+        );
+    }
+
+    #[test]
+    fn disabled_switch_opens_every_time() {
+        let path = temp_db("disabled");
+        create_db(&path);
+        let before = db_open_count();
+        for _ in 0..3 {
+            with_read_db_mode(&path, false, |_| ()).expect("连接");
+        }
+        assert_eq!(
+            db_open_count() - before,
+            3,
+            "开关关闭时必须每次重开（0.9.0 行为）"
+        );
+    }
+
+    #[test]
+    fn db_change_invalidates_cached_connection() {
+        let path = temp_db("invalidate");
+        create_db(&path);
+        let before = db_open_count();
+        with_read_db_mode(&path, true, |conn| {
+            conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("查询")
+        })
+        .expect("连接");
+        // 用独立写连接改库 + WAL：主库 / -wal 的 len+mtime 变化必须让缓存失效。
+        let writer = Connection::open(&path).expect("写连接");
+        writer
+            .execute_batch("INSERT INTO sessions(id, user_id) VALUES ('s1','u1')")
+            .expect("写入");
+        drop(writer);
+        let count = with_read_db_mode(&path, true, |conn| {
+            conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("查询")
+        })
+        .expect("连接");
+        assert_eq!(count, 1, "失效后必须读到新数据，不能返回旧快照");
+        assert!(
+            db_open_count() - before >= 2,
+            "库文件变化后必须重建连接（实际打开 {} 次）",
+            db_open_count() - before
+        );
+    }
 }

@@ -4547,8 +4547,11 @@ mod tests {
     /// 里永远没有这六个键）→ 标记整条消失 → 下一轮自动续期又拿已吊销的 RT 重放一次，
     /// 退避阶梯从 0 重新开始（实测 9 / 7 / 9 / 9 反复涨）。修法是把六个键纳入
     /// `account::LOCAL_ACCOUNT_FIELDS`，本条用例逐键钉住「重采后还在」。
-    #[test]
-    fn marker_state_survives_recollect() {
+    #[tokio::test]
+    async fn marker_state_survives_recollect() {
+        // 守卫跨 await 持有：`WB_SHIFT_HOME` 是进程级变量，放锁后另一个并行用例会改掉它，
+        // 本用例就会读到（并写进）对方的沙箱。先拿锁再改 env，顺序不能反。
+        let _env = lock_env().await;
         let _sandbox = SandboxHome::new();
         let marked = json!({
             "id": "acc-amp-1",
@@ -4618,8 +4621,11 @@ mod tests {
     /// 标记已在白名单里（见上一条），所以清标记必须写显式 `null` 而不是删键；删掉的键会在
     /// 同一次 `upsert_account` 的继承阶段被盘上那份旧记录补回来 —— 表现为「换了 Token，
     /// 卡片一直显示需重新登录，自动续期被永久关掉」，且没有任何报错。
-    #[test]
-    fn clear_marker_is_not_resurrected_by_inheritance() {
+    #[tokio::test]
+    async fn clear_marker_is_not_resurrected_by_inheritance() {
+        // 守卫跨 await 持有：`WB_SHIFT_HOME` 是进程级变量，放锁后另一个并行用例会改掉它，
+        // 本用例就会读到（并写进）对方的沙箱。先拿锁再改 env，顺序不能反。
+        let _env = lock_env().await;
         let _sandbox = SandboxHome::new();
         let marked = json!({
             "id": "acc-norevive",

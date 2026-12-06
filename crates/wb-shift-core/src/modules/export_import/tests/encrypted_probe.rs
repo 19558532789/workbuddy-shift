@@ -1,8 +1,9 @@
 // 加密导入的探活用例（T23）：解密 → 探活 → 合并写回，三段各自的不变量。
 // 与其他 tests/*.rs 一样由 `mod.rs` 的 `mod tests` 通过 `include!` 引入，所以只能用
 // 普通注释而不是 `//!`；也正因为同处一个模块，`BRIDGE_PASSWORD` / `bridge_temp_path` /
-// `probe_record_json` / `PROBE_TEST_LOCK` / `ProbeSandboxHome` 这些夹具可以直接复用，
-// 不需要（也不应该）再抄一份——两条导入路径共用同一份探活实现，夹具也该是同一份。
+// `probe_record_json` / 探活串行锁（crate 级 `TEST_ENV_LOCK` 的别名 `PROBE_TEST_LOCK`）
+// / `ProbeSandboxHome` 这些夹具可以直接复用，不需要（也不应该）再抄一份——两条导入路径
+// 共用同一份探活实现，夹具也该是同一份。
 //
 // 为什么要单独成文件：`tests/encrypted.rs` 加上这批用例会越过 500 行的文件阈值，
 // 而阈值触发的是"职责审查"——「信封的加解密 / 口令策略」与「导入后的探活口径」确实是
@@ -255,6 +256,13 @@ async fn encrypted_import_skip_probe_sends_nothing_and_keeps_old_counters() {
     assert_eq!(result.overwritten, 0);
     assert!(result.probes.is_empty(), "跳过探活不得带任何探活结论");
     assert!(stub.hits().is_empty(), "跳过探活不得发任何请求");
+    // 账号库长度钉死：两条明文 token 入库、无凭据那条跳过，库内恰好 2 条。
+    // 之前只断言计数、不断言库长度，HOME 被别的模块还原后夹具写进真实库也会全绿。
+    assert_eq!(
+        crate::modules::account::load_accounts().len(),
+        2,
+        "跳过探活合并写回后账号库应恰好 2 条"
+    );
 
     // 旧入口（不探活）在同一个库上再跑一遍：这两条 uid 已在库里的账号**全部命中覆盖**，
     // 所以 `overwritten` 从 0 变成 2 —— 这正是改造前 `import_accounts_encrypted_at`
@@ -266,6 +274,11 @@ async fn encrypted_import_skip_probe_sends_nothing_and_keeps_old_counters() {
     assert_eq!(legacy.overwritten, 2, "第二次导入同一份备份应全部计为覆盖");
     assert!(legacy.probes.is_empty(), "旧入口本来就不探活");
     assert!(stub.hits().is_empty(), "旧入口同样不得发请求");
+    assert_eq!(
+        crate::modules::account::load_accounts().len(),
+        2,
+        "旧入口重复导入同 uid 应覆盖而不是追加副本，库内仍为 2 条"
+    );
 
     set_probe_url_override(None);
     let _ = std::fs::remove_file(&path);

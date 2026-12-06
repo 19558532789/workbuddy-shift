@@ -1,3 +1,4 @@
+use super::file_cache::{self, FileParseCache, ParsedFile};
 use super::parse::scan_text;
 use super::parse::scan_text_scoped;
 use super::parse::session_from_file_name;
@@ -24,7 +25,8 @@ pub(super) const LOG_DIR_NAME: &str = "logs";
 ///
 /// 本机实测（release）五个来源全量扫描约 115 ms：CLI 最重（候选 43MB / 7 文件，约 66 ms，
 /// 因为 CLI 的业务日志是完整会话记录）、CN IDE 约 12 ms、WorkBuddy 两档位合计约 7 ms。
-/// 仍远快于前端 60s 轮询间隔，因此**不建**增量索引或本地缓存层。
+/// 仍远快于前端 60s 轮询间隔，因此**不建**增量索引；未变化的日志按文件复用解析结果
+/// （见 [`super::file_cache`]），避免 5 分钟到期后整份重读 / 重解析。
 pub(super) const WINDOW_DAYS: usize = 2;
 
 /// 一天的毫秒数（mtime 收窗用）。
@@ -157,35 +159,82 @@ fn log_files(root: &Path, output: &mut Vec<PathBuf>) {
     }
 }
 
-fn scan_file(path: &Path, format: LogFormat, auth: AuthMarker, hits: &mut Vec<Hit>) {
-    let Ok(bytes) = std::fs::read(path) else {
+/// 文件长度 + mtime_ns 快照；取不到即视为不确定（不缓存、不判命中，回退整份重读）。
+fn file_snapshot(path: &Path) -> Option<(u64, i64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?;
+    let nanos = modified.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+    Some((metadata.len(), i64::try_from(nanos).ok()?))
+}
+
+/// 整份读取日志文件：本模块唯一的整份读盘入口，测试读盘计数收敛在这里。
+fn read_full_file(path: &Path) -> Option<Vec<u8>> {
+    file_cache::note_full_read();
+    std::fs::read(path).ok()
+}
+
+fn scan_file(
+    path: &Path,
+    format: LogFormat,
+    auth: AuthMarker,
+    hits: &mut Vec<Hit>,
+    mut cache: Option<&mut FileParseCache>,
+) {
+    // 缓存命中：快照（长度 + mtime_ns）与格式 / 鉴权标记一致 → 0 次整份读盘，复用旧解析结果。
+    if let Some(cache) = cache.as_mut() {
+        if let Some((len, mtime_ns)) = file_snapshot(path) {
+            if let Some((_marker, cached)) = cache.lookup(path, len, mtime_ns, format, auth) {
+                hits.extend(cached.iter().cloned());
+                return;
+            }
+        }
+    }
+    let Some(bytes) = read_full_file(path) else {
         return;
     };
-    if !QUOTA_MARKERS
-        .iter()
-        .any(|marker| contains(&bytes, marker.as_bytes()))
-    {
-        return;
+    let marker_hit = has_quota_marker(&bytes);
+    let file_hits: Vec<Hit> = if !marker_hit {
+        Vec::new()
+    } else {
+        let text = String::from_utf8_lossy(&bytes);
+        match session_from_file_name(path) {
+            Some(session) => scan_text_scoped(&text, format, auth, Some(&session)),
+            None => scan_text(&text, format, auth),
+        }
+    };
+    // 读盘成功才写缓存；metadata 取不到（不确定）不缓存，下一轮重新判定。
+    if let Some(cache) = cache.as_mut() {
+        if let Some((len, mtime_ns)) = file_snapshot(path) {
+            cache.store(
+                path.to_path_buf(),
+                len,
+                mtime_ns,
+                format,
+                auth,
+                ParsedFile {
+                    marker_hit,
+                    hits: file_hits.clone(),
+                },
+            );
+        }
     }
-    let text = String::from_utf8_lossy(&bytes);
-    match session_from_file_name(path) {
-        Some(session) => hits.extend(scan_text_scoped(&text, format, auth, Some(&session))),
-        None => hits.extend(scan_text(&text, format, auth)),
-    }
+    hits.extend(file_hits);
 }
 
 /// 枚举 → 粗筛 → 解析 → 去重，返回某个来源的限额事件。
 pub(super) fn collect_events(root: &Path, format: LogFormat, auth: AuthMarker) -> Vec<Event> {
     let cutoff_ms = now_ms() - WINDOW_DAYS as i64 * DAY_MS;
+    let roots = [root.to_path_buf()];
+    let mut cache = file_cache::acquire(&roots, format, auth);
     let files = match format {
         // 日期目录形态校验 + 文件 mtime 收窗（目录名不参与窗口判定）。
         LogFormat::WorkBuddy => windowed_log_files(root, cutoff_ms),
         // IDE 会话目录下按插件目录过滤 + 文件 mtime 收窗。
         LogFormat::Ide => ide_log_files(root, cutoff_ms),
         // 插件宿主日志：`logs/<会话>/window<N>/exthost/**` 或扩展目录树，按文件 mtime 收窗。
-        LogFormat::Agent => agent_log_files(root, cutoff_ms),
+        LogFormat::Agent => agent_log_files_with_cache(root, cutoff_ms, cache.as_deref_mut()),
     };
-    scan_files(files, format, auth)
+    scan_files(files, format, auth, cache.as_deref_mut())
 }
 
 /// 多根版本：插件宿主的候选根**可能同时存在多个**（VS Code 用户日志树 + 扩展目录日志），
@@ -198,11 +247,12 @@ pub(super) fn collect_events_in(
     let cutoff_ms = now_ms() - WINDOW_DAYS as i64 * DAY_MS;
     let mut files: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut cache = file_cache::acquire(roots, format, auth);
     for root in roots {
         let found = match format {
             LogFormat::WorkBuddy => windowed_log_files(root, cutoff_ms),
             LogFormat::Ide => ide_log_files(root, cutoff_ms),
-            LogFormat::Agent => agent_log_files(root, cutoff_ms),
+            LogFormat::Agent => agent_log_files_with_cache(root, cutoff_ms, cache.as_deref_mut()),
         };
         for file in found {
             if seen.insert(file.clone()) {
@@ -210,16 +260,41 @@ pub(super) fn collect_events_in(
             }
         }
     }
-    scan_files(files, format, auth)
+    scan_files(files, format, auth, cache.as_deref_mut())
 }
 
 /// 候选文件 → 逐文件粗筛/解析 → 去重。
-fn scan_files(files: Vec<PathBuf>, format: LogFormat, auth: AuthMarker) -> Vec<Event> {
+fn scan_files(
+    files: Vec<PathBuf>,
+    format: LogFormat,
+    auth: AuthMarker,
+    mut cache: Option<&mut FileParseCache>,
+) -> Vec<Event> {
     let mut hits = Vec::new();
     for file in files {
-        scan_file(&file, format, auth, &mut hits);
+        scan_file(&file, format, auth, &mut hits, cache.as_deref_mut());
     }
     dedupe(hits)
+}
+
+/// 测试注入入口：显式传入缓存句柄（`None` = 关闭缓存，走原全量读路径）。
+///
+/// 生产路径的开关判定在 [`file_cache::acquire`]；这里绕开进程级 env，便于单测覆盖
+/// 「关闭缓存」口径而不造成并行用例串扰。
+#[cfg(test)]
+pub(super) fn collect_events_with_cache(
+    root: &Path,
+    format: LogFormat,
+    auth: AuthMarker,
+    mut cache: Option<&mut FileParseCache>,
+) -> Vec<Event> {
+    let cutoff_ms = now_ms() - WINDOW_DAYS as i64 * DAY_MS;
+    let files = match format {
+        LogFormat::WorkBuddy => windowed_log_files(root, cutoff_ms),
+        LogFormat::Ide => ide_log_files(root, cutoff_ms),
+        LogFormat::Agent => agent_log_files_with_cache(root, cutoff_ms, cache.as_deref_mut()),
+    };
+    scan_files(files, format, auth, cache)
 }
 
 /// 两个 IDE 的候选日志文件：
@@ -376,7 +451,18 @@ pub(crate) fn agent_log_roots_from(candidates: &[PathBuf]) -> Vec<PathBuf> {
 /// `exthost/` 下**先按插件目录过滤**再递归（[`is_codebuddy_extension_dir`]）：
 /// `ms-python.python`、`github.copilot-chat` 之类的日志与限额无关，只按文件 mtime 收窗会把
 /// 它们全收进候选 —— 既拖慢扫描，也让「限额文案嗅探」在大文件上白做一遍。
+#[cfg(test)]
 pub(crate) fn agent_log_files(root: &Path, cutoff_ms: i64) -> Vec<PathBuf> {
+    agent_log_files_with_cache(root, cutoff_ms, None)
+}
+
+/// 带文件解析缓存的枚举版本（生产路径由 [`collect_events`] / [`collect_events_in`] 传入
+/// 同一把缓存句柄；无缓存句柄时与原行为一致）。
+fn agent_log_files_with_cache(
+    root: &Path,
+    cutoff_ms: i64,
+    mut cache: Option<&mut FileParseCache>,
+) -> Vec<PathBuf> {
     let mut files = Vec::new();
     if has_exthost_tree(root) {
         for session in subdirs(root) {
@@ -385,12 +471,12 @@ pub(crate) fn agent_log_files(root: &Path, cutoff_ms: i64) -> Vec<PathBuf> {
                     if !is_codebuddy_extension_dir(&plugin) {
                         continue;
                     }
-                    walk_agent_logs(&plugin, 0, cutoff_ms, &mut files);
+                    walk_agent_logs(&plugin, 0, cutoff_ms, cache.as_deref_mut(), &mut files);
                 }
             }
         }
     } else {
-        walk_agent_logs(root, 0, cutoff_ms, &mut files);
+        walk_agent_logs(root, 0, cutoff_ms, cache, &mut files);
     }
     files
 }
@@ -435,7 +521,13 @@ fn has_exthost_tree(root: &Path) -> bool {
 }
 
 /// 递归收集窗口内的常规文件（限额文案嗅探通过才进候选）。
-fn walk_agent_logs(dir: &Path, depth: usize, cutoff_ms: i64, out: &mut Vec<PathBuf>) {
+fn walk_agent_logs(
+    dir: &Path,
+    depth: usize,
+    cutoff_ms: i64,
+    mut cache: Option<&mut FileParseCache>,
+    out: &mut Vec<PathBuf>,
+) {
     if depth > AGENT_MAX_DEPTH {
         return;
     }
@@ -445,7 +537,7 @@ fn walk_agent_logs(dir: &Path, depth: usize, cutoff_ms: i64, out: &mut Vec<PathB
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            walk_agent_logs(&path, depth + 1, cutoff_ms, out);
+            walk_agent_logs(&path, depth + 1, cutoff_ms, cache.as_deref_mut(), out);
             continue;
         }
         let Ok(metadata) = entry.metadata() else {
@@ -457,7 +549,16 @@ fn walk_agent_logs(dir: &Path, depth: usize, cutoff_ms: i64, out: &mut Vec<PathB
         if !modified_ms(&metadata).is_some_and(|modified| modified >= cutoff_ms) {
             continue;
         }
-        if sniff_quota_markers(&path, metadata.len()) {
+        // 缓存命中：复用上一轮的粗筛结论，不再首尾开窗嗅探读盘；快照取不到或条目陈旧
+        // 才回退嗅探。
+        let marker_hit = match file_snapshot(&path) {
+            Some((len, mtime_ns)) => cache
+                .as_deref_mut()
+                .and_then(|cached| cached.peek_marker(&path, len, mtime_ns))
+                .unwrap_or_else(|| sniff_quota_markers(&path, metadata.len())),
+            None => sniff_quota_markers(&path, metadata.len()),
+        };
+        if marker_hit {
             out.push(path);
         }
     }

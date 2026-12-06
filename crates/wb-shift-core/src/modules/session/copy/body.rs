@@ -34,7 +34,7 @@ pub(in crate::modules::session) struct CopyBody {
 ///
 /// 先把源正文里的会话 id 换成目标 id（[`crate::modules::rewrite::rewrite_ids_in_text`]：
 /// **逐行精确等值替换**，不是整串 `.replace()`），再归一最后一条 assistant 消息的
-/// `incomplete`（见 [`normalize_body_tail`]），最后按**同一份待写入文本**计算归一化摘要。
+/// `incomplete`（见 [`normalize_body_tail_owned`]），最后按**同一份待写入文本**计算归一化摘要。
 ///
 /// 为什么必须是精确等值替换而不是整串替换：用户消息里贴过的会话 id 字面量（「见会话
 /// `<id>`-backup」这类**包含但不等于**的串）属于用户内容，整串替换会把它静默改写；
@@ -48,14 +48,21 @@ pub(in crate::modules::session) struct CopyBody {
 /// 为了绕过它而删掉校验，就等于放弃复制后自检。正确做法是让「写入的文本」和
 /// 「校验基准」出自同一次计算（本函数），基线也用这份摘要，后续同步才不误判漂移。
 pub(in crate::modules::session) fn copy_body(
-    snapshot: &ContentSnapshot,
+    snapshot: ContentSnapshot,
     cid: &str,
     new_cid: &str,
 ) -> Result<CopyBody, String> {
-    let text = normalize_body_tail(
-        &rewrite_ids_in_text(&snapshot.text, cid, new_cid),
-        NORMALIZE_REASON_COPY,
-    );
+    // 先取走正文所有权：未命中改写时直接复用这块内存（A6/A7 的峰值目标），
+    // 命中时改写结果成为唯一副本，旧缓冲区当场释放。
+    let source_text = snapshot.text;
+    let text = match rewrite_ids_in_text(&source_text, cid, new_cid) {
+        std::borrow::Cow::Borrowed(_) => source_text,
+        std::borrow::Cow::Owned(rewritten) => {
+            drop(source_text);
+            rewritten
+        }
+    };
+    let text = normalize_body_tail_owned(text, NORMALIZE_REASON_COPY);
     let normalized = session_link::normalize_jsonl(&text, new_cid)
         .map_err(|reason| format!("复制后的内容无法校验（{reason}），未复制"))?;
     Ok(CopyBody { text, normalized })
@@ -75,10 +82,12 @@ pub(in crate::modules::session) const NORMALIZE_REASON_SYNC: &str = "sync normal
 /// 会话客户端同样会显示「正在执行工具」；该口径与存量修复脚本
 /// `scripts/diagnostics/fix-incomplete-turns.py` 一致。正文里没有这样的消息、或它的 `status` 不是
 /// `incomplete` 时原样返回（幂等，不会把已完成的会话改成别的样子）。
-pub(in crate::modules::session) fn normalize_body_tail(text: &str, reason: &str) -> String {
-    match session_link::normalize_last_incomplete(text, &normalize_stamp(), reason) {
+///
+/// 取所有权：绝大多数正文没有需要归一的末条，未命中时原样返回同一块内存（A6/A7 的峰值目标）。
+pub(in crate::modules::session) fn normalize_body_tail_owned(text: String, reason: &str) -> String {
+    match session_link::normalize_last_incomplete(&text, &normalize_stamp(), reason) {
         Some(normalized) => normalized,
-        None => text.to_string(),
+        None => text,
     }
 }
 
@@ -110,7 +119,9 @@ pub(in crate::modules::session) fn write_copy_body(
     // 正文属于业务完成门禁：会话专用持久化写（sync_all + 父目录持久化）。
     session_backup::durable_write_str(&dest, &body.text)
         .map_err(|error| format!("复制后的内容保存失败：{error}"))?;
-    match session_link::read_content_snapshot(&dest, new_cid) {
+    // 写后校验只保留摘要：≥64MB 走流式逐行哈希，不整份读回（A7 / D7）。
+    // 基准是 `body` 里那份**待写入文本**的摘要（被归一过时与源快照不同）。
+    match session_link::read_content_digests(&dest, new_cid) {
         ContentState::Ready(read_back)
             if read_back.normalized.total_digest == body.normalized.total_digest =>
         {

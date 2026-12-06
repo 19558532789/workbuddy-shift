@@ -1247,6 +1247,9 @@ fn sync_recovery_preserves_committed_state_on_database_read_failure() {
         let baselines_before = env.baseline_files();
         let db = env.paths.workbuddy_db();
         let saved_db = db.with_extension("saved");
+        // A9 的只读连接复用会持有库文件句柄；Windows 上重命名前必须先释放，否则模拟
+        // 「库不可读」的 rename 会因文件被本进程占用而失败（不是被测逻辑的问题）。
+        crate::modules::session::close_read_conn(&db);
         match fault {
             "open" => std::fs::rename(&db, &saved_db).unwrap(),
             "schema" => Connection::open(&db)
@@ -1281,7 +1284,11 @@ fn sync_recovery_preserves_committed_state_on_database_read_failure() {
         assert_eq!(pending[0].phase, OpPhase::BodyWritten);
 
         match fault {
-            "open" => std::fs::rename(&saved_db, &db).unwrap(),
+            "open" => {
+                // 恢复流程可能又借到复用连接：还原库文件前同样要先释放。
+                crate::modules::session::close_read_conn(&db);
+                std::fs::rename(&saved_db, &db).unwrap()
+            }
             "schema" => Connection::open(&db)
                 .unwrap()
                 .execute_batch("ALTER TABLE unavailable_sessions RENAME TO sessions")

@@ -103,6 +103,13 @@ pub(super) fn list_at_with_index_root(
             Vec::new(),
         )),
         StoreState::Ready(store) => {
+            // A12：按整个库的成员数（不是当前 scope）定缓存容量，避免跨档来回切时抖动。
+            let members = store
+                .groups
+                .iter()
+                .map(|group| group.members.len())
+                .sum::<usize>();
+            super::graph::ensure_list_snapshot_capacity(members);
             let accounts = account::load_accounts_at(&account::accounts_file_in(&paths.store_root));
             let visible =
                 visible_groups_at(&store, client, scope, &variant_member_paths, index_root);
@@ -266,6 +273,23 @@ pub(super) fn build_group_payloads(
         .clamp(1, 12);
     // 列表载荷固定按成员档位解析数据根（生产口径）；注入版本只在 `detail_at` 里用。
     let project_index = build_project_index(client, groups, &SessionPaths::for_variant);
+    // D5：先把「读正文 + 算摘要」这段最贵的派生结果缓存到磁盘；指纹不符/损坏/关闭时
+    // 一律当未命中，走原路径重算。只对 WorkBuddy 生效（见 disk_cache 模块头）。
+    let disk_dir = super::disk_cache::cache_dir();
+    let disk_fingerprint = super::disk_cache::fingerprint(&super::disk_cache::FingerprintInput {
+        client,
+        scope,
+        paths,
+        groups,
+        project_index: &project_index,
+    });
+    if let Some(fingerprint) = disk_fingerprint {
+        if let Some(serde_json::Value::Array(cached)) =
+            super::disk_cache::load(&disk_dir, client, scope, fingerprint)
+        {
+            return cached;
+        }
+    }
     let context = PayloadContext {
         client,
         scope,
@@ -274,13 +298,15 @@ pub(super) fn build_group_payloads(
         project_index: &project_index,
     };
     if workers <= 1 || groups.len() <= 1 {
-        return groups
+        let result: Vec<Value> = groups
             .iter()
             .map(|group| {
                 let mut cache = shared.clone();
                 group_payload(&context, group, accounts, &mut cache, false)
             })
             .collect();
+        store_disk_cache(&disk_dir, client, scope, disk_fingerprint, &result);
+        return result;
     }
     // 分组之间的正文大小差异很大（有的组 4 个成员都有几 MB 正文，有的全缺失），
     // 按切片静态分派会让部分线程早早就空闲。改成原子游标抢任务，先完成的线程继续取下一个。
@@ -310,7 +336,29 @@ pub(super) fn build_group_payloads(
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     items.sort_by_key(|(index, _)| *index);
-    items.into_iter().map(|(_, value)| value).collect()
+    let result: Vec<Value> = items.into_iter().map(|(_, value)| value).collect();
+    store_disk_cache(&disk_dir, client, scope, disk_fingerprint, &result);
+    result
+}
+
+/// D5：把本次列表载荷写进磁盘缓存（关闭/指纹不可算/写失败时静默跳过）。
+fn store_disk_cache(
+    dir: &Path,
+    client: SessionClient,
+    scope: Option<WbVariant>,
+    fingerprint: Option<u64>,
+    groups: &[Value],
+) {
+    let Some(fingerprint) = fingerprint else {
+        return;
+    };
+    super::disk_cache::store(
+        dir,
+        client,
+        scope,
+        fingerprint,
+        &Value::Array(groups.to_vec()),
+    );
 }
 
 /// 成员会话行 / 正文的路径解析器（`variant → SessionPaths`）。
@@ -567,7 +615,7 @@ pub(super) fn group_payload(
     // 基线备忘：组矩阵是 `active × active`，一对成员被正反各读一次，且多个成员对常共享
     // 同一份基线文件（本机真实库 6118 次查询只对应 1085 份文件）。备忘只活到本组装配结束，
     // 因此不存在「写完基线还拿旧值判定」的窗口（写路径都在装配之外）。
-    let mut baselines = session_link::BaselineMemo::new();
+    let mut baselines = session_link::baseline_memo();
     for &source_index in &active {
         for &target_index in &active {
             if source_index == target_index {
@@ -719,7 +767,7 @@ pub(super) fn group_payload(
 /// 展示（比较口径会把「末条 assistant 归一」算成同一条，存储口径不会）。
 pub(super) fn comparable_line_count(content: &ContentState) -> Option<usize> {
     match content {
-        ContentState::Ready(snapshot) => Some(snapshot.normalized.comparable_line_digests.len()),
+        ContentState::Ready(snapshot) => Some(snapshot.normalized.comparable().len()),
         _ => None,
     }
 }
@@ -959,7 +1007,7 @@ fn ready_text(state: ContentState) -> Option<String> {
 ///
 /// 唯一例外是**这一档没有索引**（`ProjectIndexMap` 里根本没有该键）：那属于调用方没建索引
 /// （理论上的异常路径），此时退回逐成员定位，保证结果与改造前逐字相同，宁可慢也不误判缺失。
-fn project_body_path(
+pub(super) fn project_body_path(
     project_index: &ProjectIndexMap,
     paths: &SessionPaths,
     variant: WbVariant,

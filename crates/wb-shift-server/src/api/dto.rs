@@ -447,6 +447,14 @@ pub(crate) struct SessionLinkRepairRequest {
     pub(crate) variant_scope: Option<String>,
 }
 
+/// `POST /api/session-groups/clear-disk-cache`（D5）。
+///
+/// 清空列表磁盘缓存不需要参数；仍保留一个空 DTO，避免退化成 `Json<Value>` 的弱类型边界。
+/// 与 Tauri command `clear_session_group_cache`（无参数）逐字一致。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionGroupClearCacheRequest {}
+
 /// `POST /api/session-links/legacy-import/preview` 与 `.../dismiss`。
 ///
 /// 与 Tauri command `legacy_link_import_preview` / `legacy_link_import_dismiss` 的参数

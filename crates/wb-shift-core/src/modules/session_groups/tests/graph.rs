@@ -547,7 +547,7 @@ fn group_of(id: &str, members: Vec<(&str, &str, MemberState)>) -> LinkGroup {
 
 fn comparable_digests(snapshot: &graph::ListSnapshot) -> Vec<String> {
     match &snapshot.state {
-        ContentState::Ready(snapshot) => snapshot.normalized.comparable_line_digests.clone(),
+        ContentState::Ready(snapshot) => snapshot.normalized.comparable().to_vec(),
         other => panic!("应可读：{other:?}"),
     }
 }

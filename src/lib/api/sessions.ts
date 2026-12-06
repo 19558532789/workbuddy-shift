@@ -328,6 +328,17 @@ export function repairSessionLinks(args: {
 }
 
 /**
+ * 清空关联组列表的冷启动磁盘缓存（D5）。
+ *
+ * 只删除 `WB_SHIFT_HOME/cache/session-groups-v1/` 下的派生结果，不碰关联主表、基线与
+ * 任何客户端数据；下次打开列表会按需重算。返回释放的字节数。
+ */
+export function clearSessionGroupCache(): Promise<{ freedBytes: number }> {
+  if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
+  return call("clear_session_group_cache", {});
+}
+
+/**
  * 未完成的会话写入（只读）。
  *
  * 操作目录跨档共用：返回的每项自带 `variant`，不按当前档位过滤。

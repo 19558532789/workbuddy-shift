@@ -4,6 +4,30 @@ use crate::modules::rewrite::rewrite_ids_in_text;
 // 侧别与原因的措辞只有一份实现（`session_link::sync_decision`），VS Code 入口共用。
 use crate::modules::session_link::unverifiable_sides;
 
+/// 计划里保留的「单侧正文事实」：判定与清单只需要摘要，不保留正文。
+///
+/// A6 的核心：`SyncWritePlan` 原来持有两份 `ContentSnapshot`（各带整份正文）再加一份
+/// `incoming_text`，GB 级会话下峰值是正文的 3–5 倍。现在来源正文的所有权直接交给
+/// `incoming_text`，目标正文读完即释放，计划里只留这几个小字段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::modules::session) struct SyncSideFacts {
+    pub(in crate::modules::session) full_digest: String,
+    pub(in crate::modules::session) normalized_total_digest: String,
+    pub(in crate::modules::session) record_count: usize,
+    pub(in crate::modules::session) latest_at: Option<i64>,
+}
+
+impl SyncSideFacts {
+    fn of(snapshot: &ContentSnapshot) -> Self {
+        Self {
+            full_digest: snapshot.full_digest.clone(),
+            normalized_total_digest: snapshot.normalized.total_digest.clone(),
+            record_count: snapshot.normalized.record_count,
+            latest_at: snapshot.latest_at,
+        }
+    }
+}
+
 /// 校验通过后的执行计划：写入阶段与报告所需的全部已核对信息。
 ///
 /// 正文快照来自同一次读取（在档位锁内、App 已停止写入之后），执行时不再回读来源，
@@ -14,12 +38,18 @@ pub(in crate::modules::session) struct SyncWritePlan {
     pub(in crate::modules::session) verdict: SyncVerdict,
     pub(in crate::modules::session) source_member: LinkMember,
     pub(in crate::modules::session) target_member: LinkMember,
-    pub(in crate::modules::session) source_snapshot: ContentSnapshot,
-    pub(in crate::modules::session) target_snapshot: ContentSnapshot,
+    /// 来源侧正文事实（不含正文）。
+    pub(in crate::modules::session) source: SyncSideFacts,
+    /// 目标侧正文事实（不含正文）。
+    pub(in crate::modules::session) target: SyncSideFacts,
     /// 待写入目标的新正文：来源正文按本副本 sessionId 替换为目标 sessionId。
+    ///
+    /// `StatusOnly` 下为空字符串：状态模式正文零写入，不再复制目标正文（A6）。
     pub(in crate::modules::session) incoming_text: String,
     /// 待写入正文的归一化内容（执行后据此复算摘要核验）。
     pub(in crate::modules::session) incoming: NormalizedContent,
+    /// 待写入正文里最新一条记录的时间戳；`StatusOnly` 时取目标正文的时间戳。
+    pub(in crate::modules::session) incoming_latest_at: Option<i64>,
     /// 提交前该成员对的基线引用（清单里记录，便于人工比对）。
     pub(in crate::modules::session) old_baseline_ref: Option<String>,
     /// 本次是否把目标对齐为 `archived`：状态模式下是唯一动作，正文模式下是副作用。
@@ -31,7 +61,7 @@ pub(in crate::modules::session) struct SyncWritePlan {
 
 impl SyncWritePlan {
     pub(in crate::modules::session) fn source_records(&self) -> usize {
-        self.source_snapshot.normalized.record_count
+        self.source.record_count
     }
 }
 
@@ -213,9 +243,7 @@ pub(in crate::modules::session) fn plan_sync_selection_with_hook(
     // 判定非 unknown 必然双方正文可验证（decide_sync 的前置条件），这里仍然显式兜底。
     // 兜底文案同样要带上「哪一侧、为什么」：正文末行半截、成员行缺失、预览过期是不同的
     // 故障，用户与排障者必须能从这句话里分辨出来。
-    let (ContentState::Ready(source_snapshot), ContentState::Ready(target_snapshot)) =
-        (source_content, target_content)
-    else {
+    let (ContentState::Ready(_), ContentState::Ready(_)) = (source_content, target_content) else {
         // 两侧都不可验证时才走到这里；真出现「两侧都可验证」的误用，也不能编造原因。
         return skip(match unverifiable_sides(source_content, target_content) {
             Some(sides) => format!("双方内容不可验证，检查结果已失效（{sides}）"),
@@ -243,44 +271,10 @@ pub(in crate::modules::session) fn plan_sync_selection_with_hook(
     } else {
         None
     };
-    // 正文模式：目标正文 = 来源正文，只把本副本 sessionId 换成目标 sessionId。
-    // 状态模式：正文零写入，待写入内容就是目标自己的快照（恢复据此核验「正文没被改」）。
-    let (incoming_text, incoming) = if selection.mode == SyncMode::StatusOnly {
-        (
-            target_snapshot.text.clone(),
-            target_snapshot.normalized.clone(),
-        )
-    } else {
-        // 逐行精确等值替换，不是整串 `.replace()`：用户消息里「包含但不等于」来源 id 的
-        // 文字（「见会话 `<id>`-backup」这类贴过的日志）属于用户内容，整串替换会把它静默
-        // 改写成目标 id；而 `session_link` 的摘要把 id 归一成占位符，写后自检抓不到这类
-        // 破坏。与 IDE 通道、本通道的复制路径共用 `modules::rewrite` 同一份实现。
-        let mut incoming_text = rewrite_ids_in_text(
-            &source_snapshot.text,
-            &source_member.session_id,
-            &target_member.session_id,
-        );
-        // 来源会话已经结束，却把最后一条 assistant 消息留在 `incomplete`——这正是
-        // 「副本永久思考中」的那个残缺，同步（覆盖与追加都走这条路）不能原样搬过去。
-        // 来源仍在运行时按原字节搬运（见 [`source_settled_for_normalize`]）。
-        //
-        // 归一放在**这里**而不是写入阶段：下面紧接着按同一份 `incoming_text` 重算
-        // `incoming`，于是备份清单的原始/归一化摘要、`expected_content_digest`、
-        // 写后校验与配对基线全部自动落在归一后的内容上，不需要第二套基准。
-        if source_settled_for_normalize(source_paths, &source_member.session_id) {
-            incoming_text = normalize_body_tail(&incoming_text, NORMALIZE_REASON_SYNC);
-        }
-        let incoming =
-            match session_link::normalize_jsonl(&incoming_text, &target_member.session_id) {
-                Ok(normalized) => normalized,
-                Err(reason) => {
-                    return SyncItemOutcome::Rejected {
-                        message: format!("目标内容无法按来源内容生成（{reason}），已拒绝"),
-                    }
-                }
-            };
-        (incoming_text, incoming)
-    };
+    // 归档核验完成后，判定与凭据绑定都不再被使用：先把两个小字段取出来，再解构观测结果
+    // 拿正文所有权。这样来源正文可以直接交给 `incoming_text`，不再 clone 一份（A6）。
+    let old_baseline_ref = state.live.baseline_ref.clone();
+    let verdict = state.decision.verdict;
     // 报告里的标注（纯增量）：重算过的项在既有 `reason` 前加一句前缀，前端读不到
     // `message` 也不影响任何既有字段的语义与取值。
     let reason = match recomputed {
@@ -290,20 +284,88 @@ pub(in crate::modules::session) fn plan_sync_selection_with_hook(
         ),
         None => state.decision.reason.clone(),
     };
+    let LiveSyncState {
+        source_content: source_state,
+        target_content: target_state,
+        ..
+    } = state;
+    let (ContentState::Ready(mut source_snapshot), ContentState::Ready(mut target_snapshot)) =
+        (source_state, target_state)
+    else {
+        // 上面的 Ready 匹配已经拦过；这里只做所有权转移后的防御性兜底。
+        return skip("双方内容不可验证，检查结果已失效".to_string());
+    };
+    let source = SyncSideFacts::of(&source_snapshot);
+    let target = SyncSideFacts::of(&target_snapshot);
+    // 正文模式：目标正文 = 来源正文，只把本副本 sessionId 换成目标 sessionId。
+    // 状态模式：正文零写入，待写入内容就是目标自己的摘要（恢复据此核验「正文没被改」）。
+    let (incoming_text, incoming, incoming_latest_at) = if selection.mode == SyncMode::StatusOnly {
+        // 目标正文在观测阶段已经释放；这里只留摘要，不再复制一份正文。
+        (
+            String::new(),
+            target_snapshot.normalized.clone(),
+            target_snapshot.latest_at,
+        )
+    } else {
+        // 来源正文的所有权直接接管：未命中改写时零拷贝复用同一块缓冲。
+        let source_text = std::mem::take(&mut source_snapshot.text);
+        // 逐行精确等值替换，不是整串 `.replace()`：用户消息里「包含但不等于」来源 id 的
+        // 文字（「见会话 `<id>`-backup」这类贴过的日志）属于用户内容，整串替换会把它静默
+        // 改写成目标 id；而 `session_link` 的摘要把 id 归一成占位符，写后自检抓不到这类
+        // 破坏。与 IDE 通道、本通道的复制路径共用 `modules::rewrite` 同一份实现。
+        let mut incoming_text = match rewrite_ids_in_text(
+            &source_text,
+            &source_member.session_id,
+            &target_member.session_id,
+        ) {
+            std::borrow::Cow::Borrowed(_) => source_text,
+            std::borrow::Cow::Owned(rewritten) => {
+                drop(source_text);
+                rewritten
+            }
+        };
+        // 来源会话已经结束，却把最后一条 assistant 消息留在 `incomplete`——这正是
+        // 「副本永久思考中」的那个残缺，同步（覆盖与追加都走这条路）不能原样搬过去。
+        // 来源仍在运行时按原字节搬运（见 [`source_settled_for_normalize`]）。
+        //
+        // 归一放在**这里**而不是写入阶段：下面紧接着按同一份 `incoming_text` 重算
+        // `incoming`，于是备份清单的原始/归一化摘要、`expected_content_digest`、
+        // 写后校验与配对基线全部自动落在归一后的内容上，不需要第二套基准。
+        if source_settled_for_normalize(source_paths, &source_member.session_id) {
+            incoming_text = normalize_body_tail_owned(incoming_text, NORMALIZE_REASON_SYNC);
+        }
+        // 一次逐行解析同时得到内容身份与最新时间戳：备份清单的活跃时间不必再扫一遍
+        // 整份正文（`create_sync_backup` 原来会为 `latest_activity_at` 再遍历 500MB）。
+        let (incoming, latest) = match session_link::normalize_jsonl_with_latest(
+            &incoming_text,
+            &target_member.session_id,
+        ) {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                return SyncItemOutcome::Rejected {
+                    message: format!("目标内容无法按来源内容生成（{reason}），已拒绝"),
+                }
+            }
+        };
+        (incoming_text, incoming, latest)
+    };
+    // 目标正文只剩摘要，释放它自己的缓冲（状态模式里可能还留着一份空 String，无成本）。
+    target_snapshot.text = String::new();
     SyncItemOutcome::Validated {
         mode: selection.mode,
-        verdict: decision.verdict,
+        verdict,
         plan: Box::new(SyncWritePlan {
             group_id: selection.group_id.clone(),
             mode: selection.mode,
-            verdict: decision.verdict,
+            verdict,
             source_member: source_member.clone(),
             target_member: target_member.clone(),
-            source_snapshot: source_snapshot.clone(),
-            target_snapshot: target_snapshot.clone(),
+            source,
+            target,
             incoming_text,
             incoming,
-            old_baseline_ref: state.live.baseline_ref.clone(),
+            incoming_latest_at,
+            old_baseline_ref,
             archive_target: archive_authorized,
             target_status_before,
             reason,
@@ -334,9 +396,15 @@ fn observe_live(
     target_member: &LinkMember,
 ) -> LiveSyncState {
     let mask = session_link::GroupMask::of(group);
+    // 先读目标、读完立刻释放正文，再读来源：两侧各 500MB 时，同时驻留会让观测阶段就
+    // 吃掉 2× 内存。判定与凭据绑定只用摘要，目标正文在这里没有第二个消费者（A6）。
+    let mut target_content =
+        member_content_state_masking(paths, &target_member.session_id, mask.ids());
+    if let ContentState::Ready(snapshot) = &mut target_content {
+        snapshot.text = String::new();
+    }
     let source_content =
         member_content_state_masking(source_paths, &source_member.session_id, mask.ids());
-    let target_content = member_content_state_masking(paths, &target_member.session_id, mask.ids());
     let baseline = session_link::load_pair_baseline(
         paths,
         group,

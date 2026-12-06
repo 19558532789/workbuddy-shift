@@ -33,9 +33,10 @@ mod report;
 
 pub use self::facts::{
     account_facts, client_facts, credential_events_recent, divergence_facts, divergence_row,
-    settings_facts, workbuddy_facts, AccessState, AccountFact, AccountStoreFact, ClientFact,
-    CredentialConfigFacts, CredentialEvent, DivergenceFacts, DivergenceRow, LinkFacts,
-    ReloginState, SettingFact, StatsFacts, TokenKind, WorkBuddyFacts, MAX_DIVERGENCE_GROUPS,
+    settings_facts, wal_over_threshold, wal_size_at, wal_size_bytes, workbuddy_facts, AccessState,
+    AccountFact, AccountStoreFact, ClientFact, CredentialConfigFacts, CredentialEvent,
+    DivergenceFacts, DivergenceRow, LinkFacts, ReloginState, SettingFact, StatsFacts, TokenKind,
+    WorkBuddyFacts, MAX_DIVERGENCE_GROUPS, WAL_SIZE_THRESHOLD_BYTES,
 };
 pub use self::redact::{
     redact, redact_text, redact_with_user, Redacted, MASK_EMAIL, MASK_NUM, MASK_PATH, MASK_TOKEN,

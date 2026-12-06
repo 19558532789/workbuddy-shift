@@ -240,6 +240,8 @@ pub(super) fn sync_sessions_cross_at(
     is_app_running: impl Fn(WbVariant) -> bool,
     resolve_source_paths: impl Fn(WbVariant) -> SessionPaths,
 ) -> Result<Value, String> {
+    // 同步写库后（含失败返回）清掉会话列表短缓存（A5）。
+    let _invalidate = super::ListCacheInvalidator::new();
     let variant = target.variant;
     let mut synced: Vec<Value> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();

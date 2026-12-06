@@ -16,7 +16,7 @@
 //!   不依赖 P1 的 Rust helper，缺失即「无记录」。
 
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::modules::config::store_dir;
 
@@ -452,6 +452,55 @@ fn auth_token_kind(value: &Value) -> &'static str {
         (false, true) => "信封",
         (false, false) => "缺失",
     }
+}
+
+// ---------------------------------------------------------------------------
+// SQLite WAL 体积（A16，只读探测）
+// ---------------------------------------------------------------------------
+
+/// 客户端 `workbuddy.db-wal` 告警阈值：512 MiB。
+///
+/// SQLite WAL 越大读性能越差，需要定期 checkpoint；本工具只读打开客户端库，无法替客户端
+/// 执行 checkpoint，只能在超过阈值时提示用户重启客户端。阈值集中在此常量，后续可调。
+pub const WAL_SIZE_THRESHOLD_BYTES: u64 = 512 * 1024 * 1024;
+
+/// `<db>-wal` 伴生文件路径（纯路径拼接，不触碰磁盘）。
+fn wal_path_for_db(db: &Path) -> PathBuf {
+    PathBuf::from(format!("{}-wal", db.to_string_lossy()))
+}
+
+/// 读取指定库的 WAL 伴生文件字节数；不存在 / 读失败返回 `None`。
+///
+/// 只读 `metadata`：不打开数据库、不写盘、不删 WAL、不触发 checkpoint。
+pub fn wal_size_at(db: &Path) -> Option<u64> {
+    std::fs::metadata(wal_path_for_db(db))
+        .ok()
+        .map(|meta| meta.len())
+}
+
+/// 读取客户端两档位 `workbuddy.db-wal` 的体积，取可读到的最大值。
+///
+/// 路径复用 [`crate::modules::session::workbuddy_db_path`]，不硬编码绝对路径；两份 WAL
+/// 都不存在 / 读失败时返回 `None`（前端不渲染提示）。全程只读，不写客户端目录。
+pub fn wal_size_bytes() -> Option<u64> {
+    use crate::modules::session::workbuddy_db_path;
+    use crate::modules::variant::WbVariant;
+    let mut max: Option<u64> = None;
+    for variant in WbVariant::ALL {
+        let size = wal_size_at(&workbuddy_db_path(variant));
+        max = match (max, size) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+    }
+    max
+}
+
+/// 是否超过 WAL 告警阈值（严格大于；`None` = 读不到，不算超限）。
+pub fn wal_over_threshold(size: Option<u64>) -> bool {
+    size.is_some_and(|bytes| bytes > WAL_SIZE_THRESHOLD_BYTES)
 }
 
 // ---------------------------------------------------------------------------
@@ -1194,6 +1243,35 @@ mod tests {
         assert_eq!(facts.groups, 1);
         assert_eq!(facts.members, 2);
         assert_eq!(facts.dangling_pairs, 1, "只数引用悬空成员的那一条");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A16：WAL 阈值判定——严格大于才算超限；等于阈值 / 读不到都不报。
+    #[test]
+    fn wal_over_threshold_is_strict_greater() {
+        assert!(!wal_over_threshold(None));
+        assert!(!wal_over_threshold(Some(0)));
+        assert!(!wal_over_threshold(Some(WAL_SIZE_THRESHOLD_BYTES)));
+        assert!(wal_over_threshold(Some(WAL_SIZE_THRESHOLD_BYTES + 1)));
+    }
+
+    /// A16：`wal_size_at` 只读 metadata；临时目录里放假 `workbuddy.db-wal`，读数准确；
+    /// 文件缺失返回 `None` 且不 panic，不读真实用户目录。
+    #[test]
+    fn wal_size_at_reads_sidecar_or_none_without_panic() {
+        let dir = std::env::temp_dir().join(format!(
+            "wb-shift-wal-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let db = dir.join("workbuddy.db");
+        // 写一个 4 KiB 的假 WAL 伴生文件。
+        std::fs::write(dir.join("workbuddy.db-wal"), vec![0u8; 4096]).expect("write wal");
+        assert_eq!(wal_size_at(&db), Some(4096));
+        // WAL 缺失 → None，不 panic。
+        let missing_db = dir.join("nested").join("workbuddy.db");
+        assert_eq!(wal_size_at(&missing_db), None);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

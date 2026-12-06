@@ -439,6 +439,7 @@ fn memo_test_guard() -> MutexGuard<'static, ()> {
 use attribution::*;
 use cache::*;
 use codebuddy_lib::*;
+use dir_cache::*;
 use ide::*;
 use jsonl::*;
 use projection::*;
@@ -447,6 +448,8 @@ mod attribution;
 mod cache;
 /// CodeBuddy 新库（IDE 与 CLI 共用）的归因管道：`conversations` uid 索引 + 单根扫描入口。
 mod codebuddy_lib;
+/// 目录枚举缓存：按目录 mtime 缓存子项列表，避免重复递归 `read_dir` 整棵日志树。
+mod dir_cache;
 mod history;
 mod history_merge;
 mod history_settings;
@@ -483,6 +486,7 @@ mod tests {
     include!("tests/ide_roots.rs");
     include!("tests/origin.rs");
     include!("tests/cache.rs");
+    include!("tests/dir_cache.rs");
     include!("tests/memo.rs");
     include!("tests/history.rs");
 }

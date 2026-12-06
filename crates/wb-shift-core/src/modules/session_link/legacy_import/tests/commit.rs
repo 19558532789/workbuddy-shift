@@ -99,8 +99,8 @@ fn interrupted_import_is_recoverable_without_dangling_refs() {
         "ref-1",
         &crate::modules::session_link::NormalizedContent {
             record_count: 2,
-            line_digests: lines.clone(),
-            comparable_line_digests: lines,
+            line_digests: lines,
+            comparable_line_digests: None,
             total_digest: crate::modules::session_link::total_digest_of(&staged.line_digests[..2]),
         },
     )
@@ -214,7 +214,7 @@ fn baseline_ref_path_traversal_is_rejected() {
     let normalized = crate::modules::session_link::NormalizedContent {
         record_count: 0,
         line_digests: Vec::new(),
-        comparable_line_digests: Vec::new(),
+        comparable_line_digests: None,
         total_digest: crate::modules::session_link::total_digest_of(&[]),
     };
     assert!(save_baseline(&env.paths, "../escape", &normalized).is_err());

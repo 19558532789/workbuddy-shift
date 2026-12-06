@@ -1578,13 +1578,16 @@ fn normalized_copy_body_passes_integrity_check() {
         other => panic!("源正文应可读，实际 {other:?}"),
     };
 
-    let body = copy_body(&snapshot, "sess-1", "new-cid-fixed").unwrap();
+    let body = copy_body(snapshot, "sess-1", "new-cid-fixed").unwrap();
     // 期望摘要 == 对同一份待写入文本重新归一化算出的摘要（口径完全一致）。
     let recomputed = session_link::normalize_jsonl(&body.text, "new-cid-fixed").unwrap();
     assert_eq!(recomputed.total_digest, body.normalized.total_digest);
     // 源摘要与归一化摘要必须不同：否则这条用例证明不了「先写后改会判失败」这个坑。
     assert_ne!(
-        snapshot.normalized.total_digest, body.normalized.total_digest,
+        session_link::normalize_jsonl(&source_text, "sess-1")
+            .unwrap()
+            .total_digest,
+        body.normalized.total_digest,
         "归一必须真的改变了摘要，用例才有意义"
     );
 

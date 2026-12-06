@@ -174,7 +174,7 @@ fn copied_body_text(
     new_id: &str,
     normalize_reason: &str,
 ) -> String {
-    let text = rewrite_ids_in_text(&snapshot.text, source_id, new_id);
+    let text = rewrite_ids_in_text(&snapshot.text, source_id, new_id).into_owned();
     match session_link::normalize_last_incomplete(
         text.as_str(),
         &normalize_stamp(),

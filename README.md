@@ -260,8 +260,10 @@ docker run -d --name workbuddy-shift --restart unless-stopped \
 - 为什么切号弹窗里 JetBrains 没有「复制会话」？
 - 为什么 A 账号的历史 Token 算到了 B 账号？
 - 能不能手动复制 jsonl 当副本？账号会不会被风控？
+- 点了 ✕ 应用为什么还在跑？任务管理器为什么「结束任务」杀不掉？
+- 安装/启动报拒绝访问、窗口白屏怎么办？
 
-以上问题都在 [docs/FAQ.md](docs/FAQ.md) 里有详细说明；遇到报错可以先用「设置 → 诊断与修复」导出诊断包，再带上它提 issue。
+以上问题都在 [docs/FAQ.md](docs/FAQ.md) 里有详细说明；遇到报错可以先用「设置 → 诊断与修复」导出诊断包，再带上它提 issue。白屏可先试 `--disable-gpu` 启动（见 FAQ）。
 
 ## 开发
 

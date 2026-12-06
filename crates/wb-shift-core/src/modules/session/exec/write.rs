@@ -18,7 +18,8 @@ pub(in crate::modules::session) fn classify_sync_body(
     pre_sync_raw_digest: &str,
     expected_digest: &str,
 ) -> SyncBodyState {
-    match session_link::read_content_snapshot(target_body_path, target_session_id) {
+    // 只判版本，不消费正文：≥64MB 走流式摘要（A7），小文件仍整份读回。
+    match session_link::read_content_digests(target_body_path, target_session_id) {
         ContentState::Ready(content) if content.normalized.total_digest == expected_digest => {
             SyncBodyState::Ours
         }
@@ -46,7 +47,8 @@ pub(in crate::modules::session) fn write_sync_body(
     // 正文属于业务完成门禁：会话专用持久化写（sync_all + 父目录持久化）。
     session_backup::durable_write_str(target_body_path, text)
         .map_err(|error| format!("同步内容保存失败：{error}"))?;
-    match session_link::read_content_snapshot(target_body_path, target_session_id) {
+    // 写后校验只保留摘要：≥64MB 走流式逐行哈希，不整份读回（A7 / D7）。
+    match session_link::read_content_digests(target_body_path, target_session_id) {
         ContentState::Ready(read_back) if read_back.normalized.total_digest == expected_digest => {
             Ok(read_back.normalized)
         }

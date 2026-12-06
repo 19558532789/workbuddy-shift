@@ -277,17 +277,39 @@ pub(crate) fn watch_switch_progress<R: Runtime>(app: &AppHandle<R>) {
 // 退出
 // ---------------------------------------------------------------------------
 
-/// 退出应用；忙态下不退出（菜单项已禁用，这里再兜一层并说明原因）。
+/// 退出应用；忙态下不退出，并弹一个带「查看进度」的小对话框（A11 / D1）。
+///
+/// 之前只改 tooltip：用户点了「退出应用」看不到任何回应，会以为按钮坏了。现在给出
+/// 明确原因与下一步动作；**不**提供「关闭即退出」，退出路径仍只由托盘菜单发起。
 pub(crate) fn quit_app<R: Runtime>(app: &AppHandle<R>) {
     if let Some(reason) = current_busy().reason() {
         // 兜底：菜单项本该是灰的，走到这里说明状态刚刚变化，顺手把菜单同步一次。
         refresh_tray_menu(app);
-        let generation = bump_tooltip_generation();
-        set_tray_tooltip(app, &format!("{reason}，暂不能退出"));
-        restore_tooltip_after(app.clone(), generation);
+        show_busy_quit_dialog(app, reason);
         return;
     }
     app.exit(0);
+}
+
+/// 忙态退出提示：阻塞式对话框会让托盘线程卡住，这里用异步 `show` + 回调。
+fn show_busy_quit_dialog<R: Runtime>(app: &AppHandle<R>, reason: &str) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    let handle = app.clone();
+    let message = format!("{reason}，完成后才能退出。");
+    app.dialog()
+        .message(message)
+        .title("暂时不能退出")
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "查看进度".to_string(),
+            "知道了".to_string(),
+        ))
+        .show(move |view_progress| {
+            if !view_progress {
+                return;
+            }
+            let target = handle.clone();
+            let _ = handle.run_on_main_thread(move || show_main_window(&target));
+        });
 }
 
 // ---------------------------------------------------------------------------

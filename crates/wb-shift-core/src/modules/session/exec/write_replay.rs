@@ -16,10 +16,8 @@ pub(in crate::modules::session) fn run_status_only_phases(
     match body {
         SyncBodyState::Ours | SyncBodyState::PreSync => {
             let target_body_path = validated_target_body_path(paths, manifest)?;
-            match session_link::read_content_snapshot(
-                &target_body_path,
-                &manifest.target.session_id,
-            ) {
+            match session_link::read_content_digests(&target_body_path, &manifest.target.session_id)
+            {
                 ContentState::Ready(content)
                     if content.normalized.total_digest == operation.expected_content_digest => {}
                 ContentState::Ready(_) => {
@@ -74,10 +72,8 @@ pub(in crate::modules::session) fn run_sync_phases(
         // 已写入：只核验现场，不重写。
         SyncBodyState::Ours => {
             let target_body_path = validated_target_body_path(paths, manifest)?;
-            match session_link::read_content_snapshot(
-                &target_body_path,
-                &manifest.target.session_id,
-            ) {
+            match session_link::read_content_digests(&target_body_path, &manifest.target.session_id)
+            {
                 ContentState::Ready(content)
                     if content.normalized.total_digest == operation.expected_content_digest =>
                 {
@@ -245,7 +241,7 @@ pub(in crate::modules::session) fn execute_sync_item(
     let body = classify_sync_body(
         &target_body_path,
         &plan.target_member.session_id,
-        &plan.target_snapshot.full_digest,
+        &plan.target.full_digest,
         &operation.expected_content_digest,
     );
     if let Err(error) = run_sync_phases(paths, &mut operation, &backup.dir, &backup.manifest, body)
@@ -299,7 +295,7 @@ pub(in crate::modules::session) fn execute_sync_item(
         "targetSessionId": plan.target_member.session_id,
         "recordCount": {
             "source": plan.source_records(),
-            "targetBefore": plan.target_snapshot.normalized.record_count,
+            "targetBefore": plan.target.record_count,
             "target": plan.incoming.record_count,
         },
         "updatedAt": backup.manifest.db.new_updated_at,

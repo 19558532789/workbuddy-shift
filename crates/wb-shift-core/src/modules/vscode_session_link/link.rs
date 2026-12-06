@@ -85,7 +85,7 @@ pub fn read_session_content_masking(
         total_digest: session_link::total_digest_of(&line_digests),
         // 插件侧按「一条消息一行」建模，没有「末条 assistant 归一」这回事：
         // 判定口径与存储口径因此完全相同。
-        comparable_line_digests: line_digests.clone(),
+        comparable_line_digests: None,
         line_digests,
     };
     ContentState::Ready(ContentSnapshot {

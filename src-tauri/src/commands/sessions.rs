@@ -8,16 +8,23 @@ use wb_shift_core::modules::variant::WbVariant;
 use wb_shift_core::modules::{account, session, session_groups};
 
 /// GET /api/sessions —— 当前账号的会话列表（`variant` 缺省国内版）。
+///
+/// 读库 + 逐列探测是阻塞 IO：必须进 `spawn_blocking`，否则大库上会卡住主线程
+/// （窗口拖拽/最小化无响应，A1）。下同。
 #[tauri::command]
-pub fn list_sessions(variant: Option<String>) -> Value {
-    let variant = WbVariant::parse(variant.as_deref());
-    match session::current_user_uid(variant) {
-        Some(uid) => json!({
-            "sessions": session::list_sessions_for_user(variant, &uid),
-            "current": uid,
-        }),
-        None => json!({"sessions": [], "current": Value::Null}),
-    }
+pub async fn list_sessions(variant: Option<String>) -> Value {
+    tauri::async_runtime::spawn_blocking(move || {
+        let variant = WbVariant::parse(variant.as_deref());
+        match session::current_user_uid(variant) {
+            Some(uid) => json!({
+                "sessions": session::list_sessions_for_user(variant, &uid),
+                "current": uid,
+            }),
+            None => json!({"sessions": [], "current": Value::Null}),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| json!({"sessions": [], "current": Value::Null}))
 }
 
 /// GET /api/sessions/account —— 指定账号名下的会话列表（会话管理页源账号视角）。
@@ -25,13 +32,21 @@ pub fn list_sessions(variant: Option<String>) -> Value {
 /// `client` 缺省 workbuddy（读 WorkBuddy 数据库）；`vscodeExt` / `jetbrains` 改读各自插件的
 /// 会话数据仓（两棵树同构，只有客户端段目录名不同）。
 #[tauri::command(rename_all = "camelCase")]
-pub fn list_account_sessions(account_id: String, client: Option<String>) -> Result<Value, String> {
+pub async fn list_account_sessions(
+    account_id: String,
+    client: Option<String>,
+) -> Result<Value, String> {
     if account_id.trim().is_empty() {
         return Err("缺少 accountId".to_string());
     }
-    let account = account::find_account(&account_id).ok_or("账号不存在")?;
-    let client = session_groups::SessionClient::parse(client.as_deref().unwrap_or("workbuddy"))?;
-    session_groups::list_account_sessions(client, &account)
+    tauri::async_runtime::spawn_blocking(move || {
+        let account = account::find_account(&account_id).ok_or("账号不存在")?;
+        let client =
+            session_groups::SessionClient::parse(client.as_deref().unwrap_or("workbuddy"))?;
+        session_groups::list_account_sessions(client, &account)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// POST /api/sessions/copy —— 把勾选会话复制到指定账号（路径 B）。

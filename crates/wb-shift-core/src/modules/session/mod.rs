@@ -73,9 +73,12 @@ use query::*;
 pub use query::{
     current_user_uid, list_sessions_for_account, list_sessions_for_user, session_copy_supported_at,
 };
+// 目前只有测试里的「替换库文件」路径需要先释放连接；生产 rename 路径若要用，再去掉 cfg。
+#[cfg(test)]
+pub(crate) use query::close_read_conn;
 pub(crate) use query::{
     current_user_uid_at, find_project_jsonl, list_sessions_for_user_at, open_db, table_exists,
-    ProjectIndex,
+    ListCacheInvalidator, ProjectIndex,
 };
 // 会话行存活索引与「组内是否还有存活成员」判定：`session_groups` 的列表过滤与批量清理复用。
 pub use discard::{

@@ -131,7 +131,7 @@ fn r10_real_sample_acceptance() {
     let source_id = source_id_of(&text, &path).expect("样本应能确定会话 id");
     let copy_id = "9f8e7d6c-2222-4ccc-9ddd-abcdef012345";
     // 0.7.1 / 0.7.2 的真实写路径：逐行解析、只重写「值恰好等于旧 id」的字段。
-    let copy = crate::modules::rewrite::rewrite_ids_in_text(&text, &source_id, copy_id);
+    let copy = crate::modules::rewrite::rewrite_ids_in_text(&text, &source_id, copy_id).into_owned();
     let record_count = text.lines().count();
     let lines_equal = |left: &[String], right: &[String]| {
         left.iter()
@@ -144,12 +144,12 @@ fn r10_real_sample_acceptance() {
     let before_src = normalize_jsonl(&text, &source_id).expect("样本可读");
     let before_copy = normalize_jsonl(&copy, copy_id).expect("样本可读");
     let before_equal = lines_equal(
-        &before_src.comparable_line_digests,
-        &before_copy.comparable_line_digests,
+        before_src.comparable(),
+        before_copy.comparable(),
     );
     let before_prefix = common_prefix(
-        &before_src.comparable_line_digests,
-        &before_copy.comparable_line_digests,
+        before_src.comparable(),
+        before_copy.comparable(),
     );
 
     // after：同级 id 全遮蔽 + `_meta` 键值归一。
@@ -161,12 +161,12 @@ fn r10_real_sample_acceptance() {
         .expect("样本可读")
         .0;
     let after_equal = lines_equal(
-        &after_src.comparable_line_digests,
-        &after_copy.comparable_line_digests,
+        after_src.comparable(),
+        after_copy.comparable(),
     );
     let after_prefix = common_prefix(
-        &after_src.comparable_line_digests,
-        &after_copy.comparable_line_digests,
+        after_src.comparable(),
+        after_copy.comparable(),
     );
 
     println!("样本：{} 行，来源 id {source_id}", record_count);
@@ -212,7 +212,7 @@ fn r10_real_sample_acceptance() {
                 let appended = normalize_jsonl_masking_with_latest(&continued, copy_id, &ids)
                     .unwrap()
                     .0;
-                normalized.comparable_line_digests = appended.comparable_line_digests;
+                normalized.comparable_line_digests = Some(appended.comparable().to_vec());
                 normalized
             },
             latest_at: None,
@@ -504,7 +504,7 @@ fn r10_cost_breakdown() {
     let source_id = source_id_of(&text, &sample).expect("样本应能确定会话 id");
     let copy_id = "9f8e7d6c-2222-4ccc-9ddd-abcdef012345";
     // 脏副本（0.7.1 精确改写）：baggage 里的源 id 原样残留 → 比较口径必须多算一次摘要。
-    let dirty = crate::modules::rewrite::rewrite_ids_in_text(&text, &source_id, copy_id);
+    let dirty = crate::modules::rewrite::rewrite_ids_in_text(&text, &source_id, copy_id).into_owned();
     let ids = vec![source_id.clone(), copy_id.to_string()];
     let lines: Vec<&str> = text.lines().collect();
     let total_bytes: usize = lines.iter().map(|line| line.len()).sum();
@@ -558,7 +558,7 @@ fn r10_cost_breakdown() {
         "脏副本的记录数不该变"
     );
     assert_eq!(
-        masked.comparable_line_digests, masked_dirty.comparable_line_digests,
+        masked.comparable(), masked_dirty.comparable(),
         "来源与脏副本的比较口径必须一致"
     );
 

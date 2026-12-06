@@ -356,7 +356,7 @@ pub(super) fn recover_copy_operation(
             // 源内容在本机发生了变化也按当前内容继续（副本是快照复制，不是同步）：
             // 待写入文本与它的摘要都在下面一次算出，不再沿用操作记录里的旧摘要。
             let body = match copy_body(
-                &source,
+                source,
                 &operation.source.session_id,
                 &operation.target.session_id,
             ) {

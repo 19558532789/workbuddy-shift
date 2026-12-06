@@ -124,6 +124,21 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
             ID_LIGHTWEIGHT => toggle_lightweight(app),
             ID_COMPANION_TOGGLE => crate::companion::toggle_rail(app),
             ID_COMPANION_SETTINGS => crate::companion::open_settings_from_tray(app),
+            // D3：托盘直接提供复位（不要求用户先打开设置页）。
+            ID_COMPANION_RESET => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Err(error) = companion_desktop::reset_rail_position(&handle) {
+                        error_log::record("tray", "重置悬浮栏位置失败", &error);
+                        let _ = handle
+                            .notification()
+                            .builder()
+                            .title("重置悬浮栏位置失败")
+                            .body(&error)
+                            .show();
+                    }
+                });
+            }
             ID_MORE_DATA_DIR => open_data_dir(app),
             ID_MORE_LOGS => open_logs(app),
             ID_MORE_DIAGNOSTICS => copy_diagnostics(app),
@@ -158,7 +173,36 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
         let _ = window.hide();
         apply_dock_visible(window.app_handle(), false);
         emit_main_window_visible(window.app_handle(), false);
+        // 首次点 ✕ 的一次性气泡（D1）：否则用户会以为「关不掉」或「已经退出」。
+        hint_close_to_tray_once(window.app_handle());
     }
+}
+
+/// 首次「点 ✕ 收进托盘」提示的标记文件（进程重启后仍只提示一次）。
+const CLOSE_HINT_MARKER: &str = "tray-close-hint-v1";
+
+/// 首次点 ✕ 时投递一条系统通知；之后只收窗口，不再打扰。
+///
+/// 为什么不加「关闭即退出」：后台保活 / 切换 / 签到都依赖进程常驻，关窗口即退出会把
+/// 进行中的切号中断（D1 的边界就是「只做提示」）。标记文件写失败时最多重复提示一次，
+/// 不影响任何业务流程。
+fn hint_close_to_tray_once<R: Runtime>(app: &AppHandle<R>) {
+    let marker = wb_shift_core::modules::config::store_dir().join(CLOSE_HINT_MARKER);
+    if marker.is_file() {
+        return;
+    }
+    if let Some(parent) = marker.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&marker, b"1").is_err() {
+        return;
+    }
+    let _ = app
+        .notification()
+        .builder()
+        .title("WorkBuddy Shift 仍在后台运行")
+        .body("窗口已收进系统托盘：切号、签到与保活继续。右键托盘图标可退出应用。")
+        .show();
 }
 
 /// 判断本次启动是否携带精确的 `--hidden` 参数（系统自启触发）。

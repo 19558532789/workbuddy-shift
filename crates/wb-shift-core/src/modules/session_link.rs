@@ -53,10 +53,10 @@ pub(crate) use content::real_read_count;
 pub(crate) use content::{
     full_digest_of, is_ordered_prefix, line_digest_of, normalize_jsonl,
     normalize_jsonl_masking_with_latest, normalize_jsonl_with_latest, normalize_last_incomplete,
-    read_content_snapshot, read_content_snapshot_masking, read_content_snapshot_masking_diag,
-    to_hex, total_digest_of, ContentDiagnostic, ContentSnapshot, ContentState, DroppedLine,
-    ListFacts, NormalizedContent, ReadPolicy, RepairSummary, NORMALIZATION_VERSION,
-    SESSION_ID_MARKER,
+    read_content_digests, read_content_snapshot, read_content_snapshot_masking,
+    read_content_snapshot_masking_diag, to_hex, total_digest_of, ContentDiagnostic,
+    ContentSnapshot, ContentState, DroppedLine, ListFacts, NormalizedContent, ReadPolicy,
+    RepairSummary, NORMALIZATION_VERSION, SESSION_ID_MARKER,
 };
 // 单测专用：按策略读取的诊断入口（生产只用 `read_content_snapshot_masking_diag`）。
 #[cfg(test)]
@@ -67,11 +67,11 @@ pub(crate) use content::latest_record_timestamp;
 // 复制路径专用的容错修复（严格校验失败的兜底，只读源内容、只产出内存副本）。
 pub(crate) use content_repair::{repair_jsonl_for_copy, repair_jsonl_for_copy_with, JsonlRepair};
 pub(crate) use link_store::{
-    active_member_for, add_active_member, find_group_for_identity, find_member, find_pair_base,
-    inheritable_baseline, load_baseline, load_pair_baseline, load_pair_baseline_cached, load_store,
-    load_store_with_repairs, member_variant, representative_member, save_baseline,
-    set_member_state, set_pair_base, with_link_store_write, BaselineMemo, BaselineState, LinkGroup,
-    LinkMember, LinkStore, MemberState, StoreState,
+    active_member_for, add_active_member, baseline_memo, find_group_for_identity, find_member,
+    find_pair_base, inheritable_baseline, load_baseline, load_pair_baseline,
+    load_pair_baseline_cached, load_store, load_store_with_repairs, member_variant,
+    representative_member, save_baseline, set_member_state, set_pair_base, with_link_store_write,
+    BaselineState, LinkGroup, LinkMember, LinkStore, MemberState, StoreState,
 };
 // 旧公开路径：其它模块的单测仍按 `session_link::X` 取这些项（生产路径不直接使用）。
 // R12 分级自愈的公开面：`repair_session_links`（T1-c）与诊断包从这里取。

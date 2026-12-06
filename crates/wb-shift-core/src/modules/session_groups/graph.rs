@@ -18,6 +18,28 @@ use std::sync::OnceLock;
 /// 1536 条仍在几十 MB 量级。
 const LIST_SNAPSHOT_CACHE_CAPACITY: usize = 1536;
 
+/// 动态扩容的硬上限（A12）：4096 条仍只有几十 MB，再多就回退固定容量。
+const LIST_SNAPSHOT_CACHE_MAX_CAPACITY: usize = 4096;
+
+/// 按库内成员数把列表缓存容量调到 `ceil(成员数 × 1.2)`（A12）。
+///
+/// 固定容量与库规模脱钩会两极分化：小库浪费、超过容量的大库每次全量遍历都淘汰一半，
+/// 缓存永远命中不了。扩容上限 4096；超过上限说明库规模已经不适合用条目数兜住，
+/// 回退固定容量（由淘汰策略控制内存）。
+pub(super) fn ensure_list_snapshot_capacity(members: usize) {
+    if members == 0 {
+        return;
+    }
+    let scaled = members.saturating_mul(6);
+    let desired = scaled / 5 + usize::from(!scaled.is_multiple_of(5));
+    let capacity = if desired > LIST_SNAPSHOT_CACHE_MAX_CAPACITY {
+        LIST_SNAPSHOT_CACHE_CAPACITY
+    } else {
+        desired.max(LIST_SNAPSHOT_CACHE_CAPACITY)
+    };
+    list_snapshot_cache().set_capacity(capacity);
+}
+
 /// 组级遮蔽上下文（成员 id 集合 + 指纹）由 `session_link` 统一持有：
 /// 组矩阵、切换预览、执行前复核、IDE / 插件通道必须用同一份口径，否则同一个组在不同入口
 /// 会得出不同判定。
@@ -469,9 +491,7 @@ pub(super) fn common_base_branches(
         return None;
     }
     let lines = |index: usize| match &views[index].content {
-        ContentState::Ready(snapshot) => {
-            Some(snapshot.normalized.comparable_line_digests.as_slice())
-        }
+        ContentState::Ready(snapshot) => Some(snapshot.normalized.comparable()),
         _ => None,
     };
     let mut versions: Vec<Vec<usize>> = Vec::new();
@@ -1505,7 +1525,7 @@ mod list_cache_tests {
         let normalized = NormalizedContent {
             record_count: 2,
             line_digests: vec!["a".into(), "b".into()],
-            comparable_line_digests: vec!["a".into(), "b".into()],
+            comparable_line_digests: None,
             total_digest: "total".into(),
         };
         let facts = ListFacts {

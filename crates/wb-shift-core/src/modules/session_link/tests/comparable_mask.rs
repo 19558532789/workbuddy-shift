@@ -120,8 +120,8 @@ fn dirty_copy_with_continuation_fast_forwards() {
 
     // 共同前缀逐行摘要必须完全相同（100%），否则 fastForward 从第 3 行就断。
     assert_eq!(
-        target.normalized.comparable_line_digests,
-        source.normalized.comparable_line_digests[..target.normalized.record_count],
+        target.normalized.comparable(),
+        &source.normalized.comparable()[..target.normalized.record_count],
         "同级遮蔽后副本的共同前缀必须与来源逐行相同"
     );
     // 存储口径仍然不同：写后核验与基线继续用原始字节摘要，不受比较口径影响。
@@ -361,7 +361,8 @@ fn residue_from_removed_member_is_normalized_by_baggage_key() {
         &ids,
     );
     assert_eq!(
-        source.normalized.comparable_line_digests, target.normalized.comparable_line_digests,
+        source.normalized.comparable(),
+        target.normalized.comparable(),
         "baggage 里的残留 id 属于已移出组的成员时，键值归一后两侧必须等价"
     );
     let decision = decide_sync(
@@ -389,7 +390,8 @@ fn residue_in_user_text_is_never_rewritten() {
     let left = masked_snapshot(&with_residue, SRC_ID, &ids);
     let right = masked_snapshot(&with_other, SRC_ID, &ids);
     assert_ne!(
-        left.normalized.comparable_line_digests, right.normalized.comparable_line_digests,
+        left.normalized.comparable(),
+        right.normalized.comparable(),
         "正文里的同一串不得被 `_meta` 键值归一改写（#41 的成果由这条守着）"
     );
 
@@ -405,8 +407,8 @@ fn residue_in_user_text_is_never_rewritten() {
         &ids,
     );
     assert_eq!(
-        meta_left.normalized.comparable_line_digests,
-        meta_right.normalized.comparable_line_digests,
+        meta_left.normalized.comparable(),
+        meta_right.normalized.comparable(),
         "`_meta.baggage` 的 `codebuddy.session_id=` 值必须被归一成同一标记"
     );
 }
@@ -446,7 +448,8 @@ fn mask_ids_include_historical_members() {
         mask.ids(),
     );
     assert_eq!(
-        masked.normalized.comparable_line_digests, other.normalized.comparable_line_digests
+        masked.normalized.comparable(),
+        other.normalized.comparable()
     );
 }
 

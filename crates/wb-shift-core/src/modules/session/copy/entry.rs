@@ -141,6 +141,8 @@ pub fn copy_sessions_for_switch_opts_with_migrate(
     options: CopyOptions,
     migrate_session_ids: &[String],
 ) -> Result<Value, String> {
+    // 写操作结束（含失败）清掉会话列表短缓存：下一次列表必须读到新库（A5）。
+    let _invalidate = super::super::ListCacheInvalidator::new();
     let variant = account::variant_of(target_acc);
     let paths = SessionPaths::for_variant(variant);
     copy_sessions_for_switch_at_with_options_and_migrate(

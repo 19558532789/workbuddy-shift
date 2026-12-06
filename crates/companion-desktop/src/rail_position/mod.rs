@@ -58,9 +58,23 @@ mod tests {
 
     #[test]
     fn a_window_above_the_top_edge_is_pulled_down() {
+        // D3：顶部安全带 48px，不能再贴到工作区顶边（0）。
         assert_eq!(
             clamp_into_view(window_at(100.0, -40.0), &[AREA]),
-            Some((100.0, 0.0))
+            Some((100.0, MIN_TOP_INSET))
+        );
+    }
+
+    #[test]
+    fn a_fully_visible_window_inside_the_top_band_is_lifted() {
+        // 窗口完整可见，但顶边压在 48px 安全带里：仍然必须上提到 48。
+        assert_eq!(
+            clamp_into_view(window_at(100.0, 10.0), &[AREA]),
+            Some((100.0, MIN_TOP_INSET))
+        );
+        assert_eq!(
+            clamp_into_view(window_at(100.0, MIN_TOP_INSET), &[AREA]),
+            None
         );
     }
 

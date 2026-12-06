@@ -163,6 +163,11 @@ pub fn router(state: SharedState) -> Router {
             post(api_prune_session_groups),
         )
         .route("/api/session-links/repair", post(api_repair_session_links))
+        // D5：清空列表磁盘缓存（无参数 POST，空 DTO）。
+        .route(
+            "/api/session-groups/clear-disk-cache",
+            post(api_clear_session_group_cache),
+        )
         // issue #58：旧版关联导入。检测是 GET（只读、启动时就会问一次），
         // 预览与落盘是 POST（落盘必须带明确的确认参数）。
         .route(

@@ -165,11 +165,15 @@ fn build_payload(locale: String, force: bool) -> Value {
         clients,
     };
     let text = diagnostics::build_report(&input, &sources);
+    // A16：WAL 体积随诊断包一起下发（可选字段，旧前端忽略）；超限判定在 core，阈值单一来源。
+    let wal_size = sources.facts.wal_size_bytes;
     serde_json::json!({
         "text": text,
         "generatedAt": now,
         "bytes": text.len(),
         "elapsedMs": started.elapsed().as_millis() as u64,
+        "walSizeBytes": wal_size,
+        "walOverThreshold": diagnostics::wal_over_threshold(wal_size),
     })
 }
 

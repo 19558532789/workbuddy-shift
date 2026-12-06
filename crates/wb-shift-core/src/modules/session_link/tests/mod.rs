@@ -143,3 +143,6 @@ include!("operation_log_drop.rs");
 include!("sync_decision.rs");
 
 include!("preview.rs");
+
+// A7 / D7：流式写后摘要的 parity 与失败用例。
+include!("stream_verify.rs");

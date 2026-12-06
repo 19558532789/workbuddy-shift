@@ -240,6 +240,11 @@ pub struct ReportFacts {
     pub credential_config: Option<facts::CredentialConfigFacts>,
     /// 凭据事件。
     pub credential_events: Vec<facts::CredentialEvent>,
+    /// 客户端 `workbuddy.db-wal` 体积（字节；`None` = 读不到 / 不存在）。
+    ///
+    /// A16：超过 [`facts::WAL_SIZE_THRESHOLD_BYTES`] 时在报告与界面提示重启客户端触发
+    /// checkpoint；本工具只读，不替客户端 checkpoint、不删 WAL。
+    pub wal_size_bytes: Option<u64>,
     /// `checkin.keepalive_days`：`<= 0` = 后台保活已被用户关闭（与保活判据同口径），
     /// `None` = 读不到配置。
     ///
@@ -316,6 +321,7 @@ pub fn collect_cheap_sources(
             settings: facts::settings_facts(&bundle),
             credential_config: facts::credential_config_facts(),
             credential_events,
+            wal_size_bytes: facts::wal_size_bytes(),
             keepalive_days: crate::modules::config::load_checkin_config()
                 .get("keepalive_days")
                 .and_then(Value::as_i64),
@@ -416,6 +422,16 @@ fn assemble_report(input: &ReportInput, sources: &ReportSources, omit_log: bool)
                 "    token={} access={}",
                 wb.token_kind,
                 workbuddy_access_label(wb)
+            ));
+        }
+    }
+
+    // A16：WAL 过大才补这一行；未超限 / 读不到时原报告逐行不变。
+    if let Some(size) = facts.wal_size_bytes {
+        if facts::wal_over_threshold(Some(size)) {
+            body.push(format!(
+                "  客户端 WAL: {size} B（超过 {} MiB，建议重启 WorkBuddy 客户端以触发 checkpoint）",
+                facts::WAL_SIZE_THRESHOLD_BYTES / 1024 / 1024
             ));
         }
     }

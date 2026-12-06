@@ -1104,12 +1104,35 @@
     // Q25：导入前的只读探活
     //
     // 用例一律打本地 TcpListener 桩，不联网、不读真实账号库；`WB_SHIFT_HOME` 指到
-    // 临时沙箱。串行化用 `tokio::sync::Mutex`（不是 `std::sync::Mutex`）——后者被
-    // `clippy::await_holding_lock` 拦，且这里必须把守卫持有到 await 之后。
+    // 临时沙箱。串行化用 crate 级共享锁 [`crate::modules::TEST_ENV_LOCK`]（不是
+    // `std::sync::Mutex`，后者被 `clippy::await_holding_lock` 拦，且这里必须把守卫
+    // 持有到 await 之后）。
+    //
+    // 必须复用 crate 级同一把锁，而不是在本模块另起一把：`WB_SHIFT_HOME` 是进程级
+    // 全局变量，checkin / credits / travel / refresh / official_usage /
+    // codebuddy_ide_session 等模块的用例也在改写它。若 export_import 自己持一把
+    // 互斥锁、别的模块持另一把，两把锁互不排斥，并行跑测试时别的用例析构会把本用例
+    // 的 `WB_SHIFT_HOME` 还原成 `None`（或它自己的沙箱），后续 `merge_backup()`
+    // 走 `account::load_accounts()/save_accounts()` 就会把夹具写进真实账号库。
     // -----------------------------------------------------------------------
 
-    /// 全进程只有一份 `WB_SHIFT_HOME` 与探活 URL 覆盖，所以这些用例必须串行。
-    static PROBE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    /// 探活用例的环境串行守卫：别名指向 crate 级 [`crate::modules::TEST_ENV_LOCK`]，
+    /// 与其它所有改写 `WB_SHIFT_HOME` 的模块共用同一把锁，跨模块串行执行。
+    use crate::modules::TEST_ENV_LOCK as PROBE_TEST_LOCK;
+
+    /// 路径同口径比较：canonicalize 成功后取小写（Windows 大小写不敏感）并剥尾
+    /// 分隔符；失败则退回原样字符串小写比较。口径与 `config` 内部的沙箱路径键一致。
+    fn same_sandbox_path(a: &Path, b: &Path) -> bool {
+        let key = |path: &Path| -> String {
+            let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            resolved
+                .to_string_lossy()
+                .to_lowercase()
+                .trim_end_matches(&['/', '\\'][..])
+                .to_string()
+        };
+        key(a) == key(b)
+    }
 
     /// 沙箱家目录：构造时把 `WB_SHIFT_HOME` 指到临时目录，析构时还原并删除。
     struct ProbeSandboxHome {
@@ -1125,7 +1148,31 @@
             ));
             std::fs::create_dir_all(&root).expect("创建 Q25 沙箱家目录");
             let previous = std::env::var_os(crate::modules::config::HOME_ENV_VAR);
+
+            // 前置泄漏检查：进入时若 `WB_SHIFT_HOME` 已被显式指到真实家目录，说明上一个
+            // 用例 / 模块把沙箱还原错了（或漏还原）；继续往下写盘会污染真实账号库，提前
+            // 在这里拦下。变量未设置（`previous` 为 `None`）时不判——区分不出「干净的未
+            // 设置起点」和「被还原成 None 的泄漏」，这种情况由外层安全网目录兜住。
+            let entered_home = crate::modules::config::home_dir();
+            let real_home = crate::modules::config::real_home_dir();
+            if previous.is_some() {
+                assert!(
+                    !same_sandbox_path(&entered_home, &real_home),
+                    "进入沙箱前当前家目录已是真实家目录（上一个用例可能泄漏未还原）：\
+                     期望非真实家目录，实际 {entered_home:?}，真实家目录 {real_home:?}"
+                );
+            }
+
             std::env::set_var(crate::modules::config::HOME_ENV_VAR, &root);
+
+            // 用例开头钉死：`home_dir()` 此刻必须确实指向本次沙箱；否则后续
+            // `merge_backup()` 的读写会落到错误的家目录（真实库或别的用例沙箱）。
+            let after_home = crate::modules::config::home_dir();
+            assert!(
+                same_sandbox_path(&after_home, &root),
+                "设置沙箱后 `home_dir()` 必须指向本次沙箱：期望 {root:?}，实际 {after_home:?}"
+            );
+
             Self { root, previous }
         }
     }

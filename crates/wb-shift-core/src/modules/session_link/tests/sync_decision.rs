@@ -624,7 +624,7 @@ fn identical_when_only_tail_normalization_signature_differs() {
         "末条签名不同的原始摘要必须不同，否则用例失去意义"
     );
     assert_eq!(
-        source_normalized.comparable_line_digests, target_normalized.comparable_line_digests,
+        source_normalized.comparable(), target_normalized.comparable(),
         "比较口径必须把归一签名折算成等价形式"
     );
 

@@ -22,6 +22,8 @@ pub(crate) const ID_QUIT: &str = "quit-app";
 pub(crate) const ID_COMPANION_TOGGLE: &str = "companion-toggle";
 /// 会话悬浮窗：设置（R7-10 移入子菜单，id 不变）。
 pub(crate) const ID_COMPANION_SETTINGS: &str = "companion-settings";
+/// 会话悬浮窗：重置位置（D3，新增）。
+pub(crate) const ID_COMPANION_RESET: &str = "companion-reset-position";
 /// 更多：打开数据目录（新增）。
 pub(crate) const ID_MORE_DATA_DIR: &str = "more-data-dir";
 /// 更多：打开日志（新增）。

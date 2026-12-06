@@ -47,9 +47,16 @@ use serde_json::Value;
 ///
 /// 先做一次「文本里到底有没有这个 id」的粗判：没有就整篇原样返回（连行都不拆），
 /// 与旧目录树通道的「先判定确有引用再改写，未命中文件字节不变」同一条纪律。
-pub(crate) fn rewrite_ids_in_text(text: &str, old_id: &str, new_id: &str) -> String {
+pub(crate) fn rewrite_ids_in_text<'a>(
+    text: &'a str,
+    old_id: &str,
+    new_id: &str,
+) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
     if old_id.is_empty() || old_id == new_id || !text.contains(old_id) {
-        return text.to_string();
+        // 未命中整篇原样返回（Cow::Borrowed 零拷贝）：GB 级正文下 `to_string()` 的一份
+        // 整拷贝就足以把同步的峰值内存抬到 2× 以上（A6）。
+        return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     for segment in text.split_inclusive('\n') {
@@ -58,7 +65,7 @@ pub(crate) fn rewrite_ids_in_text(text: &str, old_id: &str, new_id: &str) -> Str
         out.push_str(&rewrite_ids_in_line(core, old_id, new_id));
         out.push_str(suffix);
     }
-    out
+    Cow::Owned(out)
 }
 
 /// 拆出「行内容 / 行尾换行」两段（`\r\n` 与 `\n` 各自原样保留，末行可以没有换行）。

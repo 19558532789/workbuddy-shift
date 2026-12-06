@@ -176,7 +176,7 @@ pub(in crate::modules::session) fn find_same_content_session(
 
 /// 内容身份的比较口径总摘要：与 [`session_link::decide_sync`] 完全一致。
 fn comparable_digest(normalized: &NormalizedContent) -> String {
-    session_link::total_digest_of(&normalized.comparable_line_digests)
+    session_link::total_digest_of(normalized.comparable())
 }
 
 /// 把目标账号里已有的同内容会话登记为组内成员（源与目标都登记），返回组 id。

@@ -336,6 +336,18 @@ pub async fn prune_session_groups(
     .map_err(|error| error.to_string())?
 }
 
+/// 清空关联组列表的冷启动磁盘缓存（D5）：只删 `cache/session-groups-v1/` 下的派生结果，
+/// 不碰关联主表、基线与任何客户端数据。返回释放的字节数。
+#[tauri::command]
+pub async fn clear_session_group_cache() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        session_groups::clear_disk_cache()
+            .map(|freed_bytes| serde_json::json!({ "freedBytes": freed_bytes }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// 修复同步记录：摘除引用了不存在成员的配对基线并落盘。
 ///
 /// 只清理失效的同步进度，不动任何会话内容；结构性损坏返回明确错误，不猜。

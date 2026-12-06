@@ -48,6 +48,8 @@ pub fn switch_account(
     sync_selections: &[SyncSelection],
     archive_claimed: Option<bool>,
 ) -> Result<Value, String> {
+    // 切号会关/开客户端并改账号库：离开作用域时清掉会话列表短缓存（A5）。
+    let _invalidate = crate::modules::session::ListCacheInvalidator::new();
     // 缺省即关闭：既有偏好只决定前端预勾选状态，绝不在这里替用户打开。
     let archive_claimed = archive_claimed.unwrap_or(false);
     let progress = |message: &str| {

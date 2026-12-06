@@ -201,7 +201,7 @@ fn plan_one(
 /// 抽成独立函数只为一件事：`plan_one` 要读真实的 `~/.codebuddy` 根（没有注入面），单测碰不到；
 /// 而这段「来源正文 → 目标正文」的算法本身是纯的，抽出来就能直接喂输入。
 pub(super) fn overwrite_body_text(source_text: &str, source_id: &str, target_id: &str) -> String {
-    rewrite_ids_in_text(source_text, source_id, target_id)
+    rewrite_ids_in_text(source_text, source_id, target_id).into_owned()
 }
 
 /// 快进要追加的记录：来源里「目标已有序前缀」之后的行，`sessionId` 换成目标 id。

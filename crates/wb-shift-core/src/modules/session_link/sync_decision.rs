@@ -259,12 +259,12 @@ pub fn decide_sync(
     // 计数是给用户看的**解释**，因此与判定同一口径（比较口径）：否则判成一致（identical）的组
     // 仍会显示「目标账号独有 1 条」，自相矛盾。没有归一签名的内容两者逐元素相等，既有计数不变。
     let counts = multiset_counts(
-        &source.normalized.comparable_line_digests,
-        &target.normalized.comparable_line_digests,
+        source.normalized.comparable(),
+        target.normalized.comparable(),
     );
 
     // 比较口径：原始摘要不同、但只差「末条归一签名」时仍判一致（见函数文档第 2 条）。
-    if source.normalized.comparable_line_digests == target.normalized.comparable_line_digests {
+    if source.normalized.comparable() == target.normalized.comparable() {
         // 两侧原始摘要也相同时沿用原文案；只在新增的等价路径上用能自解释的那句，
         // 让用户明白「副本末条被复制规则归一过」不是分歧。
         let reason = if source.normalized.line_digests == target.normalized.line_digests {
@@ -283,8 +283,8 @@ pub fn decide_sync(
     // 目标内容全部包含在来源里（B 是 A 的严格有序前缀）：追加同步零覆盖，
     // 不依赖基线即可判定（对齐 git fast-forward 的 ancestor 语义）。
     if is_strict_ordered_extension(
-        &target.normalized.comparable_line_digests,
-        &source.normalized.comparable_line_digests,
+        target.normalized.comparable(),
+        source.normalized.comparable(),
     ) {
         let added = source.normalized.record_count - target.normalized.record_count;
         return SyncDecision::decide(
@@ -297,8 +297,8 @@ pub fn decide_sync(
         // 目标已完整包含来源（A ⊊ B 的镜像）：普通同步没有可写内容，
         // 与祖先快进同一原则，不依赖基线即可判定，且不授权任何写入。
         if is_strict_ordered_extension(
-            &source.normalized.comparable_line_digests,
-            &target.normalized.comparable_line_digests,
+            source.normalized.comparable(),
+            target.normalized.comparable(),
         ) {
             return SyncDecision::decide(SyncVerdict::Ahead, counts, mirror_ahead_reason(counts));
         }
@@ -319,8 +319,8 @@ pub fn decide_sync(
     // A 是 B 的严格有序前缀（目标已完整包含来源）：本次没有可写内容 → ahead。
     // B 恰好停在基线 → 是来源侧被删减/回滚，维持 diverge 的显式覆盖入口。
     if is_strict_ordered_extension(
-        &source.normalized.comparable_line_digests,
-        &target.normalized.comparable_line_digests,
+        source.normalized.comparable(),
+        target.normalized.comparable(),
     ) && target.normalized.line_digests != record.line_digests
     {
         return SyncDecision::decide(SyncVerdict::Ahead, counts, mirror_ahead_reason(counts));

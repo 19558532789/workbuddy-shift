@@ -20,9 +20,13 @@ fn parse_slot(raw: &str) -> Result<ClientSlot, String> {
 }
 
 /// GET /api/client-paths —— 四类客户端的手动路径、手动状态与当前实际解析结果。
+///
+/// 解析链会探测文件系统与默认安装位置（阻塞 IO），必须进 `spawn_blocking`（A1）。
 #[tauri::command]
-pub fn get_client_paths() -> Value {
-    process::client_paths_overview()
+pub async fn get_client_paths() -> Value {
+    tauri::async_runtime::spawn_blocking(process::client_paths_overview)
+        .await
+        .unwrap_or(Value::Null)
 }
 
 /// POST /api/client-paths —— 保存一个手动路径。
