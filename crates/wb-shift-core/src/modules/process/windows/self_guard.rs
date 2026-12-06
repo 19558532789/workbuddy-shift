@@ -358,12 +358,41 @@ pub(crate) fn record_refusal_unknown(reason: &str, in_job: bool) {
 /// 这是**降级不是拒绝**：目标都不在祖先链上时可以关，但连子树一起收的风险不再承担。
 #[cfg(target_os = "windows")]
 pub(crate) fn record_in_job_degrade(ancestors: &[u32]) {
+    // 把 Job 成员（前 12 个，带映像名）一起写进日志：这条降级意味着「在 Job 内但没认出宿主」，
+    // 真出事后唯一的线索就是「Job 里当时有谁」。名单里出现 WorkBuddy / CodeBuddy 说明识别
+    // 漏了（宿主名字不在祖先链、也不在成员表之外的地方）；全是终端 / 编辑器说明这个 Job
+    // 与客户端无关，降级不连子树是对的。
+    let members = self_job_process_ids().map(|pids| {
+        let names: Vec<(u32, String)> = super::toolhelp::snapshot_image_rows()
+            .map(|images| {
+                images
+                    .into_iter()
+                    .filter(|(pid, _)| pids.contains(pid))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let listed = pids
+            .iter()
+            .take(12)
+            .map(|pid| {
+                let name = names
+                    .iter()
+                    .find(|(named, _)| named == pid)
+                    .map(|(_, name)| name.as_str())
+                    .unwrap_or("?");
+                format!("{name}×{pid}")
+            })
+            .collect::<Vec<String>>()
+            .join(",");
+        format!("job成员={listed}（共 {}）", pids.len())
+    });
     crate::modules::error_log::record(
         "backend",
         "自身在 Job 对象内：本次关闭不使用 taskkill /T",
         &format!(
-            "祖先链={}；只逐个结束目标进程本身（无法证明该 Job 与客户端无关，故不连子树）",
-            chain_text(ancestors)
+            "祖先链={}；{}；只逐个结束目标进程本身（无法证明该 Job 与客户端无关，故不连子树）",
+            chain_text(ancestors),
+            members.unwrap_or_else(|| "job成员=（读不到）".to_string())
         ),
     );
 }
