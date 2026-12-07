@@ -433,7 +433,7 @@ pub fn is_workbuddy_running(variant: WbVariant) -> bool {
 pub fn wait_process_gone(variant: WbVariant, timeout_secs: f64) -> bool {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        return linux_proc_io::linux_wait_gone(variant, timeout_secs);
+        linux_proc_io::linux_wait_gone(variant, timeout_secs)
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
