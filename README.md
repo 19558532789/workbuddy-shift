@@ -291,3 +291,7 @@ pnpm run build            # 生产构建
 [MIT](./LICENSE)。基于 workbuddy-switch（MIT）二次开发，上游版权声明见 [NOTICE](./NOTICE)。
 
 版本更新记录见 [Releases](https://github.com/magicapple123/workbuddy-shift/releases)。
+
+## 致谢
+
+感谢 [Linux.do](https://linux.do) 社区。
