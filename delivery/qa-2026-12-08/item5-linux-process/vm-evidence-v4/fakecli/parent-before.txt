@@ -1,0 +1,5 @@
+pid=29311
+ppid=29307
+mode=standalone
+argv=/opt/fnm/node-versions/v22.23.4/installation/bin/node /home/user/wb-item5/fakecli/@tencent-ai/codebuddy-code/index.js standalone
+before=1796682498885

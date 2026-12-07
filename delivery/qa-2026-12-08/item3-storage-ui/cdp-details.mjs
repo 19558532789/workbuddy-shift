@@ -1,0 +1,11 @@
+const target=(await (await fetch('http://127.0.0.1:9223/json')).json())[0];const ws=new WebSocket(target.webSocketDebuggerUrl);let id=0;
+const send=(m,p={})=>new Promise(res=>{const mid=++id;const h=e=>{const x=JSON.parse(e.data);if(x.id===mid){ws.removeEventListener('message',h);res(x);}};ws.addEventListener('message',h);ws.send(JSON.stringify({id:mid,method:m,params:p}));});
+await new Promise(r=>ws.addEventListener('open',r));const q=async e=>(await send('Runtime.evaluate',{expression:e,returnByValue:true})).result.result.value;
+await send('Emulation.setDeviceMetricsOverride',{width:1280,height:800,deviceScaleFactor:1,mobile:false});await new Promise(r=>setTimeout(r,400));
+const r=JSON.parse(await q(`(()=>{const d=document.querySelector('details');const b=d.getBoundingClientRect();return JSON.stringify({x:b.x+20,y:b.y+5,open:d.open})})()`));
+await send('Input.dispatchMouseEvent',{type:'mousePressed',x:r.x,y:r.y,button:'left',clickCount:1});await send('Input.dispatchMouseEvent',{type:'mouseReleased',x:r.x,y:r.y,button:'left',clickCount:1});await new Promise(r=>setTimeout(r,300));
+console.log('mouse',await q(`JSON.stringify({open:document.querySelector('details').open,shadow:getComputedStyle(document.querySelector('summary')).boxShadow})`));
+await q(`document.querySelector('details').open=false;document.querySelector('summary').focus()`);
+await send('Input.dispatchKeyEvent',{type:'rawKeyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13,nativeVirtualKeyCode:13});await send('Input.dispatchKeyEvent',{type:'char',key:'Enter',code:'Enter',text:'\r'});await send('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13,nativeVirtualKeyCode:13});await new Promise(r=>setTimeout(r,400));
+console.log('keyboard',await q(`JSON.stringify({open:document.querySelector('details').open,boxShadow:getComputedStyle(document.querySelector('summary')).boxShadow,active:document.activeElement.tagName})`));
+await send('Emulation.clearDeviceMetricsOverride');ws.close();

@@ -1,0 +1,15 @@
+Script started on 2026-12-08 04:44:45+08:00 [<not executed on terminal>]
+workbuddy-shift v0.9.0
+webui: http://127.0.0.1:57936
+按 Ctrl+C 停止服务。
+=== service pid=10606 ===
+  PID  PPID     ELAPSED STAT COMMAND
+10606 10605       00:03 Sl+  /home/user/wb-patched/target/debug/workbuddy-shift 
+=== port ===
+LISTEN 0      128        127.0.0.1:57936      0.0.0.0:*    users:(("workbuddy-shift",pid=10606,fd=7))
+=== rotate status ===
+{"activeAccountId":"acc-cn-a","activeAccountName":"sandbox fixture A","cliConfigured":false,"config":{"active_guard_minutes":30,"check_interval_minutes":5,"cooldown_minutes":120,"enabled":false,"min_gap_hours":24,"min_remaining_credits":0,"min_urgency_hours":72},"lastCheckAt":null,"lastSwitchAt":null}
+=== accounts ===
+{"accounts":[{"createdAt":null,"credentialKind":"plain","displayField":null,"email":"cn-a@example.com","enterpriseName":null,"expiresAt":null,"id":"acc-cn-a","isEnterprise":false,"lastCheckedAt":1796676286262,"lastUsedAt":null,"lastUsedClient":null,"mark":null,"needsRelogin":true,"needsReloginConfirmed":true,"needsReloginReason":"续期被拒（code=12153）：12153:refresh token failed:10000:toke
+
+Script done on 2026-12-08 04:44:49+08:00 [COMMAND_EXIT_CODE="0"]

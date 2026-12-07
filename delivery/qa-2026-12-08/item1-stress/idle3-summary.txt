@@ -1,0 +1,1 @@
+IDLE_SUMMARY main=20780 peak_private=1346719744 avg_cpu_seconds_per_10s=16.65 cpu_percent_total_machine=6.94 elapsed_s=318.6

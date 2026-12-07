@@ -1,0 +1,2019 @@
+diff --git a/crates/wb-shift-core/src/modules/codebuddy_cli/linux_close.rs b/crates/wb-shift-core/src/modules/codebuddy_cli/linux_close.rs
+new file mode 100644
+index 00000000..79927cb3
+--- /dev/null
++++ b/crates/wb-shift-core/src/modules/codebuddy_cli/linux_close.rs
+@@ -0,0 +1,180 @@
++//! Linux CodeBuddy CLI 核实关闭编排与进程快照（仅 Linux 分支编译）。
++//!
++//! 判定纯逻辑在 [`super::linux_proc`]；本文件负责：祖先 / 宿主命中拒绝（零信号、零
++//! 状态写入）、pid + starttime 复核后发 SIGTERM/SIGKILL、按实际终止数计数，以及
++//! dry-run 用的进程核实快照。
++//
++// 这些函数只在 Linux 分支被调用；Windows/macOS 库构建里走不到，放行 dead_code。
++#![cfg_attr(
++    any(target_os = "macos", target_os = "windows"),
++    allow(dead_code, unused_imports)
++)]
++
++use super::linux_proc::{
++    classify_cli, plan_cli, refusal_message, CliCtx, CliVerdict, REFUSAL_PREFIX,
++};
++use super::switch::CloseOutcome;
++use crate::modules::process::{self, ProcRow, TargetRef};
++use serde_json::Value;
++use std::time::{Duration, Instant};
++
++/// Linux 核实关闭编排：预检身份 → 祖先 / 宿主命中则拒绝（零信号）→ 逐个复核后
++/// SIGTERM → 超时按 pid + starttime 复核后 SIGKILL → 按实际终止数计数。
++#[cfg(not(any(target_os = "macos", target_os = "windows")))]
++pub(super) fn close_cli() -> CloseOutcome {
++    let Some(ancestors) = process::ancestor_chain() else {
++        return CloseOutcome::Refused(refusal_message(None, None));
++    };
++    let ctx = CliCtx {
++        self_pid: std::process::id(),
++        ancestors,
++    };
++    let rows = match process::collect_proc_rows(ctx.self_pid) {
++        Ok(rows) => rows,
++        Err(error) => {
++            eprintln!("[codebuddy-cli] 进程枚举失败：{error}");
++            return CloseOutcome::Refused(format!("{REFUSAL_PREFIX}进程枚举失败：{error}"));
++        }
++    };
++    let plan = plan_cli(&rows, &ctx);
++    if let Some(pid) = plan.ancestor_hit {
++        return CloseOutcome::Refused(refusal_message(Some(pid), None));
++    }
++    if let Some(host) = plan.host_hit.clone() {
++        return CloseOutcome::Refused(refusal_message(None, Some(host)));
++    }
++    if plan.targets.is_empty() {
++        return CloseOutcome::None;
++    }
++
++    let total = plan.targets.len();
++    let leftover = terminate(&plan.targets, &ctx);
++    let closed = total.saturating_sub(leftover.len());
++    if !leftover.is_empty() {
++        let leftover_pids: Vec<u32> = leftover.iter().map(|target| target.pid).collect();
++        let message = process::close_timeout_error_message("CodeBuddy CLI", &leftover_pids, &[]);
++        crate::modules::error_log::record("backend", "关闭 CodeBuddy CLI 超时", &message);
++        eprintln!("[codebuddy-cli] close timeout: {message}");
++    }
++    CloseOutcome::Closed(closed)
++}
++
++#[cfg(not(any(target_os = "macos", target_os = "windows")))]
++fn still_target(row: &ProcRow, target: &TargetRef, ctx: &CliCtx) -> bool {
++    row.pid == target.pid
++        && row.starttime == target.starttime
++        && matches!(classify_cli(row, ctx), CliVerdict::Target { .. })
++}
++
++#[cfg(not(any(target_os = "macos", target_os = "windows")))]
++fn refresh_alive(tracked: &[TargetRef], ctx: &CliCtx) -> Vec<TargetRef> {
++    let Ok(rows) = process::collect_proc_rows(std::process::id()) else {
++        return tracked.to_vec();
++    };
++    tracked
++        .iter()
++        .filter(|target| rows.iter().any(|row| still_target(row, target, ctx)))
++        .cloned()
++        .collect()
++}
++
++#[cfg(not(any(target_os = "macos", target_os = "windows")))]
++fn signal(pid: u32, sig: &str) {
++    let _ = process::run_cmd_timeout("kill", &[sig, &pid.to_string()], 10);
++}
++
++#[cfg(not(any(target_os = "macos", target_os = "windows")))]
++fn terminate(targets: &[TargetRef], ctx: &CliCtx) -> Vec<TargetRef> {
++    // 发 SIGTERM 前逐个复核 pid + starttime；已退出 / 被复用的直接跳过。
++    let mut live: Vec<TargetRef> = Vec::new();
++    for target in targets {
++        match process::recheck_row(target.pid) {
++            Ok(Some(row)) if still_target(&row, target, ctx) => {
++                signal(target.pid, "15");
++                live.push(target.clone());
++            }
++            _ => {}
++        }
++    }
++
++    let deadline = Instant::now() + Duration::from_secs(3);
++    let mut alive = live;
++    loop {
++        alive = refresh_alive(&alive, ctx);
++        if alive.is_empty() || Instant::now() >= deadline {
++            break;
++        }
++        std::thread::sleep(Duration::from_millis(200));
++    }
++
++    // 升级信号前再次复核：只杀复核通过的同一进程。
++    for target in &alive {
++        match process::recheck_row(target.pid) {
++            Ok(Some(row)) if still_target(&row, target, ctx) => {
++                signal(target.pid, "9");
++            }
++            _ => {}
++        }
++    }
++
++    let second_deadline = Instant::now() + Duration::from_secs(2);
++    loop {
++        alive = refresh_alive(&alive, ctx);
++        if alive.is_empty() || Instant::now() >= second_deadline {
++            break;
++        }
++        std::thread::sleep(Duration::from_millis(200));
++    }
++    alive
++}
++
++/// 进程核实快照（dry-run 展示用）：与真实关闭走同一套核实逻辑。
++///
++/// 字段：`count` / `pids` / `processes`（pid + 脱敏身份名）/ `selfTree`
++/// （`clear` = 不在祖先/宿主树；`refused` = 命中祖先或宿主；`unknown` = 探测失败）。
++/// 不含完整路径与命令行原文。
++#[cfg(not(any(target_os = "macos", target_os = "windows")))]
++pub(super) fn snapshot() -> Value {
++    let Some(ancestors) = process::ancestor_chain() else {
++        return serde_json::json!({
++            "count": 0,
++            "pids": Vec::<u32>::new(),
++            "processes": Vec::<Value>::new(),
++            "selfTree": "unknown",
++            "note": "无法读取自身祖先链",
++        });
++    };
++    let ctx = CliCtx {
++        self_pid: std::process::id(),
++        ancestors,
++    };
++    let rows = match process::collect_proc_rows(ctx.self_pid) {
++        Ok(rows) => rows,
++        Err(error) => {
++            return serde_json::json!({
++                "count": 0,
++                "pids": Vec::<u32>::new(),
++                "processes": Vec::<Value>::new(),
++                "selfTree": "unknown",
++                "note": format!("进程枚举失败：{error}"),
++            });
++        }
++    };
++    let plan = plan_cli(&rows, &ctx);
++    let self_tree = if plan.ancestor_hit.is_some() || plan.host_hit.is_some() {
++        "refused"
++    } else {
++        "clear"
++    };
++    let processes = plan
++        .targets
++        .iter()
++        .map(|target| serde_json::json!({ "pid": target.pid, "identity": target.identity }))
++        .collect::<Vec<_>>();
++    serde_json::json!({
++        "count": plan.targets.len(),
++        "pids": plan.targets.iter().map(|target| target.pid).collect::<Vec<_>>(),
++        "processes": processes,
++        "selfTree": self_tree,
++    })
++}
+diff --git a/crates/wb-shift-core/src/modules/codebuddy_cli/linux_proc.rs b/crates/wb-shift-core/src/modules/codebuddy_cli/linux_proc.rs
+new file mode 100644
+index 00000000..0dfc0040
+--- /dev/null
++++ b/crates/wb-shift-core/src/modules/codebuddy_cli/linux_proc.rs
+@@ -0,0 +1,317 @@
++//! CodeBuddy CLI 进程身份核实：**平台无关纯决策逻辑**（issue #82）。
++//!
++//! 旧 Linux 路径直接对整条 cmdline 做子串匹配，只排除自身 PID：没有祖先链 / 宿主
++//! 检查，`bash -c 'echo @tencent-ai/codebuddy-code'` 这类包装器也会命中。这里把
++//! 「一行进程快照 → CLI 目标 / 自身 / 祖先 / 宿主 / 无关」的判定收成纯函数，
++//! `/proc` 采集与发信号在 switch.rs 的 Linux 分支完成。
++//
++// 纯逻辑只在 Linux 分支被库代码调用；Windows/macOS 库构建里走不到，放行 dead_code。
++#![cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
++
++use crate::modules::process::{
++    host_name_stem, is_host_process_name, is_self_image_name, ProcRow, TargetRef,
++};
++
++/// 判定上下文（纯数据）。
++#[derive(Debug, Clone)]
++pub(crate) struct CliCtx {
++    pub self_pid: u32,
++    pub ancestors: Vec<u32>,
++}
++
++/// 单行判定结论。
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum CliVerdict {
++    /// 已核实的 CLI 进程。
++    Target {
++        pid: u32,
++        starttime: u64,
++        identity: String,
++    },
++    SelfPid,
++    Ancestor {
++        pid: u32,
++    },
++    Host {
++        pid: u32,
++        name: String,
++    },
++    SelfImage,
++    Other,
++}
++
++fn basename(token: &str) -> &str {
++    token.rsplit(['\\', '/']).next().unwrap_or(token).trim()
++}
++
++/// 单个 argv token 是否指向真实 CLI 安装物。
++///
++/// 必须是**路径形态**的 token（绝对路径 / `./` / `~/` / `.js` / `.cmd`），或 basename
++/// 就是 CLI 可执行名；出现在 `bash -c '…'` 脚本正文里的字样不算。
++fn cli_token_matches(token: &str) -> bool {
++    let lower = token.to_ascii_lowercase();
++    let base = basename(&lower);
++    if base == "cbc-prewarm" || base == "codebuddy" || base == "codebuddy.cmd" {
++        return true;
++    }
++    let path_like = lower.starts_with('/')
++        || lower.starts_with("./")
++        || lower.starts_with('~')
++        || lower.ends_with(".cmd")
++        || lower.ends_with(".js");
++    if !path_like {
++        return false;
++    }
++    lower.contains("@tencent-ai/codebuddy-code")
++        || lower.contains("codebuddy-code/dist-server")
++        || lower.contains("codebuddy-code/bin/")
++        || lower.ends_with("/bin/codebuddy")
++        || lower.ends_with("\\bin\\codebuddy")
++}
++
++/// argv 是否指向真实 CodeBuddy CLI 进程（排除 IDE / 本工具 / CodeBuddy CN）。
++pub(crate) fn argv_is_cli(argv: &[String]) -> bool {
++    let lower: Vec<String> = argv.iter().map(|arg| arg.to_ascii_lowercase()).collect();
++    if lower.iter().any(|token| token.contains("workbuddy-shift")) {
++        return false;
++    }
++    if lower.iter().any(|token| token.contains(".app/contents/")) {
++        return false;
++    }
++    if lower
++        .iter()
++        .any(|token| token.contains("codebuddy cn") || token.contains("codebuddycn"))
++    {
++        return false;
++    }
++    if lower.iter().any(|token| {
++        token.contains("/programs/codebuddy/") || token.contains("\\programs\\codebuddy\\")
++    }) {
++        return false;
++    }
++    lower.iter().any(|token| cli_token_matches(token))
++}
++
++/// 路径 / 参数形态上属于 IDE 或 CodeBuddy CN（不是 CLI 本体）。
++fn looks_like_ide_or_cn(exe: Option<&std::path::PathBuf>, argv: &[String]) -> bool {
++    let mut haystack: Vec<String> = argv.iter().map(|arg| arg.to_ascii_lowercase()).collect();
++    if let Some(exe) = exe.and_then(|path| path.to_str()) {
++        haystack.push(exe.to_ascii_lowercase());
++    }
++    haystack.iter().any(|token| {
++        token.contains(".app/contents/")
++            || token.contains("/programs/codebuddy/")
++            || token.contains("\\programs\\codebuddy\\")
++            || token.contains("codebuddy cn")
++            || token.contains("codebuddycn")
++    })
++}
++
++fn row_identity(row: &ProcRow) -> String {
++    row.exe
++        .as_ref()
++        .and_then(|path| path.file_name().and_then(|name| name.to_str()))
++        .map(str::to_string)
++        .or_else(|| row.argv0.clone())
++        .unwrap_or_else(|| "codebuddy-cli".to_string())
++}
++
++/// 单行判定。`host_names` 是 `pid → comm` 映射，供宿主家族名字核对。
++pub(crate) fn classify_cli(row: &ProcRow, ctx: &CliCtx) -> CliVerdict {
++    if row.pid == ctx.self_pid {
++        return CliVerdict::SelfPid;
++    }
++    if ctx.ancestors.contains(&row.pid) {
++        return CliVerdict::Ancestor { pid: row.pid };
++    }
++
++    if let Some(exe) = &row.exe {
++        if exe
++            .file_name()
++            .and_then(|name| name.to_str())
++            .is_some_and(is_self_image_name)
++        {
++            return CliVerdict::SelfImage;
++        }
++    }
++
++    // 先排除 IDE / CodeBuddy CN（路径形态），再做宿主家族判定。
++    if looks_like_ide_or_cn(row.exe.as_ref(), &row.argv) {
++        return CliVerdict::Other;
++    }
++
++    let display_name = row.comm.clone().or_else(|| {
++        row.exe.as_ref().and_then(|path| {
++            path.file_name()
++                .and_then(|name| name.to_str().map(str::to_string))
++        })
++    });
++    if let Some(name) = display_name.as_ref() {
++        if is_host_process_name(name) {
++            return CliVerdict::Host {
++                pid: row.pid,
++                name: host_name_stem(name),
++            };
++        }
++    }
++
++    if argv_is_cli(&row.argv) {
++        return CliVerdict::Target {
++            pid: row.pid,
++            starttime: row.starttime,
++            identity: row_identity(row),
++        };
++    }
++    CliVerdict::Other
++}
++
++/// 一次枚举的关闭计划。
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub(crate) struct CliPlan {
++    pub targets: Vec<TargetRef>,
++    pub ancestor_hit: Option<u32>,
++    pub host_hit: Option<(u32, String)>,
++}
++
++pub(crate) fn plan_cli(rows: &[ProcRow], ctx: &CliCtx) -> CliPlan {
++    let mut plan = CliPlan::default();
++    for row in rows {
++        match classify_cli(row, ctx) {
++            CliVerdict::Target {
++                pid,
++                starttime,
++                identity,
++            } => plan.targets.push(TargetRef {
++                pid,
++                starttime,
++                identity,
++            }),
++            CliVerdict::Ancestor { pid } => plan.ancestor_hit = Some(pid),
++            CliVerdict::Host { pid, name } => plan.host_hit = Some((pid, name)),
++            _ => {}
++        }
++    }
++    plan
++}
++
++/// 拒绝文案前缀（稳定词，供服务侧按「拒绝」而非「失败」分类）。
++pub(crate) const REFUSAL_PREFIX: &str = "拒绝关闭 CodeBuddy CLI：";
++
++/// 祖先 / 宿主命中时的拒绝文案：明确未关 CLI、未改账号状态。
++pub(crate) fn refusal_message(ancestor: Option<u32>, host: Option<(u32, String)>) -> String {
++    let body = match (ancestor, host) {
++        (Some(pid), _) => format!(
++            "目标进程 PID {pid} 是 WorkBuddy Shift 的祖先进程，关闭它会把 WorkBuddy Shift 一起结束"
++        ),
++        (None, Some((pid, name))) => format!(
++            "WorkBuddy Shift 由宿主进程 {name}（PID {pid}）拉起，关闭 CLI 所在进程树会连带结束 WorkBuddy Shift"
++        ),
++        (None, None) => "无法核实 CLI 进程身份".to_string(),
++    };
++    format!("{REFUSAL_PREFIX}{body}。本次未关闭 CLI、未改动任何账号状态；请从独立终端重新启动后再切号。")
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn cli_ctx() -> CliCtx {
++        CliCtx {
++            self_pid: 100,
++            ancestors: Vec::new(),
++        }
++    }
++
++    fn row(pid: u32, argv: &[&str], exe: Option<&str>) -> ProcRow {
++        ProcRow {
++            pid,
++            ppid: 1,
++            starttime: 100,
++            exe: exe.map(std::path::PathBuf::from),
++            argv0: argv.first().map(|s| s.to_string()),
++            argv: argv.iter().map(|arg| arg.to_string()).collect(),
++            comm: None,
++        }
++    }
++
++    #[test]
++    fn real_script_path_matches_cli() {
++        let ctx = cli_ctx();
++        let script = row(
++            201,
++            &[
++                "node",
++                "/home/u/.nvm/.../node_modules/@tencent-ai/codebuddy-code/dist-server/cli.js",
++            ],
++            Some("/usr/bin/node"),
++        );
++        assert!(matches!(
++            classify_cli(&script, &ctx),
++            CliVerdict::Target { .. }
++        ));
++    }
++
++    #[test]
++    fn bash_script_body_mentioning_package_does_not_match() {
++        let ctx = cli_ctx();
++        let wrapper = row(
++            202,
++            &["bash", "-c", "echo @tencent-ai/codebuddy-code"],
++            Some("/usr/bin/bash"),
++        );
++        assert_eq!(classify_cli(&wrapper, &ctx), CliVerdict::Other);
++    }
++
++    #[test]
++    fn ide_and_self_and_cn_are_excluded() {
++        let ctx = cli_ctx();
++        let ide = row(
++            203,
++            &["/Applications/CodeBuddy.app/Contents/MacOS/CodeBuddy"],
++            Some("/Applications/CodeBuddy.app/Contents/MacOS/CodeBuddy"),
++        );
++        assert_eq!(classify_cli(&ide, &ctx), CliVerdict::Other);
++        let shift = row(
++            204,
++            &["node", "/opt/workbuddy-shift/bin/workbuddy-shift.js"],
++            Some("/opt/workbuddy-shift"),
++        );
++        assert!(matches!(classify_cli(&shift, &ctx), CliVerdict::SelfImage));
++        let cn = row(205, &["CodeBuddy CN"], Some("/usr/bin/CodeBuddy CN"));
++        assert_eq!(classify_cli(&cn, &ctx), CliVerdict::Other);
++    }
++
++    #[test]
++    fn ancestor_and_host_are_flagged_before_close() {
++        let mut ctx = cli_ctx();
++        ctx.ancestors = vec![301];
++        let ancestor = row(301, &["/usr/bin/codebuddy"], Some("/usr/bin/codebuddy"));
++        assert!(matches!(
++            classify_cli(&ancestor, &ctx),
++            CliVerdict::Ancestor { .. }
++        ));
++
++        let host = ProcRow {
++            pid: 302,
++            ppid: 1,
++            starttime: 100,
++            exe: Some(std::path::PathBuf::from("/opt/CodeBuddy/CodeBuddy")),
++            argv0: Some("CodeBuddy".to_string()),
++            argv: vec!["CodeBuddy".to_string()],
++            comm: Some("CodeBuddy".to_string()),
++        };
++        assert!(matches!(classify_cli(&host, &ctx), CliVerdict::Host { .. }));
++
++        let plan = plan_cli(&[ancestor, host], &ctx);
++        assert_eq!(plan.ancestor_hit, Some(301));
++        assert!(plan.host_hit.is_some());
++        assert!(plan.targets.is_empty());
++    }
++
++    #[test]
++    fn refusal_message_has_stable_prefix() {
++        let message = refusal_message(Some(301), None);
++        assert!(message.starts_with(REFUSAL_PREFIX));
++        assert!(message.contains("未关闭 CLI"));
++    }
++}
+diff --git a/crates/wb-shift-core/src/modules/codebuddy_cli/mod.rs b/crates/wb-shift-core/src/modules/codebuddy_cli/mod.rs
+index 278cb803..7afa95c5 100644
+--- a/crates/wb-shift-core/src/modules/codebuddy_cli/mod.rs
++++ b/crates/wb-shift-core/src/modules/codebuddy_cli/mod.rs
+@@ -7,11 +7,6 @@
+ use serde_json::{json, Value};
+ use std::path::{Path, PathBuf};
+ use std::process::{Command, Output};
+-use std::time::Duration;
+-// Instant 只在 macOS/Linux 的进程轮询路径里使用；Windows 上无条件导入会触发 unused_imports，
+-// 而 CI 的 setup-rust-toolchain 默认带 -D warnings，会直接编译失败。
+-#[cfg(not(target_os = "windows"))]
+-use std::time::Instant;
+ 
+ use crate::modules::account;
+ use crate::modules::config::{atomic_write, home_dir, now_ms};
+@@ -59,6 +54,8 @@ const CLI_PRODUCT_CACHE_KEY: &str = "CodeBuddy-Product-Cache";
+ const STANDARD_HELPER: &str = include_str!("../../../../../scripts/codebuddy-cli-helper.cjs");
+ 
+ mod helper;
++mod linux_close;
++mod linux_proc;
+ mod settings;
+ mod state;
+ mod switch;
+@@ -66,7 +63,7 @@ mod switch;
+ pub use settings::sync_windows_env_for_account;
+ pub(crate) use state::sessions_dir;
+ pub use state::{has_live_session, status};
+-pub use switch::{install_helper, switch_active_account};
++pub use switch::{install_helper, process_snapshot, switch_active_account};
+ 
+ #[cfg(test)]
+ mod tests {
+diff --git a/crates/wb-shift-core/src/modules/codebuddy_cli/switch.rs b/crates/wb-shift-core/src/modules/codebuddy_cli/switch.rs
+index 582d6afb..465267d1 100644
+--- a/crates/wb-shift-core/src/modules/codebuddy_cli/switch.rs
++++ b/crates/wb-shift-core/src/modules/codebuddy_cli/switch.rs
+@@ -1,17 +1,23 @@
+ //! 切换与安装：CLI 进程识别/关闭、安装 helper、切换账号与写 state 顺序。
+ 
+ use super::helper::*;
++#[cfg(not(any(target_os = "macos", target_os = "windows")))]
++use super::linux_proc::{plan_cli, CliCtx};
+ use super::settings::*;
+ use super::state::*;
+ use super::*;
++#[cfg(any(target_os = "macos", target_os = "windows"))]
++use std::time::Duration;
++#[cfg(target_os = "macos")]
++use std::time::Instant;
+ 
+ /// 只认 CodeBuddy CLI / prewarm 的包路径，排除 IDE（`.app` / `Programs\CodeBuddy`）
+ /// 和本工具。禁止用 `codebuddy` 单字去匹配。
+ ///
+-/// 只在 macOS 的 `list_codebuddy_cli_pids` 与 Linux 的 `/proc` 扫描路径里使用 ——
+-/// Windows 走 PowerShell 查询，不需要它。Windows 的非测试构建会因此报 dead_code，
+-/// 而 CI 的 setup-rust-toolchain 默认带 `-D warnings`，故显式放行（保留测试可用）。
+-#[cfg_attr(all(target_os = "windows", not(test)), allow(dead_code))]
++/// 仅 macOS 运行路径与单元测试使用；Windows 走 PowerShell 查询，Linux 走
++/// [`super::linux_proc`] 的独立 token 判定。Windows / Linux 的非测试构建
++/// 会报 dead_code，CI 带 `-D warnings`，故按平台收窄放行（保留测试可用）。
++#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+ pub(super) fn is_codebuddy_cli_process_args(args: &str) -> bool {
+     let lower = args.to_ascii_lowercase();
+     // 自排除：命令行含本工具产物名（`workbuddy-shift` 子串已涵盖
+@@ -51,6 +57,9 @@ pub(super) fn current_cli_variant(accounts: &[Value], state: &Value) -> Option<W
+     accounts.get(active.0).map(WbVariant::from_account)
+ }
+ 
++/// 仅 macOS / Windows 运行路径调用；Linux 关闭编排走 [`super::linux_close`]，
++/// 本函数在 Linux 非测试构建下不被引用，按平台收窄放行 dead_code。
++#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+ pub(super) fn list_codebuddy_cli_pids() -> Vec<u32> {
+     let self_pid = std::process::id();
+     #[cfg(target_os = "macos")]
+@@ -89,35 +98,33 @@ pub(super) fn list_codebuddy_cli_pids() -> Vec<u32> {
+     }
+     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+     {
+-        let mut pids = Vec::new();
+-        let Ok(entries) = std::fs::read_dir("/proc") else {
+-            return pids;
++        let Some(ancestors) = process::ancestor_chain() else {
++            return Vec::new();
+         };
+-        for entry in entries.flatten() {
+-            let pid: u32 = match entry.file_name().to_string_lossy().parse() {
+-                Ok(pid) => pid,
+-                Err(_) => continue,
+-            };
+-            if pid == self_pid {
+-                continue;
+-            }
+-            let cmdline = match std::fs::read(format!("/proc/{pid}/cmdline")) {
+-                Ok(bytes) if !bytes.is_empty() => {
+-                    String::from_utf8_lossy(&bytes).replace('\0', " ")
+-                }
+-                _ => continue,
+-            };
+-            if is_codebuddy_cli_process_args(&cmdline) {
+-                pids.push(pid);
+-            }
+-        }
+-        pids
++        let ctx = CliCtx {
++            self_pid,
++            ancestors,
++        };
++        let Ok(rows) = process::collect_proc_rows(self_pid) else {
++            return Vec::new();
++        };
++        plan_cli(&rows, &ctx)
++            .targets
++            .into_iter()
++            .map(|target| target.pid)
++            .collect()
+     }
+ }
+ 
+-pub(super) fn terminate_codebuddy_cli_pids(pids: &[u32]) {
++/// 关闭已列出的 CLI 进程，返回最终残留（复核通过、仍在运行）的 PID。
++///
++/// 关闭计数只按「列出数 − 残留数」算，不把列出数当成实际关闭数。
++/// 仅 macOS / Windows 运行路径调用；Linux 关闭编排走 [`super::linux_close`]，
++/// 本函数在 Linux 非测试构建下不被引用，按平台收窄放行 dead_code。
++#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
++pub(super) fn terminate_codebuddy_cli_pids(pids: &[u32]) -> Vec<u32> {
+     if pids.is_empty() {
+-        return;
++        return Vec::new();
+     }
+     #[cfg(target_os = "macos")]
+     {
+@@ -131,19 +138,22 @@ pub(super) fn terminate_codebuddy_cli_pids(pids: &[u32]) {
+             std::thread::sleep(Duration::from_millis(200));
+         }
+         process::kill_macos_pids(pids);
++        // macOS 没有可靠的 /proc 复核口径：残留探测沿用模式匹配，本轮不扩大范围。
++        Vec::new()
+     }
+     #[cfg(target_os = "windows")]
+     {
+         // **必须在任何破坏性动作之前**：本工具若从 CodeBuddy 的终端启动，目标就在我们的
+         // 祖先链上；它退出会关掉控制台/ConPTY 会话，把本工具一起收走（用不用 `/T` 都一样）。
+-        // 关闭不阻断切换，所以这里记录原因并跳过关闭，而不是把整次切换判失败。
++        // 关闭不阻断切换，所以这里记录原因并跳过关闭，而不是把整次切换判失败；跳过视作
++        // 全部残留（关闭数 0）。
+         let guard = process::inspect_self(pids);
+         match &guard.risk {
+             process::SelfTreeRisk::InTargetTree { target_pid } => {
+                 let message = process::in_target_tree_message("CodeBuddy CLI", *target_pid);
+                 crate::modules::error_log::record("backend", "跳过关闭 CodeBuddy CLI", &message);
+                 eprintln!("[codebuddy-cli] close skipped: {message}");
+-                return;
++                return pids.to_vec();
+             }
+             process::SelfTreeRisk::InHostTree {
+                 host_pid,
+@@ -152,13 +162,13 @@ pub(super) fn terminate_codebuddy_cli_pids(pids: &[u32]) {
+                 let message = process::in_host_tree_message("CodeBuddy CLI", host_name, *host_pid);
+                 crate::modules::error_log::record("backend", "跳过关闭 CodeBuddy CLI", &message);
+                 eprintln!("[codebuddy-cli] close skipped: {message}");
+-                return;
++                return pids.to_vec();
+             }
+             process::SelfTreeRisk::Unknown { reason } => {
+                 let message = process::unknown_ancestors_message("CodeBuddy CLI", reason);
+                 crate::modules::error_log::record("backend", "跳过关闭 CodeBuddy CLI", &message);
+                 eprintln!("[codebuddy-cli] close skipped: {message}");
+-                return;
++                return pids.to_vec();
+             }
+             process::SelfTreeRisk::Clear => {}
+         }
+@@ -193,43 +203,72 @@ pub(super) fn terminate_codebuddy_cli_pids(pids: &[u32]) {
+             crate::modules::error_log::record("backend", "关闭 CodeBuddy CLI 超时", &message);
+             eprintln!("[codebuddy-cli] close timeout: {message}");
+         }
++        leftover
+     }
+     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+     {
+-        let term: Vec<String> = std::iter::once("-15".to_string())
+-            .chain(pids.iter().map(u32::to_string))
+-            .collect();
+-        let args: Vec<&str> = term.iter().map(String::as_str).collect();
+-        let _ = process::run_cmd_timeout("kill", &args, 10);
+-        let deadline = Instant::now() + Duration::from_secs(3);
+-        loop {
+-            let alive: Vec<u32> = pids
+-                .iter()
+-                .copied()
+-                .filter(|pid| Path::new(&format!("/proc/{pid}")).exists())
+-                .collect();
+-            if alive.is_empty() || Instant::now() >= deadline {
+-                if !alive.is_empty() {
+-                    let kill: Vec<String> = std::iter::once("-9".to_string())
+-                        .chain(alive.iter().map(u32::to_string))
+-                        .collect();
+-                    let args: Vec<&str> = kill.iter().map(String::as_str).collect();
+-                    let _ = process::run_cmd_timeout("kill", &args, 10);
+-                }
+-                break;
+-            }
+-            std::thread::sleep(Duration::from_millis(200));
++        // Linux 走 [`linux_close_cli`] 的核实关闭编排，不经过本函数。
++        Vec::new()
++    }
++}
++
++/// 关闭结果：拒绝时零信号、零状态写入（注入测试用）。
++#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
++pub(super) enum CloseOutcome {
++    /// 没有发现需要关闭的 CLI 进程。
++    None,
++    /// 实际成功终止 `usize` 个进程。
++    Closed(usize),
++    /// 自检拒绝（祖先链 / 宿主树 / 身份无法核实），未发任何信号、未改状态。
++    Refused(String),
++}
++
++pub(super) fn close_running_codebuddy_cli() -> CloseOutcome {
++    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
++    {
++        super::linux_close::close_cli()
++    }
++    #[cfg(any(target_os = "macos", target_os = "windows"))]
++    {
++        let pids = list_codebuddy_cli_pids();
++        if pids.is_empty() {
++            return CloseOutcome::None;
++        }
++        let leftover = terminate_codebuddy_cli_pids(&pids);
++        let closed = pids.len().saturating_sub(leftover.len());
++        if closed == 0 {
++            CloseOutcome::None
++        } else {
++            CloseOutcome::Closed(closed)
+         }
+     }
+ }
+ 
+-pub(super) fn close_running_codebuddy_cli() -> (bool, usize) {
+-    let pids = list_codebuddy_cli_pids();
+-    if pids.is_empty() {
+-        return (false, 0);
++/// 进程核实快照（dry-run 展示用）：与真实关闭走同一套核实逻辑。
++///
++/// 字段：`count` / `pids` / `processes`（pid + 脱敏身份名）/ `selfTree`
++/// （`clear` = 不在祖先/宿主树；`refused` = 命中祖先或宿主；`unknown` = 探测失败；
++/// `unsupported` = 当前平台未接入核实口径）。不含完整路径与命令行原文。
++pub fn process_snapshot() -> Value {
++    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
++    {
++        super::linux_close::snapshot()
++    }
++    #[cfg(any(target_os = "macos", target_os = "windows"))]
++    {
++        let pids = list_codebuddy_cli_pids();
++        let processes = pids
++            .iter()
++            .map(|pid| json!({ "pid": pid, "identity": "codebuddy-cli" }))
++            .collect::<Vec<_>>();
++        json!({
++            "count": pids.len(),
++            "pids": pids,
++            "processes": processes,
++            "selfTree": "unsupported",
++            "note": "当前平台未接入进程身份核实，计数来自命令行匹配",
++        })
+     }
+-    terminate_codebuddy_cli_pids(&pids);
+-    (true, pids.len())
+ }
+ 
+ /// 切换结果文案（唯一构造点）：**始终**说明是否关闭了正在运行的 CLI。
+@@ -283,21 +322,29 @@ pub(super) fn close_then_write_state<F>(
+     close: F,
+ ) -> Result<(bool, usize), String>
+ where
+-    F: FnOnce() -> (bool, usize),
++    F: FnOnce() -> CloseOutcome,
+ {
+-    let (closed, closed_count) = close();
+-    atomic_write(state_file, content)
+-        .map(|_| (closed, closed_count))
+-        .map_err(|_| {
+-            after_close_error(
+-                if cfg!(windows) {
+-                    auth_config_error("状态阶段", "无法写入所选 CLI 账号状态，请检查文件权限")
+-                } else {
+-                    helper_validation_error("状态阶段", "无法写入所选账号状态，请检查文件权限")
+-                },
+-                closed_count,
+-            )
+-        })
++    match close() {
++        // 自检拒绝：零信号、零状态写入，直接把拒绝文案交回调用方。
++        CloseOutcome::Refused(message) => Err(message),
++        CloseOutcome::None => atomic_write(state_file, content)
++            .map(|_| (false, 0))
++            .map_err(|_| {
++                helper_validation_error("状态阶段", "无法写入所选账号状态，请检查文件权限")
++            }),
++        CloseOutcome::Closed(closed_count) => atomic_write(state_file, content)
++            .map(|_| (true, closed_count))
++            .map_err(|_| {
++                after_close_error(
++                    if cfg!(windows) {
++                        auth_config_error("状态阶段", "无法写入所选 CLI 账号状态，请检查文件权限")
++                    } else {
++                        helper_validation_error("状态阶段", "无法写入所选账号状态，请检查文件权限")
++                    },
++                    closed_count,
++                )
++            }),
++    }
+ }
+ 
+ /// Windows 写入 settings env 认证；其他平台安装/升级项目提供的 helper。
+diff --git a/crates/wb-shift-core/src/modules/codebuddy_cli/tests/fixtures.rs b/crates/wb-shift-core/src/modules/codebuddy_cli/tests/fixtures.rs
+index aa14ef10..2401e7dc 100644
+--- a/crates/wb-shift-core/src/modules/codebuddy_cli/tests/fixtures.rs
++++ b/crates/wb-shift-core/src/modules/codebuddy_cli/tests/fixtures.rs
+@@ -198,7 +198,7 @@
+             order.borrow_mut().push("close");
+             // 关闭的瞬间不能已经存在新 state：否则旧进程会读到新账号。
+             assert!(!state_file.exists(), "写 state 必须发生在关闭进程之后");
+-            (true, 2)
++            CloseOutcome::Closed(2)
+         })
+         .expect("切换写入");
+         order.borrow_mut().push("write");
+@@ -217,7 +217,7 @@
+                 "{\"active\":0}",
+                 "关闭进程时 state.json 必须还是旧内容"
+             );
+-            (true, 1)
++            CloseOutcome::Closed(1)
+         })
+         .expect("切换写入");
+         assert_eq!(count, 1);
+@@ -233,18 +233,40 @@
+         fs::write(root.join("blocker"), "x").unwrap();
+         let state_file = root.join("blocker").join("state.json");
+ 
+-        let error = close_then_write_state(&state_file, "{}", || (true, 3)).unwrap_err();
++        let error = close_then_write_state(&state_file, "{}", || CloseOutcome::Closed(3)).unwrap_err();
+         assert!(
+             error.contains("已关闭 3 个"),
+             "必须说明 CLI 已被关闭: {error}"
+         );
+ 
+         // 没有关到进程时不追加那句话（错误保持原样）。
+-        let error = close_then_write_state(&state_file, "{}", || (false, 0)).unwrap_err();
++        let error = close_then_write_state(&state_file, "{}", || CloseOutcome::None).unwrap_err();
+         assert!(!error.contains("已关闭"), "无进程可关时不追加: {error}");
+         fs::remove_dir_all(root).unwrap();
+     }
+ 
++    #[test]
++    fn refusal_writes_no_state_and_propagates_message() {
++        let root = helper_test_dir();
++        fs::create_dir_all(&root).unwrap();
++        let state_file = root.join("state.json");
++        fs::write(&state_file, "{\"active\":0}").unwrap();
++
++        let error = close_then_write_state(
++            &state_file,
++            "{\"active\":1}",
++            || CloseOutcome::Refused("拒绝关闭 CodeBuddy CLI：目标是本工具的祖先进程".to_string()),
++        )
++        .expect_err("拒绝必须返回 Err");
++        assert!(error.starts_with("拒绝关闭 CodeBuddy CLI："));
++        assert_eq!(
++            fs::read_to_string(&state_file).unwrap(),
++            "{\"active\":0}",
++            "拒绝路径不得写入 state.json"
++        );
++        fs::remove_dir_all(root).unwrap();
++    }
++
+     #[test]
+     fn settings_env_token_preserves_helper_and_other_env_values() {
+         let mut settings = json!({
+diff --git a/crates/wb-shift-core/src/modules/process/linux_proc.rs b/crates/wb-shift-core/src/modules/process/linux_proc.rs
+new file mode 100644
+index 00000000..68f78fcd
+--- /dev/null
++++ b/crates/wb-shift-core/src/modules/process/linux_proc.rs
+@@ -0,0 +1,379 @@
++//! Linux 进程身份核实：**平台无关纯决策逻辑**（issue #82）。
++//!
++//! # 背景
++//!
++//! 旧实现用 `pgrep -f <pattern>` / `pkill -15 -f` / `pkill -9 -f` 按整条命令行
++//! 子串匹配。本服务自身二进制名是 `workbuddy-shift` / `workbuddy-shift-desktop`，
++//! npm launcher（`node …/npm/bin/workbuddy-shift.js`）命令行同样含 `workbuddy`，
++//! 于是**自匹配、自我 SIGTERM**；国内版的 `workbuddy` 还会命中国际版的 `workbuddy-ai`。
++//!
++//! # 判定基准
++//!
++//! 目标身份只认 `/proc/<pid>/exe` 的真实路径：文件名与该档位期望名**精确等值**，
++//! 或真实路径与已知目标路径（默认安装路径、手动指定路径，均已 canonicalize）等值。
++//! 不再用命令行子串匹配。读不到 exe 时，仅当 argv[0] basename 与期望名精确相等才
++//! 判「无法确认」（`Unknown`），绝不沉默当成非目标。
++//!
++//! # 分层
++//!
++//! 本文件只放可注入进程行、可注入信号闭包的纯逻辑，Windows 上也能 `cargo test`
++//! 覆盖；读 `/proc`、解析 stat、发信号的适配层在 [`super::linux_proc_io`]（仅 Linux
++//! 编译）；关闭编排纯逻辑在 [`linux_proc_close`]。
++//
++// 纯逻辑只在 Linux 适配层被库代码调用；Windows/macOS 库构建里走不到这些路径，
++// 显式放行 dead_code（单测仍直接覆盖判定本身）。
++#![cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
++
++use std::path::PathBuf;
++
++use crate::modules::variant::WbVariant;
++
++use super::{is_crashpad_helper_name, is_self_image_name};
++
++#[path = "linux_proc_close.rs"]
++mod linux_proc_close;
++#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(unused_imports))]
++pub(crate) use linux_proc_close::{close_verified, CloseOutcome, ProcSource, SignalKind};
++
++/// shell / 脚本 / 语言运行时等解释器包装器进程名。
++///
++/// 即使 argv 里出现 `workbuddy` 字样（npm/pnpm launcher、`bash -c 'workbuddy …'`、
++/// `grep workbuddy`、编辑器打开同名文件），这类进程也不是目标客户端本体。
++const INTERPRETER_NAMES: &[&str] = &[
++    "node", "nodejs", "python", "python2", "python3", "bash", "sh", "zsh", "fish", "dash", "csh",
++    "tcsh", "perl", "ruby", "pwsh", "cmd", "env",
++];
++
++/// 一行进程的可注入快照（决策输入；IO 层从 `/proc` 填充，测试直接构造）。
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) struct ProcRow {
++    pub pid: u32,
++    pub ppid: u32,
++    /// `/proc/<pid>/stat` 第 22 字段（启动时刻，jiffies）：PID 复用复核用。
++    pub starttime: u64,
++    /// `/proc/<pid>/exe` read_link 后的真实路径；读不到为 `None`。
++    pub exe: Option<PathBuf>,
++    /// argv[0]（cmdline 第一个 NUL 分隔段）。
++    pub argv0: Option<String>,
++    /// 完整 argv（CLI 路径的脚本 token 判定用；WorkBuddy 路径只用 argv0）。
++    pub argv: Vec<String>,
++    /// `/proc/<pid>/comm`（宿主家族名字判定用）。
++    pub comm: Option<String>,
++}
++
++/// 核实上下文（纯数据；canonicalize 由 IO 层完成后注入）。
++#[derive(Debug, Clone)]
++pub(crate) struct IdentityCtx {
++    pub variant: WbVariant,
++    pub self_pid: u32,
++    pub ancestors: Vec<u32>,
++    /// 该档位已知目标路径（已 canonicalize）：默认安装路径 + 手动指定路径。
++    pub target_paths: Vec<PathBuf>,
++}
++
++/// 单行判定结论。
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum RowVerdict {
++    /// 已核实目标：pid + starttime + 脱敏身份名（仅文件名，不含完整路径）。
++    Target {
++        pid: u32,
++        starttime: u64,
++        identity: String,
++    },
++    /// 本进程自身。
++    SelfPid,
++    /// 本进程祖先链上的进程。
++    Ancestor,
++    /// 本工具自身映像名（`workbuddy-shift*`）。
++    SelfImage,
++    /// crashpad 等 helper 子进程。
++    CrashpadHelper,
++    /// shell / node / python 等解释器包装器。
++    Interpreter,
++    /// 明确不是目标。
++    Other,
++    /// exe 读不到且 argv[0] 与期望名精确相等：无法确认，不得当成非目标。
++    Unknown { pid: u32, reason: String },
++}
++
++/// 已核实目标引用（pid + starttime 绑定，防止 PID 复用误杀）。
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) struct TargetRef {
++    pub pid: u32,
++    pub starttime: u64,
++    pub identity: String,
++}
++
++/// 一次枚举的关闭计划。
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub(crate) struct Plan {
++    pub targets: Vec<TargetRef>,
++    pub unknowns: Vec<(u32, String)>,
++}
++
++fn basename(name: &str) -> &str {
++    name.rsplit(['\\', '/']).next().unwrap_or(name).trim()
++}
++
++fn is_interpreter_name(name: &str) -> bool {
++    let stem = basename(name).to_ascii_lowercase();
++    INTERPRETER_NAMES.contains(&stem.as_str())
++}
++
++/// exe 真实路径是否命中目标：文件名精确等值，或与已知目标路径等值。
++fn exe_matches_target(exe: &std::path::Path, ctx: &IdentityCtx) -> Option<String> {
++    let name = exe.file_name()?.to_str()?;
++    let name = name.trim();
++    if name.eq_ignore_ascii_case(ctx.variant.linux_process_exe_name()) {
++        return Some(name.to_string());
++    }
++    if ctx.target_paths.iter().any(|known| known == exe) {
++        return Some(name.to_string());
++    }
++    None
++}
++
++/// 单行判定纯函数。
++pub(crate) fn classify(row: &ProcRow, ctx: &IdentityCtx) -> RowVerdict {
++    if row.pid == ctx.self_pid {
++        return RowVerdict::SelfPid;
++    }
++    if ctx.ancestors.contains(&row.pid) {
++        return RowVerdict::Ancestor;
++    }
++
++    if let Some(exe) = &row.exe {
++        let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
++            return RowVerdict::Other;
++        };
++        if is_self_image_name(name) {
++            return RowVerdict::SelfImage;
++        }
++        if is_crashpad_helper_name(name) {
++            return RowVerdict::CrashpadHelper;
++        }
++        if let Some(identity) = exe_matches_target(exe, ctx) {
++            return RowVerdict::Target {
++                pid: row.pid,
++                starttime: row.starttime,
++                identity,
++            };
++        }
++        if is_interpreter_name(name) {
++            return RowVerdict::Interpreter;
++        }
++        return RowVerdict::Other;
++    }
++
++    // exe 读不到（权限不足 / 进程刚退出）：退到 argv[0]，不做命令行子串匹配。
++    let argv0 = row.argv0.as_deref().map(basename);
++    if let Some(a0) = argv0 {
++        if is_self_image_name(a0) {
++            return RowVerdict::SelfImage;
++        }
++        if is_crashpad_helper_name(a0) {
++            return RowVerdict::CrashpadHelper;
++        }
++        if is_interpreter_name(a0) {
++            return RowVerdict::Interpreter;
++        }
++        if a0.eq_ignore_ascii_case(ctx.variant.linux_process_exe_name()) {
++            return RowVerdict::Unknown {
++                pid: row.pid,
++                reason: "无法读取该进程的 /proc/<pid>/exe，仅 argv[0] 与目标名相同".to_string(),
++            };
++        }
++    }
++    RowVerdict::Other
++}
++
++/// 把一批进程行收成关闭计划。
++pub(crate) fn plan(rows: &[ProcRow], ctx: &IdentityCtx) -> Plan {
++    let mut targets = Vec::new();
++    let mut unknowns = Vec::new();
++    for row in rows {
++        match classify(row, ctx) {
++            RowVerdict::Target {
++                pid,
++                starttime,
++                identity,
++            } => targets.push(TargetRef {
++                pid,
++                starttime,
++                identity,
++            }),
++            RowVerdict::Unknown { pid, reason } => unknowns.push((pid, reason)),
++            _ => {}
++        }
++    }
++    Plan { targets, unknowns }
++}
++
++/// 计划里是否「可能在运行」：有已核实目标，或存在无法确认的候选（fail-closed：
++/// 宁可报在运行，也不要漏判后去启动第二个实例）。
++pub(crate) fn plan_is_live(plan: &Plan) -> bool {
++    !plan.targets.is_empty() || !plan.unknowns.is_empty()
++}
++
++/// 复核：同一 pid、相同 starttime，且当前仍判定为目标。starttime 变了说明进程已退出
++/// 或 PID 被复用，不得再对它发任何信号。
++pub(crate) fn still_target(row: &ProcRow, target: &TargetRef, ctx: &IdentityCtx) -> bool {
++    row.pid == target.pid
++        && row.starttime == target.starttime
++        && matches!(classify(row, ctx), RowVerdict::Target { .. })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn ctx(variant: WbVariant, self_pid: u32, ancestors: &[u32]) -> IdentityCtx {
++        IdentityCtx {
++            variant,
++            self_pid,
++            ancestors: ancestors.to_vec(),
++            target_paths: Vec::new(),
++        }
++    }
++
++    fn row(pid: u32, exe: Option<&str>, argv0: Option<&str>) -> ProcRow {
++        ProcRow {
++            pid,
++            ppid: 1,
++            starttime: 100,
++            exe: exe.map(PathBuf::from),
++            argv0: argv0.map(|value| value.to_string()),
++            argv: Vec::new(),
++            comm: None,
++        }
++    }
++
++    #[test]
++    fn self_process_is_excluded() {
++        let c = ctx(WbVariant::Cn, 100, &[]);
++        let row = row(100, Some("/usr/bin/workbuddy"), Some("workbuddy"));
++        assert_eq!(classify(&row, &c), RowVerdict::SelfPid);
++        assert!(plan(&[row], &c).targets.is_empty());
++    }
++
++    #[test]
++    fn ancestor_chain_is_excluded() {
++        let c = ctx(WbVariant::Cn, 100, &[55, 22]);
++        let row = row(55, Some("/usr/bin/workbuddy"), Some("workbuddy"));
++        assert_eq!(classify(&row, &c), RowVerdict::Ancestor);
++    }
++
++    #[test]
++    fn cn_and_ai_are_isolated_by_exact_exe_name() {
++        let cn = ctx(WbVariant::Cn, 100, &[]);
++        let ai = ctx(WbVariant::Ai, 100, &[]);
++        let ai_row = row(201, Some("/usr/bin/workbuddy-ai"), Some("workbuddy-ai"));
++        // 国内版不得命中国际版进程。
++        assert_eq!(classify(&ai_row, &cn), RowVerdict::Other);
++        assert!(plan(std::slice::from_ref(&ai_row), &cn).targets.is_empty());
++        // 国际版认得自己的进程。
++        assert!(matches!(classify(&ai_row, &ai), RowVerdict::Target { .. }));
++
++        let cn_row = row(202, Some("/usr/bin/workbuddy"), Some("workbuddy"));
++        assert_eq!(classify(&cn_row, &ai), RowVerdict::Other);
++    }
++
++    #[test]
++    fn npm_launcher_node_process_is_interpreter() {
++        let c = ctx(WbVariant::Cn, 100, &[]);
++        let launcher = ProcRow {
++            pid: 301,
++            ppid: 1,
++            starttime: 100,
++            exe: Some(PathBuf::from("/usr/bin/node")),
++            argv0: Some("node".to_string()),
++            argv: vec![
++                "node".to_string(),
++                "/home/u/.npm/bin/workbuddy-shift.js".to_string(),
++            ],
++            comm: None,
++        };
++        assert_eq!(classify(&launcher, &c), RowVerdict::Interpreter);
++        assert!(plan(&[launcher], &c).targets.is_empty());
++    }
++
++    #[test]
++    fn shell_wrapper_and_unrelated_matches_are_excluded() {
++        let c = ctx(WbVariant::Cn, 100, &[]);
++        let bash = row(401, Some("/usr/bin/bash"), Some("bash"));
++        assert_eq!(classify(&bash, &c), RowVerdict::Interpreter);
++        let grep = row(402, Some("/usr/bin/grep"), Some("grep"));
++        assert_eq!(classify(&grep, &c), RowVerdict::Other);
++        let editor = row(403, Some("/usr/bin/code"), Some("code"));
++        assert_eq!(classify(&editor, &c), RowVerdict::Other);
++    }
++
++    #[test]
++    fn self_image_name_and_crashpad_are_excluded() {
++        let c = ctx(WbVariant::Cn, 100, &[]);
++        let shift = row(501, Some("/opt/workbuddy-shift"), Some("workbuddy-shift"));
++        assert_eq!(classify(&shift, &c), RowVerdict::SelfImage);
++        let helper = row(502, Some("/opt/crashpad_handler"), Some("crashpad_handler"));
++        assert_eq!(classify(&helper, &c), RowVerdict::CrashpadHelper);
++    }
++
++    #[test]
++    fn exe_unreadable_with_matching_argv0_is_unknown() {
++        let c = ctx(WbVariant::Cn, 100, &[]);
++        let unknown = ProcRow {
++            pid: 601,
++            ppid: 1,
++            starttime: 100,
++            exe: None,
++            argv0: Some("workbuddy".to_string()),
++            argv: vec!["workbuddy".to_string()],
++            comm: None,
++        };
++        assert!(matches!(classify(&unknown, &c), RowVerdict::Unknown { .. }));
++        let plan = plan(&[unknown], &c);
++        assert_eq!(plan.unknowns.len(), 1);
++        assert!(plan_is_live(&plan));
++    }
++
++    #[test]
++    fn exe_unreadable_with_unrelated_argv0_is_other() {
++        let c = ctx(WbVariant::Cn, 100, &[]);
++        let row = ProcRow {
++            pid: 602,
++            ppid: 1,
++            starttime: 100,
++            exe: None,
++            argv0: Some("grep".to_string()),
++            argv: vec!["grep".to_string(), "workbuddy".to_string()],
++            comm: None,
++        };
++        assert_eq!(classify(&row, &c), RowVerdict::Other);
++    }
++
++    #[test]
++    fn pid_reuse_is_not_still_target() {
++        let c = ctx(WbVariant::Cn, 100, &[]);
++        let tracked = TargetRef {
++            pid: 701,
++            starttime: 100,
++            identity: "workbuddy".to_string(),
++        };
++        let mut reused = row(701, Some("/usr/bin/workbuddy"), Some("workbuddy"));
++        reused.starttime = 99;
++        assert!(
++            !still_target(&reused, &tracked, &c),
++            "starttime 已变不得复核通过"
++        );
++        let mut same = reused.clone();
++        same.starttime = 100;
++        assert!(still_target(&same, &tracked, &c));
++    }
++
++    #[test]
++    fn known_manual_path_matches_target() {
++        let mut c = ctx(WbVariant::Cn, 100, &[]);
++        c.target_paths = vec![PathBuf::from("/opt/custom/workbuddy")];
++        let row = row(801, Some("/opt/custom/workbuddy"), Some("workbuddy"));
++        assert!(matches!(classify(&row, &c), RowVerdict::Target { .. }));
++    }
++}
+diff --git a/crates/wb-shift-core/src/modules/process/linux_proc_close.rs b/crates/wb-shift-core/src/modules/process/linux_proc_close.rs
+new file mode 100644
+index 00000000..f603edd3
+--- /dev/null
++++ b/crates/wb-shift-core/src/modules/process/linux_proc_close.rs
+@@ -0,0 +1,253 @@
++//! 已核实目标的关闭编排（纯逻辑：进程来源、信号发送、等待睡眠均可注入）。
++//!
++//! 从 [`super::linux_proc`] 的身份判定结果出发：预检计划 → Unknown 候选零信号拒绝 →
++//! 逐个复核 pid + starttime 后 SIGTERM → 轮询复核 → 超时只对同一进程 SIGKILL → 二次等待。
++//! 本文件不读 `/proc`、不发真实信号，单测在 Windows 上直接覆盖。
++
++use std::time::{Duration, Instant};
++
++use super::{plan, still_target, IdentityCtx, ProcRow, TargetRef};
++
++/// 进程来源（IO 层读 `/proc` 实现；测试用内存表实现，绝不碰外部进程）。
++pub(crate) trait ProcSource {
++    /// 重新枚举当前全部进程行。
++    fn snapshot(&self, ctx: &IdentityCtx) -> Result<Vec<ProcRow>, String>;
++    /// 复核单个 pid：返回当前行；进程已退出返回 `None`；探测失败返回 `Err`。
++    fn recheck(&self, pid: u32) -> Result<Option<ProcRow>, String>;
++}
++
++/// 信号种类。
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum SignalKind {
++    Term,
++    Kill,
++}
++
++/// 关闭结果：实际成功终止的数量 + 最终残留的已核实目标。
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) struct CloseOutcome {
++    pub closed: usize,
++    pub leftover: Vec<TargetRef>,
++}
++
++/// 无法确认候选存在时的拒绝文案：点名 PID + 原因，明确「未发任何信号」。
++pub(crate) fn unknown_refusal_message(unknowns: &[(u32, String)]) -> String {
++    let pids = unknowns
++        .iter()
++        .map(|(pid, _)| pid.to_string())
++        .collect::<Vec<String>>()
++        .join(", ");
++    format!(
++        "发现 {} 个无法确认身份的进程（PID: {pids}）。为避免误关其它程序，本次未发送任何终止信号；请人工确认这些进程后重试。",
++        unknowns.len()
++    )
++}
++
++fn alive_now<S: ProcSource>(
++    source: &S,
++    ctx: &IdentityCtx,
++    tracked: &[TargetRef],
++) -> Result<Vec<TargetRef>, String> {
++    let rows = source.snapshot(ctx)?;
++    Ok(tracked
++        .iter()
++        .filter(|target| rows.iter().any(|row| still_target(row, target, ctx)))
++        .cloned()
++        .collect())
++}
++
++/// 已核实目标的关闭编排。
++///
++/// 顺序：预检计划 → 有 Unknown 候选则零信号拒绝 → 逐个复核后 SIGTERM →
++/// 每 500ms 重新枚举复核 → 超时后只对复核通过的同一进程 SIGKILL → 二次等待。
++///
++/// `timeout_secs` 沿用旧语义：第一阶段最多 `min(timeout_secs, 5)` 秒，KILL 后再按
++/// `timeout_secs` 等待。
++pub(crate) fn close_verified<S: ProcSource>(
++    source: &S,
++    ctx: &IdentityCtx,
++    timeout_secs: i64,
++    sink: &mut dyn FnMut(u32, SignalKind) -> Result<(), String>,
++    sleep: &mut dyn FnMut(Duration),
++) -> Result<CloseOutcome, String> {
++    let rows = source.snapshot(ctx)?;
++    let plan = plan(&rows, ctx);
++
++    if !plan.unknowns.is_empty() {
++        return Err(unknown_refusal_message(&plan.unknowns));
++    }
++    if plan.targets.is_empty() {
++        return Ok(CloseOutcome {
++            closed: 0,
++            leftover: Vec::new(),
++        });
++    }
++
++    // 发 SIGTERM 前逐个复核 pid + starttime；已退出 / 被复用的直接跳过。
++    let mut live: Vec<TargetRef> = Vec::new();
++    for target in &plan.targets {
++        match source.recheck(target.pid)? {
++            Some(row) if still_target(&row, target, ctx) => {
++                sink(target.pid, SignalKind::Term)?;
++                live.push(target.clone());
++            }
++            _ => {}
++        }
++    }
++
++    let first_phase = Duration::from_secs(timeout_secs.clamp(1, 5) as u64);
++    let started = Instant::now();
++    let alive = loop {
++        let alive = alive_now(source, ctx, &live)?;
++        if alive.is_empty() {
++            return Ok(CloseOutcome {
++                closed: plan.targets.len(),
++                leftover: Vec::new(),
++            });
++        }
++        if started.elapsed() >= first_phase {
++            break alive;
++        }
++        sleep(Duration::from_millis(500));
++    };
++
++    // 升级信号前再次复核：只杀复核通过的同一进程。
++    for target in &alive {
++        match source.recheck(target.pid)? {
++            Some(row) if still_target(&row, target, ctx) => {
++                sink(target.pid, SignalKind::Kill)?;
++            }
++            _ => {}
++        }
++    }
++
++    let second_deadline = Instant::now() + Duration::from_secs(timeout_secs.max(0) as u64);
++    let leftover = loop {
++        let alive = alive_now(source, ctx, &alive)?;
++        if alive.is_empty() {
++            return Ok(CloseOutcome {
++                closed: plan.targets.len(),
++                leftover: Vec::new(),
++            });
++        }
++        if Instant::now() >= second_deadline {
++            break alive;
++        }
++        sleep(Duration::from_millis(500));
++    };
++
++    Ok(CloseOutcome {
++        closed: plan.targets.len() - leftover.len(),
++        leftover,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::modules::variant::WbVariant;
++    use std::path::PathBuf;
++
++    fn ctx(variant: WbVariant, self_pid: u32, ancestors: &[u32]) -> IdentityCtx {
++        IdentityCtx {
++            variant,
++            self_pid,
++            ancestors: ancestors.to_vec(),
++            target_paths: Vec::new(),
++        }
++    }
++
++    fn row(pid: u32, exe: Option<&str>, argv0: Option<&str>) -> ProcRow {
++        ProcRow {
++            pid,
++            ppid: 1,
++            starttime: 100,
++            exe: exe.map(PathBuf::from),
++            argv0: argv0.map(|value| value.to_string()),
++            argv: Vec::new(),
++            comm: None,
++        }
++    }
++
++    /// 内存表进程来源：测试用，绝不对外部进程发信号。
++    struct MemorySource {
++        rows: std::cell::RefCell<Vec<ProcRow>>,
++    }
++
++    impl ProcSource for MemorySource {
++        fn snapshot(&self, _ctx: &IdentityCtx) -> Result<Vec<ProcRow>, String> {
++            Ok(self.rows.borrow().clone())
++        }
++        fn recheck(&self, pid: u32) -> Result<Option<ProcRow>, String> {
++            Ok(self
++                .rows
++                .borrow()
++                .iter()
++                .find(|row| row.pid == pid)
++                .cloned())
++        }
++    }
++
++    #[test]
++    fn unknown_candidate_blocks_all_signals() {
++        let c = ctx(WbVariant::Cn, 100, &[]);
++        let source = MemorySource {
++            rows: std::cell::RefCell::new(vec![
++                row(901, Some("/usr/bin/workbuddy"), Some("workbuddy")),
++                ProcRow {
++                    pid: 902,
++                    ppid: 1,
++                    starttime: 100,
++                    exe: None,
++                    argv0: Some("workbuddy".to_string()),
++                    argv: Vec::new(),
++                    comm: None,
++                },
++            ]),
++        };
++        let mut sent: Vec<(u32, SignalKind)> = Vec::new();
++        let result = close_verified(
++            &source,
++            &c,
++            5,
++            &mut |pid, kind| {
++                sent.push((pid, kind));
++                Ok(())
++            },
++            &mut |_| {},
++        );
++        assert!(result.is_err(), "存在 Unknown 候选必须拒绝");
++        assert!(sent.is_empty(), "拒绝路径不得发送任何信号");
++    }
++
++    #[test]
++    fn close_counts_only_actually_terminated_targets() {
++        let c = ctx(WbVariant::Cn, 100, &[]);
++        // 903 第一轮后退出；904 残留到最后。
++        let source = MemorySource {
++            rows: std::cell::RefCell::new(vec![
++                row(903, Some("/usr/bin/workbuddy"), Some("workbuddy")),
++                row(904, Some("/usr/bin/workbuddy"), Some("workbuddy")),
++            ]),
++        };
++        let mut sent: Vec<(u32, SignalKind)> = Vec::new();
++        // 第一次等待后把 903 从表里删掉（已退出）。
++        let result = close_verified(
++            &source,
++            &c,
++            0,
++            &mut |pid, kind| {
++                sent.push((pid, kind));
++                if pid == 903 {
++                    source.rows.borrow_mut().retain(|r| r.pid != 903);
++                }
++                Ok(())
++            },
++            &mut |_| {},
++        );
++        let outcome = result.expect("应关闭成功");
++        assert_eq!(outcome.closed, 1);
++        assert_eq!(outcome.leftover.len(), 1);
++        assert!(sent.contains(&(903, SignalKind::Term)));
++    }
++}
+diff --git a/crates/wb-shift-core/src/modules/process/linux_proc_io.rs b/crates/wb-shift-core/src/modules/process/linux_proc_io.rs
+new file mode 100644
+index 00000000..2322e2b6
+--- /dev/null
++++ b/crates/wb-shift-core/src/modules/process/linux_proc_io.rs
+@@ -0,0 +1,256 @@
++//! Linux `/proc` 适配层（仅 Linux 编译）：枚举进程、读 stat/exe/cmdline、发信号。
++//!
++//! 身份判定与关闭编排全部在 [`super::linux_proc`] 的纯逻辑里；本文件只负责把
++//! `/proc` 快照灌进 [`super::linux_proc::ProcRow`]，并把信号闭包落到 `kill` 命令。
++//! 单测不经过这里（Windows 上不编译）。
++
++use std::path::{Path, PathBuf};
++use std::time::{Duration, Instant};
++
++use crate::modules::config;
++use crate::modules::error_log;
++use crate::modules::variant::WbVariant;
++
++use super::linux_proc::{
++    close_verified, plan, plan_is_live, IdentityCtx, ProcRow, ProcSource, SignalKind, TargetRef,
++};
++
++/// 祖先链最多上溯层数（与 `windows::self_guard::MAX_ANCESTOR_DEPTH` 对齐）。
++const MAX_ANCESTOR_DEPTH: usize = 32;
++
++/// 解析 `/proc/<pid>/stat`：返回 `(pid, ppid, starttime)`。
++///
++/// comm 可能含空格与括号，因此从最后一个 `)` 之后再按空白切分；starttime 是
++/// 1-indexed 的第 22 字段，去掉 comm/state 后为 remainder 的第 19 项（0-indexed）。
++fn parse_stat(stat: &str) -> Option<(u32, u32, u64)> {
++    let open = stat.find('(')?;
++    let close = stat.rfind(')')?;
++    if close <= open {
++        return None;
++    }
++    let pid: u32 = stat[..open].trim().parse().ok()?;
++    let rest = stat[close + 1..].trim();
++    let fields: Vec<&str> = rest.split_whitespace().collect();
++    let ppid: u32 = fields.get(1)?.parse().ok()?;
++    let starttime: u64 = fields.get(19)?.parse().ok()?;
++    Some((pid, ppid, starttime))
++}
++
++/// 读 `/proc/<pid>/cmdline`：返回 `(argv[0], 完整 argv)`；读不到给空。
++fn read_cmdline(pid: u32) -> (Option<String>, Vec<String>) {
++    let Ok(bytes) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
++        return (None, Vec::new());
++    };
++    let argv: Vec<String> = bytes
++        .split(|byte| *byte == 0)
++        .filter(|item| !item.is_empty())
++        .map(|item| String::from_utf8_lossy(item).into_owned())
++        .collect();
++    let argv0 = argv.first().cloned();
++    (argv0, argv)
++}
++
++/// 采集本进程祖先链（父 → 祖父 → …，不含自身）；探测失败返回 `None`。
++pub(crate) fn ancestor_chain() -> Option<Vec<u32>> {
++    let (_, mut cursor, _) = parse_stat(&std::fs::read_to_string("/proc/self/stat").ok()?)?;
++    let mut chain = Vec::new();
++    while chain.len() < MAX_ANCESTOR_DEPTH {
++        if cursor == 0 {
++            break;
++        }
++        let (_, ppid, _) =
++            parse_stat(&std::fs::read_to_string(format!("/proc/{cursor}/stat")).ok()?)?;
++        if ppid == 0 || ppid == cursor || chain.contains(&ppid) {
++            break;
++        }
++        chain.push(ppid);
++        cursor = ppid;
++    }
++    Some(chain)
++}
++
++/// 枚举 `/proc` 全部进程行。`read_dir` 失败是可读错误，不得当成「没有进程」。
++///
++/// 通用采集器：WorkBuddy 与 CodeBuddy CLI 两条关闭路径共用同一份 `/proc` 读取口径，
++/// 身份判定各自在自己的纯决策模块里完成。
++pub(crate) fn collect_proc_rows(self_pid: u32) -> Result<Vec<ProcRow>, String> {
++    let entries = std::fs::read_dir("/proc").map_err(|e| format!("无法枚举 /proc：{e}"))?;
++    let mut rows = Vec::new();
++    for entry in entries.flatten() {
++        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
++            continue;
++        };
++        if pid == self_pid {
++            continue;
++        }
++        let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
++            Ok(stat) => stat,
++            // 进程刚退出 / 权限不足：读不到就不纳入本次计划，不据此判定「没有目标」。
++            Err(_) => continue,
++        };
++        let Some((_, ppid, starttime)) = parse_stat(&stat) else {
++            return Err(format!("无法解析 /proc/{pid}/stat"));
++        };
++        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
++        let (argv0, argv) = read_cmdline(pid);
++        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
++            .ok()
++            .map(|value| value.trim().to_string());
++        rows.push(ProcRow {
++            pid,
++            ppid,
++            starttime,
++            exe,
++            argv0,
++            argv,
++            comm,
++        });
++    }
++    Ok(rows)
++}
++
++/// 复核单个 pid 的当前行；进程已退出返回 `None`，stat 解析失败返回可读错误。
++pub(crate) fn recheck_row(pid: u32) -> Result<Option<ProcRow>, String> {
++    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
++        return Ok(None);
++    };
++    let Some((_, ppid, starttime)) = parse_stat(&stat) else {
++        return Err(format!("无法解析 /proc/{pid}/stat"));
++    };
++    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
++    let (argv0, argv) = read_cmdline(pid);
++    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
++        .ok()
++        .map(|value| value.trim().to_string());
++    Ok(Some(ProcRow {
++        pid,
++        ppid,
++        starttime,
++        exe,
++        argv0,
++        argv,
++        comm,
++    }))
++}
++
++/// 真实进程来源：每次都重新读 `/proc`，不缓存旧快照。
++struct RealSource;
++
++impl ProcSource for RealSource {
++    fn snapshot(&self, ctx: &IdentityCtx) -> Result<Vec<ProcRow>, String> {
++        collect_proc_rows(ctx.self_pid)
++    }
++
++    fn recheck(&self, pid: u32) -> Result<Option<ProcRow>, String> {
++        recheck_row(pid)
++    }
++}
++
++fn canonical_if_exists(path: &Path) -> Option<PathBuf> {
++    std::fs::canonicalize(path).ok().filter(|p| p.exists())
++}
++
++fn build_ctx(variant: WbVariant) -> Result<IdentityCtx, String> {
++    let ancestors = ancestor_chain().unwrap_or_default();
++    let mut target_paths = Vec::new();
++    if let Some(path) = canonical_if_exists(&variant.linux_app_path()) {
++        target_paths.push(path);
++    }
++    if let Some(manual) = config::manual_workbuddy_path(variant) {
++        if let Some(path) = canonical_if_exists(&manual) {
++            target_paths.push(path);
++        }
++    }
++    Ok(IdentityCtx {
++        variant,
++        self_pid: std::process::id(),
++        ancestors,
++        target_paths,
++    })
++}
++
++fn send_signal(pid: u32, kind: SignalKind) -> Result<(), String> {
++    let sig = match kind {
++        SignalKind::Term => "15",
++        SignalKind::Kill => "9",
++    };
++    match super::run_cmd_timeout("kill", &[sig, &pid.to_string()], 10) {
++        Some(out) if out.status.success() => Ok(()),
++        Some(out) => Err(format!(
++            "kill -{sig} PID {pid} 失败: {}",
++            String::from_utf8_lossy(&out.stderr).trim()
++        )),
++        None => Err(format!("kill -{sig} PID {pid} 超时")),
++    }
++}
++
++/// WorkBuddy 是否在运行（核实口径；Unknown 候选按「可能在运行」处理）。
++pub(crate) fn linux_is_running(variant: WbVariant) -> Result<bool, String> {
++    let ctx = build_ctx(variant)?;
++    let rows = collect_proc_rows(ctx.self_pid)?;
++    Ok(plan_is_live(&plan(&rows, &ctx)))
++}
++
++/// 轮询等待 WorkBuddy 退出；探测失败保守按「仍在运行」处理，避免漏判后启动第二个实例。
++pub(crate) fn linux_wait_gone(variant: WbVariant, timeout_secs: f64) -> bool {
++    let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs);
++    loop {
++        match linux_is_running(variant) {
++            Ok(false) => return true,
++            Ok(true) => {}
++            Err(error) => eprintln!("[process] 等待退出时探测失败：{error}"),
++        }
++        if Instant::now() >= deadline {
++            return linux_is_running(variant).unwrap_or(true);
++        }
++        std::thread::sleep(Duration::from_millis(500));
++    }
++}
++
++/// 关闭 WorkBuddy：已核实目标逐个复核后优雅退出 → 超时强杀 → 确认消失。
++pub(crate) fn linux_close_workbuddy(variant: WbVariant, timeout_secs: i64) -> Result<(), String> {
++    let ctx = build_ctx(variant)?;
++    let outcome = close_verified(
++        &RealSource,
++        &ctx,
++        timeout_secs,
++        &mut send_signal,
++        &mut std::thread::sleep,
++    );
++
++    match outcome {
++        Ok(outcome) if outcome.leftover.is_empty() => {
++            error_log::record(
++                "backend",
++                "关闭 WorkBuddy（Linux）",
++                &format!(
++                    "variant={}；已关闭 {} 个进程；未残留已核实目标",
++                    variant.as_str(),
++                    outcome.closed
++                ),
++            );
++            Ok(())
++        }
++        Ok(outcome) => {
++            let pids = outcome
++                .leftover
++                .iter()
++                .map(|TargetRef { pid, .. }| pid.to_string())
++                .collect::<Vec<String>>()
++                .join(", ");
++            let message = format!(
++                "WorkBuddy 进程无法关闭（残留 PID: {pids}）。请手动结束这些进程，处理完可重试。"
++            );
++            error_log::record("backend", "关闭 WorkBuddy 超时（Linux）", &message);
++            Err(message)
++        }
++        Err(error) => {
++            error_log::record(
++                "backend",
++                "关闭 WorkBuddy 被拒绝（Linux，身份无法确认）",
++                &format!("variant={}；{error}", variant.as_str()),
++            );
++            Err(error)
++        }
++    }
++}
+diff --git a/crates/wb-shift-core/src/modules/process/mod.rs b/crates/wb-shift-core/src/modules/process/mod.rs
+index 5deeb492..6b068218 100644
+--- a/crates/wb-shift-core/src/modules/process/mod.rs
++++ b/crates/wb-shift-core/src/modules/process/mod.rs
+@@ -33,6 +33,16 @@ use std::io::Read;
+ 
+ #[cfg(target_os = "macos")]
+ mod macos;
++// Linux 身份核实：纯决策在 `linux_proc`（跨平台单测），/proc 适配在 `linux_proc_io`。
++mod linux_proc;
++#[cfg(not(any(target_os = "macos", target_os = "windows")))]
++mod linux_proc_io;
++// Linux `/proc` 采集与单行复核：CodeBuddy CLI 关闭路径共用同一份读取口径。
++#[cfg(not(any(target_os = "macos", target_os = "windows")))]
++pub(crate) use self::linux_proc_io::{ancestor_chain, collect_proc_rows, recheck_row};
++// 纯决策类型跨模块复用：CLI 关闭路径与 WorkBuddy 路径共用同一份身份核实口径。
++pub(crate) use self::linux_proc::{ProcRow, TargetRef};
++pub(crate) use self::windows::{host_name_stem, is_host_process_name};
+ // Win32 窗口消息关闭助手（`SC_CLOSE`）：只在 Windows 编译，非 Windows 上没有 FFI 面。
+ #[cfg(target_os = "windows")]
+ mod win_close;
+@@ -408,24 +418,34 @@ pub fn is_workbuddy_running(variant: WbVariant) -> bool {
+     }
+     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+     {
+-        let pattern = variant.linux_process_pattern();
+-        match cmd_builder("pgrep").args(["-f", pattern]).output() {
+-            Ok(out) => out.status.success() && !out.stdout.is_empty(),
+-            Err(_) => false,
++        match linux_proc_io::linux_is_running(variant) {
++            // 探测失败保守按「在运行」处理：宁可多等，也不漏判后启动第二个实例。
++            Ok(live) => live,
++            Err(error) => {
++                eprintln!("[process] 运行状态探测失败：{error}");
++                true
++            }
+         }
+     }
+ }
+ 
+ /// 轮询等待 WorkBuddy 进程全部退出，返回是否已退出。对照 `_wait_process_gone`。
+ pub fn wait_process_gone(variant: WbVariant, timeout_secs: f64) -> bool {
+-    let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs);
+-    while Instant::now() < deadline {
+-        if !is_workbuddy_running(variant) {
+-            return true;
++    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
++    {
++        return linux_proc_io::linux_wait_gone(variant, timeout_secs);
++    }
++    #[cfg(any(target_os = "macos", target_os = "windows"))]
++    {
++        let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs);
++        while Instant::now() < deadline {
++            if !is_workbuddy_running(variant) {
++                return true;
++            }
++            std::thread::sleep(Duration::from_millis(500));
+         }
+-        std::thread::sleep(Duration::from_millis(500));
++        !is_workbuddy_running(variant)
+     }
+-    !is_workbuddy_running(variant)
+ }
+ 
+ /// 关闭 WorkBuddy：优雅退出 → 超时后强杀 → 确认进程消失。对照 `close_workbuddy`。
+@@ -440,19 +460,7 @@ pub fn close_workbuddy(variant: WbVariant, timeout_secs: i64) -> Result<(), Stri
+     }
+     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+     {
+-        if !is_workbuddy_running(variant) {
+-            return Ok(());
+-        }
+-        let pattern = variant.linux_process_pattern();
+-        let _ = run_cmd_timeout("pkill", &["-15", "-f", pattern], 10);
+-        if wait_process_gone(variant, (timeout_secs.min(5)) as f64) {
+-            return Ok(());
+-        }
+-        let _ = run_cmd_timeout("pkill", &["-9", "-f", pattern], 10);
+-        if wait_process_gone(variant, timeout_secs as f64) {
+-            return Ok(());
+-        }
+-        Err("WorkBuddy 进程无法关闭，请手动结束 workbuddy 进程".to_string())
++        linux_proc_io::linux_close_workbuddy(variant, timeout_secs)
+     }
+ }
+ 
+diff --git a/crates/wb-shift-core/src/modules/process/windows/mod.rs b/crates/wb-shift-core/src/modules/process/windows/mod.rs
+index 21065831..8085bafb 100644
+--- a/crates/wb-shift-core/src/modules/process/windows/mod.rs
++++ b/crates/wb-shift-core/src/modules/process/windows/mod.rs
+@@ -30,8 +30,8 @@ pub(crate) use parsing::{parse_windows_display_icon, parse_windows_process_rows}
+ // 关进程前的自我保护（判定 + 拒绝文案 + 日志）：判定是纯函数与平台无关，
+ // 只有真正起 PowerShell / 问 Win32 的部分带 Windows cfg。
+ pub(crate) use self_guard::{
+-    in_host_tree_message, in_target_tree_message, product_name, unknown_ancestors_message,
+-    SelfTreeRisk,
++    host_name_stem, in_host_tree_message, in_target_tree_message, is_host_process_name,
++    product_name, unknown_ancestors_message, SelfTreeRisk,
+ };
+ #[cfg(target_os = "windows")]
+ pub(crate) use self_guard::{
+diff --git a/crates/wb-shift-core/src/modules/variant.rs b/crates/wb-shift-core/src/modules/variant.rs
+index 3f879606..087ae6b0 100644
+--- a/crates/wb-shift-core/src/modules/variant.rs
++++ b/crates/wb-shift-core/src/modules/variant.rs
+@@ -407,6 +407,9 @@ impl WbVariant {
+     }
+ 
+     /// Linux 进程查询模式。
++    ///
++    /// 仅保留给历史调用方；新的进程识别一律不用整条命令行子串匹配（issue #82），
++    /// 精确身份判定见 [`Self::linux_process_exe_name`] 与 `process::linux_proc`。
+     pub fn linux_process_pattern(self) -> &'static str {
+         match self {
+             Self::Cn => "workbuddy",
+@@ -414,6 +417,17 @@ impl WbVariant {
+         }
+     }
+ 
++    /// Linux 目标进程的**可执行文件名**（精确等值匹配，不做命令行子串匹配）。
++    ///
++    /// 判定基准是 `/proc/<pid>/exe` 的真实路径文件名；`workbuddy` 不得命中
++    /// `workbuddy-ai`，反之亦然（精确等值天然隔离两个档位）。
++    pub fn linux_process_exe_name(self) -> &'static str {
++        match self {
++            Self::Cn => "workbuddy",
++            Self::Ai => "workbuddy-ai",
++        }
++    }
++
+     // -----------------------------------------------------------------------
+     // 能力声明
+     // -----------------------------------------------------------------------
+diff --git a/crates/wb-shift-server/src/cli/mod.rs b/crates/wb-shift-server/src/cli/mod.rs
+index b5ba39dd..30977e66 100644
+--- a/crates/wb-shift-server/src/cli/mod.rs
++++ b/crates/wb-shift-server/src/cli/mod.rs
+@@ -9,7 +9,7 @@
+ //! - 字段一律经 [`account::account_meta`] 或显式白名单读取，
+ //!   **禁止**出现 `access_token` / `refresh_token` / `auth_raw`。
+ //! - 退出码见 [`EXIT_OK`] / [`EXIT_NOT_FOUND`] / [`EXIT_USAGE`] / [`EXIT_REFUSED`] /
+-//!   [`EXIT_FATAL`]。
++//!   [`EXIT_REFUSED_SELF`] / [`EXIT_FATAL`]。
+ //!
+ //! 子命令分布：`accounts` / `limits` / `status` 与共享 helper 在本文件，
+ //! 网络查询在 [`credits`]，只读排查在 [`inspect`]，切号在 [`switch`]。
+@@ -44,6 +44,9 @@ pub(crate) const EXIT_USAGE: i32 = 2;
+ pub(crate) const EXIT_REFUSED: i32 = 3;
+ /// 致命错误（账号库读不出 / 切号执行失败等）。
+ pub(crate) const EXIT_FATAL: i32 = 4;
++/// 自检拒绝：目标 CLI 进程在本工具祖先链 / 宿主树内，关闭会连带结束本工具。
++/// 与活跃会话的 [`EXIT_REFUSED`] 区分：这是安全闸门，不是任务忙。
++pub(crate) const EXIT_REFUSED_SELF: i32 = 5;
+ 
+ /// `credits` 实时查询的整体时间预算（秒）：验收要求 12 个账号 ≤ 8s。
+ pub(crate) const DEFAULT_CREDITS_TIMEOUT_SECS: u64 = 8;
+diff --git a/crates/wb-shift-server/src/cli/switch.rs b/crates/wb-shift-server/src/cli/switch.rs
+index 15095ec9..107fbda3 100644
+--- a/crates/wb-shift-server/src/cli/switch.rs
++++ b/crates/wb-shift-server/src/cli/switch.rs
+@@ -94,6 +94,16 @@ pub(crate) fn switch_command(options: &Options) -> i32 {
+     let running = codebuddy_cli::has_live_session(now);
+     let would_refuse = running && !force;
+ 
++    // 进程核实快照：与真实关闭同一套核实逻辑。心跳计数与会话注册表可能与进程核实
++    // 计数不一致，两个数都如实下发，由调用方比对。
++    let mut process_snapshot = codebuddy_cli::process_snapshot();
++    let snapshot_count = process_snapshot
++        .get("count")
++        .and_then(Value::as_i64)
++        .unwrap_or(0) as usize;
++    process_snapshot["heartbeatCount"] = json!(live.len());
++    process_snapshot["matchesHeartbeat"] = json!(snapshot_count == live.len());
++
+     if dry_run {
+         progress(&format!(
+             "[switch] dry-run：目标 {}，当前 CLI 会话 {} 个（不写入任何状态）",
+@@ -109,6 +119,7 @@ pub(crate) fn switch_command(options: &Options) -> i32 {
+                 "current": current_entry,
+                 "liveSessions": live,
+                 "willClose": live.len(),
++                "processSnapshot": process_snapshot,
+                 "running": running,
+                 "alreadyCurrent": already_current,
+                 "wouldRefuse": would_refuse,
+@@ -137,6 +148,7 @@ pub(crate) fn switch_command(options: &Options) -> i32 {
+                 "previous": current_entry,
+                 "liveSessions": live,
+                 "willClose": live.len(),
++                "processSnapshot": process_snapshot,
+                 "message": format!(
+                     "有 {count} 个 CodeBuddy CLI 会话在运行；等任务结束后再切，或加 --force（当前会话会中断且不自动重开）"
+                 ),
+@@ -184,6 +196,23 @@ pub(crate) fn switch_command(options: &Options) -> i32 {
+             EXIT_OK,
+         ),
+         Err(error) => {
++            // 安全闸门拒绝（目标在自身祖先链 / 宿主树内）：按「拒绝」而不是「失败」呈现，
++            // 退出码与活跃会话的 3 区分；凭据 / 会话 / state.json 未被改动。
++            if error.starts_with("拒绝关闭 CodeBuddy CLI：") {
++                return emit(
++                    &json!({
++                        "schemaVersion": SCHEMA_VERSION,
++                        "dryRun": false,
++                        "ok": false,
++                        "refused": "self-tree",
++                        "target": target_entry,
++                        "previous": current_entry,
++                        "processSnapshot": process_snapshot,
++                        "message": error,
++                    }),
++                    EXIT_REFUSED_SELF,
++                );
++            }
+             let code = if error.contains("账号不存在") {
+                 EXIT_NOT_FOUND
+             } else {

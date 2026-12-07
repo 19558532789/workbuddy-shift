@@ -1,0 +1,10 @@
+const t=(await (await fetch('http://127.0.0.1:9223/json')).json())[0];
+const ws=new WebSocket(t.webSocketDebuggerUrl);let id=0;
+const send=(m,p={})=>new Promise(res=>{const mid=++id;const h=e=>{const x=JSON.parse(e.data);if(x.id===mid){ws.removeEventListener('message',h);res(x);}};ws.addEventListener('message',h);ws.send(JSON.stringify({id:mid,method:m,params:p}));});
+await new Promise(r=>ws.addEventListener('open',r));
+const tabs=await send('Runtime.evaluate',{expression:`JSON.stringify(Array.from(document.querySelectorAll('[role="tab"]')).map((e,i)=>[i,e.textContent,e.getAttribute('data-state')]))`,returnByValue:true});
+console.log(tabs.result.result.value);
+await send('Runtime.evaluate',{expression:`(()=>{const t=Array.from(document.querySelectorAll('[role="tab"]')).find(e=>e.textContent.startsWith('会话资产')); if(!t)return 'no'; t.click(); return 'ok'})()`});
+await new Promise(r=>setTimeout(r,2000));
+const r=await send('Runtime.evaluate',{expression:`JSON.stringify({tabs:Array.from(document.querySelectorAll('[role="tab"]')).map(e=>[e.textContent,e.getAttribute('data-state')]),text:document.body.innerText.slice(-1200),rows:document.querySelectorAll('[data-session-id]').length})`,returnByValue:true});
+console.log(r.result.result.value);ws.close();

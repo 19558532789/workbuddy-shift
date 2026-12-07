@@ -1,0 +1,12 @@
+const t=(await (await fetch('http://127.0.0.1:9223/json')).json())[0];
+const ws=new WebSocket(t.webSocketDebuggerUrl);let id=0;
+const send=(m,p={})=>new Promise(res=>{const mid=++id;const h=e=>{const x=JSON.parse(e.data);if(x.id===mid){ws.removeEventListener('message',h);res(x);}};ws.addEventListener('message',h);ws.send(JSON.stringify({id:mid,method:m,params:p}));});
+await new Promise(r=>ws.addEventListener('open',r));
+const q=async e=>(await send('Runtime.evaluate',{expression:e,returnByValue:true})).result.result.value;
+await send('Runtime.evaluate',{expression:`location.hash='#/storage'`});await new Promise(r=>setTimeout(r,1500));
+const rect=JSON.parse(await q(`(()=>{const t=Array.from(document.querySelectorAll('[role="tab"]')).find(e=>e.textContent.startsWith('会话资产'));const b=t.getBoundingClientRect();return JSON.stringify({x:b.x+b.width/2,y:b.y+b.height/2})})()`));
+await send('Input.dispatchMouseEvent',{type:'mousePressed',x:rect.x,y:rect.y,button:'left',clickCount:1});
+await send('Input.dispatchMouseEvent',{type:'mouseReleased',x:rect.x,y:rect.y,button:'left',clickCount:1});
+await new Promise(r=>setTimeout(r,1200));
+console.log(await q(`JSON.stringify({details:[...document.querySelectorAll('details')].slice(0,3).map(d=>[d.open,d.querySelector('summary')?.textContent,d.querySelector('summary')?.title]),scrolls:[document.querySelector('main').clientWidth,document.querySelector('main').scrollWidth],summaryOutline:[...document.querySelectorAll('summary')].slice(0,2).map(s=>getComputedStyle(s).outlineStyle)})`));
+ws.close();

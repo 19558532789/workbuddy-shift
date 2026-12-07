@@ -1,0 +1,11 @@
+import fs from 'fs';
+const target=(await (await fetch('http://127.0.0.1:9223/json')).json())[0];const ws=new WebSocket(target.webSocketDebuggerUrl);let id=0;
+const send=(m,p={})=>new Promise(res=>{const mid=++id;const h=e=>{const x=JSON.parse(e.data);if(x.id===mid){ws.removeEventListener('message',h);res(x);}};ws.addEventListener('message',h);ws.send(JSON.stringify({id:mid,method:m,params:p}));});
+await new Promise(r=>ws.addEventListener('open',r));const q=async e=>(await send('Runtime.evaluate',{expression:e,returnByValue:true})).result.result.value;
+await send('Emulation.setDeviceMetricsOverride',{width:1920,height:1080,deviceScaleFactor:1,mobile:false});await new Promise(r=>setTimeout(r,400));
+await send('Runtime.evaluate',{expression:`(()=>{const d=[...document.querySelectorAll('details')].find(d=>d.getBoundingClientRect().width>100&&d.getBoundingClientRect().top>300); if(!d)return 'none'; d.scrollIntoView({block:'center'}); d.querySelector('summary').focus(); d.open=true; return d.querySelector('summary').title})()`,returnByValue:true});
+await new Promise(r=>setTimeout(r,400));
+console.log(await q(`JSON.stringify({open:[...document.querySelectorAll('details')].filter(d=>d.open).map(d=>d.querySelector('summary').title),shadow:getComputedStyle([...document.querySelectorAll('details')].find(d=>d.open).querySelector('summary')).boxShadow})`));
+const r=await send('Page.captureScreenshot',{format:'png',captureBeyondViewport:false,fromSurface:true});
+fs.writeFileSync('D:/workbuddy-shift/delivery/qa-2026-12-08/item3-storage-ui/path-expanded-1920.png',Buffer.from(r.result.data,'base64'));
+await send('Emulation.clearDeviceMetricsOverride');ws.close();

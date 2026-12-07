@@ -1,0 +1,26 @@
+{
+  "history": [
+    {
+      "at": 1796682482646,
+      "backupRoot": "/home/user/wb-item5/home/.workbuddy-shift/backups/settings",
+      "counts": {
+        "failed": 0,
+        "skipped": 1,
+        "synced": 0,
+        "unchanged": 0
+      },
+      "reason": "缺少源账号或目标账号 uid",
+      "source": {
+        "directory": null,
+        "label": null,
+        "uid": ""
+      },
+      "status": "skipped",
+      "targetUid": "100002",
+      "targets": [],
+      "trigger": "auto",
+      "variant": "cn"
+    }
+  ],
+  "version": 2
+}
