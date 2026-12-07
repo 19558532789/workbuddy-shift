@@ -943,7 +943,7 @@ fn divergence_section_lists_each_group_on_one_line() {
                     group: "9c8b7a65…".to_string(),
                     members: 4,
                     common_lines: None,
-                    branch_extra: vec![2],
+                    branch_extra: Vec::new(),
                     verdict: "diverge".to_string(),
                 },
             ],
@@ -957,11 +957,11 @@ fn divergence_section_lists_each_group_on_one_line() {
         "分歧组那一行的形状不对：\n{report}"
     );
     assert!(
-        report.contains("9c8b7a65… · 成员 4 · 共同 无法确认 · 分支多 +2 条 · 判定 diverge"),
-        "读不出共同条数时应写「无法确认」：\n{report}"
+        report.contains("9c8b7a65… · 成员 4 · 无可确认的共同旧版 · 判定 diverge"),
+        "普通分歧也应在摘要中逐组列出：\n{report}"
     );
     assert!(
-        report.contains("另有 2 个分歧组超出展开上限（20 个）"),
+        report.contains("另有 2 个候选组未检查"),
         "超出上限的组必须计数而不是静默丢弃：\n{report}"
     );
     std::fs::remove_dir_all(&dir).ok();
@@ -986,9 +986,9 @@ fn divergence_section_says_none_without_omitting_title() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// R14 / #75：只有真正判定分歧的组才有这一行；普通组的详情载荷没有 `divergence` 键。
+/// 普通分歧和独立分支都应进入摘要。
 #[test]
-fn divergence_row_requires_a_divergence_payload() {
+fn divergence_row_uses_summary_status_without_requiring_branches() {
     let plain = json!({
         "groupId": "3f2a1b9c-1111-2222-3333-444455556666",
         "summaryStatus": "latest",
@@ -996,8 +996,14 @@ fn divergence_row_requires_a_divergence_payload() {
     });
     assert!(
         facts::divergence_row("3f2a1b9c-1111-2222-3333-444455556666", 3, &plain).is_none(),
-        "没有 divergence 键的组不该产出一行"
+        "内容一致的组不该产出一行"
     );
+    let simple = json!({ "summaryStatus": "diverge" });
+    let row = facts::divergence_row("3f2a1b9c-1111-2222-3333-444455556666", 2, &simple)
+        .expect("两个成员的普通分歧应产出一行");
+    assert_eq!(row.members, 2);
+    assert_eq!(row.common_lines, None);
+    assert!(row.branch_extra.is_empty());
 
     let divergent = json!({
         "groupId": "3f2a1b9c-1111-2222-3333-444455556666",

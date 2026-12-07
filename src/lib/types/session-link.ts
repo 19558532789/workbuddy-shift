@@ -46,6 +46,7 @@ export interface Session {
   projectKey?: string;
   /** 项目路径（由 `projectKey` 反解，解码不出来为空串）；仅 JetBrains 返回。 */
   projectPath?: string;
+  projectId?: string;
 }
 
 /** 关联组成员（不含正文）：`state` 为 active 时才算该账号的有效成员。 */

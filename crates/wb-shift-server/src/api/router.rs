@@ -100,6 +100,19 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/sessions/account", get(api_account_sessions))
         .route("/api/sessions/copy", post(api_copy_sessions))
         .route("/api/sessions/copy-cross", post(api_copy_sessions_cross))
+        .route("/api/workbuddy-projects", get(api_list_workbuddy_projects))
+        .route(
+            "/api/workbuddy-projects/switch",
+            get(api_list_switch_workbuddy_projects),
+        )
+        .route(
+            "/api/workbuddy-projects/preview",
+            post(api_preview_workbuddy_project),
+        )
+        .route(
+            "/api/workbuddy-projects/apply",
+            post(api_apply_workbuddy_project),
+        )
         .route("/api/sessions/copy-preview", post(api_session_copy_preview))
         .route(
             "/api/session-links/preview",

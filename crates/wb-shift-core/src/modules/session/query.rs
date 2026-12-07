@@ -341,6 +341,16 @@ fn list_sessions_with_conn(conn: &Connection, paths: &SessionPaths, uid: &str) -
         "0"
     };
     let with_space = spaces_join_supported(conn);
+    let project_expr = if column_exists(conn, "sessions", "project_id") {
+        "s.project_id"
+    } else {
+        "NULL"
+    };
+    let transport_expr = if project_expr != "NULL" && column_exists(conn, "sessions", "transport") {
+        "s.transport"
+    } else {
+        "NULL"
+    };
     let (space_columns, space_join) = if with_space {
         (
             ", s.space_id, sp.name",
@@ -352,7 +362,7 @@ fn list_sessions_with_conn(conn: &Connection, paths: &SessionPaths, uid: &str) -
     };
     let sql = format!(
         "SELECT s.id, s.cwd, s.title, {custom_expr}, s.updated_at, {playground_expr}\
-         {space_columns} FROM sessions s{space_join} \
+         {space_columns}, {project_expr}, {transport_expr} FROM sessions s{space_join} \
          WHERE s.user_id = ?1 AND s.deleted_at IS NULL ORDER BY s.updated_at DESC"
     );
     let mut stmt = match conn.prepare(&sql) {
@@ -369,6 +379,8 @@ fn list_sessions_with_conn(conn: &Connection, paths: &SessionPaths, uid: &str) -
             row.get::<_, Option<i64>>(5)?,
             row.get::<_, Option<String>>(6)?,
             row.get::<_, Option<String>>(7)?,
+            row.get::<_, Option<String>>(8)?,
+            row.get::<_, Option<String>>(9)?,
         ))
     });
 
@@ -378,8 +390,18 @@ fn list_sessions_with_conn(conn: &Connection, paths: &SessionPaths, uid: &str) -
     let present = project_session_ids(paths);
     if let Ok(iter) = rows {
         for r in iter.flatten() {
-            let (cid, cwd, title, custom_title, updated_at, is_playground, space_id, space_name) =
-                r;
+            let (
+                cid,
+                cwd,
+                title,
+                custom_title,
+                updated_at,
+                is_playground,
+                space_id,
+                space_name,
+                project_id,
+                project_transport,
+            ) = r;
             let cid = cid.unwrap_or_default();
             let cwd = cwd.unwrap_or_default();
             if is_claw_workspace(&cwd) {
@@ -393,6 +415,12 @@ fn list_sessions_with_conn(conn: &Connection, paths: &SessionPaths, uid: &str) -
                 "hasHistory": present.contains(&cid),
                 "isPlayground": is_playground.unwrap_or(0) != 0,
             });
+            if let Some(project_id) = nonempty_text(project_id).filter(|id| id != "-1") {
+                item["projectId"] = json!(project_id);
+                if let Some(project_transport) = project_transport {
+                    item["projectTransport"] = json!(project_transport);
+                }
+            }
             // 只有真的 JOIN 过 `spaces` 才下发空间字段：老库（无 `spaces` 表 / 无
             // `space_id` 列）保持原返回形状，前端据此回退到按 cwd 分组。
             if with_space {

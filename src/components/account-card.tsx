@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useSharedNow } from "@/lib/use-shared-clock";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { displayName } from "@/lib/account-display";
@@ -27,34 +27,22 @@ export function AccountCard(props: AccountCardProps) {
     vscodeExtActive,
     workbuddyActive,
   } = props;
-  const [now, setNow] = useState(() => Date.now());
   /**
    * 限额图标与标记图标都要随时间自动消失，所以本地每秒走一次时钟：
    * - 限额：官方恢复时刻到了就消失（AC3）；
    * - 标记（R5-04）：`expiresAt` 到了就隐藏，「剩 32 分钟」也要自己走。
-   * 只在确实需要倒计时时才开定时器，普通卡片不引入额外开销。
+   *
+   * 「最近切换」（issue #184）与保活倒计时是分钟粒度，走 60 秒桶。
+   * 两种间隔都由 `useSharedNow` 共享：1000 张卡最多两个定时器，而不是每卡 1-3 个。
+   * 只订阅真正需要的桶；普通卡片（无限额、无标记、无切号、无保活）不订阅。
    */
   const markExpiresAt = account.mark?.expiresAt ?? null;
-  useEffect(() => {
-    if (!rateLimits?.length && markExpiresAt === null) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, [rateLimits, markExpiresAt]);
-  /**
-   * 「最近切换」徽标（issue #184）按分钟粒度展示（`3 小时前`），单独一个 60s 时钟：
-   * 复用上面那个 1s 倒计时会让所有切过的账号每秒重渲染，没必要。
-   */
+  const needsFastClock = Boolean(rateLimits?.length) || markExpiresAt !== null;
   const lastUsedAt = account.lastUsedAt ?? null;
-  useEffect(() => {
-    if (lastUsedAt === null) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
-    return () => window.clearInterval(timer);
-  }, [lastUsedAt]);
-  useEffect(() => {
-    if (!keepaliveConfig || keepaliveConfig.keepalive_days <= 0 || account.needsRelogin) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
-    return () => window.clearInterval(timer);
-  }, [account.needsRelogin, keepaliveConfig]);
+  const needsSlowClock =
+    lastUsedAt !== null ||
+    Boolean(keepaliveConfig && keepaliveConfig.keepalive_days > 0 && !account.needsRelogin);
+  const now = useSharedNow(needsFastClock ? 1_000 : needsSlowClock ? 60_000 : null);
   const name = displayName(account);
   const avatarClass = avatarTone(name);
   const activeProductCount = [workbuddyActive, codebuddyCliActive, codebuddyCnIdeActive, vscodeExtActive, jetbrainsActive].filter(Boolean).length;

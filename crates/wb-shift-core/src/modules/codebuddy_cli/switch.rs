@@ -1,17 +1,23 @@
 //! 切换与安装：CLI 进程识别/关闭、安装 helper、切换账号与写 state 顺序。
 
 use super::helper::*;
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+use super::linux_proc::{plan_cli, CliCtx};
 use super::settings::*;
 use super::state::*;
 use super::*;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 
 /// 只认 CodeBuddy CLI / prewarm 的包路径，排除 IDE（`.app` / `Programs\CodeBuddy`）
 /// 和本工具。禁止用 `codebuddy` 单字去匹配。
 ///
-/// 只在 macOS 的 `list_codebuddy_cli_pids` 与 Linux 的 `/proc` 扫描路径里使用 ——
-/// Windows 走 PowerShell 查询，不需要它。Windows 的非测试构建会因此报 dead_code，
-/// 而 CI 的 setup-rust-toolchain 默认带 `-D warnings`，故显式放行（保留测试可用）。
-#[cfg_attr(all(target_os = "windows", not(test)), allow(dead_code))]
+/// 仅 macOS 运行路径与单元测试使用；Windows 走 PowerShell 查询，Linux 走
+/// [`super::linux_proc`] 的独立 token 判定。Windows / Linux 的非测试构建
+/// 会报 dead_code，CI 带 `-D warnings`，故按平台收窄放行（保留测试可用）。
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(super) fn is_codebuddy_cli_process_args(args: &str) -> bool {
     let lower = args.to_ascii_lowercase();
     // 自排除：命令行含本工具产物名（`workbuddy-shift` 子串已涵盖
@@ -51,6 +57,9 @@ pub(super) fn current_cli_variant(accounts: &[Value], state: &Value) -> Option<W
     accounts.get(active.0).map(WbVariant::from_account)
 }
 
+/// 仅 macOS / Windows 运行路径调用；Linux 关闭编排走 [`super::linux_close`]，
+/// 本函数在 Linux 非测试构建下不被引用，按平台收窄放行 dead_code。
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub(super) fn list_codebuddy_cli_pids() -> Vec<u32> {
     let self_pid = std::process::id();
     #[cfg(target_os = "macos")]
@@ -89,35 +98,33 @@ pub(super) fn list_codebuddy_cli_pids() -> Vec<u32> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let mut pids = Vec::new();
-        let Ok(entries) = std::fs::read_dir("/proc") else {
-            return pids;
+        let Some(ancestors) = process::proc_ancestor_pids() else {
+            return Vec::new();
         };
-        for entry in entries.flatten() {
-            let pid: u32 = match entry.file_name().to_string_lossy().parse() {
-                Ok(pid) => pid,
-                Err(_) => continue,
-            };
-            if pid == self_pid {
-                continue;
-            }
-            let cmdline = match std::fs::read(format!("/proc/{pid}/cmdline")) {
-                Ok(bytes) if !bytes.is_empty() => {
-                    String::from_utf8_lossy(&bytes).replace('\0', " ")
-                }
-                _ => continue,
-            };
-            if is_codebuddy_cli_process_args(&cmdline) {
-                pids.push(pid);
-            }
-        }
-        pids
+        let ctx = CliCtx {
+            self_pid,
+            ancestors,
+        };
+        let Ok(rows) = process::collect_proc_rows(self_pid) else {
+            return Vec::new();
+        };
+        plan_cli(&rows, &ctx)
+            .targets
+            .into_iter()
+            .map(|target| target.pid)
+            .collect()
     }
 }
 
-pub(super) fn terminate_codebuddy_cli_pids(pids: &[u32]) {
+/// 关闭已列出的 CLI 进程，返回最终残留（复核通过、仍在运行）的 PID。
+///
+/// 关闭计数只按「列出数 − 残留数」算，不把列出数当成实际关闭数。
+/// 仅 macOS / Windows 运行路径调用；Linux 关闭编排走 [`super::linux_close`]，
+/// 本函数在 Linux 非测试构建下不被引用，按平台收窄放行 dead_code。
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+pub(super) fn terminate_codebuddy_cli_pids(pids: &[u32]) -> Vec<u32> {
     if pids.is_empty() {
-        return;
+        return Vec::new();
     }
     #[cfg(target_os = "macos")]
     {
@@ -131,19 +138,22 @@ pub(super) fn terminate_codebuddy_cli_pids(pids: &[u32]) {
             std::thread::sleep(Duration::from_millis(200));
         }
         process::kill_macos_pids(pids);
+        // macOS 没有可靠的 /proc 复核口径：残留探测沿用模式匹配，本轮不扩大范围。
+        Vec::new()
     }
     #[cfg(target_os = "windows")]
     {
         // **必须在任何破坏性动作之前**：本工具若从 CodeBuddy 的终端启动，目标就在我们的
         // 祖先链上；它退出会关掉控制台/ConPTY 会话，把本工具一起收走（用不用 `/T` 都一样）。
-        // 关闭不阻断切换，所以这里记录原因并跳过关闭，而不是把整次切换判失败。
+        // 关闭不阻断切换，所以这里记录原因并跳过关闭，而不是把整次切换判失败；跳过视作
+        // 全部残留（关闭数 0）。
         let guard = process::inspect_self(pids);
         match &guard.risk {
             process::SelfTreeRisk::InTargetTree { target_pid } => {
                 let message = process::in_target_tree_message("CodeBuddy CLI", *target_pid);
                 crate::modules::error_log::record("backend", "跳过关闭 CodeBuddy CLI", &message);
                 eprintln!("[codebuddy-cli] close skipped: {message}");
-                return;
+                return pids.to_vec();
             }
             process::SelfTreeRisk::InHostTree {
                 host_pid,
@@ -152,13 +162,13 @@ pub(super) fn terminate_codebuddy_cli_pids(pids: &[u32]) {
                 let message = process::in_host_tree_message("CodeBuddy CLI", host_name, *host_pid);
                 crate::modules::error_log::record("backend", "跳过关闭 CodeBuddy CLI", &message);
                 eprintln!("[codebuddy-cli] close skipped: {message}");
-                return;
+                return pids.to_vec();
             }
             process::SelfTreeRisk::Unknown { reason } => {
                 let message = process::unknown_ancestors_message("CodeBuddy CLI", reason);
                 crate::modules::error_log::record("backend", "跳过关闭 CodeBuddy CLI", &message);
                 eprintln!("[codebuddy-cli] close skipped: {message}");
-                return;
+                return pids.to_vec();
             }
             process::SelfTreeRisk::Clear => {}
         }
@@ -193,43 +203,72 @@ pub(super) fn terminate_codebuddy_cli_pids(pids: &[u32]) {
             crate::modules::error_log::record("backend", "关闭 CodeBuddy CLI 超时", &message);
             eprintln!("[codebuddy-cli] close timeout: {message}");
         }
+        leftover
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let term: Vec<String> = std::iter::once("-15".to_string())
-            .chain(pids.iter().map(u32::to_string))
-            .collect();
-        let args: Vec<&str> = term.iter().map(String::as_str).collect();
-        let _ = process::run_cmd_timeout("kill", &args, 10);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let alive: Vec<u32> = pids
-                .iter()
-                .copied()
-                .filter(|pid| Path::new(&format!("/proc/{pid}")).exists())
-                .collect();
-            if alive.is_empty() || Instant::now() >= deadline {
-                if !alive.is_empty() {
-                    let kill: Vec<String> = std::iter::once("-9".to_string())
-                        .chain(alive.iter().map(u32::to_string))
-                        .collect();
-                    let args: Vec<&str> = kill.iter().map(String::as_str).collect();
-                    let _ = process::run_cmd_timeout("kill", &args, 10);
-                }
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(200));
+        // Linux 走 [`linux_close_cli`] 的核实关闭编排，不经过本函数。
+        Vec::new()
+    }
+}
+
+/// 关闭结果：拒绝时零信号、零状态写入（注入测试用）。
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+pub(super) enum CloseOutcome {
+    /// 没有发现需要关闭的 CLI 进程。
+    None,
+    /// 实际成功终止 `usize` 个进程。
+    Closed(usize),
+    /// 自检拒绝（祖先链 / 宿主树 / 身份无法核实），未发任何信号、未改状态。
+    Refused(String),
+}
+
+pub(super) fn close_running_codebuddy_cli() -> CloseOutcome {
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        super::linux_close::close_cli()
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let pids = list_codebuddy_cli_pids();
+        if pids.is_empty() {
+            return CloseOutcome::None;
+        }
+        let leftover = terminate_codebuddy_cli_pids(&pids);
+        let closed = pids.len().saturating_sub(leftover.len());
+        if closed == 0 {
+            CloseOutcome::None
+        } else {
+            CloseOutcome::Closed(closed)
         }
     }
 }
 
-pub(super) fn close_running_codebuddy_cli() -> (bool, usize) {
-    let pids = list_codebuddy_cli_pids();
-    if pids.is_empty() {
-        return (false, 0);
+/// 进程核实快照（dry-run 展示用）：与真实关闭走同一套核实逻辑。
+///
+/// 字段：`count` / `pids` / `processes`（pid + 脱敏身份名）/ `selfTree`
+/// （`clear` = 不在祖先/宿主树；`refused` = 命中祖先或宿主；`unknown` = 探测失败；
+/// `unsupported` = 当前平台未接入核实口径）。不含完整路径与命令行原文。
+pub fn process_snapshot() -> Value {
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        super::linux_close::snapshot()
     }
-    terminate_codebuddy_cli_pids(&pids);
-    (true, pids.len())
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let pids = list_codebuddy_cli_pids();
+        let processes = pids
+            .iter()
+            .map(|pid| json!({ "pid": pid, "identity": "codebuddy-cli" }))
+            .collect::<Vec<_>>();
+        json!({
+            "count": pids.len(),
+            "pids": pids,
+            "processes": processes,
+            "selfTree": "unsupported",
+            "note": "当前平台未接入进程身份核实，计数来自命令行匹配",
+        })
+    }
 }
 
 /// 切换结果文案（唯一构造点）：**始终**说明是否关闭了正在运行的 CLI。
@@ -283,21 +322,29 @@ pub(super) fn close_then_write_state<F>(
     close: F,
 ) -> Result<(bool, usize), String>
 where
-    F: FnOnce() -> (bool, usize),
+    F: FnOnce() -> CloseOutcome,
 {
-    let (closed, closed_count) = close();
-    atomic_write(state_file, content)
-        .map(|_| (closed, closed_count))
-        .map_err(|_| {
-            after_close_error(
-                if cfg!(windows) {
-                    auth_config_error("状态阶段", "无法写入所选 CLI 账号状态，请检查文件权限")
-                } else {
-                    helper_validation_error("状态阶段", "无法写入所选账号状态，请检查文件权限")
-                },
-                closed_count,
-            )
-        })
+    match close() {
+        // 自检拒绝：零信号、零状态写入，直接把拒绝文案交回调用方。
+        CloseOutcome::Refused(message) => Err(message),
+        CloseOutcome::None => atomic_write(state_file, content)
+            .map(|_| (false, 0))
+            .map_err(|_| {
+                helper_validation_error("状态阶段", "无法写入所选账号状态，请检查文件权限")
+            }),
+        CloseOutcome::Closed(closed_count) => atomic_write(state_file, content)
+            .map(|_| (true, closed_count))
+            .map_err(|_| {
+                after_close_error(
+                    if cfg!(windows) {
+                        auth_config_error("状态阶段", "无法写入所选 CLI 账号状态，请检查文件权限")
+                    } else {
+                        helper_validation_error("状态阶段", "无法写入所选账号状态，请检查文件权限")
+                    },
+                    closed_count,
+                )
+            }),
+    }
 }
 
 /// Windows 写入 settings env 认证；其他平台安装/升级项目提供的 helper。

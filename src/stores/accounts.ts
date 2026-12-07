@@ -244,15 +244,24 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
   async fetchAll() {
     const variant = get().variant;
     set({ loading: true, error: null });
+    // 账号库与客户端状态互不依赖：状态探测在 Windows 上会起 tasklist，偶尔要十几秒；
+    // 绑在同一个 Promise.all 里会让卡片一直空着（issue #80）。先让账号库落地，
+    // 状态晚到只更新页头，不阻塞列表。
+    const statusRun = fetchStatus(variant);
     try {
-      const [status, { accounts }] = await Promise.all([fetchStatus(variant), api.getAccounts()]);
+      const { accounts } = await api.getAccounts();
       // 迟到结果不得覆盖已切换档位的状态。
-      if (get().variant !== variant) return;
-      set({ status, accounts, loading: false });
+      if (get().variant === variant) set({ accounts, loading: false });
     } catch (e) {
-      if (get().variant !== variant) return;
-      set({ error: api.asError(e), loading: false });
+      if (get().variant === variant) set({ error: api.asError(e), loading: false });
     }
+    await statusRun
+      .then((status) => {
+        if (get().variant === variant) set({ status });
+      })
+      .catch(() => {
+        // 状态探测失败保留上一份页头状态，账号列表已经展示出来，不把整页拖进错误态。
+      });
   },
 
   async refreshStatus(signal) {

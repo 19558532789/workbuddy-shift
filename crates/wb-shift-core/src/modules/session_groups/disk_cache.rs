@@ -25,8 +25,8 @@ use crate::modules::session::SessionPaths;
 use crate::modules::session_link::{member_variant, LinkGroup, LinkMember};
 use crate::modules::variant::WbVariant;
 
-/// 缓存格式版本：载荷形状或指纹口径变化时必须 +1，旧目录整体失效。
-const CACHE_VERSION: u32 = 1;
+/// 载荷、指纹或内容判定规则变化时递增，旧缓存条目失效。
+const CACHE_VERSION: u32 = 2;
 /// 目录总字节上限（需求：≤200MB）。
 const MAX_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
 /// 单条目上限：超过就不写（列表载荷正常只有几百 KB 到几 MB）。

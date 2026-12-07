@@ -126,11 +126,27 @@ impl Usage {
 }
 
 /// 统计一个路径（文件或目录）的用量；不跟随符号链接，读不到的子项按 0 计。
+///
+/// 根路径必须单独取一次无跟随元数据（调用方给的是路径，不知道类型）；目录内**不再**
+/// 按子项完整路径 `symlink_metadata`，而是复用 `read_dir` 返回的 `DirEntry::metadata`
+/// （Windows 上直接来自目录枚举句柄，不额外开文件）。这是 issue #82 之外另一条
+// P0：19 万文件时逐路径 stat 在 Defender 实时防护下可达分钟级，DirEntry 元数据是同一次
+// 枚举的一部分。
 pub fn usage_of(path: &Path) -> Usage {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return Usage::default();
     };
-    if is_link(&meta) {
+    usage_of_meta(path, &meta)
+}
+
+/// 已取得根元数据时的用量统计（`sessions::entry` 需要同一次元数据同时给出 mtime）。
+///
+/// 目录内逐项调用 `DirEntry::metadata()`：它在 Windows 上复用 `read_dir` 的目录句柄，
+/// 且**不跟随** symlink / junction / 其它 reparse point（与 `is_link` 的判定配套）。
+/// 条目在遍历期间被删除或不可读时返回 `Err`，按 0 计——与改造前 `symlink_metadata`
+/// 失败即跳过同口径。
+pub(super) fn usage_of_meta(path: &Path, meta: &std::fs::Metadata) -> Usage {
+    if is_link(meta) {
         return Usage::default();
     }
     if meta.is_file() {
@@ -139,14 +155,43 @@ pub fn usage_of(path: &Path) -> Usage {
             files: 1,
         };
     }
+    if !meta.is_dir() {
+        return Usage::default();
+    }
     let mut usage = Usage::default();
     let Ok(entries) = std::fs::read_dir(path) else {
         return usage;
     };
     for entry in entries.flatten() {
-        usage.add(usage_of(&entry.path()));
+        let Ok(child) = entry.metadata() else {
+            continue;
+        };
+        if is_link(&child) {
+            continue;
+        }
+        if child.is_file() {
+            usage.add(Usage {
+                bytes: child.len(),
+                files: 1,
+            });
+        } else if child.is_dir() {
+            usage.add(usage_of_meta(&entry.path(), &child));
+        }
     }
     usage
+}
+
+/// 同一份根元数据同时给出（用量, mtime 毫秒），给会话资产子项用。
+///
+/// 原实现先 `usage_of(path)` 再 `trash::mtime_ms(path)`，同一路径 stat 两次；目录还要
+/// 在递归里再走一遍子项。这里根只读一次，mtime 与用量来自**同一时刻**的元数据，
+/// 满足 `Entry.mtime_ms` 与 `usage` 必须同源的指纹语义。
+pub(super) fn usage_and_mtime_of(path: &Path) -> (Usage, i64) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return (Usage::default(), 0);
+    };
+    let mtime_ms = super::catalog::mtime_ms(&meta);
+    (usage_of_meta(path, &meta), mtime_ms)
 }
 
 /// 把相对路径拼到白名单根下，并拒绝任何越界写法。
@@ -321,6 +366,51 @@ mod tests {
         assert_eq!(usage_of(&root).files, 0, "junction 不得计入用量");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn usage_and_mtime_share_the_same_root_metadata() {
+        let root = temp_dir("roots-usage-mtime");
+        std::fs::create_dir_all(root.join("a/b")).expect("建目录");
+        std::fs::write(root.join("a/one.txt"), b"12345").expect("写文件");
+        std::fs::write(root.join("a/b/two.txt"), b"123").expect("写文件");
+
+        let (usage, mtime) = usage_and_mtime_of(&root);
+        assert_eq!(usage, usage_of(&root), "与 usage_of 必须同口径");
+        assert_eq!(usage.files, 2);
+        assert_eq!(usage.bytes, 8);
+        assert!(mtime > 0, "目录 mtime 必须来自同一份根元数据");
+
+        let (file_usage, file_mtime) = usage_and_mtime_of(&root.join("a/one.txt"));
+        assert_eq!(file_usage.files, 1);
+        assert_eq!(file_usage.bytes, 5);
+        assert!(file_mtime > 0, "文件 mtime 必须非零");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn usage_tolerates_entries_removed_during_traversal() {
+        let root = temp_dir("roots-usage-race");
+        let dir = root.join("many");
+        std::fs::create_dir_all(&dir).expect("建目录");
+        for index in 0..1_000 {
+            std::fs::write(dir.join(format!("f{index:04}.bin")), vec![b'x'; 8]).expect("写文件");
+        }
+        let deleter = {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                for index in 0..500 {
+                    let _ = std::fs::remove_file(dir.join(format!("f{index:04}.bin")));
+                }
+            })
+        };
+        // 遍历与删除并发：不能 panic；读不到的条目按 0 计（最多 1,000、至少还剩 500）。
+        let raced = usage_of(&root);
+        deleter.join().expect("删除线程");
+        assert!(raced.files <= 1_000, "不得重复计数：{}", raced.files);
+        let settled = usage_of(&root);
+        assert_eq!(settled.files, 500, "删除完成后只剩 500 个文件");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(windows)]

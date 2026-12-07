@@ -9,6 +9,7 @@ import {
   buildOverviewRow,
   buildOverviewRows,
   indexRefreshActivity,
+  nameActivationFocuses,
   type OverviewRow,
 } from "./overview-model";
 import { classifyCreditFailure } from "@/lib/api/credit-failure";
@@ -590,10 +591,18 @@ describe("文案体检：30 种状态的组合里不出现机器痕迹", () => {
 });
 
 describe("跳转与索引", () => {
-  it("Ctrl + 单击的地址带 focus 并做 URL 编码；普通单击只到账号页", () => {
+  it("Ctrl/⌘ 单击与键盘 Enter 才精准跳转；普通单击不再跳账号页", () => {
     expect(accountFocusPath("abc")).toBe("/?focus=abc");
     expect(accountFocusPath("a b&c")).toBe("/?focus=a%20b%26c");
     expect(ACCOUNTS_PATH).toBe("/");
+    // 普通鼠标单击（无修饰键、detail >= 1）不触发跳转。
+    expect(nameActivationFocuses({})).toBe(false);
+    expect(nameActivationFocuses({ detail: 1 })).toBe(false);
+    // Ctrl/⌘ + 单击。
+    expect(nameActivationFocuses({ ctrlKey: true, detail: 1 })).toBe(true);
+    expect(nameActivationFocuses({ metaKey: true, detail: 1 })).toBe(true);
+    // 键盘 Enter 合成的 click：detail 为 0。
+    expect(nameActivationFocuses({ detail: 0 })).toBe(true);
   });
 
   it("T01 回包按账号 id 建索引；缺失 / 空快照给空索引", () => {

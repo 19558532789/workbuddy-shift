@@ -9,7 +9,7 @@
 //! - 字段一律经 [`account::account_meta`] 或显式白名单读取，
 //!   **禁止**出现 `access_token` / `refresh_token` / `auth_raw`。
 //! - 退出码见 [`EXIT_OK`] / [`EXIT_NOT_FOUND`] / [`EXIT_USAGE`] / [`EXIT_REFUSED`] /
-//!   [`EXIT_FATAL`]。
+//!   [`EXIT_REFUSED_SELF`] / [`EXIT_FATAL`]。
 //!
 //! 子命令分布：`accounts` / `limits` / `status` 与共享 helper 在本文件，
 //! 网络查询在 [`credits`]，只读排查在 [`inspect`]，切号在 [`switch`]。
@@ -44,6 +44,9 @@ pub(crate) const EXIT_USAGE: i32 = 2;
 pub(crate) const EXIT_REFUSED: i32 = 3;
 /// 致命错误（账号库读不出 / 切号执行失败等）。
 pub(crate) const EXIT_FATAL: i32 = 4;
+/// 自检拒绝：目标 CLI 进程在本工具祖先链 / 宿主树内，关闭会连带结束本工具。
+/// 与活跃会话的 [`EXIT_REFUSED`] 区分：这是安全闸门，不是任务忙。
+pub(crate) const EXIT_REFUSED_SELF: i32 = 5;
 
 /// `credits` 实时查询的整体时间预算（秒）：验收要求 12 个账号 ≤ 8s。
 pub(crate) const DEFAULT_CREDITS_TIMEOUT_SECS: u64 = 8;

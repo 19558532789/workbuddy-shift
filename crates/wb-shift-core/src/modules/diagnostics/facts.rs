@@ -617,8 +617,7 @@ pub fn read_link_json(path: &Path) -> Option<LinkFacts> {
 /// `[会话分歧摘要]` 段里的一行：一个**已判定分歧**的组。
 ///
 /// 只保留「能解释分歧」的形状（成员数、共同条数、各分支多几条、判定），不保留正文、账号、
-/// uid、项目名或路径：这一段的用处是作者一眼看出「共同旧版 + 几条独立分支、各自多几条」，
-/// 复现时用户按这个拓扑自己在组详情里就能对上。
+/// uid、项目名或路径。能识别共同旧版和独立分支时附上条数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DivergenceRow {
     /// 脱敏组 id：前 8 个字符 + `…`，与 `[会话关联]` 的失效基线审计同一套截断规则
@@ -626,7 +625,7 @@ pub struct DivergenceRow {
     pub group: String,
     /// 组内成员数（含非 active 的历史成员）。
     pub members: usize,
-    /// 共同旧版的条目数（**比较口径**，与组判定同源）；`None` = 正文读不出，给不出条数。
+    /// 组详情识别到的共同旧版条数（比较口径）。
     pub common_lines: Option<usize>,
     /// 每条独立分支比共同旧版多出的条目数，与组详情的 `branches` 同下标。
     pub branch_extra: Vec<usize>,
@@ -639,7 +638,7 @@ pub struct DivergenceRow {
 pub struct DivergenceFacts {
     /// 已判定分歧、本次成功展开的组（按客户端 / 存储顺序）。
     pub rows: Vec<DivergenceRow>,
-    /// 超出 [`MAX_DIVERGENCE_GROUPS`] 而没有逐组展开的组数（报告里注明，不静默丢弃）。
+    /// 达到 [`MAX_DIVERGENCE_GROUPS`] 后尚未检查的候选组数。
     pub skipped_groups: usize,
 }
 
@@ -666,15 +665,13 @@ fn divergence_scan_targets() -> [(&'static str, Option<&'static str>); 5] {
 
 /// 读取会话分歧摘要（**只读**：不写盘、不抢锁、不发网络请求）。
 ///
-/// 主表按命名空间分文件，这里直接 `read_to_string` + `serde_json`，与 [`link_facts`] 同口径
-/// ——刻意不走 `session_link::load_store`：那个入口在读到「引用了不存在成员的配对基线」时会
-/// 顺手摘除并回写，诊断包不能借一次「导出」去改用户数据。
+/// 主表按命名空间走只读 `load_store`，和详情使用同一套校验与内存修整。
 ///
 /// 分歧组的判定与条数一律来自 `session_groups::detail`（组详情同一个装配），不在这里复制
 /// 第二套判定：否则诊断包会和界面对同一组给出不同结论。
 pub fn divergence_facts() -> DivergenceFacts {
     use crate::modules::session_groups::{self, SessionClient};
-    use crate::modules::session_link::{LinkStore, MemberState};
+    use crate::modules::session_link::{self, MemberState, StoreState};
     use crate::modules::variant::WbVariant;
 
     let mut facts = DivergenceFacts::default();
@@ -697,20 +694,18 @@ pub fn divergence_facts() -> DivergenceFacts {
             }
             (SessionClient::Jetbrains, _) => crate::modules::session::SessionPaths::for_jetbrains(),
         };
-        let Ok(text) = std::fs::read_to_string(paths.session_links_file()) else {
-            continue;
-        };
-        let Ok(store) = serde_json::from_str::<LinkStore>(&text) else {
+        let StoreState::Ready(store) = session_link::load_store(&paths) else {
             continue;
         };
         for group in &store.groups {
-            // 分歧判定要求「全部成员 active 且正文可读」（见 `common_base_branches`）：
-            // 含失效 / 被替代成员的组不可能走到分歧，先在这一步便宜地滤掉。
-            if group.members.len() < 3
-                || group
-                    .members
-                    .iter()
-                    .any(|member| member.state != MemberState::Active)
+            // 两个活跃副本就可能分歧。共同旧版和独立分支只是组详情的一种展示。
+            if group
+                .members
+                .iter()
+                .filter(|member| member.state == MemberState::Active)
+                .take(2)
+                .count()
+                < 2
             {
                 continue;
             }
@@ -733,27 +728,25 @@ pub fn divergence_facts() -> DivergenceFacts {
     facts
 }
 
-/// 从组详情载荷里取一行分歧摘要；**没有 `divergence` 键**（未判定分歧）返回 `None`。
+/// 从组详情的 `summaryStatus` 识别分歧，按需附上 `divergence` 的分支条数。
 ///
 /// 纯函数：单测直接喂手写的详情载荷，不依赖磁盘。
 pub fn divergence_row(group_id: &str, members: usize, detail: &Value) -> Option<DivergenceRow> {
-    let divergence = detail.get("divergence")?;
+    let verdict = detail.get("summaryStatus")?.as_str()?;
+    if verdict != "diverge" {
+        return None;
+    }
+    let divergence = detail.get("divergence");
     let common_lines = divergence
-        .get("commonLines")
+        .and_then(|value| value.get("commonLines"))
         .and_then(Value::as_u64)
         .map(|lines| lines as usize);
-    let branch_extra = branch_extra_lines(divergence);
-    let verdict = detail
-        .get("summaryStatus")
-        .and_then(Value::as_str)
-        .unwrap_or("diverge")
-        .to_string();
     Some(DivergenceRow {
         group: short_group_id(group_id),
         members,
         common_lines,
-        branch_extra,
-        verdict,
+        branch_extra: divergence.map(branch_extra_lines).unwrap_or_default(),
+        verdict: verdict.to_string(),
     })
 }
 

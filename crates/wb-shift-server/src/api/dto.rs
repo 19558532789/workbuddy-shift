@@ -37,6 +37,19 @@ pub(crate) struct SwitchRequest {
     pub(crate) archive_claimed: Option<bool>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkBuddyProjectPreviewRequest {
+    pub(crate) request: wb_shift_core::modules::workbuddy_projects::PreviewRequest,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkBuddyProjectApplyRequest {
+    pub(crate) request: wb_shift_core::modules::workbuddy_projects::ApplyRequest,
+    pub(crate) switch_target_account_id: Option<String>,
+}
+
 impl Default for SwitchRequest {
     fn default() -> Self {
         Self {

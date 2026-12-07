@@ -18,6 +18,7 @@ pub(crate) mod settings_sync;
 pub(crate) mod stats;
 pub(crate) mod storage;
 pub(crate) mod update;
+pub(crate) mod workbuddy_projects;
 
 pub(crate) use accounts::*;
 pub(crate) use automation::*;
@@ -37,3 +38,4 @@ pub(crate) use settings_sync::*;
 pub(crate) use stats::*;
 pub(crate) use storage::*;
 pub(crate) use update::*;
+pub(crate) use workbuddy_projects::*;

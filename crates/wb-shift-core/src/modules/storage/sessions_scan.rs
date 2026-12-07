@@ -28,20 +28,20 @@ pub(super) fn project_index(data_root: &Path) -> ProjectIndex {
         return index;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        // 复用枚举元数据：避免 read_dir 后再按完整路径 stat（Defender 下是主要成本）。
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
         if is_link(&meta) {
             continue;
         }
         if meta.is_dir() {
+            let path = entry.path();
             let Ok(children) = std::fs::read_dir(&path) else {
                 continue;
             };
             for child in children.flatten() {
-                let child_path = child.path();
-                let Ok(child_meta) = std::fs::symlink_metadata(&child_path) else {
+                let Ok(child_meta) = child.metadata() else {
                     continue;
                 };
                 if is_link(&child_meta) {
@@ -50,17 +50,17 @@ pub(super) fn project_index(data_root: &Path) -> ProjectIndex {
                 let name = child.file_name().to_string_lossy().to_string();
                 if child_meta.is_file() {
                     if let Some(stem) = name.strip_suffix(".jsonl") {
-                        index.bodies.insert(stem.to_string(), child_path);
+                        index.bodies.insert(stem.to_string(), child.path());
                     }
                 } else if child_meta.is_dir() {
-                    index.sidecars.insert(name, child_path);
+                    index.sidecars.insert(name, child.path());
                 }
             }
             continue;
         }
-        let name = path.file_name().map(|n| n.to_string_lossy().to_string());
-        if let Some(stem) = name.as_deref().and_then(|n| n.strip_suffix(".jsonl")) {
-            index.bodies.insert(stem.to_string(), path);
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(stem) = name.strip_suffix(".jsonl") {
+            index.bodies.insert(stem.to_string(), entry.path());
         }
     }
     index
@@ -75,9 +75,10 @@ pub(super) fn asset_ids(root: &Path, sub: &str, extension: Option<&str>) -> Hash
         return ids;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
         // 链接不算存在：删除会拒绝，展示上也不能计入体积（与 `Entry::exists` 同口径）。
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        // 元数据复用目录枚举结果，不再逐项 symlink_metadata；读不到（遍历中消失/不可读）
+        // 与改造前一样跳过。
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
         if is_link(&meta) {

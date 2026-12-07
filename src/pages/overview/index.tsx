@@ -13,8 +13,8 @@
  *
  * # 只读 + 跳转
  *
- * 本页**没有任何写操作**：不改配置、不续期、不签到。普通单击行进账号页（不强制滚动），
- * Ctrl + 单击账号名走 `/?focus=<id>` 精准跳转（账号页负责切档位 + 滚动 + 高亮 2 秒 + 消费参数）。
+ * 本页**没有任何写操作**：不改配置、不续期、不签到。普通单击整行或账号名**不跳转**，
+ * Ctrl/⌘ + 单击账号名（或聚焦名称后按 Enter）走 `/?focus=<id>` 精准跳转（账号页负责切档位 + 滚动 + 高亮 2 秒 + 消费参数）。
  *
  * # 数据来源（规格 §3，不新造接口）
  *
@@ -264,7 +264,7 @@ export default function OverviewPage() {
           <span className="mx-1 whitespace-nowrap">
             <kbd className="rounded-[5px] border border-border bg-card px-1 text-[11px]">Ctrl</kbd> + 单击账号名
           </span>
-          可精准跳到该账号卡片，普通单击只打开账号页。
+          可精准跳到该账号卡片；普通单击整行或账号名不跳转。
         </p>
       </header>
 
@@ -310,7 +310,6 @@ export default function OverviewPage() {
             rows={visibleRows}
             normalCollapsed={normalCollapsed}
             onToggleNormal={() => setNormalCollapsed((prev) => !prev)}
-            onOpen={() => navigate(ACCOUNTS_PATH)}
             onFocusAccount={(accountId) => navigate(accountFocusPath(accountId))}
             loading={loading}
             sort={sort}

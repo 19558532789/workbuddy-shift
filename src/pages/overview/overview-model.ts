@@ -318,5 +318,22 @@ export function accountFocusPath(accountId: string): string {
   return `/?focus=${encodeURIComponent(accountId)}`;
 }
 
-/** 账号页（不带定位参数）：普通单击行用这个，不强制滚动。 */
+/**
+ * 名称的哪种「激活」该走精准跳转。
+ *
+ * - Ctrl/⌘ + 鼠标单击：`ctrlKey` / `metaKey`；
+ * - 键盘：聚焦名称后按 Enter 会合成一次 `click`，其 `detail` 为 0（鼠标单击 >= 1）。
+ *
+ * 普通鼠标单击（不含修饰键、detail >= 1）返回 false：总览行/名称不再做普通跳转，
+ * 账号页入口保留在侧边栏与页头。抽成纯函数是为了在 node 环境的组件测试里锁住这条语义。
+ */
+export function nameActivationFocuses(event: {
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  detail?: number;
+}): boolean {
+  return Boolean(event.ctrlKey || event.metaKey || event.detail === 0);
+}
+
+/** 账号页（不带定位参数）：侧边栏/页头的普通入口用这个，不强制滚动。 */
 export const ACCOUNTS_PATH = "/";

@@ -94,6 +94,16 @@ pub(crate) fn switch_command(options: &Options) -> i32 {
     let running = codebuddy_cli::has_live_session(now);
     let would_refuse = running && !force;
 
+    // 进程核实快照：与真实关闭同一套核实逻辑。心跳计数与会话注册表可能与进程核实
+    // 计数不一致，两个数都如实下发，由调用方比对。
+    let mut process_snapshot = codebuddy_cli::process_snapshot();
+    let snapshot_count = process_snapshot
+        .get("count")
+        .and_then(Value::as_i64)
+        .unwrap_or(0) as usize;
+    process_snapshot["heartbeatCount"] = json!(live.len());
+    process_snapshot["matchesHeartbeat"] = json!(snapshot_count == live.len());
+
     if dry_run {
         progress(&format!(
             "[switch] dry-run：目标 {}，当前 CLI 会话 {} 个（不写入任何状态）",
@@ -109,6 +119,7 @@ pub(crate) fn switch_command(options: &Options) -> i32 {
                 "current": current_entry,
                 "liveSessions": live,
                 "willClose": live.len(),
+                "processSnapshot": process_snapshot,
                 "running": running,
                 "alreadyCurrent": already_current,
                 "wouldRefuse": would_refuse,
@@ -137,6 +148,7 @@ pub(crate) fn switch_command(options: &Options) -> i32 {
                 "previous": current_entry,
                 "liveSessions": live,
                 "willClose": live.len(),
+                "processSnapshot": process_snapshot,
                 "message": format!(
                     "有 {count} 个 CodeBuddy CLI 会话在运行；等任务结束后再切，或加 --force（当前会话会中断且不自动重开）"
                 ),
@@ -184,6 +196,23 @@ pub(crate) fn switch_command(options: &Options) -> i32 {
             EXIT_OK,
         ),
         Err(error) => {
+            // 安全闸门拒绝（目标在自身祖先链 / 宿主树内）：按「拒绝」而不是「失败」呈现，
+            // 退出码与活跃会话的 3 区分；凭据 / 会话 / state.json 未被改动。
+            if error.starts_with("拒绝关闭 CodeBuddy CLI：") {
+                return emit(
+                    &json!({
+                        "schemaVersion": SCHEMA_VERSION,
+                        "dryRun": false,
+                        "ok": false,
+                        "refused": "self-tree",
+                        "target": target_entry,
+                        "previous": current_entry,
+                        "processSnapshot": process_snapshot,
+                        "message": error,
+                    }),
+                    EXIT_REFUSED_SELF,
+                );
+            }
             let code = if error.contains("账号不存在") {
                 EXIT_NOT_FOUND
             } else {

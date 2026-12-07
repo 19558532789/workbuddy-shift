@@ -10,10 +10,8 @@
 //!
 //! 比较口径在**同一个函数里**再做两件事（issue #46 / #49，见 [`ComparableMask`]）：
 //!
-//! 1. 把**同组所有成员的会话 id**（含 `stale` / `superseded` 历史成员）与自己的 id 一起
-//!    遮蔽成 [`SESSION_ID_MARKER`]。0.7.1 起写侧只改写「值恰好等于旧 id」的字段，副本
-//!    `$._meta.baggage` 里的 `codebuddy.session_id=<源 id>` 是**子串**、改不到，读侧只遮蔽
-//!    自己就把这份残留当成「用户改动」，于是复制一次就永久分歧；
+//! 1. 同组成员（含历史成员）的 UUID 按同一规则遮蔽：独立 UUID 和 `_meta` 字符串值中的
+//!    UUID 子串参与遮蔽，正文里的 `UUID-backup` 一类字面量保留原样（issue #75）。
 //! 2. 兜底：`$._meta.baggage` 里 `codebuddy.session_id=` 的**值**归一成同一标记。它只覆盖
 //!    「残留 id 已经不属于本组任何成员」的情况（源账号被移出组、跨组复制、手抄副本），
 //!    作用域严格限定在 `_meta` 的 baggage 字符串内——`$.content[].text` / `$.text` /
@@ -24,9 +22,11 @@
 
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::io::ErrorKind;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -153,22 +153,17 @@ impl<'a> MaskRuntime<'a> {
     /// 找所有 `-`，再在 `p - 8` 上做完整校验」——`str::find` 走的是 SIMD 化的单字节搜索，
     /// 而逐字节循环只有几百 MB/s（三种实现的对比如 `evidence/R10-01b/perf.md`）。
     ///
-    /// 语义与逐字节版本逐字相同：
-    /// - 命中自己的 id 时，两份产物都替换（存储口径就是「自己的 id 一律遮蔽」）；
-    /// - 命中同级 id 时，只有比较口径替换，且要求两侧不紧邻 id 字符（[`is_uuid_at`]）；
-    /// - 一个窗口有 4 个连字符，只有 offset 8 的那个能推出正确起点，其余起点会被
-    ///   `is_uuid_at` 的「offset 8 必须是 `-`」挡掉，因此不会重复替换。
+    /// 存储摘要仍遮蔽自己的每次出现。组内比较对自己的和其他成员的 UUID 使用同一边界，
+    /// 这样复制时原样保留的用户字面量就能等价，而写侧改写的 `_meta` 字符串也能等价。
     fn forms_uuid<'b>(&self, line: &'b str) -> LineForms<'b> {
         let bytes = line.as_bytes();
         let mut storage: Option<String> = None;
         let mut comparable: Option<String> = None;
-        // 两份产物各自的「已写入偏移」：存储口径跳过同级 id（原样保留），比较口径不跳。
         let mut own_copied = 0usize;
-        let mut all_copied = 0usize;
+        let mut comparable_copied = 0usize;
         let mut search_from = 0usize;
-        // 有没有命中过**同级** id：没有命中时比较口径与存储口径逐字相同，可以直接丢掉
-        // 那份缓冲（干净副本 / 来源自己的正文都属于这种情况 → 不多付一次哈希）。
-        let mut sibling_hit = false;
+        let metadata = OnceCell::new();
+        let mut comparable_differs = false;
         while let Some(offset) = line[search_from..].find('-') {
             let dash = search_from + offset;
             search_from = dash + 1;
@@ -176,34 +171,40 @@ impl<'a> MaskRuntime<'a> {
             let Some(start) = dash.checked_sub(8) else {
                 continue;
             };
-            // 落在上一次替换范围内的连字符不必再看（那段已经是占位符）。
-            // 边界判定是必须的：`start = dash - 8` 可能落在多字节字符内部（中文正文里
-            // 任何位置都可能出现看起来像 id 的字节），只有在字符边界上才能切片。
-            if start < all_copied
-                || start + UUID_LEN > bytes.len()
-                || !line.is_char_boundary(start)
-                || !line.is_char_boundary(start + UUID_LEN)
-            {
+            let end = start + UUID_LEN;
+            let Some(candidate) = line.get(start..end) else {
+                continue;
+            };
+            let own = candidate == self.own;
+            if !own && !self.lookup.contains(candidate) {
                 continue;
             }
-            let candidate = &line[start..start + UUID_LEN];
-            if candidate != self.own {
-                if !self.lookup.contains(candidate) || !is_uuid_at(bytes, start) {
-                    continue;
-                }
-                sibling_hit = true;
+            let replace_storage = own && start >= own_copied;
+            let replace_comparable = if self.fallback {
+                start >= comparable_copied
+                    && (has_uuid_boundaries(bytes, start, end)
+                        || metadata
+                            .get_or_init(|| metadata_string_spans(line))
+                            .iter()
+                            .any(|span| span.start <= start && end <= span.end))
             } else {
+                replace_storage
+            };
+            if replace_storage {
                 let buffer = storage.get_or_insert_with(|| String::with_capacity(line.len() + 32));
                 buffer.push_str(&line[own_copied..start]);
                 buffer.push_str(SESSION_ID_MARKER);
-                own_copied = start + UUID_LEN;
+                own_copied = end;
             }
-            // 自己的 id 与同级 id 在比较口径里一律遮蔽，因此这一支两条路径共用。
-            let buffer = comparable.get_or_insert_with(|| String::with_capacity(line.len() + 32));
-            buffer.push_str(&line[all_copied..start]);
-            buffer.push_str(SESSION_ID_MARKER);
-            all_copied = start + UUID_LEN;
-            search_from = all_copied;
+            if replace_comparable {
+                let buffer =
+                    comparable.get_or_insert_with(|| String::with_capacity(line.len() + 32));
+                buffer.push_str(&line[comparable_copied..start]);
+                buffer.push_str(SESSION_ID_MARKER);
+                comparable_copied = end;
+            }
+            comparable_differs |= replace_storage != replace_comparable;
+            search_from = search_from.max(own_copied.min(comparable_copied));
         }
         let storage = match storage {
             Some(mut buffer) => {
@@ -212,10 +213,9 @@ impl<'a> MaskRuntime<'a> {
             }
             None => Cow::Borrowed(line),
         };
-        // 没有命中同级 id → 比较口径 = 存储口径，丢掉缓冲即可（调用方复用存储摘要）。
-        let comparable = if sibling_hit { comparable } else { None };
-        let comparable = comparable.map(|mut buffer| {
-            buffer.push_str(&line[all_copied..]);
+        let comparable = comparable_differs.then(|| {
+            let mut buffer = comparable.unwrap_or_default();
+            buffer.push_str(&line[comparable_copied..]);
             buffer
         });
         self.finish(storage, comparable)
@@ -293,28 +293,44 @@ struct LineForms<'b> {
     comparable: Option<String>,
 }
 
-/// `start` 处是否是一个完整的 UUID（36 位形状，且两侧不紧邻 id 字符）。
-fn is_uuid_at(bytes: &[u8], start: usize) -> bool {
-    if start + UUID_LEN > bytes.len() {
-        return false;
-    }
-    if start > 0 && is_id_byte(bytes[start - 1]) {
-        return false;
-    }
-    if bytes
-        .get(start + UUID_LEN)
-        .is_some_and(|byte| is_id_byte(*byte))
-    {
-        return false;
-    }
-    let candidate = &bytes[start..start + UUID_LEN];
-    candidate.iter().enumerate().all(|(index, byte)| {
-        if matches!(index, 8 | 13 | 18 | 23) {
-            *byte == b'-'
-        } else {
-            byte.is_ascii_hexdigit()
+/// 已匹配的 UUID 两侧是否都不紧邻 id 字符。
+fn has_uuid_boundaries(bytes: &[u8], start: usize, end: usize) -> bool {
+    (start == 0 || !is_id_byte(bytes[start - 1]))
+        && bytes.get(end).is_none_or(|byte| !is_id_byte(*byte))
+}
+
+/// 只有遇到嵌在其它文本里的成员 UUID 时才扫描此行。沿用写侧的 `_meta` 范围，
+/// 按原始 JSON 的字符串边界收集值的位置，保留内容、键和排版的原始字节。
+fn metadata_string_spans(line: &str) -> Vec<Range<usize>> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut cursor = 0;
+    let mut metadata_end = 0;
+    while let Some(offset) = line[cursor..].find('"') {
+        let start = cursor + offset;
+        let Some(end) = scan_json_string_end(bytes, start) else {
+            break;
+        };
+        cursor = end;
+        let next = skip_json_ws(bytes, end);
+        if bytes.get(next) == Some(&b':') {
+            let key = &line[start + 1..end - 1];
+            if start >= metadata_end
+                && (key == "_meta"
+                    || (key.contains('\\')
+                        && serde_json::from_str::<String>(&line[start..end])
+                            .is_ok_and(|decoded| decoded == "_meta")))
+            {
+                let value_start = skip_json_ws(bytes, next + 1);
+                if let Some(value_end) = scan_json_value_end(bytes, value_start) {
+                    metadata_end = value_end;
+                }
+            }
+        } else if end <= metadata_end {
+            spans.push(start + 1..end - 1);
         }
-    })
+    }
+    spans
 }
 
 /// `$._meta.baggage` 里 `codebuddy.session_id=` 这个键的值的占位前缀。
@@ -815,7 +831,7 @@ pub fn normalize_jsonl_masking_with_latest(
         // 复用存储摘要——列表冷启动的额外开销因此只剩「一次连字符扫描」。
         let forms = runtime.forms(line);
         let digest = line_digest_of(&forms.storage);
-        let comparable = match comparable_normalized_line(line, own_session_id) {
+        let comparable = match comparable_normalized_line(line) {
             Some(rewritten) => line_digest_of(&runtime.apply(&rewritten)),
             None => match forms.comparable.as_deref() {
                 Some(masked) => line_digest_of(masked),
@@ -887,7 +903,7 @@ const INCOMPLETE_KEYWORD: &str = "incomplete";
 /// 新的比较口径绝不能把原本可读的内容变成不可读，也不能放宽其它任何差异。
 ///
 /// 遮蔽由 [`MaskRuntime::forms`] 在同一趟扫描里给出（见那里的说明）。
-fn comparable_normalized_line(line: &str, own_session_id: &str) -> Option<String> {
+fn comparable_normalized_line(line: &str) -> Option<String> {
     // 先做子串预筛：正文动辄上千行，只有可能带痕迹的行才值得付解析与建树的代价。
     if !line.contains(INCOMPLETE_KEYWORD) && !line.contains(INCOMPLETE_META_KEY) {
         return None;
@@ -934,13 +950,7 @@ fn comparable_normalized_line(line: &str, own_session_id: &str) -> Option<String
     }
     // `serde_json::Value` 的对象是 BTreeMap（未开启 `preserve_order`），键序确定，
     // 因此同一份语义内容无论原来的书写顺序如何都得到同一条序列化结果。
-    let serialized = serde_json::to_string(&record).ok()?;
-    // 与存储口径一致：只替换本副本自己的会话 id，其它 sessionId 原样保留。
-    Some(if serialized.contains(own_session_id) {
-        serialized.replace(own_session_id, SESSION_ID_MARKER)
-    } else {
-        serialized
-    })
+    serde_json::to_string(&record).ok()
 }
 
 /// 单行解析失败的诊断文案：保留解析器的列号与错误类别，便于定位真实坏行。
@@ -1129,7 +1139,7 @@ pub(crate) fn stream_digests(path: &Path, own_session_id: &str) -> Result<Conten
         let _ = probe_line_timestamp(line, line_no, false)?;
         let forms = runtime.forms(line);
         let digest = line_digest_of(&forms.storage);
-        let comparable = match comparable_normalized_line(line, own_session_id) {
+        let comparable = match comparable_normalized_line(line) {
             Some(rewritten) => line_digest_of(&runtime.apply(&rewritten)),
             None => match forms.comparable.as_deref() {
                 Some(masked) => line_digest_of(masked),

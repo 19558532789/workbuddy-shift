@@ -46,10 +46,10 @@ where
         index.insert(String::new(), total);
         return (index, deferred);
     };
-    let mut children: Vec<PathBuf> = Vec::new();
+    let mut children: Vec<(PathBuf, std::fs::Metadata)> = Vec::new();
     for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        // 复用目录枚举返回的元数据：不要先 read_dir 再按完整路径 symlink_metadata。
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
         if is_link(&meta) {
@@ -68,7 +68,7 @@ where
         }
         let name = entry.file_name().to_string_lossy().to_string();
         if keep(&name) {
-            children.push(path);
+            children.push((entry.path(), meta));
         } else {
             deferred.push(name);
         }
@@ -86,14 +86,9 @@ where
             handles.push(scope.spawn(move || {
                 let mut local: HashMap<String, Usage> = HashMap::new();
                 let mut local_total = Usage::default();
-                for child in slice {
-                    let Ok(meta) = std::fs::symlink_metadata(child) else {
-                        continue;
-                    };
-                    if is_link(&meta) {
-                        continue;
-                    }
-                    if !meta.is_dir() {
+                for (child, meta) in slice {
+                    // 入口枚举已经取过元数据，这里直接复用（不再 stat 一次）。
+                    if is_link(meta) || !meta.is_dir() {
                         continue;
                     }
                     for key in ancestor_keys(root, child, depth) {
@@ -132,8 +127,8 @@ fn walk_index(
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        // 与入口同口径：复用 DirEntry 元数据，遍历期间消失/不可读的条目按跳过处理。
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
         if is_link(&meta) {
@@ -153,6 +148,7 @@ fn walk_index(
         if !meta.is_dir() {
             continue;
         }
+        let path = entry.path();
         for key in ancestor_keys(root, &path, depth) {
             index.entry(key).or_default();
         }

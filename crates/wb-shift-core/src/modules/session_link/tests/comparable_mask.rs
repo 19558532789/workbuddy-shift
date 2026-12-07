@@ -328,6 +328,49 @@ fn hand_copied_copy_without_baseline_is_not_unknown() {
     );
 }
 
+#[test]
+fn copy_keeps_literal_uuid_suffix_equal_without_hiding_text_edits() {
+    let ids = group_ids();
+    let literal = format!("保留 {SRC_ID}-backup 和日志里的 e{SRC_ID}");
+    let original = plain_record(SRC_ID, &literal, 1);
+    let copy = crate::modules::rewrite::rewrite_ids_in_text(&original, SRC_ID, COPY_ID);
+    let edited = plain_record(COPY_ID, &literal.replace(SRC_ID, THIRD_ID), 1);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&copy).unwrap()["text"],
+        literal
+    );
+
+    let source = masked_snapshot(&original, SRC_ID, &ids);
+    let target = masked_snapshot(&copy, COPY_ID, &ids);
+    assert_eq!(
+        source.normalized.line_digests,
+        normalize_jsonl(&original, SRC_ID).unwrap().line_digests
+    );
+    assert_eq!(source.normalized.comparable(), target.normalized.comparable());
+    let edited = masked_snapshot(&edited, COPY_ID, &ids);
+    assert_ne!(source.normalized.comparable(), edited.normalized.comparable());
+}
+
+#[test]
+fn copy_of_nested_metadata_with_embedded_uuid_compares_equal() {
+    let original = serde_json::json!({
+        "sessionId": SRC_ID,
+        "text": format!("保留 {SRC_ID}-backup"),
+        "extra": [{"_meta": {"reference": format!("cache-{SRC_ID}-backup")}}]
+    })
+    .to_string();
+    let copy = crate::modules::rewrite::rewrite_ids_in_text(&original, SRC_ID, COPY_ID);
+    let metadata = serde_json::from_str::<serde_json::Value>(&copy).unwrap();
+    assert_eq!(
+        metadata["extra"][0]["_meta"]["reference"],
+        format!("cache-{COPY_ID}-backup")
+    );
+    let ids = group_ids();
+    let source = masked_snapshot(&original, SRC_ID, &ids);
+    let target = masked_snapshot(&copy, COPY_ID, &ids);
+    assert_eq!(source.normalized.comparable(), target.normalized.comparable());
+}
+
 /// 验收 7 后半：判定是**只读**的——读一遍不得改写正文一个字节。
 #[test]
 fn masked_read_does_not_touch_the_body() {

@@ -33,6 +33,16 @@ use std::io::Read;
 
 #[cfg(target_os = "macos")]
 mod macos;
+// Linux 身份核实：纯决策在 `linux_proc`（跨平台单测），/proc 适配在 `linux_proc_io`。
+mod linux_proc;
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+mod linux_proc_io;
+// Linux `/proc` 采集与单行复核：CodeBuddy CLI 关闭路径共用同一份读取口径。
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub(crate) use self::linux_proc_io::{collect_proc_rows, proc_ancestor_pids, recheck_row};
+// 纯决策类型跨模块复用：CLI 关闭路径与 WorkBuddy 路径共用同一份身份核实口径。
+pub(crate) use self::linux_proc::{ProcRow, TargetRef};
+pub(crate) use self::windows::{host_name_stem, is_host_process_name};
 // Win32 窗口消息关闭助手（`SC_CLOSE`）：只在 Windows 编译，非 Windows 上没有 FFI 面。
 #[cfg(target_os = "windows")]
 mod win_close;
@@ -408,24 +418,34 @@ pub fn is_workbuddy_running(variant: WbVariant) -> bool {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let pattern = variant.linux_process_pattern();
-        match cmd_builder("pgrep").args(["-f", pattern]).output() {
-            Ok(out) => out.status.success() && !out.stdout.is_empty(),
-            Err(_) => false,
+        match linux_proc_io::linux_is_running(variant) {
+            // 探测失败保守按「在运行」处理：宁可多等，也不漏判后启动第二个实例。
+            Ok(live) => live,
+            Err(error) => {
+                eprintln!("[process] 运行状态探测失败：{error}");
+                true
+            }
         }
     }
 }
 
 /// 轮询等待 WorkBuddy 进程全部退出，返回是否已退出。对照 `_wait_process_gone`。
 pub fn wait_process_gone(variant: WbVariant, timeout_secs: f64) -> bool {
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs);
-    while Instant::now() < deadline {
-        if !is_workbuddy_running(variant) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(500));
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        return linux_proc_io::linux_wait_gone(variant, timeout_secs);
     }
-    !is_workbuddy_running(variant)
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs);
+        while Instant::now() < deadline {
+            if !is_workbuddy_running(variant) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        !is_workbuddy_running(variant)
+    }
 }
 
 /// 关闭 WorkBuddy：优雅退出 → 超时后强杀 → 确认进程消失。对照 `close_workbuddy`。
@@ -440,19 +460,7 @@ pub fn close_workbuddy(variant: WbVariant, timeout_secs: i64) -> Result<(), Stri
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        if !is_workbuddy_running(variant) {
-            return Ok(());
-        }
-        let pattern = variant.linux_process_pattern();
-        let _ = run_cmd_timeout("pkill", &["-15", "-f", pattern], 10);
-        if wait_process_gone(variant, (timeout_secs.min(5)) as f64) {
-            return Ok(());
-        }
-        let _ = run_cmd_timeout("pkill", &["-9", "-f", pattern], 10);
-        if wait_process_gone(variant, timeout_secs as f64) {
-            return Ok(());
-        }
-        Err("WorkBuddy 进程无法关闭，请手动结束 workbuddy 进程".to_string())
+        linux_proc_io::linux_close_workbuddy(variant, timeout_secs)
     }
 }
 

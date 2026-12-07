@@ -12,28 +12,29 @@
  *   ⚠ 已被上游吊销、自动续期已停止。请在账号卡片里点「重新登录」恢复。
  * ```
  *
- * # 交互（规格 §6）
+ * # 交互（规格 §6，2026-12-08 调整）
  *
  * | 交互 | 行为 |
  * | --- | --- |
- * | 普通单击行 | 跳账号页（`/`），**不**强制滚动 |
- * | Ctrl + 单击名称 | `/?focus=<id>` 精准跳转（账号页切档位 + 滚动 + 高亮 2 秒 + 消费参数） |
- * | 名称悬停 | 手型 + 极浅底色（不加下划线）；Tooltip 说明 Ctrl 单击的用法 |
+ * | 普通单击行 / 名称 | **不跳转**（整行不再是可点击区域，也没有手型与箭头） |
+ * | Ctrl + 单击名称（macOS ⌘ + 单击） | `/?focus=<id>` 精准跳转（账号页切档位 + 滚动 + 高亮 2 秒 + 消费参数） |
+ * | 键盘：聚焦名称 + Enter | 与 Ctrl/⌘ + 单击同一动作 |
+ * | 名称悬停 | 极浅底色 + Tooltip 说明 Ctrl/⌘/Enter 的用法（不加下划线） |
  * | 组折叠 | 「需要处理」恒展开不可折叠；「状态正常」默认展开、可收起（不持久化） |
  *
  * # 只读
  *
- * 本页没有任何写操作：行内没有按钮（除了可点的名称），建议行里的动作只有「去设置」这类跳转。
+ * 本页没有任何写操作：行内没有按钮（除了名称的精准跳转），建议行里的动作只有「去设置」这类跳转。
+ * 账号页的普通入口保留在侧边栏/页头，不在总览行上重复。
  */
 
 import * as React from "react";
-import { ChevronRight } from "lucide-react";
 
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 
 import { DOT_CLASS, OVERVIEW_TOOLTIP_CLASS, primaryBadgeTone, StatusBadges } from "./overview-badges";
-import type { CheckinSegment, CreditTone, ExpiryTone, LastUsedSegment, OverviewRow } from "./overview-model";
+import { nameActivationFocuses, type CheckinSegment, type CreditTone, type ExpiryTone, type LastUsedSegment, type OverviewRow } from "./overview-model";
 import type { ActivityView, ActivityTone } from "./overview-activity";
 import { groupOverviewRows, type OverviewSortKey } from "./overview-sort";
 import type { OverviewSuggestion, SuggestionTone } from "./overview-status";
@@ -161,14 +162,12 @@ function SuggestionLine({ suggestion }: { suggestion: OverviewSuggestion }) {
 
 export interface OverviewRowItemProps {
   row: OverviewRow;
-  /** 普通单击行：跳账号页，不强制滚动。 */
-  onOpen: (accountId: string) => void;
-  /** Ctrl + 单击名称：精准跳转。 */
+  /** Ctrl/⌘ + 单击名称，或聚焦名称后按 Enter：精准跳转。 */
   onFocusAccount: (accountId: string) => void;
 }
 
 /** 一行（两行 + 仅异常行的建议行）。 */
-export function OverviewRowItem({ row, onOpen, onFocusAccount }: OverviewRowItemProps) {
+export function OverviewRowItem({ row, onFocusAccount }: OverviewRowItemProps) {
   const tone = primaryBadgeTone(row.badges);
   // 状态点跟着主徽标走；「积分异常」不占徽标（短标签在积分位），所以它按严重度补琥珀色——
   // 有异常的行走蓝色点会与「一切正常」混淆。
@@ -176,19 +175,18 @@ export function OverviewRowItem({ row, onOpen, onFocusAccount }: OverviewRowItem
 
   function onNameClick(event: React.MouseEvent<HTMLButtonElement>) {
     event.stopPropagation();
-    if (event.ctrlKey || event.metaKey) {
+    // 普通鼠标单击不跳转；Ctrl/⌘ 单击与键盘 Enter 才精准跳转。
+    // 键盘触发的 click 的 `detail` 为 0（鼠标单击 >= 1），不用另接 onKeyDown 也能覆盖 Enter。
+    if (nameActivationFocuses(event)) {
       event.preventDefault();
       onFocusAccount(row.id);
-      return;
     }
-    onOpen(row.id);
   }
 
   return (
     <li className="border-t border-border/60 first:border-t-0">
       <div
-        className="cursor-pointer px-3 py-2.5 outline-none transition-colors hover:bg-primary-soft/25 sm:px-4"
-        onClick={() => onOpen(row.id)}
+        className="px-3 py-2.5 outline-none sm:px-4"
         data-overview-row={row.id}
         data-overview-severity={row.severity}
       >
@@ -200,15 +198,15 @@ export function OverviewRowItem({ row, onOpen, onFocusAccount }: OverviewRowItem
                 <button
                   type="button"
                   onClick={onNameClick}
-                  className="block max-w-[16rem] cursor-pointer truncate rounded px-0.5 text-left text-[13.5px] font-semibold leading-5 outline-none transition-colors hover:bg-primary-soft focus-visible:ring-2 focus-visible:ring-ring/50"
-                  aria-label={`${row.name}（Ctrl + 单击精准跳转）`}
+                  className="block max-w-[16rem] cursor-default truncate rounded px-0.5 text-left text-[13.5px] font-semibold leading-5 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/50"
+                  aria-label={`${row.name}（Ctrl/⌘ + 单击，或按 Enter 精准跳转）`}
                   data-overview-row-name={row.id}
                 >
                   {row.name}
                 </button>
               </TooltipTrigger>
               <TooltipContent side="top" align="start" className={OVERVIEW_TOOLTIP_CLASS}>
-                Ctrl + 单击 → 跳到该账号卡片
+                Ctrl/⌘ + 单击或按 Enter → 跳到该账号卡片
               </TooltipContent>
             </Tooltip>
             <span className="block max-w-[16rem] truncate pl-0.5 text-[10.5px] leading-4 text-muted-foreground">
@@ -268,7 +266,6 @@ export function OverviewRowItem({ row, onOpen, onFocusAccount }: OverviewRowItem
                 />
               </span>
             ) : null}
-            <ChevronRight className="size-3.5 shrink-0 text-muted-foreground/50" aria-hidden="true" />
           </span>
         </div>
 
@@ -334,7 +331,6 @@ export interface OverviewRowListProps {
   /** 「状态正常」组是否收起（不持久化）。 */
   normalCollapsed: boolean;
   onToggleNormal: () => void;
-  onOpen: (accountId: string) => void;
   onFocusAccount: (accountId: string) => void;
   /** 账号库是否还在加载（只影响空态文案）。 */
   loading?: boolean;
@@ -354,7 +350,6 @@ export function OverviewRowList({
   rows,
   normalCollapsed,
   onToggleNormal,
-  onOpen,
   onFocusAccount,
   loading = false,
 }: OverviewRowListProps) {
@@ -375,7 +370,7 @@ export function OverviewRowList({
           <GroupHeading title="需要处理" count={groups.attention.length} />
           <ul className="mt-1 overflow-hidden rounded-xl border border-border/60 bg-card">
             {groups.attention.map((row) => (
-              <OverviewRowItem key={row.id} row={row} onOpen={onOpen} onFocusAccount={onFocusAccount} />
+              <OverviewRowItem key={row.id} row={row} onFocusAccount={onFocusAccount} />
             ))}
           </ul>
         </section>
@@ -391,7 +386,7 @@ export function OverviewRowList({
           {normalCollapsed ? null : (
             <ul className="mt-1 overflow-hidden rounded-xl border border-border/60 bg-card">
               {groups.normal.map((row) => (
-                <OverviewRowItem key={row.id} row={row} onOpen={onOpen} onFocusAccount={onFocusAccount} />
+                <OverviewRowItem key={row.id} row={row} onFocusAccount={onFocusAccount} />
               ))}
             </ul>
           )}

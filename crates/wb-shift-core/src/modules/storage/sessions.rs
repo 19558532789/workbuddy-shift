@@ -7,7 +7,7 @@
 //! `subagents/` 与 `tool-results/`，所以孤儿 = **任何档位库都无行且不被关联组引用**。
 
 use super::redundancy::{apply_live_copy_counts, group_index_from_text};
-use super::roots::{usage_of, Usage};
+use super::roots::Usage;
 use super::sessions_scan::{asset_ids, project_index, ProjectIndex};
 use crate::modules::variant::WbVariant;
 use rusqlite::types::Value as SqlValue;
@@ -454,16 +454,12 @@ fn build_bundle(
 /// `read_dir` 得到的 id 集合）；只有 `present` 时才 `usage_of` 走盘，避免「不存在也 stat」。
 fn entry(kind: &'static str, label: &str, path: Option<PathBuf>, present: bool) -> Entry {
     let path = path.unwrap_or_default();
-    let usage = if present {
-        usage_of(&path)
+    // 根元数据只读一次：用量与 mtime 必须来自同一时刻，否则「列举后被改动」判不出来；
+    // 目录递归复用 DirEntry 元数据，不再对每个子项按完整路径 stat。
+    let (usage, mtime_ms) = if present {
+        super::roots::usage_and_mtime_of(&path)
     } else {
-        Usage::default()
-    };
-    // 与 `usage_of` 同一时刻取：指纹三项必须同源，否则「列举后被改动」判不出来。
-    let mtime_ms = if present {
-        super::trash::mtime_ms(&path)
-    } else {
-        0
+        (Usage::default(), 0)
     };
     Entry {
         kind,

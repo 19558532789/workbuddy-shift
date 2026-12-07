@@ -187,9 +187,22 @@ export default function AccountsPage() {
   );
   const reconcileAccounts = useAccountsStore((state) => state.reconcileAccounts);
   // 桌面与 WebUI 都重读账号元数据，使已打开的页面跟进后台续期结果。
-  useVisibleInterval(() => void reconcileAccounts().catch(() => {}), 60_000, true, {
-    onShow: () => {},
-  });
+  // 60s 轮询在账号多/磁盘忙时可能超过一个间隔；上一轮没结束就跳过本轮，避免请求叠加。
+  const reconcileInFlight = useRef(false);
+  useVisibleInterval(
+    () => {
+      if (reconcileInFlight.current) return;
+      reconcileInFlight.current = true;
+      void reconcileAccounts()
+        .catch(() => {})
+        .finally(() => {
+          reconcileInFlight.current = false;
+        });
+    },
+    60_000,
+    true,
+    { onShow: () => {} },
+  );
   // 每日活跃的状态独立于账号页控制器：它只服务工具栏入口与下方的结果面板，
   // 且只由用户点按钮（+ 确认框）触发，不与签到/刷新共享任何状态。
   const dailyActivity = useDailyActivity();

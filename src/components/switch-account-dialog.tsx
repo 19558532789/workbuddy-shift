@@ -1,5 +1,6 @@
-import { useEffect, useLayoutEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { CircleAlert, Loader2, TriangleAlert } from "lucide-react";
+import { toast } from "sonner";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -12,14 +13,13 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { DialogAutoHeight } from "@/components/ui/dialog-auto-height";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { SessionSyncSection, type SessionLinksMeta } from "@/components/session-sync-section";
-import { LIST_MIN_H } from "@/components/session-link-shared";
-import { SessionTreeList } from "@/components/session-tree";
+import { CopyTab } from "@/components/switch-account-dialog/copy-tab";
 import { SwitchAccountPermissionAlert } from "@/components/switch-account-dialog/permission-alert";
 import { notifySwitchResult } from "@/components/switch-account-dialog/result-notice";
+import { SwitchProjectTab } from "@/components/switch-account-dialog/project-tab";
+import { useSwitchProject, type SwitchProjectPlan } from "@/components/switch-account-dialog/project-selection";
 import { TAB_TRIGGER_CLASS, tabCount } from "@/components/switch-account-tabs";
 import * as api from "@/lib/api";
 import { displayName } from "@/lib/account-display";
@@ -29,6 +29,7 @@ import { isDefaultArchiveSyncEnabled } from "@/lib/sync-prefs";
 import { useAuthPermissionGuard } from "@/hooks/use-auth-permission-guard";
 import { useSwitchAccountProgress } from "@/hooks/use-switch-account-progress";
 import { accountVariant, variantAppName } from "@/lib/variant";
+import { useAccountsStore } from "@/stores/accounts";
 import type {
   AccountMeta,
   AutomationTasksSummary,
@@ -65,8 +66,8 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   /** 会话同步：勾选结果（默认值来自后端 defaultChecked）与预览组（结果反馈回显用）。 */
   const [syncSelections, setSyncSelections] = useState<SessionSyncSelection[]>([]);
   const [syncGroups, setSyncGroups] = useState<SessionLinkPreviewGroup[]>([]);
-  /** 当前 tab：默认关联会话；该 tab 不可用时回落到复制会话。 */
-  const [tab, setTab] = useState<"links" | "copy">("links");
+  /** 当前 tab：默认关联会话；不可用时回落到复制会话。 */
+  const [tab, setTab] = useState<"links" | "copy" | "project">("links");
   /** 关联会话区块上报的状态：tab 徽标与常驻提示用。 */
   const [linksMeta, setLinksMeta] = useState<SessionLinksMeta | null>(null);
   /**
@@ -87,6 +88,19 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
 
   const variant = accountVariant(account);
   const accountId = account?.id;
+  const accounts = useAccountsStore((store) => store.accounts);
+  const [projectListVersion, setProjectListVersion] = useState(0);
+  // 项目列表读「当前登录账号」；目标账号只用于预览/执行。两者不能混用。
+  const sourceAccountId = useMemo(() => {
+    if (!currentUid) return "";
+    return accounts.find((item) => item.uid === currentUid && accountVariant(item) === variant)?.id ?? "";
+  }, [accounts, currentUid, variant]);
+  const switchProjects = useSwitchProject(sourceAccountId, open, projectListVersion);
+  const [projectPlan, setProjectPlan] = useState<SwitchProjectPlan | null>(null);
+  const [projectSelected, setProjectSelected] = useState(false);
+  const [projectSelectionKey, setProjectSelectionKey] = useState(0);
+  const ordinarySessions = useMemo(() => sessions.filter((session) => !session.projectId), [sessions]);
+  const linksToSync = syncSelections.filter((selection) => !projectPlan?.syncGroupIds.has(selection.groupId));
 
   // 常驻错误提示里的权限引导：自检、跳系统设置与「无权限」自动轮询都在 hook 内。
   const { permCheck, setPermCheck, runPermissionCheck, openPermissionSettings } = useAuthPermissionGuard({
@@ -106,6 +120,10 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     setError("");
     setFailure(null);
     setSessions([]);
+    setProjectPlan(null);
+    setProjectSelected(false);
+    setProjectSelectionKey((key) => key + 1);
+    setProjectListVersion((version) => version + 1);
     setCurrentUid(null);
     setSyncSelections([]);
     setSyncGroups([]);
@@ -161,21 +179,32 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   }
 
   async function doSwitch() {
-    if (!account) return;
+    if (!account || (projectSelected && !projectPlan)) return;
     setBusy(true);
     setProgress("正在切换账号…");
     setError("");
     setFailure(null);
     const requestedCopy = selected.size > 0;
-    const requestedSync = syncSelections.length > 0;
+    const requestedSync = linksToSync.length > 0;
     // 归档补齐只可能发生在「本次真的复制了」的情况下：没有复制就没有新认领的会话对。
     const requestedArchive = requestedCopy && archiveClaimed;
+    /** 项目同步已成功时，后续切号失败要把「项目已落地」说清楚，避免用户以为整次操作都没生效。 */
+    let projectApplied = false;
     try {
+      if (projectPlan) {
+        setProgress("正在同步项目…");
+        const result = await api.applyWorkBuddyProject(projectPlan.request, account.id);
+        toast.success(`项目「${result.projectName}」已${result.created ? "复制" : "同步"}`);
+        projectApplied = true;
+        setProjectSelected(false);
+        setProjectPlan(null);
+        setProjectSelectionKey((key) => key + 1);
+      }
       const res = await api.switchAccount({
         accountId: account.id,
         copySessionIds: requestedCopy ? [...selected] : undefined,
         // 勾选绑定预览凭据；执行前后端会重新校验，版本变化则跳过该项。
-        syncSelections: requestedSync ? syncSelections : undefined,
+        syncSelections: requestedSync ? linksToSync : undefined,
         // 缺省不传 = 与改造前逐字等价（只认领、不归档）。
         archiveClaimed: requestedArchive ? true : undefined,
       });
@@ -184,8 +213,10 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
       onOpenChange(false);
       onDone?.();
     } catch (e) {
+      setProjectPlan(null);
       // 文案口径逐字不变（`asError` 读 `message`），额外留一份结构给动作行。
-      setError(api.asError(e));
+      const message = api.asError(e);
+      setError(projectApplied ? `项目已同步到目标账号，但切换失败：${message}` : message);
       setFailure(api.asFailure(e));
     } finally {
       setBusy(false);
@@ -195,9 +226,9 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
 
 
   const copyCount = selected.size;
-  const syncCount = syncSelections.length;
+  const syncCount = linksToSync.length;
   /** 覆盖项数量：底部摘要据此提示风险。 */
-  const overwriteCount = syncSelections.filter((item) => item.mode === "overwrite").length;
+  const overwriteCount = linksToSync.filter((item) => item.mode === "overwrite").length;
   const linksAvailable = linksMeta?.available ?? true;
   const { main: summaryMain, sub: summarySub } = switchAccountSummary({
     copyCount,
@@ -205,14 +236,14 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     overwriteCount,
   });
   const needsPermission = error.includes("无权限");
-  const sessionsEmpty = !loadingSessions && sessions.length === 0;
+  const sessionsEmpty = !loadingSessions && ordinarySessions.length === 0;
   const copyHint = loadingSessions
     ? "正在加载会话…"
     : error && sessionsEmpty
       ? "无法加载会话列表，暂不能复制"
       : sessionsEmpty
         ? currentUid
-          ? "当前账号暂无会话，无法复制"
+          ? "当前账号暂无普通会话"
           : "未检测到当前登录账号，无法列出会话"
         : "把当前账号勾选的会话复制给目标账号（复制后归属目标账号）；已经复制过的不会重复复制";
 
@@ -223,66 +254,45 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
 
   // 「复制会话」tab 内容：勾选即意图，提交结果由底部摘要兜底确认。
   const copyTabContent = (
-    <>
-      {loadingSessions ? (
-        // 两行高度对齐真实提示文案（有会话时折成两行）。
-        <div className="px-1">
-          <Skeleton className="h-4 w-full" />
-          <Skeleton className="h-4 w-3/4" />
-        </div>
-      ) : (
-        <p
-          className={
-            sessionsEmpty
-              ? "px-1 text-xs text-warning"
-              : "px-1 text-xs text-muted-foreground"
-          }
-        >
-          {copyHint}
-        </p>
-      )}
-      {loadingSessions ? (
-        <div
-          className={`flex items-center justify-center gap-2 text-sm text-muted-foreground ${LIST_MIN_H}`}
-        >
-          <Loader2 className="animate-spin" /> 加载会话…
-        </div>
-      ) : sessions.length === 0 ? (
-        <p
-          className={`flex items-center justify-center px-3 text-center text-sm text-muted-foreground ${LIST_MIN_H}`}
-        >
-          {currentUid ? "当前账号暂无会话" : "未检测到当前登录账号，无法列出会话"}
-        </p>
-      ) : (
-        <SessionTreeList
-          sessions={sessions}
-          selected={selected}
-          expanded={expanded}
-          onToggleSession={toggleSession}
-          onToggleGroup={toggleFolder}
-          onToggleExpanded={toggleExpanded}
-          className={`max-h-[min(22rem,45vh)] overflow-y-auto pr-1 ${LIST_MIN_H}`}
-        />
-      )}
-      {/* 认领后补齐归档（issue #61 方案 2）：本次可取消，默认不勾选（偏好只决定预勾选）。 */}
-      <div className="space-y-1 pt-1">
-        <label className="flex cursor-pointer items-start gap-2.5 rounded-lg px-2 py-1.5 text-sm hover:bg-muted/60">
-          <Checkbox
-            checked={archiveClaimed}
-            onCheckedChange={(on) => setArchiveClaimed(Boolean(on))}
-            disabled={busy}
-            className="mt-0.5"
-            aria-label="同时补齐新认领会话的归档状态"
-          />
-          <span className="min-w-0 flex-1">
-            同时补齐新认领会话的归档状态
-            <span className="mt-0.5 block text-xs text-muted-foreground">
-              仅对「本次新认领、且来源会话已归档」的那几条生效；目标已在生成中、状态未知或没有归档列时跳过并说明原因。
-            </span>
-          </span>
-        </label>
-      </div>
-    </>
+    <CopyTab
+      loading={loadingSessions}
+      sessions={ordinarySessions}
+      empty={sessionsEmpty}
+      hint={copyHint}
+      currentUid={currentUid}
+      selected={selected}
+      expanded={expanded}
+      busy={busy}
+      archiveClaimed={archiveClaimed}
+      onToggleSession={toggleSession}
+      onToggleGroup={toggleFolder}
+      onToggleExpanded={toggleExpanded}
+      onArchiveChange={setArchiveClaimed}
+    />
+  );
+
+  const projectTabContent = (
+    <SwitchProjectTab
+      targetAccountId={accountId ?? ""}
+      sourceAccountId={sourceAccountId}
+      currentUid={currentUid}
+      busy={busy}
+      loadingSessions={loadingSessions}
+      loading={switchProjects.loading}
+      error={switchProjects.error}
+      data={switchProjects.data}
+      selectionKey={projectSelectionKey}
+      onRefresh={() => {
+        setProjectPlan(null);
+        setProjectSelected(false);
+        setProjectSelectionKey((key) => key + 1);
+        setProjectListVersion((version) => version + 1);
+      }}
+      onChange={(plan, selected) => {
+        setProjectPlan(plan);
+        setProjectSelected(selected);
+      }}
+    />
   );
 
   return (
@@ -358,23 +368,29 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
             </Alert>
           )}
 
-          {linksAvailable ? (
-            <Tabs
-              value={tab}
-              onValueChange={(value) => setTab(value as "links" | "copy")}
-              className="flex min-h-0 flex-col gap-3 overflow-hidden"
-            >
-              <TabsList className="h-auto w-full shrink-0 justify-start gap-5 rounded-none border-b border-border bg-transparent p-0">
+          <Tabs
+            value={tab}
+            onValueChange={(value) => setTab(value as "links" | "copy" | "project")}
+            className="flex min-h-0 flex-col gap-3 overflow-hidden"
+          >
+            <TabsList className="h-auto w-full shrink-0 justify-start gap-5 rounded-none border-b border-border bg-transparent p-0">
+              {linksAvailable && (
                 <TabsTrigger value="links" className={TAB_TRIGGER_CLASS}>
                   关联会话
                   {tabCount(linksMeta?.groupCount ?? 0)}
                 </TabsTrigger>
-                <TabsTrigger value="copy" className={TAB_TRIGGER_CLASS}>
-                  复制会话
-                  {tabCount(copyCount)}
-                </TabsTrigger>
-              </TabsList>
-              {/* forceMount：切换 tab 不得卸载另一侧，否则关联勾选会被预览重拉重置。 */}
+              )}
+              <TabsTrigger value="copy" className={TAB_TRIGGER_CLASS}>
+                复制会话
+                {tabCount(copyCount)}
+              </TabsTrigger>
+              <TabsTrigger value="project" className={TAB_TRIGGER_CLASS}>
+                项目复制/同步
+                {tabCount(switchProjects.data?.projects.length ?? 0)}
+              </TabsTrigger>
+            </TabsList>
+            {/* forceMount：切换 tab 不得卸载其他内容，否则会重置关联、复制或项目预览选择。 */}
+            {linksAvailable && (
               <TabsContent
                 value="links"
                 forceMount
@@ -393,29 +409,38 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
                   onMetaChange={setLinksMeta}
                 />
               </TabsContent>
-              <TabsContent
-                value="copy"
-                forceMount
-                className="min-h-0 space-y-2 overflow-y-auto data-[state=inactive]:hidden data-[state=active]:animate-in data-[state=active]:fade-in-0 data-[state=active]:duration-150"
-              >
-                {copyTabContent}
-              </TabsContent>
-            </Tabs>
-          ) : (
-            <div className="min-h-0 space-y-2 overflow-y-auto">{copyTabContent}</div>
-          )}
+            )}
+            <TabsContent
+              value="copy"
+              forceMount
+              className="min-h-0 space-y-2 overflow-y-auto data-[state=inactive]:hidden data-[state=active]:animate-in data-[state=active]:fade-in-0 data-[state=active]:duration-150"
+            >
+              {copyTabContent}
+            </TabsContent>
+            <TabsContent
+              value="project"
+              forceMount
+              className="min-h-0 overflow-y-auto data-[state=inactive]:hidden data-[state=active]:animate-in data-[state=active]:fade-in-0 data-[state=active]:duration-150"
+            >
+              {projectTabContent}
+            </TabsContent>
+          </Tabs>
         </div>
 
         <DialogFooter className="shrink-0 sm:justify-between">
           <div className="min-w-0 space-y-0.5">
-            <div className="text-sm font-medium">{summaryMain}</div>
+            <div className="text-sm font-medium">{projectPlan ? `项目「${projectPlan.projectName}」随本次切换处理` : summaryMain}</div>
+            {projectPlan && (copyCount > 0 || syncCount > 0) && <div className="text-xs text-muted-foreground">{summaryMain}</div>}
             {summarySub && <div className="text-xs text-muted-foreground">{summarySub}</div>}
+            {projectSelected && !projectPlan && (
+              <div className="text-xs text-warning">项目已选择，请先在「项目复制/同步」里点「预览项目」</div>
+            )}
           </div>
           <div className="flex shrink-0 gap-2">
             <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
               取消
             </Button>
-            <Button onClick={doSwitch} disabled={busy}>
+            <Button onClick={doSwitch} disabled={busy || (projectSelected && !projectPlan)}>
               {busy ? "切换中…" : "确认切换"}
             </Button>
           </div>

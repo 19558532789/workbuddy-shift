@@ -29,7 +29,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { SessionGroupClient, WbVariant } from "@/lib/types";
 import * as api from "@/lib/api";
 import { useAccountsStore } from "@/stores/accounts";
-import { AddLinkedSessionDialog } from "./add-linked-session-dialog";
+import { SessionCopyActions } from "./session-copy-actions";
 import { persistSessionClient, readSessionClientPreference, visibleClients, type SessionClientEntry } from "./constants";
 import { useExplicitToolDisables } from "@/lib/supported-tools";
 import { ScanProgressHint } from "@/components/scan-progress-hint";
@@ -306,7 +306,7 @@ function SessionsPageContent({ clients }: { clients: SessionClientEntry[] }) {
                   计数 + 一句可行动的说明，用户自己决定去开哪个组。 */}
               {syncAllCandidates.unverifiableGroupCount > 0 && <span className="shrink-0 self-center text-xs text-muted-foreground" title="这些组里有副本缺少可验证的配对基线（或正文读不出），工具无法判定先后；打开该组即可人工确认并选择来源">{syncAllCandidates.unverifiableGroupCount} 个组无法判定先后，请打开组确认</span>}
               {showPruneEntry({ client, groupCount: list.groups.length, deadGroupCount: list.deadGroupCount }) && <span className="shrink-0" title={list.pruneBlocked ?? undefined}><Button variant="outline" size="sm" onClick={() => void actions.requestPrune()} disabled={!canPruneGroups({ client, groupCount: list.groups.length, deadGroupCount: list.deadGroupCount, busy: actions.actionBusy || list.loading, blockedReason: list.pruneBlocked })}><Eraser />清理失效关联组</Button></span>}
-              <AddLinkedSessionDialog client={client} variantScope={scope} disabled={list.loading} prefill={rebuildPrefill} onPrefillConsumed={() => setRebuildPrefill(null)} onDone={() => void (selectedGroupId ? detail.reloadSelectedGroup() : reloadAfterAction())} requestRestartConfirm={(actionLabel, run) => actions.setRestartPrompt({ actionLabel, run })} />
+              <SessionCopyActions client={client} variantScope={scope} disabled={list.loading} prefill={rebuildPrefill} onPrefillConsumed={() => setRebuildPrefill(null)} onDone={() => void (selectedGroupId ? detail.reloadSelectedGroup() : reloadAfterAction())} requestRestartConfirm={(actionLabel, run) => actions.setRestartPrompt({ actionLabel, run })} />
             </div>
           </div>
           <Tabs value={client} onValueChange={changeClient} className="mt-4">

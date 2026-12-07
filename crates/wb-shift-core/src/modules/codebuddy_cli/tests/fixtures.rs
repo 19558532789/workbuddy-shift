@@ -198,7 +198,7 @@
             order.borrow_mut().push("close");
             // 关闭的瞬间不能已经存在新 state：否则旧进程会读到新账号。
             assert!(!state_file.exists(), "写 state 必须发生在关闭进程之后");
-            (true, 2)
+            CloseOutcome::Closed(2)
         })
         .expect("切换写入");
         order.borrow_mut().push("write");
@@ -217,7 +217,7 @@
                 "{\"active\":0}",
                 "关闭进程时 state.json 必须还是旧内容"
             );
-            (true, 1)
+            CloseOutcome::Closed(1)
         })
         .expect("切换写入");
         assert_eq!(count, 1);
@@ -233,15 +233,37 @@
         fs::write(root.join("blocker"), "x").unwrap();
         let state_file = root.join("blocker").join("state.json");
 
-        let error = close_then_write_state(&state_file, "{}", || (true, 3)).unwrap_err();
+        let error = close_then_write_state(&state_file, "{}", || CloseOutcome::Closed(3)).unwrap_err();
         assert!(
             error.contains("已关闭 3 个"),
             "必须说明 CLI 已被关闭: {error}"
         );
 
         // 没有关到进程时不追加那句话（错误保持原样）。
-        let error = close_then_write_state(&state_file, "{}", || (false, 0)).unwrap_err();
+        let error = close_then_write_state(&state_file, "{}", || CloseOutcome::None).unwrap_err();
         assert!(!error.contains("已关闭"), "无进程可关时不追加: {error}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn refusal_writes_no_state_and_propagates_message() {
+        let root = helper_test_dir();
+        fs::create_dir_all(&root).unwrap();
+        let state_file = root.join("state.json");
+        fs::write(&state_file, "{\"active\":0}").unwrap();
+
+        let error = close_then_write_state(
+            &state_file,
+            "{\"active\":1}",
+            || CloseOutcome::Refused("拒绝关闭 CodeBuddy CLI：目标是本工具的祖先进程".to_string()),
+        )
+        .expect_err("拒绝必须返回 Err");
+        assert!(error.starts_with("拒绝关闭 CodeBuddy CLI："));
+        assert_eq!(
+            fs::read_to_string(&state_file).unwrap(),
+            "{\"active\":0}",
+            "拒绝路径不得写入 state.json"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

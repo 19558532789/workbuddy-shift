@@ -32,6 +32,7 @@ workbuddy-shift switch <id> --dry-run # 预览切号会影响哪些 CLI 进程�
 | `2` | 用法错误（未知子命令 / 未知选项 / 缺少参数 / 参数值非法） |
 | `3` | 拒绝执行：有活跃 CodeBuddy CLI 会话时请求切号（未带 `--force`） |
 | `4` | 致命错误（账号库存在但读不出 / 解析失败、切号执行失败等） |
+| `5` | 安全闸门拒绝：目标 CLI 进程在本工具祖先链 / 宿主树内（self-tree），关闭会连带结束本工具；凭据 / 会话 / `state.json` 未改动 |
 
 错误时 stdout 仍是可解析的 JSON：`{"schemaVersion":1,"ok":false,"error":"…"}`，
 同时 stderr 有一行 `[cli] …` 给人看。

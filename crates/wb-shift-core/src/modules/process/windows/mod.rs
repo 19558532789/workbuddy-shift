@@ -30,8 +30,8 @@ pub(crate) use parsing::{parse_windows_display_icon, parse_windows_process_rows}
 // 关进程前的自我保护（判定 + 拒绝文案 + 日志）：判定是纯函数与平台无关，
 // 只有真正起 PowerShell / 问 Win32 的部分带 Windows cfg。
 pub(crate) use self_guard::{
-    in_host_tree_message, in_target_tree_message, product_name, unknown_ancestors_message,
-    SelfTreeRisk,
+    host_name_stem, in_host_tree_message, in_target_tree_message, is_host_process_name,
+    product_name, unknown_ancestors_message, SelfTreeRisk,
 };
 #[cfg(target_os = "windows")]
 pub(crate) use self_guard::{

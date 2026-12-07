@@ -10,6 +10,11 @@ pub(super) struct MemberView {
     pub(super) account_name: String,
     pub(super) title: String,
     pub(super) project_label: String,
+    /// 该成员的 `project_label` 是否来自原生项目（`sessions.project_id`）而不是 space / cwd。
+    ///
+    /// 组级标签优先选原生项目成员：同一组里可能同时有「原项目会话」和「旧普通副本」，
+    /// 后者的 space 名（时间戳）会把项目名挤掉。
+    pub(super) project_is_native: bool,
     /// 展示用的「最近活跃」时间，见 [`activity_at_of`]：正文最后一条消息时间优先，
     /// 取不到回退会话行的 `updated_at`。组 summary 的 `latestActivityAt` 取各成员的 max。
     ///
@@ -540,7 +545,7 @@ pub(super) fn member_views(
                 .and_then(|account| account::get_str(account, "id"))
                 .or_else(|| member.account_id.clone())
                 .unwrap_or_else(|| member.uid.clone());
-            let (title, project_label, updated_at, content) = member_snapshot(
+            let (title, project_label, project_is_native, updated_at, content) = member_snapshot(
                 client,
                 &root,
                 spec,
@@ -567,6 +572,7 @@ pub(super) fn member_views(
                 account_name,
                 title,
                 project_label,
+                project_is_native,
                 // 列表与详情展示的「最近更新」一律是正文最后一条消息的时间（见该函数的说明）。
                 activity_at: activity_at_of(&content.state, updated_at),
                 content: content.state,
@@ -651,7 +657,8 @@ pub(super) fn group_payload(
         .unwrap_or_else(|| "会话组".to_string());
     let project_label = views
         .iter()
-        .find(|view| !view.project_label.is_empty())
+        .find(|view| view.project_is_native && !view.project_label.is_empty())
+        .or_else(|| views.iter().find(|view| !view.project_label.is_empty()))
         .map(|view| view.project_label.clone())
         .unwrap_or_default();
     // 组级「最近更新」= 各成员 `activity_at` 的 max（不是复制时刻，见 `activity_at_of`）。
@@ -1049,7 +1056,7 @@ pub(super) fn member_snapshot(
     cache: &mut HashMap<(String, String), Arc<Vec<Value>>>,
     member_paths: MemberPaths<'_>,
     scope: MemberScope<'_>,
-) -> (String, String, i64, MemberContent) {
+) -> (String, String, bool, i64, MemberContent) {
     let MemberScope {
         group,
         member,
@@ -1085,7 +1092,14 @@ pub(super) fn member_snapshot(
                 .and_then(|row| row.get("cwd"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let project = workbuddy_project_label(row, cwd);
+            let project_names =
+                crate::modules::workbuddy_projects::cache::names(&paths.data_root, &member.uid);
+            let native_project = native_project_name(row, &project_names);
+            let project = match native_project.as_deref() {
+                Some(name) => name.to_string(),
+                None => workbuddy_project_label(row, cwd, &project_names),
+            };
+            let project_is_native = native_project.is_some();
             let updated_at = row
                 .and_then(|row| row.get("updatedAt"))
                 .and_then(Value::as_i64)
@@ -1116,6 +1130,7 @@ pub(super) fn member_snapshot(
                 } else {
                     format!("项目 {project}")
                 },
+                project_is_native,
                 updated_at,
                 MemberContent {
                     state: content,
@@ -1134,6 +1149,7 @@ pub(super) fn member_snapshot(
                     return (
                         snapshot.0,
                         snapshot.1,
+                        false,
                         snapshot.2,
                         MemberContent {
                             state: snapshot.3,
@@ -1185,6 +1201,7 @@ pub(super) fn member_snapshot(
             (
                 title,
                 project,
+                false,
                 updated_at,
                 MemberContent {
                     state: content,
@@ -1247,7 +1264,35 @@ fn is_timestamp_dir_name(name: &str) -> bool {
 ///
 /// 有意取舍：用户真把项目命名为完整时间戳（`2026-11-05-00-44-11`）时也会被归入「未归属项目」；
 /// 只匹配六段纯数字，`2026-11-05`、`project-2026-11-05` 这类仍保留为项目名。
-pub(super) fn workbuddy_project_label(row: Option<&Value>, cwd: &str) -> String {
+///
+/// 原生项目（`row.projectId` 非空且能通过 `project_names` 查到名称）优先于 `spaceName`：
+/// 项目会话的 `space_id` 为 NULL，不这样回退就会永远显示「未归属项目」。
+fn native_project_name(
+    row: Option<&Value>,
+    project_names: &HashMap<String, String>,
+) -> Option<String> {
+    row.and_then(|row| row.get("projectId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != "-1")
+        .and_then(|id| project_names.get(id))
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+pub(super) fn workbuddy_project_label(
+    row: Option<&Value>,
+    cwd: &str,
+    project_names: &HashMap<String, String>,
+) -> String {
+    // 原生项目会话（`sessions.project_id` 非空）优先用客户端缓存里的项目名：
+    // 这类会话 `space_id` 为 NULL，旧口径会落到 cwd 时间戳目录 -> 「未归属项目」。
+    if let Some(name) = native_project_name(row, project_names) {
+        return name;
+    }
+
     let space_name = row
         .and_then(|row| row.get("spaceName"))
         .and_then(Value::as_str)
@@ -2416,6 +2461,7 @@ mod tests {
 mod project_label_tests {
     use super::*;
     use serde_json::json;
+    use std::collections::HashMap;
 
     /// 现场数据：`sessions.cwd` 是当前 workspace 时间戳目录，`spaces.name` 才是项目名。
     #[test]
@@ -2425,7 +2471,10 @@ mod project_label_tests {
             "cwd": cwd,
             "spaceName": "workbuddy-shift",
         });
-        assert_eq!(workbuddy_project_label(Some(&row), cwd), "workbuddy-shift");
+        assert_eq!(
+            workbuddy_project_label(Some(&row), cwd, &HashMap::new()),
+            "workbuddy-shift"
+        );
     }
 
     /// 没有 `spaceName` 且 cwd 是时间戳工作区目录：不再回退成目录名，返回空（归「未归属项目」）。
@@ -2438,11 +2487,15 @@ mod project_label_tests {
             r"D:/WorkBuddy_data/spaces/2026_11_16_13-46-13",
             r"D:\WorkBuddy_data\spaces\2026-11-05-00-44-11",
         ] {
-            assert_eq!(workbuddy_project_label(None, cwd), "", "cwd={cwd}");
+            assert_eq!(
+                workbuddy_project_label(None, cwd, &HashMap::new()),
+                "",
+                "cwd={cwd}"
+            );
             // 行存在但 `spaceName` 为空（空间行已删除 / 从未保存到项目空间）同样返回空。
             let row_without_space = json!({ "cwd": cwd, "spaceName": "" });
             assert_eq!(
-                workbuddy_project_label(Some(&row_without_space), cwd),
+                workbuddy_project_label(Some(&row_without_space), cwd, &HashMap::new()),
                 "",
                 "cwd={cwd}"
             );
@@ -2453,10 +2506,13 @@ mod project_label_tests {
     #[test]
     fn workbuddy_keeps_real_directory_name() {
         let cwd = r"D:/work/huangcenguo-website";
-        assert_eq!(workbuddy_project_label(None, cwd), "huangcenguo-website");
+        assert_eq!(
+            workbuddy_project_label(None, cwd, &HashMap::new()),
+            "huangcenguo-website"
+        );
         let row = json!({ "cwd": cwd, "spaceName": "   " });
         assert_eq!(
-            workbuddy_project_label(Some(&row), cwd),
+            workbuddy_project_label(Some(&row), cwd, &HashMap::new()),
             "huangcenguo-website"
         );
     }
@@ -2485,8 +2541,37 @@ mod project_label_tests {
     /// 无 cwd（已删除会话 / 行缺失）时没有项目名可回退。
     #[test]
     fn workbuddy_empty_cwd_has_no_project_name() {
-        assert_eq!(workbuddy_project_label(None, ""), "");
+        assert_eq!(workbuddy_project_label(None, "", &HashMap::new()), "");
         let row = json!({ "cwd": "", "spaceName": "" });
-        assert_eq!(workbuddy_project_label(Some(&row), ""), "");
+        assert_eq!(workbuddy_project_label(Some(&row), "", &HashMap::new()), "");
+    }
+
+    /// 原生项目会话：`projectId` 命中缓存时优先于 `spaceName` / cwd；映射缺失时回退旧口径。
+    #[test]
+    fn workbuddy_prefers_cached_project_name() {
+        let cwd = r"D:/WorkBuddy_data/2026-12-07-13-23-31";
+        let row = json!({
+            "cwd": cwd,
+            "projectId": "p_test",
+            "spaceName": "2026-12-07-13-23-31",
+        });
+        let mut names = HashMap::new();
+        names.insert("p_test".to_string(), "测试".to_string());
+        assert_eq!(workbuddy_project_label(Some(&row), cwd, &names), "测试");
+
+        let row_without_space = json!({ "cwd": cwd, "projectId": "p_test" });
+        assert_eq!(
+            workbuddy_project_label(Some(&row_without_space), cwd, &names),
+            "测试"
+        );
+
+        // 缓存缺失时回退旧口径：`spaceName` 优先于 cwd。
+        assert_eq!(
+            workbuddy_project_label(Some(&row), cwd, &HashMap::new()),
+            "2026-12-07-13-23-31"
+        );
+        // 未归属项目的 `projectId=-1` 不应命中缓存。
+        let unassigned = json!({ "cwd": cwd, "projectId": "-1" });
+        assert_eq!(workbuddy_project_label(Some(&unassigned), cwd, &names), "");
     }
 }

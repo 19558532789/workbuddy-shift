@@ -50,6 +50,7 @@ function render(sessions: StorageSession[], overrides: Record<string, unknown> =
       onCleanSoftDeleted: () => {},
       softDeletedCount: 108,
       variantLabel: "国内版",
+      initialExpandedId: "s1",
       ...overrides,
     }),
   );
@@ -97,6 +98,47 @@ describe("SessionList 行渲染（R7-07 副标签）", () => {
     ]);
     expect(markup).toContain("仅残留文件");
     expect(markup).toContain("客户端已无此会话 · 仅残留文件");
+  });
+});
+
+describe("SessionList 响应式列与长路径（2026-12-08）", () => {
+  it("宽屏有独立工作目录列；窄屏把状态/体积/工作目录/操作堆进会话信息", () => {
+    const markup = render([makeSession("s1", { cwd: "D:/very/long/project/path/with/many/segments" })]);
+    expect(markup).toContain(">工作目录<");
+    expect(markup).toContain("min-[1600px]:block");
+    // 窄屏堆叠块的容器：状态 / 体积 / 工作目录 / 操作都在会话单元格内。
+    expect(markup).toContain("min-[1600px]:hidden");
+    expect(markup).toContain("删除会话");
+    expect(markup).toContain("工作目录");
+  });
+
+  it("长资产路径用 details/summary 省略显示，并有键盘可展开的完整路径", () => {
+    const longPath = `D:/proj/${"a".repeat(120)}/session.jsonl`;
+    const markup = render([
+      makeSession("s1", {
+        entries: [
+          { kind: "body", label: "正文", path: longPath, exists: true, bytes: 10, files: 1, mtimeMs: 1 },
+        ],
+      }),
+    ]);
+    expect(markup).toContain("<details");
+    expect(markup).toContain("展开完整路径");
+    // summary 与展开后的完整文本各出现一次（同一路径可出现不止一次）。
+    expect((markup.match(new RegExp(longPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g")) ?? []).length).toBeGreaterThanOrEqual(2);
+    expect(markup).toContain("在文件夹中显示");
+  });
+
+  it("缺失文件仍显示路径入口，但不出现「在文件夹中显示」按钮", () => {
+    const markup = render([
+      makeSession("s1", {
+        entries: [
+          { kind: "body", label: "正文", path: "D:/proj/missing.jsonl", exists: false, bytes: 0, files: 0, mtimeMs: 0 },
+        ],
+      }),
+    ]);
+    expect(markup).toContain("缺失");
+    expect(markup).toContain("展开完整路径");
+    expect(markup).not.toContain("在文件夹中显示");
   });
 });
 

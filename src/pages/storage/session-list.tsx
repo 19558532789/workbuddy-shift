@@ -1,7 +1,6 @@
 import { useMemo, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronRight, FolderSearch, ListSortAscending, Trash2 } from "lucide-react";
+import { ListSortAscending, Trash2 } from "lucide-react";
 
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -15,18 +14,9 @@ import {
 import { DemoAction } from "@/components/demo-action";
 import { usePersistedPreferenceState } from "@/lib/persisted-preference";
 import type { StorageCleanTarget, StorageEntryKind, StorageSession } from "@/lib/types";
-import { formatPath, isForeignPath } from "@/lib/format";
-import { cn } from "@/lib/utils";
 
 import {
-  PRESENCE_LABELS,
-  PRESENCE_TONES,
   formatBytes,
-  formatCount,
-  formatTime,
-  rowStatusHint,
-  rowStatusLabel,
-  rowSubLabel,
 } from "./format";
 import { batchSessionPathsTargets, sessionPathsTarget } from "./clean-targets";
 import {
@@ -40,6 +30,7 @@ import {
   type SelectionSummary,
 } from "./selection";
 import { SessionContextMenu } from "./session-context-menu";
+import { SessionRow } from "./session-row";
 import { SelectionBar } from "./selection-bar";
 import {
   SORT_KEYS,
@@ -76,6 +67,8 @@ interface SessionListProps {
   softDeletedCount: number;
   /** 当前档位名（国内版 / 国际版），按钮文案带上。 */
   variantLabel: string;
+  /** 初始展开的行（深链/测试预置；正常交互仍由行内箭头切换）。 */
+  initialExpandedId?: string | null;
 }
 
 export type StatusFilter = "all" | "live" | "softDeleted" | "orphan" | "redundant" | "missing";
@@ -109,9 +102,10 @@ export function SessionList({
   onCleanSoftDeleted,
   softDeletedCount,
   variantLabel,
+  initialExpandedId = null,
 }: SessionListProps) {
   const [query, setQuery] = useState("");
-  const [expanded, setExpanded] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<string | null>(initialExpandedId);
   const [selection, setSelection] = useState<Record<string, StorageEntryKind[]>>({});
   const [rowSelection, setRowSelection] = useState<ReadonlySet<string>>(new Set());
   const [anchorId, setAnchorId] = useState<string | null>(null);
@@ -210,15 +204,23 @@ export function SessionList({
     const presence = presenceOverrides[session.id] ?? session.presence;
     const isOpen = expanded === session.id;
     const picked = selection[session.id] ?? [];
-    const foreign = isForeignPath(session.cwd);
     const checked = rowSelection.has(session.id);
-    const subLabel = rowSubLabel(session);
     return (
-      <tr
+      <SessionRow
         key={session.id}
-        className={cn("border-t border-border/50 align-top", checked ? "bg-primary/5" : undefined)}
-        onClick={(event) => handleRowClick(event, session)}
-        onContextMenu={(event) => {
+        session={session}
+        presence={presence}
+        isOpen={isOpen}
+        picked={picked}
+        checked={checked}
+        busy={busy}
+        onReveal={onReveal}
+        onClean={onClean}
+        onToggleExpand={() => setExpanded(isOpen ? null : session.id)}
+        onToggleRow={() => setRowSelection((current) => toggleRow(current, session.id))}
+        onToggleEntry={toggleEntry}
+        onRowClick={(event) => handleRowClick(event, session)}
+        onRowContextMenu={(event) => {
           event.preventDefault();
           // 右键未选中的行时先把它纳入选择：否则「删除会话」删的东西和用户点的那行不一致。
           if (!rowSelection.has(session.id)) {
@@ -231,164 +233,7 @@ export function SessionList({
           setAnchorId(session.id);
           setMenu({ id: session.id, x: event.clientX, y: event.clientY });
         }}
-      >
-        <td className="px-2 py-2.5">
-          <div className="flex items-center gap-1">
-            <Checkbox
-              checked={checked}
-              aria-label={`选择 ${session.title || "（无标题）"}`}
-              onCheckedChange={() => setRowSelection((current) => toggleRow(current, session.id))}
-            />
-            <button
-              type="button"
-              className="rounded p-1 text-muted-foreground hover:bg-foreground/5"
-              onClick={() => setExpanded(isOpen ? null : session.id)}
-              aria-label={isOpen ? "收起" : "展开"}
-              aria-expanded={isOpen}
-            >
-              {isOpen ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />}
-            </button>
-          </div>
-        </td>
-        <td className="px-3 py-2.5">
-          <div className="flex flex-wrap items-center gap-1.5 font-medium">
-            {session.title || "（无标题）"}
-            {session.redundant ? (
-              <Badge variant="secondary" className="text-[10px]">
-                冗余 {session.liveCopies} 份
-              </Badge>
-            ) : null}
-          </div>
-          <div className="mt-0.5 break-all text-[11px] text-muted-foreground">
-            {formatTime(session.updatedAt)} · {formatPath(session.cwd) || "（无工作目录）"}
-          </div>
-          {subLabel ? (
-            <div className="text-[10px] text-muted-foreground/80">{subLabel}</div>
-          ) : null}
-          <div className="break-all font-mono text-[10px] text-muted-foreground/70">{session.id}</div>
-
-          {isOpen ? (
-            <div className="mt-2 space-y-1 rounded-lg border border-border/60 bg-muted/20 p-2">
-              {session.entries.map((entry) => (
-                <label
-                  key={entry.kind}
-                  className={cn(
-                    "flex items-center gap-2 rounded px-1 py-1 text-xs",
-                    entry.exists ? "cursor-pointer hover:bg-foreground/5" : "opacity-50",
-                  )}
-                >
-                  <Checkbox
-                    checked={picked.includes(entry.kind)}
-                    disabled={!entry.exists || busy}
-                    onCheckedChange={() => toggleEntry(session.id, entry.kind)}
-                  />
-                  <span className="w-20 shrink-0">{entry.label}</span>
-                  <span className="w-16 shrink-0 text-right tabular-nums text-muted-foreground">
-                    {entry.exists ? formatBytes(entry.bytes) : "缺失"}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-muted-foreground/70">
-                    {entry.path}
-                  </span>
-                  {entry.exists ? (
-                    <button
-                      type="button"
-                      className="text-muted-foreground hover:text-foreground"
-                      title="在文件夹中显示"
-                      onClick={(event) => {
-                        event.preventDefault();
-                        onReveal(entry.path, "select");
-                      }}
-                    >
-                      <FolderSearch className="size-3.5" />
-                    </button>
-                  ) : null}
-                </label>
-              ))}
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy || picked.length === 0}
-                  onClick={() => onClean(session.id, picked, false)}
-                >
-                  <Trash2 className="size-3.5" />
-                  删除选中子项（{picked.length}）
-                </Button>
-                <span className="text-[11px] text-muted-foreground">
-                  删正文 → 正文缺失；删其它项 → 部分缺失；都不会自动删数据库行
-                </span>
-              </div>
-            </div>
-          ) : null}
-        </td>
-        <td className="whitespace-nowrap px-3 py-2.5">
-          <div className="flex flex-col gap-1">
-            <span
-              className={cn(
-                "inline-flex w-fit items-center rounded-full border px-2 py-0.5 text-[10px]",
-                PRESENCE_TONES[presence] ?? "",
-              )}
-            >
-              {PRESENCE_LABELS[presence] ?? presence}
-            </span>
-            <span
-              className="text-[10px] text-muted-foreground"
-              title={rowStatusHint(session.rowStatus, session.files)}
-            >
-              {rowStatusLabel(session.rowStatus, session.files)}
-            </span>
-          </div>
-        </td>
-        <td className="whitespace-nowrap px-3 py-2.5 text-right text-xs tabular-nums">
-          <div>{formatBytes(session.bytes)}</div>
-          <div className="text-[10px] text-muted-foreground">{formatCount(session.files)}</div>
-        </td>
-        <td className="whitespace-nowrap px-3 py-2.5 text-right">
-          <div className="flex flex-col items-end gap-1">
-            <DemoAction>
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={busy || foreign || !(session.cwd || session.entries[0]?.path)}
-                title={
-                  foreign
-                    ? "该会话的工作目录来自其它系统，无法在本机打开"
-                    : session.cwd
-                      ? `在文件管理器中打开：${formatPath(session.cwd)}`
-                      : "该会话没有工作目录，只能定位存储副本所在的目录"
-                }
-                onClick={() =>
-                  onReveal(
-                    session.cwd || session.entries[0]?.path || "",
-                    "open",
-                    session.cwd ? "cwd" : "storage",
-                  )
-                }
-              >
-                <FolderSearch className="size-3.5" />
-                工作目录
-              </Button>
-            </DemoAction>
-            <DemoAction>
-              <Button
-                size="sm"
-                variant="outline"
-                className="text-danger"
-                disabled={busy || session.rowStatus === "none"}
-                title={
-                  session.rowStatus === "none"
-                    ? "无数据库行，只能删除残留文件"
-                    : "删除数据库行 + 全部资产 + 关联成员"
-                }
-                onClick={() => onClean(session.id, [], true)}
-              >
-                <Trash2 className="size-3.5" />
-                删除会话
-              </Button>
-            </DemoAction>
-          </div>
-        </td>
-      </tr>
+      />
     );
   }
 
@@ -500,89 +345,80 @@ export function SessionList({
       ) : null}
 
       <div className="overflow-hidden rounded-xl border border-border/60">
-        <table className="w-full text-sm">
-          <thead className="bg-muted/40 text-[11px] text-muted-foreground">
-            <tr>
-              <th className="w-10 px-2 py-2">
-                <Checkbox
-                  checked={allVisibleSelected ? true : someVisibleSelected ? "indeterminate" : false}
-                  aria-label="全选当前筛选结果"
-                  title={`全选当前筛选的全部 ${visible.length} 条（不受 200 条渲染截断限制）`}
-                  onCheckedChange={handleHeaderToggle}
-                />
-              </th>
-              <th className="px-3 py-2 text-left font-medium">会话</th>
-              <th className="px-3 py-2 text-left font-medium">状态</th>
-              <th className="px-3 py-2 text-right font-medium">体积</th>
-              <th className="px-3 py-2 text-right font-medium">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {grouped
-              ? groups.flatMap((group) => {
-                  const pageKey = `${sortPreference.key}:${group.key}`;
-                  const limit = groupPages[pageKey] ?? GROUP_PAGE_SIZE;
-                  const pageSessions = group.sessions.slice(0, limit);
-                  const remaining = group.sessions.length - pageSessions.length;
-                  const groupIds = group.sessions.map((session) => session.id);
-                  const selectedInGroup = groupIds.filter((id) => rowSelection.has(id)).length;
-                  const allInGroup = selectedInGroup === groupIds.length && groupIds.length > 0;
-                  const rows: ReactNode[] = [
-                    <tr key={`group-${pageKey}`} className="bg-muted/30">
-                      <td colSpan={5} className="px-3 py-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Checkbox
-                            checked={
-                              allInGroup ? true : selectedInGroup > 0 ? "indeterminate" : false
-                            }
-                            onCheckedChange={() =>
-                              setRowSelection((current) => toggleGroupSelection(current, groupIds))
-                            }
-                            aria-label={`全选本组 ${group.label}（${group.count} 条）`}
-                            title={`全选本组全部 ${group.count} 条（与整表选择互不串扰）`}
-                          />
-                          <span className="font-medium">{group.label}</span>
-                          <span className="text-[11px] text-muted-foreground">
-                            {group.count} 条 · {formatBytes(group.bytes)}
-                            {group.rowOnly > 0 ? ` · 其中 ${group.rowOnly} 条仅数据库行` : ""}
-                          </span>
-                          {selectedInGroup > 0 ? (
-                            <span className="text-[11px] text-muted-foreground">
-                              已选本组 {selectedInGroup} 条
-                            </span>
-                          ) : null}
-                        </div>
-                      </td>
-                    </tr>,
-                  ];
-                  rows.push(...pageSessions.map(renderRow));
-                  if (remaining > 0) {
-                    rows.push(
-                      <tr key={`more-${pageKey}`} className="border-t border-border/50">
-                        <td colSpan={5} className="px-3 py-2 text-center">
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="text-xs"
-                            onClick={() =>
-                              setGroupPages((current) => ({
-                                ...current,
-                                [pageKey]: limit + GROUP_PAGE_SIZE,
-                              }))
-                            }
-                          >
-                            显示本组更多（还有 {remaining} 条未显示，全选本组仍覆盖全部{" "}
-                            {group.count} 条）
-                          </Button>
-                        </td>
-                      </tr>,
-                    );
-                  }
-                  return rows;
-                })
-              : shown.map(renderRow)}
-          </tbody>
-        </table>
+        <div className="grid grid-cols-[2.5rem_minmax(0,1fr)] items-center gap-x-2 bg-muted/40 px-1 text-[11px] text-muted-foreground min-[1600px]:grid-cols-[2.5rem_minmax(18rem,1.4fr)_7.5rem_minmax(12rem,1fr)_7rem_11.5rem] min-[1600px]:gap-x-3 min-[1600px]:px-0">
+          <div className="px-1 py-2 min-[1600px]:px-2">
+            <Checkbox
+              checked={allVisibleSelected ? true : someVisibleSelected ? "indeterminate" : false}
+              aria-label="全选当前筛选结果"
+              title={`全选当前筛选的全部 ${visible.length} 条（不受 200 条渲染截断限制）`}
+              onCheckedChange={handleHeaderToggle}
+            />
+          </div>
+          <div className="px-1 py-2 text-left font-medium min-[1600px]:px-3">会话</div>
+          <div className="hidden px-3 py-2 text-left font-medium min-[1600px]:block">状态</div>
+          <div className="hidden px-3 py-2 text-left font-medium min-[1600px]:block">工作目录</div>
+          <div className="hidden px-3 py-2 text-right font-medium min-[1600px]:block">体积</div>
+          <div className="hidden px-3 py-2 text-right font-medium min-[1600px]:block">操作</div>
+        </div>
+        <div>
+          {grouped
+            ? groups.flatMap((group) => {
+                const pageKey = `${sortPreference.key}:${group.key}`;
+                const limit = groupPages[pageKey] ?? GROUP_PAGE_SIZE;
+                const pageSessions = group.sessions.slice(0, limit);
+                const remaining = group.sessions.length - pageSessions.length;
+                const groupIds = group.sessions.map((session) => session.id);
+                const selectedInGroup = groupIds.filter((id) => rowSelection.has(id)).length;
+                const allInGroup = selectedInGroup === groupIds.length && groupIds.length > 0;
+                const rows: ReactNode[] = [
+                  <div key={`group-${pageKey}`} className="border-t border-border/60 bg-muted/30 px-2 py-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Checkbox
+                        checked={allInGroup ? true : selectedInGroup > 0 ? "indeterminate" : false}
+                        onCheckedChange={() =>
+                          setRowSelection((current) => toggleGroupSelection(current, groupIds))
+                        }
+                        aria-label={`全选本组 ${group.label}（${group.count} 条）`}
+                        title={`全选本组全部 ${group.count} 条（与整表选择互不串扰）`}
+                      />
+                      <span className="font-medium">{group.label}</span>
+                      <span className="text-[11px] text-muted-foreground">
+                        {group.count} 条 · {formatBytes(group.bytes)}
+                        {group.rowOnly > 0 ? ` · 其中 ${group.rowOnly} 条仅数据库行` : ""}
+                      </span>
+                      {selectedInGroup > 0 ? (
+                        <span className="text-[11px] text-muted-foreground">
+                          已选本组 {selectedInGroup} 条
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>,
+                ];
+                rows.push(...pageSessions.map(renderRow));
+                if (remaining > 0) {
+                  rows.push(
+                    <div key={`more-${pageKey}`} className="border-t border-border/50 px-3 py-2 text-center">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="text-xs"
+                        onClick={() =>
+                          setGroupPages((current) => ({
+                            ...current,
+                            [pageKey]: limit + GROUP_PAGE_SIZE,
+                          }))
+                        }
+                      >
+                        显示本组更多（还有 {remaining} 条未显示，全选本组仍覆盖全部{" "}
+                        {group.count} 条）
+                      </Button>
+                    </div>,
+                  );
+                }
+                return rows;
+              })
+            : shown.map(renderRow)}
+        </div>
       </div>
 
       {summary.count > 0 ? (

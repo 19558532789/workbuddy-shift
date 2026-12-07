@@ -68,6 +68,7 @@ pub use copy::{
     copy_sessions_for_switch_opts_with_migrate, session_copy_preview, session_copy_preview_cross,
     CopyOptions,
 };
+pub(crate) use exec::snapshot_workbuddy_db;
 pub use paths::{workbuddy_db_path, LinkNamespace, SessionPaths};
 use query::*;
 pub use query::{
@@ -77,8 +78,8 @@ pub use query::{
 #[cfg(test)]
 pub(crate) use query::close_read_conn;
 pub(crate) use query::{
-    current_user_uid_at, find_project_jsonl, list_sessions_for_user_at, open_db, table_exists,
-    ListCacheInvalidator, ProjectIndex,
+    current_user_uid_at, find_project_jsonl, invalidate_list_cache, list_sessions_for_user_at,
+    open_db, table_exists, ListCacheInvalidator, ProjectIndex,
 };
 // 会话行存活索引与「组内是否还有存活成员」判定：`session_groups` 的列表过滤与批量清理复用。
 pub use discard::{

@@ -170,10 +170,18 @@ export function useAccountsPage() {
     void fetchAll();
   }, [fetchAll]);
 
-  // 只给尚未缓存的账号拉积分；切回首页不重复请求。点「刷新积分」才强制更新。
+  // 只给首屏这一批尚未缓存的账号拉积分；1000 个账号全量补拉会把 3 并发的积分池占满几十秒，
+  // 首屏卡片反而一直停在「积分查询中」。剩余账号由网格滚到下一批时再补（见 accounts-grid）。
   useEffect(() => {
     if (!visibleAccounts.length) return;
-    void ensureCredits(visibleAccounts.map((account) => account.id));
+    // `needsRelogin` 的账号本来就没有可用凭据，查积分只会再吃一次 401；跳过它，
+    // 首屏的 3 并发池才不会被这类必失败请求占住。
+    void ensureCredits(
+      visibleAccounts
+        .slice(0, 80)
+        .filter((account) => !account.needsRelogin)
+        .map((account) => account.id),
+    );
   }, [visibleAccounts, ensureCredits]);
 
   /** 刷新按钮的可访问名：国内版会顺带签到，国际版没有签到接口只刷新积分。 */
@@ -534,6 +542,7 @@ export function useAccountsPage() {
     creditLoadingMap,
     creditUpdatedAtMap,
     refreshingCredits,
+    ensureCredits,
     // 页面能力开关与信号
     checkinAvailable,
     travelAvailable,

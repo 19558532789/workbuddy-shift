@@ -407,7 +407,21 @@ impl WbVariant {
     }
 
     /// Linux 进程查询模式。
+    ///
+    /// 仅保留给历史调用方；新的进程识别一律不用整条命令行子串匹配（issue #82），
+    /// 精确身份判定见 [`Self::linux_process_exe_name`] 与 `process::linux_proc`。
     pub fn linux_process_pattern(self) -> &'static str {
+        match self {
+            Self::Cn => "workbuddy",
+            Self::Ai => "workbuddy-ai",
+        }
+    }
+
+    /// Linux 目标进程的**可执行文件名**（精确等值匹配，不做命令行子串匹配）。
+    ///
+    /// 判定基准是 `/proc/<pid>/exe` 的真实路径文件名；`workbuddy` 不得命中
+    /// `workbuddy-ai`，反之亦然（精确等值天然隔离两个档位）。
+    pub fn linux_process_exe_name(self) -> &'static str {
         match self {
             Self::Cn => "workbuddy",
             Self::Ai => "workbuddy-ai",

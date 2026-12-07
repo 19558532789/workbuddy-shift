@@ -227,6 +227,7 @@
             account_name: account_key.to_string(),
             title: member_id.to_string(),
             project_label: String::new(),
+            project_is_native: false,
             // 用例构造的成员没有真实会话行：活跃时间与 `updated_at` 一致（生产路径由
             // `view::activity_at_of` 从正文最新消息时间推导）。
             activity_at: 0,

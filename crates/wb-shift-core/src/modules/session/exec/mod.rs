@@ -16,6 +16,7 @@ mod backup;
 mod write;
 mod write_replay;
 
+pub(crate) use backup::snapshot_workbuddy_db;
 pub(in crate::modules::session) use backup::{
     create_sync_backup, load_sync_manifest, read_session_row, session_row_snapshot,
     validated_target_body_path, verify_sync_backup, SyncBackupManifest, SyncBackupRow,

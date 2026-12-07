@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 
 import { AccountCard } from "@/components/account-card";
@@ -19,6 +20,65 @@ function isWorkbuddyCurrent(account: AccountMeta, current: AppStatus["current"] 
     (current.uid && (account.uid === current.uid || account.id === current.uid)) ||
       (current.email && account.email === current.email),
   );
+}
+
+/** 首屏先渲染多少张卡；剩余的在滚动接近底部时分批追加（issue #80：1000 卡首屏不卡）。 */
+const INITIAL_RENDER = 60;
+const RENDER_STEP = 30;
+/** 追加触发的提前量：离列表底部还有约 600px 就开始准备下一批。 */
+const RENDER_MARGIN = "600px 0px";
+
+/**
+ * 渐进渲染 + 分批补积分。所有 Hook 都收在这个自定义 Hook 里，供组件在**任何 early return
+ * 之前**无条件调用：账号页有加载态/空态两个提前返回，Hook 写在返回之后会违反
+ * `rules-of-hooks`（上一版就是这样踩掉的）。
+ */
+function useProgressiveAccounts(
+  orderedAccounts: AccountMeta[],
+  ensureCredits: (ids: string[]) => Promise<void>,
+) {
+  const [renderLimit, setRenderLimit] = useState(INITIAL_RENDER);
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const renderedAccounts = orderedAccounts.slice(0, Math.min(renderLimit, orderedAccounts.length));
+  const hasMore = renderedAccounts.length < orderedAccounts.length;
+
+  /**
+   * 滚出来的下一批卡片再补积分：首屏只补 80 个（见 use-accounts-page），这里负责追加批次。
+   * 用 `requestedRenderLimit` 记住已经请求过的位置，避免 creditMap 每次更新都重发整批请求。
+   */
+  const requestedRenderLimit = useRef(0);
+  useEffect(() => {
+    if (renderLimit <= requestedRenderLimit.current) return;
+    const ids = orderedAccounts
+      .slice(requestedRenderLimit.current, renderLimit)
+      .filter((account) => !account.needsRelogin)
+      .map((account) => account.id);
+    requestedRenderLimit.current = renderLimit;
+    if (ids.length > 0) void ensureCredits(ids);
+  }, [renderLimit, orderedAccounts, ensureCredits]);
+
+  useEffect(() => {
+    if (!hasMore) return;
+    const node = sentinelRef.current;
+    if (!node) return;
+    if (typeof IntersectionObserver === "undefined") {
+      // 老环境/测试：没有观察器就退化成全部渲染（功能优先，不静默丢账号）。
+      setRenderLimit(orderedAccounts.length);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setRenderLimit((current) => Math.min(current + RENDER_STEP, orderedAccounts.length));
+        }
+      },
+      { rootMargin: RENDER_MARGIN },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [hasMore, orderedAccounts.length, renderLimit]);
+
+  return { sentinelRef, renderedAccounts, hasMore };
 }
 
 /**
@@ -77,6 +137,12 @@ export function AccountsGrid({
     jetbrainsCurrentAccountId,
   } = page;
 
+  // 无条件调用（加载态/空态两个 early return 之前），否则 rules-of-hooks 会报错。
+  const { sentinelRef, renderedAccounts, hasMore } = useProgressiveAccounts(
+    orderedAccounts,
+    page.ensureCredits,
+  );
+
   if (loading && visibleAccounts.length === 0) {
     return (
       <div className="flex items-center gap-2 py-16 text-sm text-muted-foreground">
@@ -123,13 +189,14 @@ export function AccountsGrid({
       <div className={cn("grid min-w-0 gap-5", compact ? "grid-cols-[repeat(auto-fit,minmax(min(100%,300px),1fr))]" : "grid-cols-[repeat(auto-fit,minmax(min(100%,340px),1fr))]")}>
       {/* 不要给这个网格加 items-start：它会覆盖 Grid 默认的 stretch，让同排卡片因内容长度不同而
           高低参差。卡片内部 article 是 flex-col、内容区是 flex-1，会自动吸收差额、footer 自动贴底对齐。 */}
-      {orderedAccounts.map((account) => (
+      {renderedAccounts.map((account) => (
         /* 锚点容器（Q29）：账号总览页点一行会跳到 `/?focus=<id>`，账号页按这个 id 滚动定位。
            包一层 div 而不是给 AccountCard 加 prop：卡片结构不动，`[&>article]:flex-1` 保证
            article 仍撑满整格（同排卡片高度一致，与改造前一致）。 */
         <div
           key={account.id}
           id={`account-${account.id}`}
+          style={{ contentVisibility: "auto", containIntrinsicSize: "auto 340px" }}
           className={cn(
             "flex min-w-0 scroll-mt-8 [&>article]:flex-1",
             // 定位高亮（Q29）：只在 `?focus=` 落地后的 2 秒内出现，`ring-offset-*` 让强调环
@@ -199,6 +266,9 @@ export function AccountsGrid({
         </div>
       ))}
       </div>
+      {hasMore ? (
+        <div ref={sentinelRef} aria-hidden="true" className="h-px w-full" data-accounts-sentinel />
+      ) : null}
     </>
   );
 }

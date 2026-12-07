@@ -54,9 +54,14 @@ fn build_app_status(variant: WbVariant) -> AppStatus {
 /// 多一个 `lastCheckedAt`（最近一次真正检查的时刻，来自只读审计聚合）。两个宿主必须同源，
 /// 否则 WebUI 与桌面端会看到不一样的「最近检查」。
 #[tauri::command]
-pub fn get_accounts() -> Value {
-    let metas = refresh_activity::account_metas_with_last_checked();
-    json!({ "accounts": metas })
+pub async fn get_accounts() -> Result<Value, String> {
+    // 读账号库 + 只读审计聚合是磁盘工作（账号多时可达几十毫秒到几百毫秒）。
+    // Tauri 同步 command 默认跑在主线程，会让窗口拖拽/最小化卡顿（issue #80）。
+    // 移到 blocking 线程：参数/返回形状不变，前端仍是同一个 invoke。
+    tauri::async_runtime::spawn_blocking(refresh_activity::account_metas_with_last_checked)
+        .await
+        .map(|metas| json!({ "accounts": metas }))
+        .map_err(|error| format!("读取账号列表失败: {error}"))
 }
 
 // ---------------------------------------------------------------------------

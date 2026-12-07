@@ -56,6 +56,7 @@ pub mod vscode_ext;
 pub mod vscode_session;
 pub mod vscode_session_link;
 pub mod vscode_session_sync;
+pub mod workbuddy_projects;
 
 /// 单测用环境变量（`WB_SHIFT_HOME`）串行守卫：所有在单测里改写进程级 `WB_SHIFT_HOME`
 /// 的模块共享同一把 `tokio::sync::Mutex`，保证 `cargo test -p wb-shift-core` 并行执行时

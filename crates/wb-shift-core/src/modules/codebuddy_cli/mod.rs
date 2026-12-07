@@ -7,11 +7,6 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::Duration;
-// Instant 只在 macOS/Linux 的进程轮询路径里使用；Windows 上无条件导入会触发 unused_imports，
-// 而 CI 的 setup-rust-toolchain 默认带 -D warnings，会直接编译失败。
-#[cfg(not(target_os = "windows"))]
-use std::time::Instant;
 
 use crate::modules::account;
 use crate::modules::config::{atomic_write, home_dir, now_ms};
@@ -59,6 +54,8 @@ const CLI_PRODUCT_CACHE_KEY: &str = "CodeBuddy-Product-Cache";
 const STANDARD_HELPER: &str = include_str!("../../../../../scripts/codebuddy-cli-helper.cjs");
 
 mod helper;
+mod linux_close;
+mod linux_proc;
 mod settings;
 mod state;
 mod switch;
@@ -66,7 +63,7 @@ mod switch;
 pub use settings::sync_windows_env_for_account;
 pub(crate) use state::sessions_dir;
 pub use state::{has_live_session, status};
-pub use switch::{install_helper, switch_active_account};
+pub use switch::{install_helper, process_snapshot, switch_active_account};
 
 #[cfg(test)]
 mod tests {

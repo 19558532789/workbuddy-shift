@@ -62,7 +62,7 @@ export function StorageOverview({ scan }: OverviewProps) {
     <div className="space-y-4">
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         {cards.map((card) => (
-          <div key={card.label} className="rounded-xl border border-border/60 bg-card p-4">
+          <div key={card.label} className="min-w-0 rounded-xl border border-border/60 bg-card p-4">
             <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
               <card.icon className="size-3.5" />
               {card.label}

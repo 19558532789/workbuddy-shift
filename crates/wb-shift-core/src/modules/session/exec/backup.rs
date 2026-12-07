@@ -150,10 +150,7 @@ pub(in crate::modules::session) fn backup_file_with_digest(
 ///
 /// 活动库可能带 WAL/SHM，直接复制会拿到半写状态；backup API 产出的是自洽的独立
 /// 数据库文件（同时自动带上未 checkpoint 的 WAL 内容），并做写后核验。
-pub(in crate::modules::session) fn snapshot_workbuddy_db(
-    source: &Path,
-    dest: &Path,
-) -> Result<(), String> {
+pub(crate) fn snapshot_workbuddy_db(source: &Path, dest: &Path) -> Result<(), String> {
     if !source.is_file() {
         return Err("会话数据不存在，无法备份".to_string());
     }
