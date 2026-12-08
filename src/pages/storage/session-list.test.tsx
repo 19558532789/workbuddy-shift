@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { formatPath } from "@/lib/format";
+import { detectPlatform, formatPath } from "@/lib/format";
 import type { StorageSession } from "@/lib/types";
 
 import { SessionList } from "./session-list";
@@ -121,7 +121,11 @@ describe("SessionList 容器查询三态（Q4 2026-12-08）", () => {
   });
 
   it("窄容器紧凑行：第二行合并时间/目录/体积/文件数，右侧只有两个图标按钮", () => {
-    const cwd = "D:/very/long/project/path/with/many/segments";
+    // 用本机原生路径：跨系统路径会被判定 foreign，按钮按设计置灰且换成另一条 aria-label。
+    const cwd =
+      detectPlatform() === "win"
+        ? "D:/very/long/project/path/with/many/segments"
+        : "/very/long/project/path/with/many/segments";
     const markup = render([
       makeSession("s1", { cwd, bytes: 2048, files: 2 }),
     ], { initialExpandedId: null });
