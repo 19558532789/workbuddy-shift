@@ -114,7 +114,9 @@ pub(crate) fn member_content_state_masking(
     sibling_ids: &[String],
 ) -> ContentState {
     match find_project_jsonl(paths, session_id) {
-        Some(path) => session_link::read_content_snapshot_masking(&path, session_id, sibling_ids),
+        // 只取摘要：≥64MB 的正文逐行流式读取，读完整份不会驻留（Q1）。预览、组矩阵与
+        // 同步计划都只需要摘要与行数，谁都不该把 GB 级正文留在内存里。
+        Some(path) => session_link::read_content_summary_masking(&path, session_id, sibling_ids),
         None => ContentState::Missing,
     }
 }

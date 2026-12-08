@@ -6,6 +6,9 @@ pub(in crate::modules::session) enum SyncBodyState {
     Ours,
     /// 仍是覆盖前的内容（尚未写入，或已被还原）。
     PreSync,
+    /// 追加写只写了尾段的一部分：长度在覆盖前与写入后之间，且前缀与尾段均已核验。
+    /// 恢复必须先截断到覆盖前长度再重放，不能直接当未知内容拒绝。
+    PartialAppend,
     /// 正文不存在。
     Gone,
     /// 两者都不是：可能被其它程序改动，停止恢复，不覆盖未知内容。
@@ -14,12 +17,103 @@ pub(in crate::modules::session) enum SyncBodyState {
 
 pub(in crate::modules::session) fn classify_sync_body(
     target_body_path: &Path,
-    target_session_id: &str,
-    pre_sync_raw_digest: &str,
+    backup_dir: &Path,
+    manifest: &SyncBackupManifest,
     expected_digest: &str,
 ) -> SyncBodyState {
-    // 只判版本，不消费正文：≥64MB 走流式摘要（A7），小文件仍整份读回。
-    match session_link::read_content_digests(target_body_path, target_session_id) {
+    // Q1：新清单不再整篇 parse 2 GB 正文来判「是不是我们写的」。
+    // - append：按长度区分（写入后长度 / 覆盖前长度 / 半截尾段）；
+    // - 整写新清单：先按长度筛，再流式 hash 与清单原始摘要对比（旧清单仍走原口径）。
+    if let Some(original_len) = manifest.original_len {
+        return match std::fs::metadata(target_body_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => SyncBodyState::Gone,
+            Err(error) => {
+                SyncBodyState::Unknown(format!("目标内容无法验证（{error}），已停止保存"))
+            }
+            Ok(meta) => {
+                let len = meta.len();
+                if manifest.expected_len == Some(len) {
+                    SyncBodyState::Ours
+                } else if len == original_len {
+                    SyncBodyState::PreSync
+                } else if len > original_len
+                    && manifest.expected_len.is_some_and(|expected| len < expected)
+                {
+                    // 半截尾段：只在前缀摘要与「尾段前缀」都核验通过后才认成自己写的。
+                    let Some(original_raw) = manifest.original_raw_digest.as_deref() else {
+                        return SyncBodyState::Unknown(
+                            "追加清单缺少覆盖前摘要，无法验证半截尾段".to_string(),
+                        );
+                    };
+                    match session_link::hash_file_prefix(target_body_path, original_len) {
+                        Ok(prefix) if prefix == original_raw => {}
+                        Ok(_) => {
+                            return SyncBodyState::Unknown(
+                                "目标内容前缀已被改动，已停止保存，不覆盖未知内容".to_string(),
+                            );
+                        }
+                        Err(reason) => {
+                            return SyncBodyState::Unknown(format!(
+                                "目标内容无法验证（{reason}），已停止保存"
+                            ));
+                        }
+                    }
+                    let tail = backup_dir.join(&manifest.incoming.body_file);
+                    match tail_prefix_matches(target_body_path, original_len, len, &tail) {
+                        Ok(true) => SyncBodyState::PartialAppend,
+                        Ok(false) => SyncBodyState::Unknown(
+                            "目标内容尾部与本次保存版本不一致（可能被其它程序改动），已停止保存，不覆盖未知内容"
+                                .to_string(),
+                        ),
+                        Err(reason) => SyncBodyState::Unknown(reason),
+                    }
+                } else {
+                    SyncBodyState::Unknown(
+                        "目标内容与本次保存及覆盖前版本都不一致（可能被其它程序改动），已停止保存，不覆盖未知内容"
+                            .to_string(),
+                    )
+                }
+            }
+        };
+    }
+    if let Some(expected_len) = manifest.expected_len {
+        // 不能只看长度：覆盖写的来源与目标如果行数/行宽凑巧相同（例如两边各追加两条
+        // 同长度记录），覆盖前正文的长度恰好等于写入后长度。长度相等时必须再比摘要，
+        // 否则会把「还没写」误判成「已被别人改动」，整次同步直接拒绝。
+        return match std::fs::metadata(target_body_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => SyncBodyState::Gone,
+            Err(error) => SyncBodyState::Unknown(format!(
+                "目标内容无法验证（{error}），已停止保存"
+            )),
+            Ok(meta) if meta.len() == expected_len || manifest.pre_sync_len == Some(meta.len()) => {
+                let digest = match session_link::hash_file_stream(target_body_path) {
+                    Ok(digest) => digest,
+                    Err(reason) => {
+                        return SyncBodyState::Unknown(format!(
+                            "目标内容无法验证（{reason}），已停止保存"
+                        ));
+                    }
+                };
+                if digest == manifest.incoming.body_raw_digest {
+                    SyncBodyState::Ours
+                } else if digest == manifest.target.body_raw_digest {
+                    SyncBodyState::PreSync
+                } else {
+                    SyncBodyState::Unknown(
+                        "目标内容与本次保存及覆盖前版本都不一致（可能被其它程序改动），已停止保存，不覆盖未知内容"
+                            .to_string(),
+                    )
+                }
+            }
+            Ok(_) => SyncBodyState::Unknown(
+                "目标内容与本次保存及覆盖前版本都不一致（可能被其它程序改动），已停止保存，不覆盖未知内容"
+                    .to_string(),
+            ),
+        };
+    }
+    // 旧清单（没有 originalLen / expectedLen）：版本判定仍是「整份/流式摘要」口径。
+    let pre_sync_raw_digest = manifest.target.body_raw_digest.as_str();
+    match session_link::read_content_digests(target_body_path, &manifest.target.session_id) {
         ContentState::Ready(content) if content.normalized.total_digest == expected_digest => {
             SyncBodyState::Ours
         }
@@ -37,17 +131,110 @@ pub(in crate::modules::session) fn classify_sync_body(
     }
 }
 
-/// 原子替换目标正文（同目录临时文件 + rename），写后复算摘要核验。
-pub(in crate::modules::session) fn write_sync_body(
+/// 半截尾段核验：目标在 `original_len` 之后追加的字节，必须恰好是待写入尾段的前缀。
+///
+/// 只读比较，不把 2 GB 读进内存；尾段文件本身已在 `verify_sync_backup` 核过摘要。
+fn tail_prefix_matches(
     target_body_path: &Path,
-    target_session_id: &str,
-    text: &str,
+    original_len: u64,
+    received_len: u64,
+    tail_path: &Path,
+) -> Result<bool, String> {
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+
+    if received_len <= original_len {
+        return Ok(false);
+    }
+    let appended = received_len - original_len;
+    let mut target = std::fs::File::open(target_body_path)
+        .map_err(|error| format!("目标内容无法验证（{error}），已停止保存"))?;
+    target
+        .seek(SeekFrom::Start(original_len))
+        .map_err(|error| format!("目标内容无法验证（{error}），已停止保存"))?;
+    let tail = std::fs::File::open(tail_path)
+        .map_err(|error| format!("待保存尾段无法读取（{error}），已停止保存"))?;
+    let tail_len = tail
+        .metadata()
+        .map_err(|error| format!("待保存尾段无法读取（{error}），已停止保存"))?
+        .len();
+    if appended > tail_len {
+        return Ok(false);
+    }
+    let mut target_reader = BufReader::with_capacity(1024 * 1024, target);
+    let mut tail_reader = BufReader::with_capacity(1024 * 1024, tail);
+    let mut left = appended;
+    let mut target_buf = vec![0u8; 1024 * 1024];
+    let mut tail_buf = vec![0u8; 1024 * 1024];
+    while left > 0 {
+        let chunk = left.min(target_buf.len() as u64) as usize;
+        target_reader
+            .read_exact(&mut target_buf[..chunk])
+            .map_err(|error| format!("目标内容无法验证（{error}），已停止保存"))?;
+        tail_reader
+            .read_exact(&mut tail_buf[..chunk])
+            .map_err(|error| format!("待保存尾段无法读取（{error}），已停止保存"))?;
+        if target_buf[..chunk] != tail_buf[..chunk] {
+            return Ok(false);
+        }
+        left -= chunk as u64;
+    }
+    Ok(true)
+}
+
+/// 从备份目录取待写入正文并原子替换目标正文：写入的字节等于备份的字节。
+///
+/// Q1：整写走「流式复制到同目录临时文件 + rename」，append 走「截断点 seek + 只写尾段」；
+/// 两者都不再把 GB 级正文读进内存，也不再在写后整篇 parse 252k 行。
+pub(in crate::modules::session) fn apply_sync_body(
+    paths: &SessionPaths,
+    backup_dir: &Path,
+    manifest: &SyncBackupManifest,
     expected_digest: &str,
 ) -> Result<NormalizedContent, String> {
-    // 正文属于业务完成门禁：会话专用持久化写（sync_all + 父目录持久化）。
-    session_backup::durable_write_str(target_body_path, text)
-        .map_err(|error| format!("同步内容保存失败：{error}"))?;
-    // 写后校验只保留摘要：≥64MB 走流式逐行哈希，不整份读回（A7 / D7）。
+    let target_body_path = validated_target_body_path(paths, manifest)?;
+    if let Some(original_len) = manifest.original_len {
+        append_sync_tail(&target_body_path, backup_dir, manifest, original_len)?;
+        if let Some(normalized) = load_expected_normalized(backup_dir) {
+            if normalized.total_digest != expected_digest {
+                return Err("期望内容身份与本次写入摘要不一致，未按成功处理".to_string());
+            }
+            return Ok(normalized);
+        }
+        // 只有 append 清单才会走到这里；没有期望身份就只能整篇回读（旧数据的兜底）。
+        return read_back_normalized(
+            &target_body_path,
+            &manifest.target.session_id,
+            expected_digest,
+        );
+    }
+
+    let incoming = backup_dir.join(&manifest.incoming.body_file);
+    durable_copy_from_backup(&incoming, &target_body_path)?;
+    let written = session_link::hash_file_stream(&target_body_path)
+        .map_err(|error| format!("同步内容保存后无法确认：{error}"))?;
+    if written != manifest.incoming.body_raw_digest {
+        return Err("同步内容保存后校验不一致，未按成功处理".to_string());
+    }
+    if let Some(normalized) = load_expected_normalized(backup_dir) {
+        if normalized.total_digest != expected_digest {
+            return Err("期望内容身份与本次写入摘要不一致，未按成功处理".to_string());
+        }
+        return Ok(normalized);
+    }
+    // 旧清单：没有 expected-normalized.json，按原有口径逐行读回。
+    read_back_normalized(
+        &target_body_path,
+        &manifest.target.session_id,
+        expected_digest,
+    )
+}
+
+/// 写后兜底：整篇/流式回读并核对归一化总摘要（只服务旧清单）。
+fn read_back_normalized(
+    target_body_path: &Path,
+    target_session_id: &str,
+    expected_digest: &str,
+) -> Result<NormalizedContent, String> {
     match session_link::read_content_digests(target_body_path, target_session_id) {
         ContentState::Ready(read_back) if read_back.normalized.total_digest == expected_digest => {
             Ok(read_back.normalized)
@@ -58,27 +245,135 @@ pub(in crate::modules::session) fn write_sync_body(
     }
 }
 
-/// 从备份目录取待写入正文并原子替换目标正文：写入的字节等于备份的字节。
-pub(in crate::modules::session) fn apply_sync_body(
-    paths: &SessionPaths,
+/// 测试专用的崩溃注入点：命中环境变量时打印标记并挂起，由父测试进程 kill。
+/// 仅 `#[cfg(test)]` 生效，生产构建里是空函数。
+#[cfg(test)]
+fn q1_crash_pause(stage: &str) {
+    use std::io::Write;
+    if std::env::var("WB_SHIFT_Q1_CRASH_STAGE").ok().as_deref() == Some(stage) {
+        println!("Q1_CRASH_READY {stage}");
+        let _ = std::io::stdout().flush();
+        std::thread::sleep(std::time::Duration::from_secs(120));
+    }
+}
+
+#[cfg(not(test))]
+fn q1_crash_pause(_stage: &str) {}
+
+/// 追加写：先核验目标长度仍等于覆盖前长度，再从该偏移写入尾段并 `sync_all`。
+///
+/// 用 `seek` + `write` 而不是 `append(true)`：后者会忽略 seek、始终写在文件末尾，
+/// 一旦目标被外部追加过就会把尾段写到未知内容之后。
+fn append_sync_tail(
+    target_body_path: &Path,
     backup_dir: &Path,
     manifest: &SyncBackupManifest,
-    expected_digest: &str,
-) -> Result<NormalizedContent, String> {
-    let target_body_path = validated_target_body_path(paths, manifest)?;
-    let bytes = std::fs::read(backup_dir.join(&manifest.incoming.body_file))
-        .map_err(|error| format!("待保存内容备份读取失败：{error}"))?;
-    if full_digest_of(&bytes) != manifest.incoming.body_raw_digest {
-        return Err("待保存内容备份与清单不一致，已停止保存".to_string());
+    original_len: u64,
+) -> Result<(), String> {
+    use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+
+    let current = std::fs::metadata(target_body_path)
+        .map_err(|error| format!("目标内容信息读取失败：{error}"))?
+        .len();
+    if current != original_len {
+        return Err(
+            "目标内容长度与备份记录的覆盖前长度不一致，未追加（不截断未知内容）".to_string(),
+        );
     }
-    let text =
-        String::from_utf8(bytes).map_err(|_| "待保存内容不是合法 UTF-8，未保存".to_string())?;
-    write_sync_body(
-        &target_body_path,
-        &manifest.target.session_id,
-        &text,
-        expected_digest,
-    )
+    let tail_path = backup_dir.join(&manifest.incoming.body_file);
+    let input = std::fs::File::open(&tail_path)
+        .map_err(|error| format!("待保存内容备份读取失败：{error}"))?;
+    let mut reader = BufReader::with_capacity(1024 * 1024, input);
+    let output = std::fs::OpenOptions::new()
+        .write(true)
+        .open(target_body_path)
+        .map_err(|error| format!("同步内容保存失败：{error}"))?;
+    let mut writer = BufWriter::with_capacity(1024 * 1024, output);
+    q1_crash_pause("before-seek");
+    writer
+        .get_mut()
+        .seek(SeekFrom::Start(original_len))
+        .map_err(|error| format!("同步内容保存失败：{error}"))?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut chunks = 0usize;
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|error| format!("待保存内容备份读取失败：{error}"))?;
+        if read == 0 {
+            break;
+        }
+        writer
+            .write_all(&buffer[..read])
+            .map_err(|error| format!("同步内容保存失败：{error}"))?;
+        chunks += 1;
+        if chunks == 1 {
+            q1_crash_pause("mid-tail");
+        }
+    }
+    writer
+        .flush()
+        .map_err(|error| format!("同步内容保存失败：{error}"))?;
+    drop(writer);
+    session_backup::sync_file(target_body_path)
+        .map_err(|error| format!("同步内容保存失败：{error}"))?;
+    q1_crash_pause("after-sync-all");
+    let written = std::fs::metadata(target_body_path)
+        .map_err(|error| format!("目标内容信息读取失败：{error}"))?
+        .len();
+    if manifest.expected_len != Some(written) {
+        return Err("追加后目标内容长度与计划不一致，未按成功处理".to_string());
+    }
+    Ok(())
+}
+
+/// 整写：把备份正文流式复制到目标同目录临时文件，`sync_all` 后原子替换并持久化父目录。
+fn durable_copy_from_backup(source: &Path, dest: &Path) -> Result<(), String> {
+    use std::io::{BufWriter, Read, Write};
+
+    let name = dest
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let tmp = dest.with_file_name(format!("{name}.tmp-{}", uuid::Uuid::new_v4().simple()));
+    let result = (|| -> Result<(), String> {
+        let mut reader = std::fs::File::open(source)
+            .map_err(|error| format!("待保存内容备份读取失败：{error}"))?;
+        let output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|error| format!("同步内容保存失败：{error}"))?;
+        let mut writer = BufWriter::with_capacity(1024 * 1024, output);
+        let mut buffer = vec![0u8; 1024 * 1024];
+        loop {
+            let read = reader
+                .read(&mut buffer)
+                .map_err(|error| format!("待保存内容备份读取失败：{error}"))?;
+            if read == 0 {
+                break;
+            }
+            writer
+                .write_all(&buffer[..read])
+                .map_err(|error| format!("同步内容保存失败：{error}"))?;
+        }
+        writer
+            .flush()
+            .map_err(|error| format!("同步内容保存失败：{error}"))?;
+        writer
+            .get_ref()
+            .sync_all()
+            .map_err(|error| format!("同步内容保存失败：{error}"))?;
+        drop(writer);
+        std::fs::rename(&tmp, dest).map_err(|error| format!("同步内容保存失败：{error}"))?;
+        session_backup::sync_parent_of(dest)
+            .map_err(|error| format!("同步内容保存失败：{error}"))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// 事务内更新目标行 updated_at：命中归属（owner = 目标 uid）且未删除。
@@ -360,19 +655,36 @@ pub(in crate::modules::session) fn restore_sync_backup_body(
     dir: &Path,
     manifest: &SyncBackupManifest,
 ) -> Result<(), String> {
+    let target_body_path = validated_target_body_path(paths, manifest)?;
+    // Q1 append：不复制完整目标备份，回滚 = 截断到覆盖前长度 + 前缀摘要核验。
+    if let Some(original_len) = manifest.original_len {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target_body_path)
+            .map_err(|error| format!("目标内容回滚失败：{error}"))?;
+        file.set_len(original_len)
+            .map_err(|error| format!("目标内容回滚失败：{error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("目标内容回滚失败：{error}"))?;
+        let Some(original_raw) = manifest.original_raw_digest.as_deref() else {
+            return Err("备份清单缺少覆盖前摘要，已停止回滚".to_string());
+        };
+        let prefix = session_link::hash_file_prefix(&target_body_path, original_len)?;
+        if prefix != original_raw {
+            return Err("回滚后前缀摘要不一致，未按回滚成功处理".to_string());
+        }
+        return Ok(());
+    }
     let Some(relative) = manifest.target.body_file.as_deref() else {
         return Err("备份清单缺少目标内容备份位置".to_string());
     };
-    let bytes =
-        std::fs::read(dir.join(relative)).map_err(|error| format!("备份内容读取失败：{error}"))?;
-    if full_digest_of(&bytes) != manifest.target.body_raw_digest {
+    let source = dir.join(relative);
+    let current = session_link::hash_file_stream(&source)
+        .map_err(|error| format!("备份内容读取失败：{error}"))?;
+    if current != manifest.target.body_raw_digest {
         return Err("备份内容摘要不一致，已停止回滚".to_string());
     }
-    let text =
-        String::from_utf8(bytes).map_err(|_| "备份内容不是合法 UTF-8，未回滚".to_string())?;
-    let target_body_path = validated_target_body_path(paths, manifest)?;
-    session_backup::durable_write_str(&target_body_path, &text)
-        .map_err(|error| format!("目标内容回滚失败：{error}"))
+    durable_copy_from_backup(&source, &target_body_path)
 }
 
 /// 清单里的状态写入要求（新状态 + 覆盖前状态）；缺覆盖前状态即不可核验。

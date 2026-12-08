@@ -41,15 +41,21 @@ pub async fn checkin_all(variant: Option<String>, respect_window: Option<bool>) 
 /// 回包额外带 `defaults`（出厂默认值，纯增量字段）：设置页的「恢复默认」按它落盘，
 /// 前端不再硬编码任何默认值。
 #[tauri::command]
-pub fn get_auto_checkin_config() -> Value {
-    crate::modules::config::load_checkin_config_with_defaults()
+pub async fn get_auto_checkin_config() -> Value {
+    tauri::async_runtime::spawn_blocking(crate::modules::config::load_checkin_config_with_defaults)
+        .await
+        .unwrap_or(Value::Null)
 }
 
 /// POST /api/checkin/config —— 保存自动签到配置。
 #[tauri::command]
-pub fn save_auto_checkin_config(config: Value) -> Result<Value, String> {
-    crate::modules::config::save_checkin_config(&config).map_err(|e| e.to_string())?;
-    Ok(crate::modules::config::load_checkin_config())
+pub async fn save_auto_checkin_config(config: Value) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::modules::config::save_checkin_config(&config).map_err(|e| e.to_string())?;
+        Ok::<Value, String>(crate::modules::config::load_checkin_config())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// GET /api/checkin/logs —— 签到日志（每行带 `variant`，便于前端按档位过滤）。
@@ -81,15 +87,21 @@ pub async fn get_travel_status(account_id: String) -> Result<Value, String> {
 
 /// GET /api/travel/config —— 自动旅行配置。
 #[tauri::command]
-pub fn get_auto_travel_config() -> Value {
-    crate::modules::config::load_travel_config_with_defaults()
+pub async fn get_auto_travel_config() -> Value {
+    tauri::async_runtime::spawn_blocking(crate::modules::config::load_travel_config_with_defaults)
+        .await
+        .unwrap_or(Value::Null)
 }
 
 /// POST /api/travel/config —— 保存自动旅行配置。开启时立刻跑一轮派发/领取。
 #[tauri::command]
-pub fn save_auto_travel_config(config: Value) -> Result<Value, String> {
-    crate::modules::config::save_travel_config(&config).map_err(|e| e.to_string())?;
-    let saved = crate::modules::config::load_travel_config();
+pub async fn save_auto_travel_config(config: Value) -> Result<Value, String> {
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        crate::modules::config::save_travel_config(&config).map_err(|e| e.to_string())?;
+        Ok::<Value, String>(crate::modules::config::load_travel_config())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     if saved.get("enabled").and_then(Value::as_bool) == Some(true) {
         tauri::async_runtime::spawn(async {
             let _ = travel::run_travel_cycle().await;
@@ -105,21 +117,31 @@ pub fn save_auto_travel_config(config: Value) -> Result<Value, String> {
 
 /// GET /api/rotate/config —— 自动轮换配置。
 #[tauri::command]
-pub fn get_auto_rotate_config() -> Value {
-    crate::modules::config::load_auto_rotate_config_with_defaults()
+pub async fn get_auto_rotate_config() -> Value {
+    tauri::async_runtime::spawn_blocking(
+        crate::modules::config::load_auto_rotate_config_with_defaults,
+    )
+    .await
+    .unwrap_or(Value::Null)
 }
 
 /// POST /api/rotate/config —— 保存自动轮换配置。
 #[tauri::command]
-pub fn save_auto_rotate_config(config: Value) -> Result<Value, String> {
-    crate::modules::config::save_auto_rotate_config(&config).map_err(|e| e.to_string())?;
-    Ok(crate::modules::config::load_auto_rotate_config())
+pub async fn save_auto_rotate_config(config: Value) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::modules::config::save_auto_rotate_config(&config).map_err(|e| e.to_string())?;
+        Ok::<Value, String>(crate::modules::config::load_auto_rotate_config())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// GET /api/rotate/status —— 轮换状态（配置 + 上次检查/切换）。
 #[tauri::command]
-pub fn rotate_status() -> Value {
-    rotate::rotate_status()
+pub async fn rotate_status() -> Value {
+    tauri::async_runtime::spawn_blocking(rotate::rotate_status)
+        .await
+        .unwrap_or(Value::Null)
 }
 
 /// POST /api/rotate/run —— 手动触发一次轮换检查。
@@ -149,6 +171,7 @@ pub async fn get_rotate_logs() -> Value {
 /// GET /api/data-dir —— 工具数据目录（设置页「关于」显示路径，桌面端可一键定位）。
 ///
 /// 只回路径字符串：这是用户自己的数据目录，不含凭据；不做任何写操作。
+// main-thread-ok: 仅由已解析的 HOME 环境变量派生路径字符串，不读文件、不加锁、不起子进程。
 #[tauri::command]
 pub fn get_data_dir() -> Value {
     json!({ "path": crate::modules::config::store_dir().to_string_lossy() })
@@ -158,14 +181,20 @@ pub fn get_data_dir() -> Value {
 ///
 /// 不导出更新（GitHub）配置：那份可能带代理口令，明文落盘会泄漏（见 core 的 `bundle.rs`）。
 #[tauri::command]
-pub fn export_settings_bundle() -> Value {
-    crate::modules::config::export_settings_bundle()
+pub async fn export_settings_bundle() -> Value {
+    tauri::async_runtime::spawn_blocking(crate::modules::config::export_settings_bundle)
+        .await
+        .unwrap_or(Value::Null)
 }
 
 /// POST /api/settings/import —— 白名单校验后导入设置包。
 ///
 /// 写入前备份现有配置；任一键非法整体拒绝，不半写（校验与回滚都在 core）。
 #[tauri::command]
-pub fn import_settings_bundle(bundle: Value) -> Result<Value, String> {
-    crate::modules::config::import_settings_bundle(&bundle)
+pub async fn import_settings_bundle(bundle: Value) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::modules::config::import_settings_bundle(&bundle)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }

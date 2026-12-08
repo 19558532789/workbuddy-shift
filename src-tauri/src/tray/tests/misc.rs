@@ -482,3 +482,14 @@ fn update_menu_spec_maps_each_phase_to_its_entry() {
         "未知版本 → 重试的是检查"
     );
 }
+
+#[test]
+fn close_action_four_combinations() {
+    use crate::tray::{close_action, CloseAction};
+    // 未开收托盘：空闲直接退出；忙态二次确认后退出。
+    assert_eq!(close_action(false, false), CloseAction::Exit);
+    assert_eq!(close_action(false, true), CloseAction::AskThenExit);
+    // 开收托盘：无论忙态都收进托盘（忙态不拦截关闭，由退出路径兜底）。
+    assert_eq!(close_action(true, false), CloseAction::MinimizeToTray);
+    assert_eq!(close_action(true, true), CloseAction::MinimizeToTray);
+}

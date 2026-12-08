@@ -50,7 +50,11 @@ export default defineConfig(async () => ({
   server: {
     port: 1420,
     strictPort: true,
-    host: host || false,
+    // 本机默认绑回环 IPv4：`pnpm tauri dev` 的 devUrl 是 `http://localhost:1420`，
+    // WebView2 在 IPv6 失败后按标准回退到 127.0.0.1；这样 `127.0.0.1:1420` 与
+    // 文档里的验收地址一致（默认 `host: false` 时 Node 只绑 ::1，IPv4 探测会被拒绝）。
+    // 远程开发仍由 TAURI_DEV_HOST 覆盖。
+    host: host || "127.0.0.1",
     hmr: host
       ? {
           protocol: "ws",
@@ -59,8 +63,23 @@ export default defineConfig(async () => ({
         }
       : undefined,
     watch: {
-      // 3. tell Vite to ignore watching `src-tauri`
-      ignored: ["**/src-tauri/**"],
+      // 3. tell Vite to ignore watching `src-tauri` and other non-frontend trees.
+      //
+      // `target/` 是 Rust 构建产物目录，本机实测 71.6 GB；Vite 一旦 watch 它，
+      // 启动阶段会把 CPU/内存全部耗在遍历构建产物上，dev server 长时间不响应，
+      // 窗口因此白屏（Q3）。`delivery/`、`deliverables/` 是 QA 证据与截图目录，
+      // 运行期会不断写入，watch 它们只会触发无意义的重载；`dist/`、`dist-embed/`
+      // 与 `public/companion-demo/` 同理由构建/演示脚本写入。
+      ignored: [
+        "**/src-tauri/**",
+        "**/target/**",
+        "**/delivery/**",
+        "**/deliverables/**",
+        "**/dist/**",
+        "**/dist-embed/**",
+        "**/public/companion-demo/**",
+        "**/node_modules/.vite/**",
+      ],
     },
   },
 }));

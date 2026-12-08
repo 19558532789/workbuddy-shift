@@ -18,6 +18,7 @@ use wb_shift_core::modules::{
 /// 薄封装：只取路径与环境变量，判定口径全部在 core（`config::is_sandboxed_home`，
 /// 那里有可执行的单测）。纯计算：不读文件、不加锁——首屏就会调用，任何 IO 都会
 /// 拖慢第一次渲染。
+// main-thread-ok: 只读 HOME 环境变量与内存中的路径派生结果，不碰磁盘、注册表或子进程。
 #[tauri::command]
 pub fn dev_environment() -> Value {
     let home = config::home_dir();

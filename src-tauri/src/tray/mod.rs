@@ -150,6 +150,7 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
                 let _ = app.emit(NAVIGATE_SETTINGS_EVENT, ABOUT_SECTION_ID);
             }
             ID_QUIT => quit_app(app),
+            ID_FORCE_QUIT => force_quit_app(app),
             // 未知 id：不响应。
             _ => {}
         })
@@ -170,11 +171,54 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     }
     if let WindowEvent::CloseRequested { api, .. } = event {
         api.prevent_close();
-        let _ = window.hide();
-        apply_dock_visible(window.app_handle(), false);
-        emit_main_window_visible(window.app_handle(), false);
-        // 首次点 ✕ 的一次性气泡（D1）：否则用户会以为「关不掉」或「已经退出」。
-        hint_close_to_tray_once(window.app_handle());
+        let close_to_tray = crate::commands::close_to_tray_enabled(window.app_handle());
+        let busy = current_busy() != TrayBusy::None;
+        match close_action(close_to_tray, busy) {
+            CloseAction::Exit => {
+                // 必须显式 exit：`on_run_event` 的托盘保活只放行 `code == Some(_)` 的显式退出，
+                // 只 hide 会留下「窗口消失、进程驻留」的僵尸实例（Q2 现象根因）。
+                window.app_handle().exit(0);
+            }
+            CloseAction::AskThenExit => {
+                show_busy_quit_dialog(
+                    window.app_handle(),
+                    current_busy().reason().unwrap_or("任务进行中"),
+                );
+            }
+            CloseAction::MinimizeToTray => {
+                let _ = window.hide();
+                apply_dock_visible(window.app_handle(), false);
+                emit_main_window_visible(window.app_handle(), false);
+                // 首次提示只在收进托盘时出现；退出 / 忙态确认路径不再弹「仍在后台运行」。
+                hint_close_to_tray_once(window.app_handle());
+            }
+        }
+    }
+}
+
+/// 关闭窗口时的处置动作（纯策略，不碰句柄与磁盘，便于单测）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAction {
+    /// 空闲且未开启收托盘：直接退出进程。
+    Exit,
+    /// 未开启收托盘但后台有任务：二次确认后退出。
+    AskThenExit,
+    /// 开启收托盘：隐藏窗口、进程常驻。
+    MinimizeToTray,
+}
+
+/// 由「是否开启收进托盘 × 当前是否忙态」推导关闭动作。
+///
+/// 四组合：
+/// - `(false, false)` → [`CloseAction::Exit`]
+/// - `(false, true)` → [`CloseAction::AskThenExit`]
+/// - `(true, false)` → [`CloseAction::MinimizeToTray`]
+/// - `(true, true)` → [`CloseAction::MinimizeToTray`]
+pub fn close_action(close_to_tray: bool, busy: bool) -> CloseAction {
+    match (close_to_tray, busy) {
+        (false, false) => CloseAction::Exit,
+        (false, true) => CloseAction::AskThenExit,
+        (true, _) => CloseAction::MinimizeToTray,
     }
 }
 

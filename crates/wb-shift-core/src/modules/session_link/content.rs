@@ -464,7 +464,7 @@ pub fn sibling_fingerprint(members: &[(&str, &str)]) -> u64 {
 ///
 /// 行摘要对「长度编码 + 归一化行字节」取 SHA-256，记录分隔无歧义；行顺序、重复次数、
 /// 键序都参与摘要，因此重排、去重、重写都会产生不同的内容身份。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NormalizedContent {
     pub record_count: usize,
     pub line_digests: Vec<String>,
@@ -1058,12 +1058,12 @@ pub fn read_content_digests(path: &Path, own_session_id: &str) -> ContentState {
         }
     };
     if large && stream_verify_enabled() {
-        return match stream_digests(path, own_session_id) {
-            Ok(digests) => ContentState::Ready(ContentSnapshot {
+        return match stream_digests_masking(path, own_session_id, &[]) {
+            Ok((digests, latest_at)) => ContentState::Ready(ContentSnapshot {
                 text: String::new(),
                 full_digest: digests.full_digest,
                 normalized: digests.normalized,
-                latest_at: None,
+                latest_at,
                 list_facts: None,
                 repairs: RepairSummary::default(),
             }),
@@ -1080,13 +1080,164 @@ pub fn read_content_digests(path: &Path, own_session_id: &str) -> ContentState {
     }
 }
 
-/// 逐行流式计算 [`ContentDigests`]，不把全文载入内存。
-///
-/// 口径与 [`normalize_jsonl`] 必须逐字一致（parity test 守着）：空正文 / 中间空行 / 非法
-/// JSON 都返回 `Err`，末尾空行忽略，`\r\n` 按 `\r` 剥离。唯一差别是诊断里的「是否末行」：
-/// 流式读取在报错时不知道后面还有没有内容，统一按「非末行」描述——只有 ≥64MB 的损坏文件
-/// 才会走到这里，错误类型本身不变。
+/// 单测专用的流式入口（不带同组 id）：`stream_verify.rs` 的 parity 用例仍按旧签名取。
+#[cfg(test)]
 pub(crate) fn stream_digests(path: &Path, own_session_id: &str) -> Result<ContentDigests, String> {
+    stream_digests_masking(path, own_session_id, &[]).map(|(digests, _)| digests)
+}
+
+// Q1：大文件流式归一（批量并行 + 单行结果）
+// ---------------------------------------------------------------------------
+//
+// 1.98 GB / 252,219 行的会话在 0.9.0 里要把来源与目标两份正文同时读进内存，再叠加
+// 改写后的第三份，16 GB 机器直接分配失败 → `0xc0000409`。这里把「读整份」换成
+// 「逐行读、批量算摘要、读完即丢」，内存只与批大小相关；批内按核数并行，避免
+// 252k 行 × 逐行 serde 解析的 53 秒串行开销。
+
+/// 一行流式归一化结果：存储口径摘要、比较口径摘要（仅差异行）、可用时间戳。
+pub(crate) struct StreamLineFacts {
+    storage: String,
+    comparable: Option<String>,
+    latest: Option<i64>,
+}
+
+/// 流式批大小：2048 行 × 约 8 KB ≈ 16 MB。批太小（512KB）时每批只有几十行，
+/// `stream_line_facts` 的并行阈值永远达不到，252k 行会退化成串行解析（实测 >2 分钟）。
+const STREAM_BATCH_LINES: usize = 2048;
+/// 单批正文的字节上限：与行数共同约束，7.8KB/行的大文件一批约 16MB。
+const STREAM_BATCH_BYTES: usize = 16 * 1024 * 1024;
+/// 批内并行阈值：小批不值得开线程；64 行起才摊得开。
+const STREAM_PARALLEL_MIN_LINES: usize = 64;
+/// 并行上限：Q1 的耗时主要来自逐行 serde 解析，按核数摊开；再高收益递减。
+const STREAM_MAX_WORKERS: usize = 12;
+
+/// 计算一批行的归一化事实；内部按行数切片并行，结果顺序与入参一致。
+///
+/// 每一片独立构造 `ComparableMask` / `MaskRuntime`：遮蔽运行时不是 `Sync`，也不能
+/// 跨线程共享；构造成本只有「把 id 列表编成哈希集合」，相对于解析成本可忽略。
+pub(crate) fn stream_line_facts(
+    lines: &[(usize, &str, bool)],
+    own_session_id: &str,
+    sibling_ids: &[String],
+) -> Result<Vec<StreamLineFacts>, String> {
+    let workers = std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(1)
+        .min(STREAM_MAX_WORKERS);
+    if workers <= 1 || lines.len() < STREAM_PARALLEL_MIN_LINES {
+        return line_facts_chunk(lines, own_session_id, sibling_ids);
+    }
+    let chunk = lines.len().div_ceil(workers).max(1);
+    let mut parts: Vec<Result<Vec<StreamLineFacts>, String>> = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for slice in lines.chunks(chunk) {
+            handles.push(scope.spawn(move || line_facts_chunk(slice, own_session_id, sibling_ids)));
+        }
+        for handle in handles {
+            parts.push(
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err("流式内容校验线程异常退出".to_string())),
+            );
+        }
+    });
+    let mut out = Vec::with_capacity(lines.len());
+    for part in parts {
+        out.extend(part?);
+    }
+    Ok(out)
+}
+
+/// 单片行的归一化：与 [`normalize_jsonl_masking_with_latest`] 的单行逻辑逐字一致。
+fn line_facts_chunk(
+    lines: &[(usize, &str, bool)],
+    own_session_id: &str,
+    sibling_ids: &[String],
+) -> Result<Vec<StreamLineFacts>, String> {
+    let mask = ComparableMask::of(own_session_id, sibling_ids);
+    let runtime = MaskRuntime::new(&mask);
+    let mut out = Vec::with_capacity(lines.len());
+    for (line_no, line, is_last) in lines {
+        let timestamp = probe_line_timestamp(line, *line_no, *is_last)?;
+        let forms = runtime.forms(line);
+        let digest = line_digest_of(&forms.storage);
+        let comparable = match comparable_normalized_line(line) {
+            Some(rewritten) => Some(line_digest_of(&runtime.apply(&rewritten))),
+            None => forms.comparable.as_deref().map(line_digest_of),
+        };
+        // 比较口径与存储口径相同的行不占额外内存（A18 的同一策略）。
+        let comparable = comparable.filter(|value| *value != digest);
+        out.push(StreamLineFacts {
+            storage: digest,
+            comparable,
+            latest: timestamp,
+        });
+    }
+    Ok(out)
+}
+
+/// 流式归一的累加器：把逐行事实拼成 [`NormalizedContent`]，口径与整篇实现相同。
+pub(crate) struct StreamAccumulator {
+    line_digests: Vec<String>,
+    comparable_line_digests: Option<Vec<String>>,
+    latest_at: Option<i64>,
+}
+
+impl StreamAccumulator {
+    pub(crate) fn new() -> Self {
+        Self {
+            line_digests: Vec::new(),
+            comparable_line_digests: None,
+            latest_at: None,
+        }
+    }
+
+    pub(crate) fn push(&mut self, facts: StreamLineFacts) {
+        if let Some(existing) = self.comparable_line_digests.as_mut() {
+            existing.push(facts.comparable.unwrap_or_else(|| facts.storage.clone()));
+        } else if let Some(comparable) = facts.comparable {
+            // 第一次出现差异：把此前「两者相同」的行补齐，再进入双写模式。
+            let mut diff = self.line_digests.clone();
+            diff.push(comparable);
+            self.comparable_line_digests = Some(diff);
+        }
+        if let Some(timestamp) = facts.latest {
+            self.latest_at = Some(
+                self.latest_at
+                    .map_or(timestamp, |previous| previous.max(timestamp)),
+            );
+        }
+        self.line_digests.push(facts.storage);
+    }
+
+    pub(crate) fn finish(self) -> Result<(NormalizedContent, Option<i64>), String> {
+        if self.line_digests.is_empty() {
+            return Err("内容为空".to_string());
+        }
+        let total_digest = total_digest_of(&self.line_digests);
+        Ok((
+            NormalizedContent {
+                record_count: self.line_digests.len(),
+                line_digests: self.line_digests,
+                comparable_line_digests: self.comparable_line_digests,
+                total_digest,
+            },
+            self.latest_at,
+        ))
+    }
+}
+
+/// [`stream_digests`] 的带同组 id 版本：比较口径与 [`normalize_jsonl_masking_with_latest`]
+/// 一致（issue #46 / #49），并顺带返回最新记录时间戳。
+///
+/// 与整篇实现的唯一差别是诊断里的「是否末行」：流式读取在报错时不知道后面还有没有内容，
+/// 只有最后一批的最后一行标成末行（与 [`stream_digests`] 的既有行为一致）。
+pub(crate) fn stream_digests_masking(
+    path: &Path,
+    own_session_id: &str,
+    sibling_ids: &[String],
+) -> Result<(ContentDigests, Option<i64>), String> {
     use std::io::{BufRead, BufReader};
 
     let own_session_id = own_session_id.trim();
@@ -1096,16 +1247,14 @@ pub(crate) fn stream_digests(path: &Path, own_session_id: &str) -> Result<Conten
     note_real_read();
     let file = std::fs::File::open(path).map_err(|error| format!("内容读取失败：{error}"))?;
     let mut reader = BufReader::with_capacity(1024 * 1024, file);
-    let mask = ComparableMask::of(own_session_id, &[]);
-    let runtime = MaskRuntime::new(&mask);
     let mut hasher = Sha256::new();
-    let mut line_digests: Vec<String> = Vec::new();
-    // A18：同 [`normalize_jsonl`]，常见路径不复制比较口径。
-    let mut comparable_line_digests: Option<Vec<String>> = None;
+    let mut accumulator = StreamAccumulator::new();
     // 末尾空行不算记录：先记下「连续空行」的行号，遇到下一条非空行才算中间空行。
     let mut pending_empty_line: Option<usize> = None;
     let mut line_no = 0usize;
-    let mut buf: Vec<u8> = Vec::new();
+    let mut batch: Vec<(usize, String, bool)> = Vec::with_capacity(STREAM_BATCH_LINES);
+    let mut batch_bytes = 0usize;
+    let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     loop {
         buf.clear();
         let read = reader
@@ -1120,14 +1269,14 @@ pub(crate) fn stream_digests(path: &Path, own_session_id: &str) -> Result<Conten
         if bytes.last() == Some(&b'\n') {
             bytes = &bytes[..bytes.len() - 1];
         }
-        let raw = std::str::from_utf8(bytes)
-            .map_err(|_| format!("第 {line_no} 行不是合法 UTF-8，内容可能不完整"))?;
         // 只有「原始字节为空」的行才是可忽略的末尾空行；`\r` 单独成行在整份读取里会被
         // 剥成空串后判为中间空行，这里必须同口径（parity 用例守着）。
-        if raw.is_empty() {
+        if bytes.is_empty() {
             pending_empty_line.get_or_insert(line_no);
             continue;
         }
+        let raw = std::str::from_utf8(bytes)
+            .map_err(|_| format!("第 {line_no} 行不是合法 UTF-8，内容可能不完整"))?;
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         if line.trim().is_empty() {
             return Err(format!("第 {line_no} 行为空，内容可能不完整"));
@@ -1135,39 +1284,116 @@ pub(crate) fn stream_digests(path: &Path, own_session_id: &str) -> Result<Conten
         if let Some(empty) = pending_empty_line.take() {
             return Err(format!("第 {empty} 行为空，内容可能不完整"));
         }
-        // 与 normalize_jsonl 同一趟校验：合法 JSON 才算一行记录。
-        let _ = probe_line_timestamp(line, line_no, false)?;
-        let forms = runtime.forms(line);
-        let digest = line_digest_of(&forms.storage);
-        let comparable = match comparable_normalized_line(line) {
-            Some(rewritten) => line_digest_of(&runtime.apply(&rewritten)),
-            None => match forms.comparable.as_deref() {
-                Some(masked) => line_digest_of(masked),
-                None => digest.clone(),
-            },
-        };
-        if let Some(existing) = comparable_line_digests.as_mut() {
-            existing.push(comparable);
-        } else if comparable != digest {
-            let mut diff = line_digests.clone();
-            diff.push(comparable);
-            comparable_line_digests = Some(diff);
+        batch.push((line_no, line.to_string(), false));
+        batch_bytes += line.len();
+        if batch.len() >= STREAM_BATCH_LINES || batch_bytes >= STREAM_BATCH_BYTES {
+            let refs: Vec<(usize, &str, bool)> = batch
+                .iter()
+                .map(|(line_no, line, is_last)| (*line_no, line.as_str(), *is_last))
+                .collect();
+            for facts in stream_line_facts(&refs, own_session_id, sibling_ids)? {
+                accumulator.push(facts);
+            }
+            batch.clear();
+            batch_bytes = 0;
         }
-        line_digests.push(digest);
     }
-    if line_digests.is_empty() {
-        return Err("内容为空".to_string());
+    if !batch.is_empty() {
+        // 读到 EOF 才知道最后一条非空行：只有它按「末行」描述诊断。
+        if let Some(last) = batch.last_mut() {
+            last.2 = true;
+        }
+        let refs: Vec<(usize, &str, bool)> = batch
+            .iter()
+            .map(|(line_no, line, is_last)| (*line_no, line.as_str(), *is_last))
+            .collect();
+        for facts in stream_line_facts(&refs, own_session_id, sibling_ids)? {
+            accumulator.push(facts);
+        }
     }
-    let total_digest = total_digest_of(&line_digests);
-    Ok(ContentDigests {
-        full_digest: to_hex(&hasher.finalize()),
-        normalized: NormalizedContent {
-            record_count: line_digests.len(),
-            line_digests,
-            comparable_line_digests,
-            total_digest,
+    let (normalized, latest_at) = accumulator.finish()?;
+    Ok((
+        ContentDigests {
+            full_digest: to_hex(&hasher.finalize()),
+            normalized,
         },
-    })
+        latest_at,
+    ))
+}
+
+/// 大文件「只要摘要」的读取入口：≥ [`STREAM_VERIFY_THRESHOLD_BYTES`] 且开关开启时逐行
+/// 流式读取，返回的快照 `text` 为空；小文件仍走整份读取，行为与 0.9.0 一致。
+///
+/// 同步计划、预览与组矩阵只需要摘要与行数，不得为了它们把 GB 级正文留在内存里。
+pub(crate) fn read_content_summary_masking(
+    path: &Path,
+    own_session_id: &str,
+    sibling_ids: &[String],
+) -> ContentState {
+    let large = match std::fs::metadata(path) {
+        Ok(meta) => meta.len() >= STREAM_VERIFY_THRESHOLD_BYTES && stream_verify_enabled(),
+        Err(error) if error.kind() == ErrorKind::NotFound => return ContentState::Missing,
+        Err(error) => {
+            return ContentState::Unavailable(format!("内容无法读取：{error}"));
+        }
+    };
+    if large {
+        return match stream_digests_masking(path, own_session_id, sibling_ids) {
+            Ok((digests, latest_at)) => ContentState::Ready(ContentSnapshot {
+                text: String::new(),
+                full_digest: digests.full_digest,
+                normalized: digests.normalized,
+                latest_at,
+                list_facts: None,
+                repairs: RepairSummary::default(),
+            }),
+            Err(reason) => ContentState::Unavailable(reason),
+        };
+    }
+    read_content_snapshot_masking(path, own_session_id, sibling_ids)
+}
+
+/// 流式读取整份文件的原始字节摘要（不建树、不解析 JSON）：1.98 GB 约 4 秒。
+pub(crate) fn hash_file_stream(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path).map_err(|error| format!("内容读取失败：{error}"))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("内容读取失败：{error}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(to_hex(&hasher.finalize()))
+}
+
+/// 只对文件前 `len` 字节取原始摘要（append 回滚时核验前缀用）。
+pub(crate) fn hash_file_prefix(path: &Path, len: u64) -> Result<String, String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).map_err(|error| format!("内容读取失败：{error}"))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| format!("内容读取失败：{error}"))?;
+    let mut hasher = Sha256::new();
+    let mut remaining = len;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(buffer.len() as u64) as usize;
+        let read = file
+            .read(&mut buffer[..want])
+            .map_err(|error| format!("内容读取失败：{error}"))?;
+        if read == 0 {
+            return Err("内容长度不足，无法核验前缀".to_string());
+        }
+        hasher.update(&buffer[..read]);
+        remaining -= read as u64;
+    }
+    Ok(to_hex(&hasher.finalize()))
 }
 
 /// 按策略读取正文快照，并在失败时同时给出可操作诊断。
@@ -1197,6 +1423,17 @@ pub fn read_content_snapshot_masking_diag(
     sibling_ids: &[String],
     policy: ReadPolicy,
 ) -> (ContentState, Option<ContentDiagnostic>) {
+    // Q1：预览 / 组矩阵只需要摘要，GB 级正文不得为了「诊断行号」把整份读进内存。
+    // 大文件统一走流式摘要（`text` 为空，诊断按 None 处理）；小文件保留原有诊断口径。
+    let large = std::fs::metadata(path)
+        .map(|meta| meta.len() >= STREAM_VERIFY_THRESHOLD_BYTES && stream_verify_enabled())
+        .unwrap_or(false);
+    if large {
+        return (
+            read_content_summary_masking(path, own_session_id, sibling_ids),
+            None,
+        );
+    }
     note_real_read();
     let before = match std::fs::metadata(path) {
         Ok(meta) => meta,

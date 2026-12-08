@@ -104,6 +104,7 @@ mod backup;
 mod cleanup;
 mod lifecycle;
 
+pub(crate) use backup::sync_parent_of;
 pub use backup::{
     durable_write, durable_write_str, ensure_full_synchronous, lifecycle_root, sync_dir, sync_file,
     sync_tree, transaction_dir, transactions_root,

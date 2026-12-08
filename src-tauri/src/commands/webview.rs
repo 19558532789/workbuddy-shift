@@ -15,6 +15,8 @@ const DEFAULT_MESSAGE: &str = "当前系统版本过低，界面无法正常显�
 ///
 /// `detail` 由 `index.html` 的内联检测脚本算出（含实测到的 WebKit 版本），前端原样带过来；
 /// 弹出失败不影响已经渲染的内联提示页，因此这里只把错误字符串化后返回。
+// main-thread-ok: `blocking_show` 是刻意的阻塞式原生对话框，随后立即 `app.exit(1)`；
+// 这条路径本身就是「弹窗后退出进程」，不存在主线程被后台 IO 占住的问题，不能改 async。
 #[tauri::command(rename_all = "camelCase")]
 pub fn report_unsupported_webview(
     app: tauri::AppHandle,

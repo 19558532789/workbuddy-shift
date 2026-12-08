@@ -209,8 +209,8 @@ pub(super) fn recover_sync_operation(
     // 2) 目标正文：只接受「本次写入的内容」或「覆盖前的内容」。
     let body = classify_sync_body(
         &target_body_path,
-        &operation.target.session_id,
-        &manifest.target.body_raw_digest,
+        &backup_dir,
+        &manifest,
         &operation.expected_content_digest,
     );
     match &body {

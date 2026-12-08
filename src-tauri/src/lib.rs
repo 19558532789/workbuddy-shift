@@ -18,6 +18,9 @@ use webview_env::apply_disable_gpu_flag;
 
 const SCREENSHOT_DEMO_ENV: &str = "WB_SHIFT_SCREENSHOT_DEMO";
 
+/// 命令行强制退出的精确整参（与 `--hidden` 同口径：整参相等，禁止子串匹配）。
+const QUIT_ARG: &str = "--quit";
+
 /// `WB_DEV_REAL_HOME=1`：明知故犯让开发构建跑真实数据（`scripts/dev-start.ps1` 的
 /// 逃生开关）。设了它就不做沙箱兜底。
 const REAL_HOME_ENV: &str = "WB_DEV_REAL_HOME";
@@ -216,6 +219,19 @@ fn sandbox_dev_home() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    {
+        // 抑制关键错误对话框与 WER 崩溃框（SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX）：
+        // 崩溃不再弹系统错误框、不留 0 线程 0 句柄的僵尸条目。非 Windows 整段不编译。
+        unsafe {
+            use windows_sys::Win32::System::Diagnostics::Debug::{
+                SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX,
+            };
+            windows_sys::Win32::System::Diagnostics::Debug::SetErrorMode(
+                SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX,
+            );
+        }
+    }
     apply_disable_gpu_flag();
     sandbox_dev_home();
 
@@ -227,6 +243,12 @@ pub fn run() {
     #[cfg(desktop)]
     {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // 精确整参 `--quit`：已有实例收到后直接退出，不看忙态、不做子串匹配。
+            if args.iter().any(|arg| arg == QUIT_ARG) {
+                modules::error_log::record("tray", "用户强制退出（--quit）", "命令行 --quit 触发");
+                app.exit(0);
+                return;
+            }
             tray::on_second_instance(app, args);
         }));
     }
@@ -255,6 +277,8 @@ pub fn run() {
     }
 
     let app = builder
+        // 桌面端本机偏好（closeToTray）：启动时从磁盘读一次，事件路径只读内存原子值。
+        .manage(commands::CloseToTrayState::from_disk())
         .setup(|app| {
             #[cfg(desktop)]
             {
@@ -444,6 +468,8 @@ pub fn run() {
             companion::get_companion_enabled,
             companion::set_companion_enabled,
             companion::open_companion_settings,
+            commands::get_close_to_tray_enabled,
+            commands::set_close_to_tray_enabled,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

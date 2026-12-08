@@ -277,13 +277,10 @@ pub(crate) fn watch_switch_progress<R: Runtime>(app: &AppHandle<R>) {
 // 退出
 // ---------------------------------------------------------------------------
 
-/// 退出应用；忙态下不退出，并弹一个带「查看进度」的小对话框（A11 / D1）。
-///
-/// 之前只改 tooltip：用户点了「退出应用」看不到任何回应，会以为按钮坏了。现在给出
-/// 明确原因与下一步动作；**不**提供「关闭即退出」，退出路径仍只由托盘菜单发起。
+/// 退出应用；空闲直接退出，忙态弹二次确认（「仍要退出 / 取消」），确认后退出。
 pub(crate) fn quit_app<R: Runtime>(app: &AppHandle<R>) {
     if let Some(reason) = current_busy().reason() {
-        // 兜底：菜单项本该是灰的，走到这里说明状态刚刚变化，顺手把菜单同步一次。
+        // 兜底：菜单项本该按忙态刷新，走到这里说明状态刚刚变化，顺手同步一次菜单。
         refresh_tray_menu(app);
         show_busy_quit_dialog(app, reason);
         return;
@@ -291,24 +288,49 @@ pub(crate) fn quit_app<R: Runtime>(app: &AppHandle<R>) {
     app.exit(0);
 }
 
+/// 托盘「强制退出」：不经过忙态闸门，弹同一个二次确认框，确认后退出进程。
+///
+/// 与 [`quit_app`] 的区别：菜单项始终可用，忙态也不灰掉；适合窗口 / 托盘都无响应时
+/// 从菜单兜底退出。先写一行日志，便于事后排查「是不是被强制退出的」。
+pub(crate) fn force_quit_app<R: Runtime>(app: &AppHandle<R>) {
+    error_log::record(
+        "tray",
+        "用户强制退出（菜单）",
+        "托盘「强制退出」二次确认框已弹出",
+    );
+    confirm_exit_dialog(
+        app,
+        "强制退出",
+        "强制退出可能中断未完成的写入，确定现在退出吗？",
+    );
+}
+
 /// 忙态退出提示：阻塞式对话框会让托盘线程卡住，这里用异步 `show` + 回调。
-fn show_busy_quit_dialog<R: Runtime>(app: &AppHandle<R>, reason: &str) {
+///
+/// 确认「仍要退出」后显式 `app.exit(0)`；取消则留在当前状态继续后台任务。
+pub(crate) fn show_busy_quit_dialog<R: Runtime>(app: &AppHandle<R>, reason: &str) {
+    confirm_exit_dialog(
+        app,
+        "任务进行中",
+        &format!("{reason}，仍要退出可能中断未完成的写入。"),
+    );
+}
+
+/// 退出确认框（忙态退出与强制退出共用同一个实现）。
+fn confirm_exit_dialog<R: Runtime>(app: &AppHandle<R>, title: &str, message: &str) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
     let handle = app.clone();
-    let message = format!("{reason}，完成后才能退出。");
     app.dialog()
-        .message(message)
-        .title("暂时不能退出")
+        .message(message.to_string())
+        .title(title.to_string())
         .buttons(MessageDialogButtons::OkCancelCustom(
-            "查看进度".to_string(),
-            "知道了".to_string(),
+            "仍要退出".to_string(),
+            "取消".to_string(),
         ))
-        .show(move |view_progress| {
-            if !view_progress {
-                return;
+        .show(move |confirm| {
+            if confirm {
+                handle.exit(0);
             }
-            let target = handle.clone();
-            let _ = handle.run_on_main_thread(move || show_main_window(&target));
         });
 }
 

@@ -13,10 +13,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tauri_plugin_notification::NotificationExt;
+
 /// 心跳间隔：任务卡要求 1 秒打点。
 const TICK: Duration = Duration::from_secs(1);
 /// 判定为停顿的门槛：任务卡要求 >5 秒。
 const STALL_THRESHOLD: Duration = Duration::from_secs(5);
+/// 同一段停顿首次跨过 30 秒时投一次系统通知（只提示、不重启进程）。
+const NOTIFY_AFTER: Duration = Duration::from_secs(30);
 /// 日志文件（与错误日志同目录）：`~/.workbuddy-shift/logs/main-thread-watchdog.log`。
 const LOG_RELATIVE: &str = "logs/main-thread-watchdog.log";
 
@@ -42,6 +46,8 @@ pub fn spawn(app: tauri::AppHandle) {
             let mut last_seen = 0u64;
             let mut stalled_since: Option<Instant> = None;
             let mut stall_logged = false;
+            // 同一段停顿只投一次通知：跨段停顿（恢复后再次卡住）会重置为 false。
+            let mut notify_sent = false;
             loop {
                 // 投一拍：run_on_main_thread 只负责入队，真正执行由主线程事件循环决定。
                 let beat = Arc::clone(&main_beat);
@@ -71,18 +77,30 @@ pub fn spawn(app: tauri::AppHandle) {
                             ));
                         }
                         stall_logged = false;
+                        notify_sent = false;
                     }
                 } else if stalled_since.is_none() {
                     // 第一次发现没有进展：先记开始时间，等跨过 5 秒门槛再落盘。
                     stalled_since = Some(now);
                 } else if let Some(since) = stalled_since {
-                    let stalled_ms = now.duration_since(since).as_millis();
-                    if now.duration_since(since) >= STALL_THRESHOLD && !stall_logged {
+                    let stalled_for = now.duration_since(since);
+                    let stalled_ms = stalled_for.as_millis();
+                    if stalled_for >= STALL_THRESHOLD && !stall_logged {
                         stall_logged = true;
                         write_line(&format!(
                             "[watchdog] main thread stalled {stalled_ms}ms tick={} process={pid} thread=main",
                             tick_stamp()
                         ));
+                    }
+                    // 只提示、不重启：同一段停顿跨过 30 秒时投一次系统通知。
+                    if stalled_for >= NOTIFY_AFTER && !notify_sent {
+                        notify_sent = true;
+                        let _ = app
+                            .notification()
+                            .builder()
+                            .title("WorkBuddy Shift 主线程长时间无响应")
+                            .body("应用主线程已停顿超过 30 秒；若长时间无反应，请从任务管理器「详细信息」页结束进程。")
+                            .show();
                     }
                 }
             }

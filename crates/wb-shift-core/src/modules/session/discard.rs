@@ -87,7 +87,10 @@ pub fn discard_unfinished_sync(
             "目标正文已完整写入，只差最后的记录；下次切号会自动补完，不需要手动结束".to_string(),
         ),
         // 正文已不存在，或已被其它程序改写：允许结束，但备份是唯一可回滚的副本。
-        (SyncBodyState::Gone, _) | (SyncBodyState::Unknown(_), _) | (SyncBodyState::PreSync, _) => {
+        (SyncBodyState::Gone, _)
+        | (SyncBodyState::Unknown(_), _)
+        | (SyncBodyState::PreSync, _)
+        | (SyncBodyState::PartialAppend, _) => {
             operation.phase = OpPhase::Abandoned;
             // 不写 safeTerminated：维护入口据此**不回收**这份备份。
             operation.cleanup_state = None;
@@ -132,8 +135,8 @@ fn sync_body_state_of(paths: &SessionPaths, operation: &Operation) -> SyncBodySt
     };
     classify_sync_body(
         &target_body_path,
-        &operation.target.session_id,
-        &manifest.target.body_raw_digest,
+        &backup_dir,
+        &manifest,
         &operation.expected_content_digest,
     )
 }

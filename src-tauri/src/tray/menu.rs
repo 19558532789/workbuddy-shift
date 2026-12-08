@@ -18,6 +18,8 @@ pub(crate) const ID_CHECKIN: &str = "checkin-all";
 pub(crate) const ID_LIGHTWEIGHT: &str = "lightweight-mode";
 /// 退出应用（不变）。
 pub(crate) const ID_QUIT: &str = "quit-app";
+/// 强制退出：绕过忙态闸门，二次确认后退出（Q2 兜底入口）。
+pub(crate) const ID_FORCE_QUIT: &str = "force-quit-app";
 /// 会话悬浮窗：显示 / 隐藏（R7-10 移入子菜单，id 不变）。
 pub(crate) const ID_COMPANION_TOGGLE: &str = "companion-toggle";
 /// 会话悬浮窗：设置（R7-10 移入子菜单，id 不变）。

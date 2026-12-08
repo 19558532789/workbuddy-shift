@@ -384,5 +384,12 @@ pub(crate) fn tray_menu_rows(state: &TrayMenuState) -> Vec<MenuRow> {
             enabled: quit_enabled,
             checked: None,
         }),
+        // 强制退出始终可用：不随忙态灰掉，作为窗口 / 托盘无响应时的兜底退出入口。
+        MenuRow::Item(MenuItemSpec {
+            id: ID_FORCE_QUIT,
+            label: "强制退出（可能中断未完成写入）".to_string(),
+            enabled: true,
+            checked: None,
+        }),
     ]
 }

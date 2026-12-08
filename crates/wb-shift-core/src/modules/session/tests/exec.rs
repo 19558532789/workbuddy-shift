@@ -425,14 +425,33 @@ fn pending_sync_backup_stays_verifiable_until_recovery() {
     assert_eq!(before_row.title.as_deref(), Some("改名后的标题"));
     assert_eq!(before_row.custom_title.as_deref(), Some("自定义名"));
     assert_eq!(before_row.updated_at, row_before.3);
-    let original_backup = backup_dir.join(manifest.target.body_file.clone().unwrap());
-    assert_eq!(std::fs::read(&original_backup).unwrap(), target_body_before);
+    // Q1：FastForward 走追加写，不再复制完整目标（1.95 GB → 0），清单以 originalLen
+    // 记录覆盖前长度，恢复靠截断 + 前缀摘要核验。
+    assert_eq!(manifest.target.body_file, None, "追加清单不复制完整目标");
     assert_eq!(
-        full_digest_of(&std::fs::read(&original_backup).unwrap()),
-        manifest.target.body_raw_digest
+        manifest.original_len,
+        Some(target_body_before.len() as u64),
+        "追加清单必须记录覆盖前长度"
+    );
+    let target_raw_before = full_digest_of(&target_body_before);
+    assert_eq!(
+        manifest.original_raw_digest.as_deref(),
+        Some(target_raw_before.as_str()),
+        "追加清单必须记录覆盖前原始摘要"
+    );
+    assert_eq!(manifest.pre_sync_len, Some(target_body_before.len() as u64));
+    assert!(manifest.expected_len.unwrap() > target_body_before.len() as u64);
+    let tail_file = backup_dir.join(&manifest.incoming.body_file);
+    assert_eq!(
+        full_digest_of(&std::fs::read(&tail_file).unwrap()),
+        manifest.incoming.body_raw_digest,
+        "追加清单只备份尾段，且摘要必须覆盖尾段字节"
     );
     assert_eq!(manifest.target.record_count, 2);
-    assert_eq!(manifest.incoming.record_count, 5);
+    assert_eq!(
+        manifest.incoming.record_count, 3,
+        "追加清单的待写入条数是尾段条数，不是整份来源条数"
+    );
     assert!(manifest.restore_steps.len() >= 4);
     verify_sync_backup(&backup_dir, &manifest).expect("备份必须可核验");
     // 备份位于本版专属临时目录根，维护记录仍能追踪同一 operationId。

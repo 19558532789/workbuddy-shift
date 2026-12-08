@@ -58,8 +58,12 @@ pub async fn uninstall_rate_limit_hook() -> Result<Value, String> {
 ///
 /// 回包额外带 `defaults`（出厂默认值，纯增量字段）：设置页「恢复默认」按它落盘。
 #[tauri::command]
-pub fn get_rate_limit_config() -> Value {
-    crate::modules::config::load_rate_limit_config_with_defaults()
+pub async fn get_rate_limit_config() -> Value {
+    tauri::async_runtime::spawn_blocking(
+        crate::modules::config::load_rate_limit_config_with_defaults,
+    )
+    .await
+    .unwrap_or(Value::Null)
 }
 
 /// POST /api/rate-limits/config —— 保存限额监听开关。
@@ -67,7 +71,11 @@ pub fn get_rate_limit_config() -> Value {
 /// 走 `limits::save_rate_limit_config`：`scanIdeLogs` 变化时作废扫描缓存（下一次按当前
 /// 来源范围重算），否则关掉 IDE 扫描后下一次还会按旧缓存把两个 IDE 扫一遍。
 #[tauri::command]
-pub fn save_rate_limit_config(config: Value) -> Result<Value, String> {
-    limits::save_rate_limit_config(&config).map_err(|e| e.to_string())?;
-    Ok(crate::modules::config::load_rate_limit_config())
+pub async fn save_rate_limit_config(config: Value) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        limits::save_rate_limit_config(&config).map_err(|e| e.to_string())?;
+        Ok::<Value, String>(crate::modules::config::load_rate_limit_config())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }

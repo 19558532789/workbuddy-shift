@@ -34,14 +34,26 @@ pub async fn get_client_paths() -> Value {
 /// `force = false` 时，文件名不像该客户端程序的路径**不写盘**，返回
 /// `{ saved: false, needsConfirm: true, message }`，由前端弹二次确认后再带 `force` 重发。
 #[tauri::command]
-pub fn save_client_path(slot: String, path: String, force: Option<bool>) -> Result<Value, String> {
-    let slot = parse_slot(&slot)?;
-    process::set_client_path(slot, &path, force.unwrap_or(false))
+pub async fn save_client_path(
+    slot: String,
+    path: String,
+    force: Option<bool>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let slot = parse_slot(&slot)?;
+        process::set_client_path(slot, &path, force.unwrap_or(false))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// POST /api/client-paths/reset —— 恢复自动检测（删掉该客户端的手动路径）。
 #[tauri::command]
-pub fn reset_client_path(slot: String) -> Result<Value, String> {
-    let slot = parse_slot(&slot)?;
-    process::reset_client_path(slot)
+pub async fn reset_client_path(slot: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let slot = parse_slot(&slot)?;
+        process::reset_client_path(slot)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }

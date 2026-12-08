@@ -46,7 +46,7 @@ pub fn sync_file(path: &Path) -> std::io::Result<()> {
 }
 
 /// 目标文件所在目录的持久化（不存在时视为无需处理）。
-pub(super) fn sync_parent_of(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_parent_of(path: &Path) -> std::io::Result<()> {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent),
         _ => Ok(()),

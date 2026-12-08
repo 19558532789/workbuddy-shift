@@ -1,5 +1,7 @@
 //! 同步备份：SQLite 一致性快照、目标正文逐文件备份、恢复清单与核验。
 use super::*;
+use crate::modules::session_link::to_hex;
+use sha2::{Digest, Sha256};
 
 /// 同步备份清单格式版本；读到其它版本一律视为不可用。
 pub const SYNC_BACKUP_VERSION: u32 = 1;
@@ -113,6 +115,19 @@ pub(in crate::modules::session) struct SyncBackupManifest {
     pub(in crate::modules::session) old_baseline_ref: Option<String>,
     /// 提交成功后目标成员的 lastSyncedAt。
     pub(in crate::modules::session) last_synced_at: i64,
+    /// Q1 append：覆盖前目标的字节数。`Some` 即「本清单是追加写」，恢复靠
+    /// 截断到该长度；`None`（含旧清单）一律走整写恢复，绝不按 append 处理。
+    #[serde(default)]
+    pub(in crate::modules::session) original_len: Option<u64>,
+    /// Q1 append：覆盖前目标正文的原始摘要（截断回滚后核验前缀）。
+    #[serde(default)]
+    pub(in crate::modules::session) original_raw_digest: Option<String>,
+    /// Q1：写入完成后目标正文的期望字节数（整写与追加都记录）。
+    #[serde(default)]
+    pub(in crate::modules::session) expected_len: Option<u64>,
+    /// Q1：写入前目标正文的字节数（整写用它判断「未写入」状态，不重新解析正文）。
+    #[serde(default)]
+    pub(in crate::modules::session) pre_sync_len: Option<u64>,
     /// 恢复方法（人类可读；清单只在未完成/待清理期间保留，成功清理后随目录删除）。
     pub(in crate::modules::session) restore_steps: Vec<String>,
 }
@@ -125,25 +140,174 @@ pub(in crate::modules::session) struct SyncBackup {
 }
 
 /// 备份单个文件并按摘要核验（不一致即报错，不宣称备份成功）。
+///
+/// Q1：流式复制 + 增量 Sha256 + 回读流式核验，1.98 GB 也不会整份进内存。
 pub(in crate::modules::session) fn backup_file_with_digest(
     source: &Path,
     dest: &Path,
     expected_raw_digest: &str,
 ) -> Result<(), String> {
-    let bytes = std::fs::read(source).map_err(|error| format!("备份读取失败：{error}"))?;
-    if full_digest_of(&bytes) != expected_raw_digest {
-        return Err("备份内容与读取时不一致（内容在读取后被改动），已停止保存".to_string());
+    copy_file_with_digest(source, dest, 0, expected_raw_digest).map(|_| ())
+}
+
+/// 从 `start` 起把 `source` 流式复制到 `dest`，边读边算 Sha256，并在回读时再核验一次。
+fn copy_file_with_digest(
+    source: &Path,
+    dest: &Path,
+    start: u64,
+    expected_raw_digest: &str,
+) -> Result<(u64, String), String> {
+    use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+
+    let mut input =
+        std::fs::File::open(source).map_err(|error| format!("备份读取失败：{error}"))?;
+    if start > 0 {
+        input
+            .seek(SeekFrom::Start(start))
+            .map_err(|error| format!("备份读取失败：{error}"))?;
     }
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|error| format!("备份目录创建失败：{error}"))?;
     }
-    session_backup::durable_write(dest, &bytes)
+    let output = std::fs::File::create(dest).map_err(|error| format!("备份保存失败：{error}"))?;
+    let mut writer = BufWriter::with_capacity(1024 * 1024, output);
+    let mut hasher = Sha256::new();
+    let mut written = 0u64;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let read = input
+            .read(&mut buffer)
+            .map_err(|error| format!("备份读取失败：{error}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        writer
+            .write_all(&buffer[..read])
+            .map_err(|error| format!("备份保存失败：{error}"))?;
+        written += read as u64;
+    }
+    writer
+        .flush()
         .map_err(|error| format!("备份保存失败：{error}"))?;
-    let read_back = std::fs::read(dest).map_err(|error| format!("备份回读失败：{error}"))?;
-    if full_digest_of(&read_back) != expected_raw_digest {
+    writer
+        .get_ref()
+        .sync_all()
+        .map_err(|error| format!("备份保存失败：{error}"))?;
+    let digest = to_hex(&hasher.finalize());
+    if digest != expected_raw_digest {
+        return Err("备份内容与读取时不一致（内容在读取后被改动），已停止保存".to_string());
+    }
+    // 回读核验也走流式 hash：旧实现会 `std::fs::read` 整份备份再算摘要。
+    let read_back =
+        session_link::hash_file_stream(dest).map_err(|error| format!("备份回读失败：{error}"))?;
+    if read_back != expected_raw_digest {
         return Err("备份保存后核验不一致，未按备份成功处理".to_string());
     }
+    Ok((written, digest))
+}
+
+/// 从 `start` 起流式复制，不预置期望摘要：摘要由复制字节算出，再回读核验。
+fn copy_file_range_plain(source: &Path, dest: &Path, start: u64) -> Result<(u64, String), String> {
+    use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+
+    let mut input =
+        std::fs::File::open(source).map_err(|error| format!("备份读取失败：{error}"))?;
+    if start > 0 {
+        input
+            .seek(SeekFrom::Start(start))
+            .map_err(|error| format!("备份读取失败：{error}"))?;
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("备份目录创建失败：{error}"))?;
+    }
+    let output = std::fs::File::create(dest).map_err(|error| format!("备份保存失败：{error}"))?;
+    let mut writer = BufWriter::with_capacity(1024 * 1024, output);
+    let mut hasher = Sha256::new();
+    let mut written = 0u64;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let read = input
+            .read(&mut buffer)
+            .map_err(|error| format!("备份读取失败：{error}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        writer
+            .write_all(&buffer[..read])
+            .map_err(|error| format!("备份保存失败：{error}"))?;
+        written += read as u64;
+    }
+    writer
+        .flush()
+        .map_err(|error| format!("备份保存失败：{error}"))?;
+    writer
+        .get_ref()
+        .sync_all()
+        .map_err(|error| format!("备份保存失败：{error}"))?;
+    let digest = to_hex(&hasher.finalize());
+    let read_back =
+        session_link::hash_file_stream(dest).map_err(|error| format!("备份回读失败：{error}"))?;
+    if read_back != digest {
+        return Err("备份保存后核验不一致，未按备份成功处理".to_string());
+    }
+    Ok((written, digest))
+}
+
+/// Q1：追加写的「期望归一化身份」落盘文件（`bodies/expected-normalized.json`）。
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExpectedNormalizedFile {
+    record_count: usize,
+    line_digests: Vec<String>,
+    #[serde(default)]
+    comparable_line_digests: Option<Vec<String>>,
+    total_digest: String,
+}
+
+fn expected_normalized_path(dir: &Path) -> PathBuf {
+    dir.join("bodies").join("expected-normalized.json")
+}
+
+/// 保存本次写入的完整归一化身份：恢复/写后提交基线直接读它，不再 parse 2 GB 正文。
+fn save_expected_normalized(dir: &Path, normalized: &NormalizedContent) -> Result<(), String> {
+    let payload = ExpectedNormalizedFile {
+        record_count: normalized.record_count,
+        line_digests: normalized.line_digests.clone(),
+        comparable_line_digests: normalized.comparable_line_digests.clone(),
+        total_digest: normalized.total_digest.clone(),
+    };
+    let text = serde_json::to_string(&payload).map_err(|error| error.to_string())?;
+    let path = expected_normalized_path(dir);
+    session_backup::durable_write_str(&path, &text)
+        .map_err(|error| format!("期望内容身份保存失败：{error}"))?;
+    // 回读核验：解析失败或总摘要不一致都不得按备份成功处理。
+    let read_back: ExpectedNormalizedFile = serde_json::from_str(
+        &std::fs::read_to_string(&path)
+            .map_err(|error| format!("期望内容身份回读失败：{error}"))?,
+    )
+    .map_err(|error| format!("期望内容身份回读失败：{error}"))?;
+    if read_back.total_digest != normalized.total_digest
+        || read_back.record_count != normalized.record_count
+    {
+        return Err("期望内容身份保存后核验不一致，未按备份成功处理".to_string());
+    }
     Ok(())
+}
+
+/// 读取 `expected-normalized.json`；旧清单没有该文件时返回 `None`（回退到整篇 parse）。
+pub(in crate::modules::session) fn load_expected_normalized(
+    dir: &Path,
+) -> Option<NormalizedContent> {
+    let text = std::fs::read_to_string(expected_normalized_path(dir)).ok()?;
+    let payload: ExpectedNormalizedFile = serde_json::from_str(&text).ok()?;
+    Some(NormalizedContent {
+        record_count: payload.record_count,
+        line_digests: payload.line_digests,
+        comparable_line_digests: payload.comparable_line_digests,
+        total_digest: payload.total_digest,
+    })
 }
 
 /// 用 SQLite 在线备份 API 生成一致性快照（design §5.4：不直接 cp 活动库）。
@@ -276,20 +440,49 @@ pub(in crate::modules::session) fn verify_sync_backup(
     dir: &Path,
     manifest: &SyncBackupManifest,
 ) -> Result<(), String> {
-    let Some(target_body_file) = manifest.target.body_file.as_deref() else {
-        return Err("备份清单缺少目标内容备份位置".to_string());
-    };
-    for (relative, digest) in [
-        (target_body_file, manifest.target.body_raw_digest.as_str()),
-        (
-            manifest.incoming.body_file.as_str(),
-            manifest.incoming.body_raw_digest.as_str(),
-        ),
-    ] {
-        let bytes = std::fs::read(dir.join(relative))
+    if let Some(original_len) = manifest.original_len {
+        // append 清单：没有完整目标备份，只保存「尾段」；目标前缀由 originalRawDigest 兜底。
+        let relative = manifest.incoming.body_file.as_str();
+        let digest = session_link::hash_file_stream(&dir.join(relative))
             .map_err(|error| format!("备份文件缺失或不可读（{relative}）：{error}"))?;
-        if full_digest_of(&bytes) != digest {
+        if digest != manifest.incoming.body_raw_digest {
             return Err(format!("备份文件摘要不一致（{relative}），已停止恢复"));
+        }
+        let Some(original_raw) = manifest.original_raw_digest.as_deref() else {
+            return Err("追加备份缺少覆盖前摘要，已停止恢复".to_string());
+        };
+        let target = PathBuf::from(&manifest.target_body_path);
+        if target.is_file() {
+            let len = std::fs::metadata(&target)
+                .map_err(|error| format!("目标内容信息读取失败：{error}"))?
+                .len();
+            if len < original_len {
+                return Err("目标内容短于备份记录的覆盖前长度，已停止恢复".to_string());
+            }
+            // 覆盖前长度相等时，创建备份阶段已经流式核过整份摘要，这里不必再读 2 GB。
+            if len != original_len {
+                let prefix = session_link::hash_file_prefix(&target, original_len)?;
+                if prefix != original_raw {
+                    return Err("目标内容前缀与覆盖前摘要不一致，已停止恢复".to_string());
+                }
+            }
+        }
+    } else {
+        let Some(target_body_file) = manifest.target.body_file.as_deref() else {
+            return Err("备份清单缺少目标内容备份位置".to_string());
+        };
+        for (relative, digest) in [
+            (target_body_file, manifest.target.body_raw_digest.as_str()),
+            (
+                manifest.incoming.body_file.as_str(),
+                manifest.incoming.body_raw_digest.as_str(),
+            ),
+        ] {
+            let read_back = session_link::hash_file_stream(&dir.join(relative))
+                .map_err(|error| format!("备份文件缺失或不可读（{relative}）：{error}"))?;
+            if read_back != digest {
+                return Err(format!("备份文件摘要不一致（{relative}），已停止恢复"));
+            }
         }
     }
     let snapshot = dir.join(&manifest.db.snapshot_file);
@@ -368,12 +561,32 @@ pub(in crate::modules::session) fn create_sync_backup(
         .map_err(|error| format!("同步备份目录创建失败：{error}"))?;
 
     // 1) 覆盖前正文备份 + 摘要核验（恢复/回滚的唯一依据）。
+    //
+    // append 模式不复制完整目标（1.95 GB → 0）：只记录覆盖前长度与原始摘要，
+    // 恢复靠「截断 + 前缀摘要核验」；这是 P1 把磁盘占用从 9.3 GB 降到约 4 GB 的关键。
+    let append = plan.append.as_ref();
     let original_rel = format!("bodies/original-{}.jsonl", plan.target_member.session_id);
-    backup_file_with_digest(
-        target_body_path,
-        &dir.join(&original_rel),
-        &plan.target.full_digest,
-    )?;
+    let target_len_now = std::fs::metadata(target_body_path)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let original_backup = if let Some(append) = append {
+        if target_len_now != append.original_len {
+            return Err("目标内容长度在校验后发生变化，已停止保存".to_string());
+        }
+        let current = session_link::hash_file_stream(target_body_path)
+            .map_err(|error| format!("备份读取失败：{error}"))?;
+        if current != plan.target.full_digest {
+            return Err("目标内容在校验后发生变化（摘要不一致），已停止保存".to_string());
+        }
+        None
+    } else {
+        backup_file_with_digest(
+            target_body_path,
+            &dir.join(&original_rel),
+            &plan.target.full_digest,
+        )?;
+        Some(original_rel.clone())
+    };
     // 2) 待写入正文备份 + 摘要核验（写入与恢复都只写这份字节）。
     //
     // `StatusOnly` 正文零写入：待写入的字节就是目标原文，直接复用 original 备份，
@@ -387,22 +600,41 @@ pub(in crate::modules::session) fn create_sync_backup(
                 plan.target.record_count,
             )
         } else {
-            let incoming_raw = plan.incoming_text.as_bytes();
-            std::fs::write(dir.join(&incoming_rel), incoming_raw)
-                .map_err(|error| format!("待保存内容备份失败：{error}"))?;
-            let incoming_raw_digest = full_digest_of(incoming_raw);
-            if full_digest_of(
-                &std::fs::read(dir.join(&incoming_rel))
-                    .map_err(|error| format!("待保存内容回读失败：{error}"))?,
-            ) != incoming_raw_digest
-            {
-                return Err("待保存内容备份保存后核验不一致，未按备份成功处理".to_string());
+            let start = append.map(|value| value.tail_start).unwrap_or(0);
+            let (written, digest) = match &plan.incoming_body {
+                IncomingBody::Inline(text) => {
+                    let bytes = text
+                        .as_bytes()
+                        .get(start as usize..)
+                        .ok_or_else(|| "待写入内容长度不足，未按备份成功处理".to_string())?;
+                    let digest = full_digest_of(bytes);
+                    session_backup::durable_write(&dir.join(&incoming_rel), bytes)
+                        .map_err(|error| format!("待保存内容备份失败：{error}"))?;
+                    let read_back = session_link::hash_file_stream(&dir.join(&incoming_rel))
+                        .map_err(|error| format!("待保存内容回读失败：{error}"))?;
+                    if read_back != digest {
+                        return Err("待保存内容备份保存后核验不一致，未按备份成功处理".to_string());
+                    }
+                    (bytes.len() as u64, digest)
+                }
+                IncomingBody::Spool(path) => {
+                    copy_file_range_plain(path, &dir.join(&incoming_rel), start)?
+                }
+            };
+            if let Some(append) = append {
+                if written != append.tail_len || digest != append.tail_digest {
+                    return Err("待写入尾段与计划不一致，未按备份成功处理".to_string());
+                }
             }
-            (
-                incoming_rel,
-                incoming_raw_digest,
-                plan.incoming.record_count,
-            )
+            save_expected_normalized(&dir, &plan.incoming)?;
+            let records = match append {
+                Some(_) => plan
+                    .incoming
+                    .record_count
+                    .saturating_sub(plan.target.record_count),
+                None => plan.incoming.record_count,
+            };
+            (incoming_rel, digest, records)
         };
     // 3) 数据库一致性快照。
     let db_rel = "workbuddy.db".to_string();
@@ -438,7 +670,7 @@ pub(in crate::modules::session) fn create_sync_backup(
             member_id: plan.target_member.member_id.clone(),
             uid: plan.target_member.uid.clone(),
             session_id: plan.target_member.session_id.clone(),
-            body_file: Some(original_rel),
+            body_file: original_backup.clone(),
             body_raw_digest: plan.target.full_digest.clone(),
             body_normalized_digest: plan.target.normalized_total_digest.clone(),
             record_count: plan.target.record_count,
@@ -464,9 +696,28 @@ pub(in crate::modules::session) fn create_sync_backup(
         new_baseline_ref: new_baseline_ref.map(str::to_string),
         old_baseline_ref: plan.old_baseline_ref.clone(),
         last_synced_at,
+        // Q1 增补字段：旧清单读成 None，恢复继续走整写；`original_len.is_some()` 是
+        // append 的唯一判据（不另造含糊标记）。
+        original_len: append.map(|value| value.original_len),
+        original_raw_digest: append.map(|_| plan.target.full_digest.clone()),
+        expected_len: Some(if plan.mode == SyncMode::StatusOnly {
+            target_len_now
+        } else {
+            match append {
+                Some(value) => value.expected_len,
+                None => plan.incoming_body.len_bytes(),
+            }
+        }),
+        pre_sync_len: Some(target_len_now),
         restore_steps: vec![
-            "目标内容：从 bodies/ 下 original-*.jsonl 写回目标路径（先校验当前内容是否为本次保存的内容）"
-                .to_string(),
+            if let Some(append) = append {
+                format!(
+                    "目标内容：本清单为追加写（originalLen={}）；回滚 = 截断到该长度，再用 originalRawDigest 核验前缀，不得整写",
+                    append.original_len
+                )
+            } else {
+                "目标内容：从 bodies/ 下 original-*.jsonl 写回目标路径（先校验当前内容是否为本次保存的内容）".to_string()
+            },
             "目标会话记录：把 sessions.updated_at 还原为清单 db.targetRow.updatedAt（先校验归属与当前值）"
                 .to_string(),
             "数据库：workbuddy.db 为本次保存前的一致性快照，可用 SQLite 打开核对；不要整库覆盖当前库"

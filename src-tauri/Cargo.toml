@@ -72,4 +72,5 @@ windows-sys = { version = "0.52", features = [
     "Win32_System_Registry",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_System_Diagnostics_Debug",
 ] }

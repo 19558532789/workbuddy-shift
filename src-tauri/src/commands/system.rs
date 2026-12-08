@@ -8,8 +8,12 @@ use wb_shift_core::modules::{error_log, notifications};
 
 /// 启动当前应用的新进程并退出旧进程，用于更新安装完成后的立即重启。
 #[tauri::command]
-pub fn relaunch_app(_app: tauri::AppHandle) -> Result<(), String> {
-    relaunch_app_inner(&_app)
+pub async fn relaunch_app(app: tauri::AppHandle) -> Result<(), String> {
+    // 重启实现与更新服务共用 `relaunch_app_inner`（同步签名保留：install.rs 直接调用）。
+    // 命令层只做 async 薄包装，把「定位可执行文件 + 拉起新进程」挪出主线程。
+    tauri::async_runtime::spawn_blocking(move || relaunch_app_inner(&app))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 /// 重启实现：命令与更新服务共用（保留单实例交棒与 `--hidden` 剔除）。
@@ -62,18 +66,22 @@ pub(crate) const STARTUP_APP_NAME: &str = "WorkBuddy Shift";
 ///
 /// 以 tauri-plugin-autostart 的 OS 状态为唯一事实来源，不另存本地布尔值。
 #[tauri::command]
-pub fn get_launch_at_login_enabled(_app: tauri::AppHandle) -> Result<bool, String> {
-    #[cfg(desktop)]
-    {
-        use tauri_plugin_autostart::ManagerExt;
-        _app.autolaunch()
-            .is_enabled()
-            .map_err(|e| format!("查询开机自启状态失败：{e}"))
-    }
-    #[cfg(not(desktop))]
-    {
-        Err("当前平台不支持开机自启".to_string())
-    }
+pub async fn get_launch_at_login_enabled(_app: tauri::AppHandle) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(desktop)]
+        {
+            use tauri_plugin_autostart::ManagerExt;
+            _app.autolaunch()
+                .is_enabled()
+                .map_err(|e| format!("查询开机自启状态失败：{e}"))
+        }
+        #[cfg(not(desktop))]
+        {
+            Err("当前平台不支持开机自启".to_string())
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg(desktop)]
@@ -99,44 +107,51 @@ mod relaunch_tests {
 ///
 /// 回读结果与请求值不一致时按失败处理并返回当前真实状态，避免假装设置成功。
 #[tauri::command]
-pub fn set_launch_at_login_enabled(_app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
-    #[cfg(desktop)]
-    {
-        use tauri_plugin_autostart::ManagerExt;
-        let autostart = _app.autolaunch();
-        let action = if enabled { "开启" } else { "关闭" };
-        #[cfg(target_os = "windows")]
-        let result =
-            crate::windows_autostart::set_enabled(enabled, crate::tray::SILENT_STARTUP_ARG);
-        #[cfg(not(target_os = "windows"))]
-        let result = if enabled {
-            autostart.enable()
-        } else {
-            autostart.disable()
-        };
-        if let Err(e) = result {
-            return Err(format!("{action}开机自启失败：{e}"));
+pub async fn set_launch_at_login_enabled(
+    _app: tauri::AppHandle,
+    enabled: bool,
+) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(desktop)]
+        {
+            use tauri_plugin_autostart::ManagerExt;
+            let autostart = _app.autolaunch();
+            let action = if enabled { "开启" } else { "关闭" };
+            #[cfg(target_os = "windows")]
+            let result =
+                crate::windows_autostart::set_enabled(enabled, crate::tray::SILENT_STARTUP_ARG);
+            #[cfg(not(target_os = "windows"))]
+            let result = if enabled {
+                autostart.enable()
+            } else {
+                autostart.disable()
+            };
+            if let Err(e) = result {
+                return Err(format!("{action}开机自启失败：{e}"));
+            }
+            let authoritative = autostart
+                .is_enabled()
+                .map_err(|e| format!("开机自启设置后回读状态失败：{e}"))?;
+            if authoritative != enabled {
+                return Err(format!(
+                    "{action}开机自启未生效（系统当前状态：{}），请稍后重试",
+                    if authoritative {
+                        "已开启"
+                    } else {
+                        "未开启"
+                    }
+                ));
+            }
+            Ok(authoritative)
         }
-        let authoritative = autostart
-            .is_enabled()
-            .map_err(|e| format!("开机自启设置后回读状态失败：{e}"))?;
-        if authoritative != enabled {
-            return Err(format!(
-                "{action}开机自启未生效（系统当前状态：{}），请稍后重试",
-                if authoritative {
-                    "已开启"
-                } else {
-                    "未开启"
-                }
-            ));
+        #[cfg(not(desktop))]
+        {
+            let _ = enabled;
+            Err("当前平台不支持开机自启".to_string())
         }
-        Ok(authoritative)
-    }
-    #[cfg(not(desktop))]
-    {
-        let _ = enabled;
-        Err("当前平台不支持开机自启".to_string())
-    }
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 // ---------------------------------------------------------------------------
@@ -153,6 +168,7 @@ pub async fn log_error(kind: String, message: String, detail: Option<String>) {
 }
 
 /// 错误日志文件路径（设置页展示用）。
+// main-thread-ok: 只由数据目录拼出日志文件路径字符串，不读文件、不加锁、不起子进程。
 #[tauri::command]
 pub fn get_error_log_path() -> String {
     error_log::error_log_path().to_string_lossy().to_string()
@@ -163,30 +179,34 @@ pub fn get_error_log_path() -> String {
 /// 走 tauri-plugin-opener 的 Rust API（不依赖前端 capability）；reveal 内部会
 /// canonicalize，路径不存在会直接报错，所以这里按「文件 → 目录」逐级回退。
 #[tauri::command]
-pub fn reveal_error_log(app: tauri::AppHandle) -> Result<(), String> {
-    use tauri_plugin_opener::OpenerExt;
+pub async fn reveal_error_log(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_opener::OpenerExt;
 
-    let path = error_log::error_log_path();
-    // reveal 会 canonicalize，目标不存在就直接失败。日志还没生成时改为定位目录；
-    // 目录也不存在（还没写过任何错误）就先建出来，避免按钮第一次点就失败。
-    let target = if path.exists() {
-        path
-    } else {
-        match path.parent() {
-            Some(dir) => {
-                let _ = std::fs::create_dir_all(dir);
-                if dir.exists() {
-                    dir.to_path_buf()
-                } else {
-                    path
+        let path = error_log::error_log_path();
+        // reveal 会 canonicalize，目标不存在就直接失败。日志还没生成时改为定位目录；
+        // 目录也不存在（还没写过任何错误）就先建出来，避免按钮第一次点就失败。
+        let target = if path.exists() {
+            path
+        } else {
+            match path.parent() {
+                Some(dir) => {
+                    let _ = std::fs::create_dir_all(dir);
+                    if dir.exists() {
+                        dir.to_path_buf()
+                    } else {
+                        path
+                    }
                 }
+                None => path,
             }
-            None => path,
-        }
-    };
-    app.opener()
-        .reveal_item_in_dir(target)
-        .map_err(|error| format!("打开日志位置失败: {error}"))
+        };
+        app.opener()
+            .reveal_item_in_dir(target)
+            .map_err(|error| format!("打开日志位置失败: {error}"))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 // ---------------------------------------------------------------------------

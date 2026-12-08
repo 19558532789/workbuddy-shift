@@ -107,6 +107,9 @@ const DESKTOP_ONLY = new Set([
   "relaunch_app",
   "get_launch_at_login_enabled",
   "set_launch_at_login_enabled",
+  // 「关闭窗口收进托盘」是桌面窗口语义，WebUI 无对应业务；与 launch-at-login 同级。
+  "get_close_to_tray_enabled",
+  "set_close_to_tray_enabled",
   "log_error",
   "get_error_log_path",
   "reveal_error_log",

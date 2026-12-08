@@ -47,6 +47,7 @@ mod bundle;
 mod checkin;
 mod client_paths;
 mod credential;
+mod desktop;
 mod token_history;
 mod travel;
 
@@ -78,6 +79,11 @@ pub use credential::{
     load_credential_config_with_defaults, platform_probe, save_credential_config,
     save_credential_switches, save_credential_switches_at, set_platform_probe, ProbeState,
     CREDENTIAL_SWITCH_KEYS,
+};
+// 桌面端本机偏好（closeToTray）：仅桌面宿主消费，不进设置包、不上云。
+pub use desktop::{
+    load_desktop_preferences, load_desktop_preferences_at, save_desktop_preferences,
+    save_desktop_preferences_at, DesktopPreferences,
 };
 // 可注入 store 根的读写：`at_rest` 的平台探测写 `platformProbe` 时用，单测也用它隔离
 // `credential.json`。路径只在 `credential` 里定义一次。

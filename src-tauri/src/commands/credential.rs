@@ -26,8 +26,12 @@ use wb_shift_core::modules::variant::WbVariant;
 ///
 /// 回包只有开关与探测结论，不含任何令牌、密钥或文件路径。
 #[tauri::command]
-pub fn get_credential_config() -> Value {
-    wb_shift_core::modules::config::load_credential_config_with_defaults()
+pub async fn get_credential_config() -> Value {
+    tauri::async_runtime::spawn_blocking(
+        wb_shift_core::modules::config::load_credential_config_with_defaults,
+    )
+    .await
+    .unwrap_or(Value::Null)
 }
 
 /// 保存凭据设置：**只接受** `decryptReadOnly` / `decryptWrite` / `firstPromptShown`。

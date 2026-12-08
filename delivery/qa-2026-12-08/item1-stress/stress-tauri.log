@@ -58,3 +58,22 @@
 [1m[92m     Running[0m `D:\workbuddy-shift\target\debug\workbuddy-shift-desktop.exe`
 [更新] 检查更新（force=false）
 [更新] 检查结果：Error latest=None
+[更新] 检查更新（force=false）
+[更新] 检查结果：Error latest=None
+[更新] 检查更新（force=false）
+[更新] 检查结果：Error latest=None
+[更新] 检查更新（force=false）
+[更新] 检查结果：Error latest=None
+[更新] 检查更新（force=false）
+[更新] 检查结果：Error latest=None
+[更新] 检查更新（force=false）
+[更新] 检查结果：Error latest=None
+[更新] 检查更新（force=false）
+[更新] 检查结果：Error latest=None
+[更新] 检查更新（force=false）
+[更新] 检查结果：UpToDate latest=None
+[更新] 检查更新（force=false）
+[更新] 检查结果：UpToDate latest=None
+[更新] 检查更新（force=false）
+[更新] 检查结果：UpToDate latest=None
+[1m[91merror[0m: process didn't exit successfully: `D:\workbuddy-shift\target\debug\workbuddy-shift-desktop.exe` (exit code: 0xffffffff)

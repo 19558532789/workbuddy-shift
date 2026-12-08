@@ -30,6 +30,9 @@ pub(in crate::modules::session) fn run_status_only_phases(
             }
         }
         SyncBodyState::Gone => return Err("目标内容不存在，状态同步未执行".to_string()),
+        SyncBodyState::PartialAppend => {
+            return Err("状态同步不会写正文，出现半截尾段说明现场不属于本次操作".to_string())
+        }
         SyncBodyState::Unknown(reason) => return Err(reason),
     }
     // 2) 状态：归档是本次唯一动作，必须带可核验的覆盖前状态。
@@ -72,23 +75,47 @@ pub(in crate::modules::session) fn run_sync_phases(
         // 已写入：只核验现场，不重写。
         SyncBodyState::Ours => {
             let target_body_path = validated_target_body_path(paths, manifest)?;
-            match session_link::read_content_digests(&target_body_path, &manifest.target.session_id)
-            {
-                ContentState::Ready(content)
-                    if content.normalized.total_digest == operation.expected_content_digest =>
-                {
-                    content.normalized
+            // Q1：新清单把完整归一化身份落在 `expected-normalized.json`，恢复直接用，
+            // 不再 parse 2 GB / 252k 行；旧清单没有该文件时回退到原有逐行回读。
+            if let Some(normalized) = load_expected_normalized(backup_dir) {
+                if normalized.total_digest != operation.expected_content_digest {
+                    return Err("期望内容身份与本次保存摘要不一致，已停止恢复".to_string());
                 }
-                ContentState::Ready(_) => {
-                    return Err("目标内容与本次保存不一致，已停止恢复".to_string())
-                }
-                ContentState::Missing => return Err("目标内容丢失，已停止恢复".to_string()),
-                ContentState::Unavailable(reason) => {
-                    return Err(format!("目标内容无法验证（{reason}），已停止恢复"))
+                normalized
+            } else {
+                match session_link::read_content_digests(
+                    &target_body_path,
+                    &manifest.target.session_id,
+                ) {
+                    ContentState::Ready(content)
+                        if content.normalized.total_digest == operation.expected_content_digest =>
+                    {
+                        content.normalized
+                    }
+                    ContentState::Ready(_) => {
+                        return Err("目标内容与本次保存不一致，已停止恢复".to_string())
+                    }
+                    ContentState::Missing => return Err("目标内容丢失，已停止恢复".to_string()),
+                    ContentState::Unavailable(reason) => {
+                        return Err(format!("目标内容无法验证（{reason}），已停止恢复"))
+                    }
                 }
             }
         }
         SyncBodyState::PreSync | SyncBodyState::Gone => {
+            let normalized = apply_sync_body(
+                paths,
+                backup_dir,
+                manifest,
+                &operation.expected_content_digest,
+            )?;
+            advance_operation(paths, operation, OpPhase::BodyWritten)?;
+            normalized
+        }
+        SyncBodyState::PartialAppend => {
+            // 半截尾段：先核验前缀并截断回覆盖前长度，再完整重放一次尾段。
+            // 直接把半截内容当「已写入」会留下半行/重复尾行；当未知内容拒绝则永远恢复不了。
+            restore_sync_backup_body(paths, backup_dir, manifest)?;
             let normalized = apply_sync_body(
                 paths,
                 backup_dir,
@@ -240,8 +267,8 @@ pub(in crate::modules::session) fn execute_sync_item(
 
     let body = classify_sync_body(
         &target_body_path,
-        &plan.target_member.session_id,
-        &plan.target.full_digest,
+        &backup.dir,
+        &backup.manifest,
         &operation.expected_content_digest,
     );
     if let Err(error) = run_sync_phases(paths, &mut operation, &backup.dir, &backup.manifest, body)

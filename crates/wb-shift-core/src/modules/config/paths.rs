@@ -203,3 +203,11 @@ pub fn token_history_config_file() -> PathBuf {
 pub fn token_history_config_file_at(home: &Path) -> PathBuf {
     store_dir_at(home).join("token_history.json")
 }
+
+/// 桌面端本机偏好：`<store_root>/desktop_preferences.json`（`closeToTray`，默认 `false`）。
+///
+/// 描述本机桌面宿主的窗口行为，**不进设置包**、不上云（WebUI 没有「关闭窗口收进托盘」
+/// 这件事，换机后按默认值重新选择即可）。
+pub fn desktop_preferences_file() -> PathBuf {
+    store_dir().join("desktop_preferences.json")
+}

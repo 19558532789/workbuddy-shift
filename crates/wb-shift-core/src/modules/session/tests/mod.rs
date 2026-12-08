@@ -29,13 +29,19 @@ impl Env {
             "wb_shift_copy_test_{}_{name}",
             uuid::Uuid::new_v4().simple()
         ));
+        let env = Self::from_root(root);
+        std::fs::create_dir_all(env.paths.projects_dir().join("ws-a")).unwrap();
+        env
+    }
+
+    /// 从已存在的临时根重建环境（Q1 崩溃注入的子进程用：父进程准备数据，子进程只执行同步）。
+    fn from_root(root: PathBuf) -> Self {
         let paths = SessionPaths {
             store_root: root.join("store"),
             data_root: root.join("data"),
             auth_file: root.join("auth.info"),
             link_namespace: LinkNamespace::WorkBuddy,
         };
-        std::fs::create_dir_all(paths.projects_dir().join("ws-a")).unwrap();
         Env { root, paths }
     }
 
@@ -331,6 +337,9 @@ fn copy(env: &Env, target_uid: &str, ids: &[&str]) -> Value {
     )
     .unwrap()
 }
+
+// Q1：大文件流式化 / 追加写 / 崩溃注入（2026-12-08）。
+include!("q1.rs");
 
 // ---- 旧签名 shim（测试专用） ----
 

@@ -70,18 +70,27 @@ pub async fn get_accounts() -> Result<Value, String> {
 
 /// DELETE /api/delete —— 删除账号。
 #[tauri::command]
-pub fn delete_account(account_id: String) -> Result<Value, String> {
+pub async fn delete_account(account_id: String) -> Result<Value, String> {
     // 删除语义（含「账号不存在」错误文案）只在 core 实现一次：HTTP 宿主
     // `POST /api/delete` 调用的也是同一个 `account::delete_account`。
-    account::delete_account(&account_id).map(|()| json!({ "ok": true }))
+    // 写账号库是磁盘工作，移到 blocking 线程，不占主线程消息循环（A1）。
+    tauri::async_runtime::spawn_blocking(move || {
+        account::delete_account(&account_id).map(|()| json!({ "ok": true }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// POST /api/update-account-display —— 更新账号本地展示字段（备注 / 显示选择）。
 #[tauri::command]
-pub fn update_account_display(account_id: String, patch: Value) -> Result<Value, String> {
+pub async fn update_account_display(account_id: String, patch: Value) -> Result<Value, String> {
     // 与 webui POST /api/update-account-display 同形：{ ok, account }。
-    account::update_account_display(&account_id, &patch)
-        .map(|account| json!({ "ok": true, "account": account }))
+    tauri::async_runtime::spawn_blocking(move || {
+        account::update_account_display(&account_id, &patch)
+            .map(|account| json!({ "ok": true, "account": account }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// POST /api/oauth/start —— 发起 OAuth 扫码登录（`variant` 缺省国内版）。
@@ -109,9 +118,13 @@ pub async fn oauth_status(login_id: String) -> Value {
 
 /// POST /api/import-local —— 导入本机当前账号（`variant` 缺省国内版）。
 #[tauri::command]
-pub fn import_local(variant: Option<String>) -> Result<Value, String> {
-    account::import_local(WbVariant::parse(variant.as_deref()))
-        .map(|acc| json!({ "ok": true, "account": acc }))
+pub async fn import_local(variant: Option<String>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        account::import_local(WbVariant::parse(variant.as_deref()))
+            .map(|acc| json!({ "ok": true, "account": acc }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 // ---------------------------------------------------------------------------
@@ -120,22 +133,35 @@ pub fn import_local(variant: Option<String>) -> Result<Value, String> {
 
 /// POST /api/export-accounts —— 按账号 id 列表导出完整记录（含 token）。
 #[tauri::command]
-pub fn export_accounts(account_ids: Vec<String>) -> Result<Value, String> {
-    export_import::export_accounts(&account_ids)
-        .map(|records| json!({ "ok": true, "accounts": records }))
+pub async fn export_accounts(account_ids: Vec<String>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        export_import::export_accounts(&account_ids)
+            .map(|records| json!({ "ok": true, "accounts": records }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// POST /api/export-accounts-to-path —— 把勾选账号的完整记录写入用户选择的路径（保存对话框产物）。
 #[tauri::command]
-pub fn export_accounts_to_path(account_ids: Vec<String>, path: String) -> Result<Value, String> {
-    export_import::export_accounts_to_path(&account_ids, &path)
-        .map(|path| json!({ "ok": true, "path": path }))
+pub async fn export_accounts_to_path(
+    account_ids: Vec<String>,
+    path: String,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        export_import::export_accounts_to_path(&account_ids, &path)
+            .map(|path| json!({ "ok": true, "path": path }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// POST /api/import/preview —— 解析导入文件并返回脱敏预览（含文件内索引）。
 #[tauri::command]
-pub fn preview_import_accounts(file_text: String) -> Result<Value, String> {
-    export_import::preview_accounts(&file_text)
+pub async fn preview_import_accounts(file_text: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || export_import::preview_accounts(&file_text))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 /// POST /api/import —— 按选中索引把账号导入账号库，返回导入/跳过/覆盖计数。
@@ -258,29 +284,33 @@ pub async fn import_accounts_encrypted(
 /// 写认证文件只受文件读写权限限制。此前这里无 `#[cfg]` 分支且丢弃了 spawn 结果，
 /// 于是 Windows 上点按钮完全没有反馈（第三轮第 11 条）。
 #[tauri::command]
-pub fn open_permission_settings(target: Option<String>) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        let t = target.unwrap_or_else(|| "all_files".to_string());
-        let url = match t.as_str() {
-            "app_management" => {
-                "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AppManagement"
-            }
-            _ => {
-                "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles"
-            }
-        };
-        std::process::Command::new("open")
-            .arg(url)
-            .spawn()
-            .map(|_| ())
-            .map_err(|error| format!("打开系统设置失败：{error}"))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = target;
-        Err("当前系统没有「完全磁盘访问 / App 管理」设置项：Windows 与 Linux 上写认证文件只受文件读写权限限制，请改用「在资源管理器中显示认证文件」检查该文件是否被客户端占用或只读".to_string())
-    }
+pub async fn open_permission_settings(target: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let t = target.unwrap_or_else(|| "all_files".to_string());
+            let url = match t.as_str() {
+                "app_management" => {
+                    "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AppManagement"
+                }
+                _ => {
+                    "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles"
+                }
+            };
+            std::process::Command::new("open")
+                .arg(url)
+                .spawn()
+                .map(|_| ())
+                .map_err(|error| format!("打开系统设置失败：{error}"))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = target;
+            Err("当前系统没有「完全磁盘访问 / App 管理」设置项：Windows 与 Linux 上写认证文件只受文件读写权限限制，请改用「在资源管理器中显示认证文件」检查该文件是否被客户端占用或只读".to_string())
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// 写入失败时的授权引导文案（按平台给，别让 Windows 用户去找「完全磁盘访问」）。
@@ -296,24 +326,28 @@ const PERMISSION_HINT: &str = "写认证文件失败通常是文件所有者或�
 ///
 /// 探针放在该档位的登录态文件旁边（两档位同目录，`variant` 缺省国内版）。
 #[tauri::command]
-pub fn check_auth_permission(variant: Option<String>) -> Value {
-    let variant = WbVariant::parse(variant.as_deref());
-    let path = variant.auth_file_path();
-    // 由档位路径派生探针名，避免再写一份档位相关的文件名。
-    let probe = path.with_extension("info.probe");
-    match std::fs::write(&probe, "probe") {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
-            json!({ "ok": true, "variant": variant.as_str(), "message": "认证目录可写，权限正常" })
+pub async fn check_auth_permission(variant: Option<String>) -> Value {
+    tauri::async_runtime::spawn_blocking(move || {
+        let variant = WbVariant::parse(variant.as_deref());
+        let path = variant.auth_file_path();
+        // 由档位路径派生探针名，避免再写一份档位相关的文件名。
+        let probe = path.with_extension("info.probe");
+        match std::fs::write(&probe, "probe") {
+            Ok(_) => {
+                let _ = std::fs::remove_file(&probe);
+                json!({ "ok": true, "variant": variant.as_str(), "message": "认证目录可写，权限正常" })
+            }
+            Err(e) => json!({
+                "ok": false,
+                "variant": variant.as_str(),
+                "error": e.to_string(),
+                "dir": path.parent().map(|p| p.to_string_lossy().to_string()),
+                "hint": PERMISSION_HINT,
+            }),
         }
-        Err(e) => json!({
-            "ok": false,
-            "variant": variant.as_str(),
-            "error": e.to_string(),
-            "dir": path.parent().map(|p| p.to_string_lossy().to_string()),
-            "hint": PERMISSION_HINT,
-        }),
-    }
+    })
+    .await
+    .unwrap_or(Value::Null)
 }
 
 /// 在系统文件管理器中选中并定位本 App 的可执行文件（macOS 拖拽授权时用）。
@@ -322,9 +356,13 @@ pub fn check_auth_permission(variant: Option<String>) -> Value {
 /// Windows 上 `open -R` 根本不存在，按钮毫无反应（第三轮第 11 条）。
 /// 命令名是稳定契约（前端 `reveal_app_in_finder` 仍按此调用），没改。
 #[tauri::command]
-pub fn reveal_app_in_finder() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("定位应用路径失败：{e}"))?;
-    spawn_reveal_file(&exe)
+pub async fn reveal_app_in_finder() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let exe = std::env::current_exe().map_err(|e| format!("定位应用路径失败：{e}"))?;
+        spawn_reveal_file(&exe)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// 与 `wb_shift_core::modules::storage::reveal` 的同名三步保持一致

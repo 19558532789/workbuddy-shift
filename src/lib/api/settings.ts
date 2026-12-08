@@ -21,6 +21,33 @@ export function setLaunchAtLoginEnabled(enabled: boolean): Promise<boolean> {
 }
 
 // ---------------------------------------------------------------------------
+// 关闭窗口是否收进托盘（仅桌面端；webui / 演示模式没有对应业务）
+// ---------------------------------------------------------------------------
+
+/**
+ * 查询「关闭窗口时最小化到托盘」开关（桌面端）。
+ *
+ * 默认 `false` = 关闭即退出：点 ✕ 直接退出应用，保活 / 签到 / 切换会停止；
+ * 开启后才常驻托盘。演示模式与非桌面环境一律按 `false` 返回。
+ */
+export function getCloseToTrayEnabled(): Promise<boolean> {
+  if (demoModeEnabled) return Promise.resolve(false);
+  if (!isDesktop()) return Promise.resolve(false);
+  return call("get_close_to_tray_enabled");
+}
+
+/**
+ * 保存「关闭窗口是否收进托盘」，返回回读后的权威状态（桌面端）。
+ *
+ * 演示模式不可写（拒绝 `DEMO_UNAVAILABLE_MESSAGE`）；非桌面环境按 `false` 返回。
+ */
+export function setCloseToTrayEnabled(enabled: boolean): Promise<boolean> {
+  if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
+  if (!isDesktop()) return Promise.resolve(false);
+  return call("set_close_to_tray_enabled", { enabled });
+}
+
+// ---------------------------------------------------------------------------
 // 工具数据目录 / 设置包导出导入（桌面端与 WebUI 都提供）
 // ---------------------------------------------------------------------------
 

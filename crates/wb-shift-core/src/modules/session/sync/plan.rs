@@ -1,14 +1,58 @@
 //! 同步写入计划：逐项重新校验凭据与内容版本，输出可执行计划或跳过 / 拒绝原因。
 use super::*;
-use crate::modules::rewrite::rewrite_ids_in_text;
+use crate::modules::rewrite::{rewrite_ids_in_line, rewrite_ids_in_text};
+use crate::modules::session_link::{is_strict_ordered_extension, to_hex, StreamAccumulator};
+use sha2::{Digest, Sha256};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 // 侧别与原因的措辞只有一份实现（`session_link::sync_decision`），VS Code 入口共用。
 use crate::modules::session_link::unverifiable_sides;
+
+/// 待写入目标的正文：小文件留在内存，大文件落在 spool 临时文件上（逐行改写 + 摘要）。
+///
+/// Q1 的核心：`SyncWritePlan` 不再持有一份 GB 级 `String`。spool 的生命周期跟随计划，
+/// 计划被丢弃（跳过 / 拒绝 / 执行完成）时一并清理。
+pub(in crate::modules::session) enum IncomingBody {
+    Inline(String),
+    Spool(PathBuf),
+}
+
+impl IncomingBody {
+    pub(in crate::modules::session) fn len_bytes(&self) -> u64 {
+        match self {
+            Self::Inline(text) => text.len() as u64,
+            Self::Spool(path) => std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0),
+        }
+    }
+}
+
+impl Drop for IncomingBody {
+    fn drop(&mut self) {
+        if let Self::Spool(path) = self {
+            // spool 是本进程在 `<store_root>/tmp` 下创建的中间文件，不是用户数据；
+            // 删除失败不影响任何业务结果（下次维护扫描会按前缀清理）。
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// FastForward 追加写的计划：覆盖前长度 + spool 里的尾段范围 + 写入后的期望长度。
+///
+/// 只有「目标行数是来源的严格有序前缀、目标以换行结尾、目标当前长度与计划一致」三条
+/// 同时成立时才会产生；任一不满足就退回整写（P0），不硬 append。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::modules::session) struct AppendPlan {
+    pub(in crate::modules::session) original_len: u64,
+    pub(in crate::modules::session) tail_start: u64,
+    pub(in crate::modules::session) tail_len: u64,
+    pub(in crate::modules::session) tail_digest: String,
+    pub(in crate::modules::session) expected_len: u64,
+}
 
 /// 计划里保留的「单侧正文事实」：判定与清单只需要摘要，不保留正文。
 ///
 /// A6 的核心：`SyncWritePlan` 原来持有两份 `ContentSnapshot`（各带整份正文）再加一份
-/// `incoming_text`，GB 级会话下峰值是正文的 3–5 倍。现在来源正文的所有权直接交给
-/// `incoming_text`，目标正文读完即释放，计划里只留这几个小字段。
+/// `incoming_text`，GB 级会话下峰值是正文的 3–5 倍；Q1 进一步把待写入正文也换成
+/// spool（大文件）或内存副本（<64MB），计划里只留摘要与尾段范围。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::modules::session) struct SyncSideFacts {
     pub(in crate::modules::session) full_digest: String,
@@ -28,6 +72,485 @@ impl SyncSideFacts {
     }
 }
 
+/// 流式改写的一行：行号 + 行内容 + 原样保留的行尾（`\n` / `\r\n` / 空）。
+struct PendingLine {
+    line_no: usize,
+    core: String,
+    suffix: String,
+}
+
+/// spool 产物：整份改写后的正文与归一化身份，外加可选尾段（FastForward 只写这一段）。
+struct SpoolOutcome {
+    path: PathBuf,
+    bytes: u64,
+    source_raw_digest: String,
+    normalized: NormalizedContent,
+    latest_at: Option<i64>,
+    prefix_bytes: Option<u64>,
+    tail_digest: String,
+}
+
+/// 逐行写入、逐行算摘要的 spool 写入器（内存只与批大小相关，绝不整份驻留）。
+struct SpoolWriter {
+    writer: BufWriter<std::fs::File>,
+    raw_hasher: Sha256,
+    tail_hasher: Option<Sha256>,
+    bytes_written: u64,
+    records: usize,
+    prefix_records: Option<usize>,
+    prefix_bytes: Option<u64>,
+    accumulator: StreamAccumulator,
+    old_id: String,
+    new_id: String,
+}
+
+/// `SpoolWriter::finish` 的返回值：字节数、归一化身份、最新时间、前缀字节、尾段摘要。
+type SpoolFinish = (u64, NormalizedContent, Option<i64>, Option<u64>, String);
+
+impl SpoolWriter {
+    fn emit(&mut self, lines: &mut Vec<PendingLine>, last_is_final: bool) -> Result<(), String> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        // 逐行改写：未命中的行一个字节都不动（`rewrite_ids_in_line` 的既有判据）。
+        for line in lines.iter_mut() {
+            if line.core.contains(self.old_id.as_str()) {
+                line.core = rewrite_ids_in_line(&line.core, &self.old_id, &self.new_id);
+            }
+        }
+        let refs: Vec<(usize, &str, bool)> = lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| {
+                (
+                    line.line_no,
+                    line.core.as_str(),
+                    last_is_final && index + 1 == lines.len(),
+                )
+            })
+            .collect();
+        let facts = crate::modules::session_link::stream_line_facts(&refs, &self.new_id, &[])?;
+        let mut facts = facts.into_iter();
+        for line in lines.iter() {
+            let facts = facts
+                .next()
+                .ok_or_else(|| "流式改写结果数量不一致".to_string())?;
+            let is_tail = self
+                .prefix_records
+                .is_some_and(|prefix| self.records >= prefix);
+            if is_tail {
+                let hasher = self.tail_hasher.get_or_insert_with(Sha256::new);
+                hasher.update(line.core.as_bytes());
+                hasher.update(line.suffix.as_bytes());
+            }
+            self.writer
+                .write_all(line.core.as_bytes())
+                .map_err(|error| format!("待写入内容保存失败：{error}"))?;
+            self.writer
+                .write_all(line.suffix.as_bytes())
+                .map_err(|error| format!("待写入内容保存失败：{error}"))?;
+            self.raw_hasher.update(line.core.as_bytes());
+            self.raw_hasher.update(line.suffix.as_bytes());
+            self.bytes_written += (line.core.len() + line.suffix.len()) as u64;
+            self.records += 1;
+            if self.prefix_records == Some(self.records) {
+                self.prefix_bytes = Some(self.bytes_written);
+            }
+            self.accumulator.push(facts);
+        }
+        lines.clear();
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<SpoolFinish, String> {
+        self.writer
+            .flush()
+            .map_err(|error| format!("待写入内容保存失败：{error}"))?;
+        self.writer
+            .get_ref()
+            .sync_all()
+            .map_err(|error| format!("待写入内容保存失败：{error}"))?;
+        let (normalized, latest_at) = self.accumulator.finish()?;
+        let tail_digest = match self.tail_hasher {
+            Some(hasher) => to_hex(&hasher.finalize()),
+            None => full_digest_of(&[]),
+        };
+        Ok((
+            self.bytes_written,
+            normalized,
+            latest_at,
+            self.prefix_bytes,
+            tail_digest,
+        ))
+    }
+}
+
+/// 把来源正文逐行改写、写入 spool，同时算出整份归一化身份与（可选）尾段范围。
+///
+/// - `prefix_records = Some(n)`：FastForward 候选，记录「前 n 条记录」在 spool 里的字节
+///   偏移与尾段摘要；`None` 表示不需要尾段信息。
+/// - `normalize_tail`：最后一条 assistant 消息仍是 `incomplete` 时按既有口径归一；
+///   只处理**最后一个非空行**（Q1 明确不再整篇 parse）。
+/// - 内存 O(一行 + 一批事实)，不随正文体量增长。
+fn spool_rewritten_body(
+    store_root: &Path,
+    source: &Path,
+    old_id: &str,
+    new_id: &str,
+    normalize_tail: Option<(&str, &str)>,
+    prefix_records: Option<usize>,
+) -> Result<SpoolOutcome, String> {
+    let temp_dir = store_root.join("tmp");
+    std::fs::create_dir_all(&temp_dir).map_err(|error| format!("同步临时目录创建失败：{error}"))?;
+    let path = temp_dir.join(format!("sync-spool-{}.jsonl", uuid::Uuid::new_v4()));
+    let input = std::fs::File::open(source).map_err(|error| format!("内容读取失败：{error}"))?;
+    let mut reader = BufReader::with_capacity(1024 * 1024, input);
+    let output =
+        std::fs::File::create(&path).map_err(|error| format!("待写入内容创建失败：{error}"))?;
+    let mut writer = SpoolWriter {
+        writer: BufWriter::with_capacity(1024 * 1024, output),
+        raw_hasher: Sha256::new(),
+        tail_hasher: None,
+        bytes_written: 0,
+        records: 0,
+        prefix_records,
+        prefix_bytes: prefix_records
+            .is_some_and(|prefix| prefix == 0)
+            .then_some(0),
+        accumulator: StreamAccumulator::new(),
+        old_id: old_id.to_string(),
+        new_id: new_id.to_string(),
+    };
+    let mut source_hasher = Sha256::new();
+    let mut pending: Option<PendingLine> = None;
+    let mut pending_empty_line: Option<usize> = None;
+    let mut ready: Vec<PendingLine> = Vec::with_capacity(512);
+    let mut line_no = 0usize;
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    loop {
+        buf.clear();
+        let read = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|error| format!("内容读取失败：{error}"))?;
+        if read == 0 {
+            break;
+        }
+        source_hasher.update(&buf);
+        line_no += 1;
+        let mut bytes = &buf[..];
+        if bytes.last() == Some(&b'\n') {
+            bytes = &bytes[..bytes.len() - 1];
+        }
+        if bytes.is_empty() {
+            pending_empty_line.get_or_insert(line_no);
+            continue;
+        }
+        let raw = std::str::from_utf8(bytes)
+            .map_err(|_| format!("第 {line_no} 行不是合法 UTF-8，内容可能不完整"))?;
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.trim().is_empty() {
+            return Err(format!("第 {line_no} 行为空，内容可能不完整"));
+        }
+        if let Some(empty) = pending_empty_line.take() {
+            return Err(format!("第 {empty} 行为空，内容可能不完整"));
+        }
+        let suffix = if raw.ends_with('\r') { "\r\n" } else { "\n" };
+        // 只保留最后一个非空行：它可能是需要归一的末条 assistant 消息，也可能只是普通行。
+        let current = PendingLine {
+            line_no,
+            core: line.to_string(),
+            suffix: if bytes.len() < buf.len() {
+                suffix.to_string()
+            } else {
+                String::new()
+            },
+        };
+        if let Some(previous) = pending.replace(current) {
+            ready.push(previous);
+            if ready.len() >= 512 {
+                writer.emit(&mut ready, false)?;
+            }
+        }
+    }
+    if let Some(mut last) = pending.take() {
+        if let Some((at, reason)) = normalize_tail {
+            if let Some(normalized) =
+                session_link::normalize_last_incomplete(&last.core, at, reason)
+            {
+                last.core = normalized;
+            }
+        }
+        ready.push(last);
+        writer.emit(&mut ready, true)?;
+    } else {
+        writer.emit(&mut ready, false)?;
+    }
+    let (bytes, normalized, latest_at, prefix_bytes, tail_digest) = writer.finish()?;
+    Ok(SpoolOutcome {
+        path,
+        bytes,
+        source_raw_digest: to_hex(&source_hasher.finalize()),
+        normalized,
+        latest_at,
+        prefix_bytes,
+        tail_digest,
+    })
+}
+
+/// FastForward 尾段 spool 的产物：只含 `prefix_records` 之后的记录。
+struct TailSpoolOutcome {
+    path: PathBuf,
+    bytes: u64,
+    normalized: NormalizedContent,
+    latest_at: Option<i64>,
+    tail_digest: String,
+}
+
+/// 只把来源第 `prefix_records` 条之后的记录改写、写入 spool，并算出尾段身份。
+///
+/// FastForward 的前缀身份可以直接沿用目标现有摘要：`is_strict_ordered_extension` 已经
+/// 逐行证明「目标 == 来源前 N 条」。于是这里只扫前缀定位、不解析前缀，也不把前缀复制
+/// 进 spool——这是 P1 把 2.98 GB 写读压到约 27 MB 写、总耗时进入 10 秒内的关键。
+/// 前缀扫描仍然逐字节读一遍来源（约 2 秒），用于确认记录边界与文件没有在半途变短。
+fn spool_tail_after_records(
+    store_root: &Path,
+    source: &Path,
+    prefix_records: usize,
+    old_id: &str,
+    new_id: &str,
+    normalize_tail: Option<(&str, &str)>,
+) -> Result<TailSpoolOutcome, String> {
+    let temp_dir = store_root.join("tmp");
+    std::fs::create_dir_all(&temp_dir).map_err(|error| format!("同步临时目录创建失败：{error}"))?;
+    let path = temp_dir.join(format!("sync-tail-{}.jsonl", uuid::Uuid::new_v4()));
+    let input = std::fs::File::open(source).map_err(|error| format!("内容读取失败：{error}"))?;
+    let mut reader = BufReader::with_capacity(1024 * 1024, input);
+    let output =
+        std::fs::File::create(&path).map_err(|error| format!("待写入内容创建失败：{error}"))?;
+    let mut writer = SpoolWriter {
+        writer: BufWriter::with_capacity(1024 * 1024, output),
+        raw_hasher: Sha256::new(),
+        tail_hasher: None,
+        bytes_written: 0,
+        records: 0,
+        // 尾段 spool 的「前缀」就是 0：从第一行起全部算尾段，tail_hasher 才会启动。
+        prefix_records: Some(0),
+        prefix_bytes: Some(0),
+        accumulator: StreamAccumulator::new(),
+        old_id: old_id.to_string(),
+        new_id: new_id.to_string(),
+    };
+    let mut skipped = 0usize;
+    let mut pending: Option<PendingLine> = None;
+    let mut pending_empty_line: Option<usize> = None;
+    let mut ready: Vec<PendingLine> = Vec::with_capacity(512);
+    let mut line_no = 0usize;
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    loop {
+        buf.clear();
+        let read = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|error| format!("内容读取失败：{error}"))?;
+        if read == 0 {
+            break;
+        }
+        line_no += 1;
+        let mut bytes = &buf[..];
+        if bytes.last() == Some(&b'\n') {
+            bytes = &bytes[..bytes.len() - 1];
+        }
+        let line = std::str::from_utf8(bytes)
+            .map_err(|_| format!("第 {line_no} 行不是合法 UTF-8，内容可能不完整"))?;
+        let core = line.strip_suffix('\r').unwrap_or(line);
+        if core.trim().is_empty() {
+            // 前缀跳过阶段不把空行算记录；进入尾段后才按原口径报「空行 = 不完整」。
+            if skipped < prefix_records {
+                continue;
+            }
+            pending_empty_line.get_or_insert(line_no);
+            continue;
+        }
+        if skipped < prefix_records {
+            skipped += 1;
+            continue;
+        }
+        if let Some(empty) = pending_empty_line.take() {
+            return Err(format!("第 {empty} 行为空，内容可能不完整"));
+        }
+        let suffix = if line.ends_with('\r') { "\r\n" } else { "\n" };
+        let current = PendingLine {
+            line_no,
+            core: core.to_string(),
+            suffix: if bytes.len() < buf.len() {
+                suffix.to_string()
+            } else {
+                String::new()
+            },
+        };
+        if let Some(previous) = pending.replace(current) {
+            ready.push(previous);
+            if ready.len() >= 512 {
+                writer.emit(&mut ready, false)?;
+            }
+        }
+    }
+    if skipped < prefix_records {
+        return Err(format!(
+            "来源只读到 {skipped} 条记录，少于目标前缀的 {prefix_records} 条，无法追加"
+        ));
+    }
+    if let Some(mut last) = pending.take() {
+        if let Some((at, reason)) = normalize_tail {
+            if let Some(normalized) =
+                session_link::normalize_last_incomplete(&last.core, at, reason)
+            {
+                last.core = normalized;
+            }
+        }
+        ready.push(last);
+        writer.emit(&mut ready, true)?;
+    } else {
+        writer.emit(&mut ready, false)?;
+    }
+    let (bytes, normalized, latest_at, _, tail_digest) = writer.finish()?;
+    Ok(TailSpoolOutcome {
+        path,
+        bytes,
+        normalized,
+        latest_at,
+        tail_digest,
+    })
+}
+
+/// 前缀身份 + 尾段身份拼成完整来源身份：行摘要、判定口径、记录数与总摘要一起重算。
+fn merge_normalized(mut prefix: NormalizedContent, tail: &NormalizedContent) -> NormalizedContent {
+    prefix
+        .line_digests
+        .extend(tail.line_digests.iter().cloned());
+    let comparable_line_digests = match (
+        &prefix.comparable_line_digests,
+        &tail.comparable_line_digests,
+    ) {
+        (None, None) => None,
+        _ => {
+            let mut comparable = Vec::with_capacity(prefix.line_digests.len());
+            comparable.extend(prefix.comparable().iter().cloned());
+            comparable.extend(tail.comparable().iter().cloned());
+            Some(comparable)
+        }
+    };
+    prefix.record_count += tail.record_count;
+    prefix.total_digest = session_link::total_digest_of(&prefix.line_digests);
+    prefix.comparable_line_digests = comparable_line_digests;
+    prefix
+}
+
+/// 小文件正文里「前 n 条记录」的字节偏移（用于 FastForward 尾段）。
+fn inline_prefix_offset(text: &str, records: usize) -> Option<u64> {
+    if records == 0 {
+        return Some(0);
+    }
+    let mut offset = 0u64;
+    let mut seen = 0usize;
+    for segment in text.split_inclusive('\n') {
+        let body = segment.strip_suffix('\n').unwrap_or(segment);
+        let line = body.strip_suffix('\r').unwrap_or(body);
+        if line.is_empty() {
+            continue;
+        }
+        seen += 1;
+        offset += segment.len() as u64;
+        if seen == records {
+            return Some(offset);
+        }
+    }
+    None
+}
+
+/// 目标文件是否以换行结尾：append 的硬前提之一（否则 `seek(originalLen)` 会写进半行）。
+fn file_ends_with_newline(path: &Path) -> Result<bool, String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).map_err(|error| format!("内容读取失败：{error}"))?;
+    let len = file
+        .metadata()
+        .map_err(|error| format!("内容信息读取失败：{error}"))?
+        .len();
+    if len == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(len - 1))
+        .map_err(|error| format!("内容读取失败：{error}"))?;
+    let mut byte = [0u8; 1];
+    file.read_exact(&mut byte)
+        .map_err(|error| format!("内容读取失败：{error}"))?;
+    Ok(byte[0] == b'\n')
+}
+
+/// 大文件同步预检：文件大小策略 + 可用物理内存（Q1 P2）。
+///
+/// 按**字节**判定，不用「GB」口头值：
+/// - `>= 2_000_000_000`：拒绝，提示归档/拆分；
+/// - `1_000_000_000 .. 2_000_000_000`：必须显式确认（`WB_SHIFT_SYNC_LARGE_CONFIRM=1`），
+///   生产默认不自动确认；
+/// - `>= 64 MB`：可用物理内存 < 1 GiB 直接拒绝。Rust 分配失败会 `abort()`，无法捕获，
+///   只能在预检拦住。
+fn preflight_sync_source(source: &Path, target_len: u64) -> Result<(), String> {
+    let source_len = std::fs::metadata(source)
+        .map_err(|error| format!("内容信息读取失败：{error}"))?
+        .len();
+    if source_len >= 2_000_000_000 {
+        return Err(format!(
+            "会话内容 {:.2} GB（{source_len} 字节）超过单次同步上限 2 GB（十进制），请先归档或拆分该会话后再同步",
+            source_len as f64 / 1_000_000_000.0
+        ));
+    }
+    if source_len >= 1_000_000_000 && !large_sync_confirmed() {
+        return Err("会话内容超过 1 GB，需要二次确认后才能同步：确认后设置环境变量 WB_SHIFT_SYNC_LARGE_CONFIRM=1 再试（生产默认不自动确认）".to_string());
+    }
+    if source_len >= session_link::STREAM_VERIFY_THRESHOLD_BYTES {
+        let available = available_memory_bytes();
+        if let Some(available) = available {
+            eprintln!(
+                "[sync] 大文件预检 availableMB={} sourceLen={} targetLen={}",
+                available / (1024 * 1024),
+                source_len,
+                target_len
+            );
+            if available < 1024 * 1024 * 1024 {
+                return Err("可用物理内存不足 1 GiB，已停止同步；请关闭其它应用后重试".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `WB_SHIFT_SYNC_LARGE_CONFIRM=1`：只允许测试脚本自动确认 1–2 GB 十进制区间。
+fn large_sync_confirmed() -> bool {
+    std::env::var("WB_SHIFT_SYNC_LARGE_CONFIRM").as_deref() == Ok("1")
+}
+
+/// 可用物理内存；非 Windows 或取不到时返回 `None`（no-op，不能让非 Windows 编译失败）。
+#[cfg(windows)]
+fn available_memory_bytes() -> Option<u64> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `status` 是栈上、按 API 要求填好 `dwLength` 的有效结构体。
+    match unsafe { GlobalMemoryStatusEx(&mut status) } {
+        Ok(()) => Some(status.ullAvailPhys),
+        Err(_) => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn available_memory_bytes() -> Option<u64> {
+    None
+}
+
 /// 校验通过后的执行计划：写入阶段与报告所需的全部已核对信息。
 ///
 /// 正文快照来自同一次读取（在档位锁内、App 已停止写入之后），执行时不再回读来源，
@@ -45,7 +568,11 @@ pub(in crate::modules::session) struct SyncWritePlan {
     /// 待写入目标的新正文：来源正文按本副本 sessionId 替换为目标 sessionId。
     ///
     /// `StatusOnly` 下为空字符串：状态模式正文零写入，不再复制目标正文（A6）。
-    pub(in crate::modules::session) incoming_text: String,
+    pub(in crate::modules::session) incoming_body: IncomingBody,
+    /// FastForward 追加写计划；`None` = 走整写（P0）路径。
+    ///
+    /// 只有 append 模式会记录覆盖前长度与尾段范围；旧清单没有这些字段时恢复仍走整写。
+    pub(in crate::modules::session) append: Option<AppendPlan>,
     /// 待写入正文的归一化内容（执行后据此复算摘要核验）。
     pub(in crate::modules::session) incoming: NormalizedContent,
     /// 待写入正文里最新一条记录的时间戳；`StatusOnly` 时取目标正文的时间戳。
@@ -299,56 +826,181 @@ pub(in crate::modules::session) fn plan_sync_selection_with_hook(
     let target = SyncSideFacts::of(&target_snapshot);
     // 正文模式：目标正文 = 来源正文，只把本副本 sessionId 换成目标 sessionId。
     // 状态模式：正文零写入，待写入内容就是目标自己的摘要（恢复据此核验「正文没被改」）。
-    let (incoming_text, incoming, incoming_latest_at) = if selection.mode == SyncMode::StatusOnly {
+    let (incoming_body, incoming, incoming_latest_at, append) = if selection.mode
+        == SyncMode::StatusOnly
+    {
         // 目标正文在观测阶段已经释放；这里只留摘要，不再复制一份正文。
         (
-            String::new(),
+            IncomingBody::Inline(String::new()),
             target_snapshot.normalized.clone(),
             target_snapshot.latest_at,
+            None,
         )
     } else {
-        // 来源正文的所有权直接接管：未命中改写时零拷贝复用同一块缓冲。
-        let source_text = std::mem::take(&mut source_snapshot.text);
-        // 逐行精确等值替换，不是整串 `.replace()`：用户消息里「包含但不等于」来源 id 的
-        // 文字（「见会话 `<id>`-backup」这类贴过的日志）属于用户内容，整串替换会把它静默
-        // 改写成目标 id；而 `session_link` 的摘要把 id 归一成占位符，写后自检抓不到这类
-        // 破坏。与 IDE 通道、本通道的复制路径共用 `modules::rewrite` 同一份实现。
-        let mut incoming_text = match rewrite_ids_in_text(
-            &source_text,
-            &source_member.session_id,
-            &target_member.session_id,
-        ) {
-            std::borrow::Cow::Borrowed(_) => source_text,
-            std::borrow::Cow::Owned(rewritten) => {
-                drop(source_text);
-                rewritten
-            }
+        let (Some(source_path), Some(target_path)) = (
+            find_project_jsonl(source_paths, &source_member.session_id),
+            find_project_jsonl(paths, &target_member.session_id),
+        ) else {
+            return SyncItemOutcome::Rejected {
+                message: "会话正文缺失，无法同步".to_string(),
+            };
         };
-        // 来源会话已经结束，却把最后一条 assistant 消息留在 `incomplete`——这正是
-        // 「副本永久思考中」的那个残缺，同步（覆盖与追加都走这条路）不能原样搬过去。
-        // 来源仍在运行时按原字节搬运（见 [`source_settled_for_normalize`]）。
-        //
-        // 归一放在**这里**而不是写入阶段：下面紧接着按同一份 `incoming_text` 重算
-        // `incoming`，于是备份清单的原始/归一化摘要、`expected_content_digest`、
-        // 写后校验与配对基线全部自动落在归一后的内容上，不需要第二套基准。
-        if source_settled_for_normalize(source_paths, &source_member.session_id) {
-            incoming_text = normalize_body_tail_owned(incoming_text, NORMALIZE_REASON_SYNC);
+        let source_len = std::fs::metadata(&source_path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let target_len = std::fs::metadata(&target_path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        // P2：文件大小策略 + 可用物理内存预检（在读取/分配大缓冲之前完成）。
+        if let Err(message) = preflight_sync_source(&source_path, target_len) {
+            return SyncItemOutcome::Rejected { message };
         }
-        // 一次逐行解析同时得到内容身份与最新时间戳：备份清单的活跃时间不必再扫一遍
-        // 整份正文（`create_sync_backup` 原来会为 `latest_activity_at` 再遍历 500MB）。
-        let (incoming, latest) = match session_link::normalize_jsonl_with_latest(
-            &incoming_text,
-            &target_member.session_id,
-        ) {
-            Ok(parsed) => parsed,
-            Err(reason) => {
-                return SyncItemOutcome::Rejected {
-                    message: format!("目标内容无法按来源内容生成（{reason}），已拒绝"),
+        // FastForward 的硬前提：目标行数是来源的严格有序前缀、目标以换行结尾。
+        // 任一不满足就退回整写（P0）——绝不对未知内容做 append。
+        let can_append = selection.mode == SyncMode::FastForward
+            && verdict == SyncVerdict::FastForward
+            && target_snapshot.normalized.record_count < source_snapshot.normalized.record_count
+            && file_ends_with_newline(&target_path).unwrap_or(false)
+            && is_strict_ordered_extension(
+                &target_snapshot.normalized.line_digests,
+                &source_snapshot.normalized.line_digests,
+            );
+        let prefix_records = can_append.then_some(target_snapshot.normalized.record_count);
+        let settled = source_settled_for_normalize(source_paths, &source_member.session_id);
+        if source_len >= session_link::STREAM_VERIFY_THRESHOLD_BYTES {
+            // 大文件：逐行改写 + spool + 逐行摘要，内存 O(一行)。来源原始摘要用于
+            // 证明「spool 读到的字节就是刚才做判定时的那份内容」。
+            let stamp = normalize_stamp();
+            let normalize_tail = settled.then_some((stamp.as_str(), NORMALIZE_REASON_SYNC));
+            if let Some(prefix_records) = prefix_records {
+                // FastForward：前缀身份直接沿用目标摘要（严格前缀已证明），只 spool 尾段。
+                // 这样既不复制前缀、也不再解析前缀，P1 的写读量就是真正的增量。
+                let tail = match spool_tail_after_records(
+                    &paths.store_root,
+                    &source_path,
+                    prefix_records,
+                    &source_member.session_id,
+                    &target_member.session_id,
+                    normalize_tail,
+                ) {
+                    Ok(tail) => tail,
+                    Err(message) => return SyncItemOutcome::Rejected { message },
+                };
+                let after_len = std::fs::metadata(&source_path)
+                    .map(|meta| meta.len())
+                    .unwrap_or(0);
+                if after_len != source_len {
+                    return skip("来源内容在校验后发生变化，检查结果已失效".to_string());
                 }
+                let merged = merge_normalized(
+                    std::mem::take(&mut target_snapshot.normalized),
+                    &tail.normalized,
+                );
+                // 尾段路径不再需要来源的整份行摘要：先释放，避免与目标/合并后的
+                // 252k 行摘要同时驻留（这是 P1 内存峰值的最大单块）。
+                source_snapshot.normalized.line_digests = Vec::new();
+                source_snapshot.normalized.comparable_line_digests = None;
+                let append = Some(AppendPlan {
+                    original_len: target_len,
+                    tail_start: 0,
+                    tail_len: tail.bytes,
+                    tail_digest: tail.tail_digest,
+                    expected_len: target_len + tail.bytes,
+                });
+                let latest = std::cmp::max(target_snapshot.latest_at, tail.latest_at);
+                (IncomingBody::Spool(tail.path), merged, latest, append)
+            } else {
+                let spool = match spool_rewritten_body(
+                    &paths.store_root,
+                    &source_path,
+                    &source_member.session_id,
+                    &target_member.session_id,
+                    normalize_tail,
+                    prefix_records,
+                ) {
+                    Ok(spool) => spool,
+                    Err(message) => return SyncItemOutcome::Rejected { message },
+                };
+                if spool.source_raw_digest != source.full_digest
+                    || spool.normalized.record_count != source.record_count
+                {
+                    return skip("来源内容在校验后发生变化，检查结果已失效".to_string());
+                }
+                let append = match (prefix_records, spool.prefix_bytes) {
+                    (Some(_), Some(prefix)) => Some(AppendPlan {
+                        original_len: target_len,
+                        tail_start: prefix,
+                        tail_len: spool.bytes - prefix,
+                        tail_digest: spool.tail_digest.clone(),
+                        expected_len: target_len + (spool.bytes - prefix),
+                    }),
+                    _ => None,
+                };
+                (
+                    IncomingBody::Spool(spool.path),
+                    spool.normalized,
+                    spool.latest_at,
+                    append,
+                )
             }
-        };
-        (incoming_text, incoming, latest)
+        } else {
+            // 小文件保持既有整份路径：一次改写 + 一次归一，行为与 0.9.0 逐字一致。
+            let source_text = std::mem::take(&mut source_snapshot.text);
+            // 逐行精确等值替换，不是整串 `.replace()`：用户消息里「包含但不等于」来源 id 的
+            // 文字（「见会话 `<id>`-backup」这类贴过的日志）属于用户内容，整串替换会把它静默
+            // 改写成目标 id；而 `session_link` 的摘要把 id 归一成占位符，写后自检抓不到这类
+            // 破坏。与 IDE 通道、本通道的复制路径共用 `modules::rewrite` 同一份实现。
+            let mut incoming_text = match rewrite_ids_in_text(
+                &source_text,
+                &source_member.session_id,
+                &target_member.session_id,
+            ) {
+                std::borrow::Cow::Borrowed(_) => source_text,
+                std::borrow::Cow::Owned(rewritten) => {
+                    drop(source_text);
+                    rewritten
+                }
+            };
+            // 来源会话已经结束，却把最后一条 assistant 消息留在 `incomplete`——这正是
+            // 「副本永久思考中」的那个残缺，同步（覆盖与追加都走这条路）不能原样搬过去。
+            // 来源仍在运行时按原字节搬运（见 [`source_settled_for_normalize`]）。
+            if settled {
+                incoming_text = normalize_body_tail_owned(incoming_text, NORMALIZE_REASON_SYNC);
+            }
+            // 一次逐行解析同时得到内容身份与最新时间戳：备份清单的活跃时间不必再扫一遍
+            // 整份正文（`create_sync_backup` 原来会为 `latest_activity_at` 再遍历 500MB）。
+            let (incoming, latest) = match session_link::normalize_jsonl_with_latest(
+                &incoming_text,
+                &target_member.session_id,
+            ) {
+                Ok(parsed) => parsed,
+                Err(reason) => {
+                    return SyncItemOutcome::Rejected {
+                        message: format!("目标内容无法按来源内容生成（{reason}），已拒绝"),
+                    };
+                }
+            };
+            let append = prefix_records.and_then(|records| {
+                inline_prefix_offset(&incoming_text, records).map(|prefix| {
+                    let tail_len = incoming_text.len() as u64 - prefix;
+                    AppendPlan {
+                        original_len: target_len,
+                        tail_start: prefix,
+                        tail_len,
+                        tail_digest: full_digest_of(&incoming_text.as_bytes()[prefix as usize..]),
+                        expected_len: target_len + tail_len,
+                    }
+                })
+            });
+            (
+                IncomingBody::Inline(incoming_text),
+                incoming,
+                latest,
+                append,
+            )
+        }
     };
+
     // 目标正文只剩摘要，释放它自己的缓冲（状态模式里可能还留着一份空 String，无成本）。
     target_snapshot.text = String::new();
     SyncItemOutcome::Validated {
@@ -362,7 +1014,8 @@ pub(in crate::modules::session) fn plan_sync_selection_with_hook(
             target_member: target_member.clone(),
             source,
             target,
-            incoming_text,
+            incoming_body,
+            append,
             incoming,
             incoming_latest_at,
             old_baseline_ref,
@@ -536,4 +1189,78 @@ pub(in crate::modules::session) struct SyncContext<'a> {
     pub(in crate::modules::session) target_account_id: Option<String>,
     /// 本次进入写入前仍未完成的操作（同一目标上不得再写一次）。
     pub(in crate::modules::session) pending: &'a [Operation],
+}
+
+/// Q1 尾段 spool 的一致性用例：尾段字节/摘要必须与「从 prefix 之后重新读一遍」完全相等，
+/// 且合并出的完整身份行数、总摘要与整份读取一致。2026-12-08 的 P1 实测就栽在
+/// `tail_hasher` 未启动（摘要成了空串），这条用例把它钉在单测里。
+#[cfg(test)]
+mod q1_tail_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn tail_spool_bytes_and_digest_match_re_read_tail() {
+        let root = std::env::temp_dir().join(format!("wb-q1-tail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("source.jsonl");
+        let mut file = std::fs::File::create(&source).unwrap();
+        let mut lines = Vec::new();
+        for index in 0..40 {
+            let line = format!(
+                "{{\"sessionId\":\"old-id\",\"timestamp\":{},\"role\":\"user\",\"content\":\"line-{index}\"}}",
+                1_700_000_000_000_i64 + index * 1000
+            );
+            writeln!(file, "{line}").unwrap();
+            lines.push(line);
+        }
+        file.sync_all().unwrap();
+        let tail_text: String = lines[30..].iter().map(|line| format!("{line}\n")).collect();
+        let tail = spool_tail_after_records(&root, &source, 30, "old-id", "new-id", None).unwrap();
+        let spooled = std::fs::read_to_string(&tail.path).unwrap();
+        let expected_tail = tail_text.replace("old-id", "new-id");
+        assert_eq!(
+            spooled, expected_tail,
+            "尾段 spool 字节必须与逐行改写后的尾段一致"
+        );
+        assert_eq!(tail.bytes, expected_tail.len() as u64);
+        assert_eq!(tail.tail_digest, full_digest_of(expected_tail.as_bytes()));
+        assert_eq!(tail.normalized.record_count, 10);
+        assert_eq!(tail.latest_at, Some(1_700_000_000_000 + 39_000));
+
+        let prefix_file = root.join("prefix.jsonl");
+        std::fs::write(
+            &prefix_file,
+            lines[..30]
+                .iter()
+                .map(|line| format!("{line}\n"))
+                .collect::<String>()
+                .replace("old-id", "new-id"),
+        )
+        .unwrap();
+        let full_file = root.join("full.jsonl");
+        std::fs::write(
+            &full_file,
+            lines
+                .iter()
+                .map(|line| format!("{line}\n"))
+                .collect::<String>()
+                .replace("old-id", "new-id"),
+        )
+        .unwrap();
+        let prefix = session_link::read_content_summary_masking(&prefix_file, "new-id", &[]);
+        let ContentState::Ready(prefix_snapshot) = prefix else {
+            panic!("前缀摘要读取失败");
+        };
+        let full = session_link::read_content_summary_masking(&full_file, "new-id", &[]);
+        let ContentState::Ready(full_snapshot) = full else {
+            panic!("整份摘要读取失败");
+        };
+        // 尾段摘要本身只覆盖 10 行；合并后行数必须是 40，总摘要与整份重算一致。
+        let merged = merge_normalized(prefix_snapshot.normalized.clone(), &tail.normalized);
+        assert_eq!(merged.record_count, 40);
+        assert_eq!(merged.line_digests.len(), 40);
+        assert_eq!(merged.total_digest, full_snapshot.normalized.total_digest);
+        std::fs::remove_dir_all(&root).ok();
+    }
 }

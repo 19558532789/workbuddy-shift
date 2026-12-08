@@ -25,15 +25,23 @@ pub async fn automation_tasks_summary(uid: String) -> Result<Value, String> {
 
 /// 同步开关状态（默认关闭）。
 #[tauri::command]
-pub fn automation_sync_enabled() -> Value {
-    let paths = SessionPaths::for_variant(wb_shift_core::modules::variant::WbVariant::Cn);
-    json!({ "enabled": automation_sync::is_enabled(&paths) })
+pub async fn automation_sync_enabled() -> Value {
+    tauri::async_runtime::spawn_blocking(|| {
+        let paths = SessionPaths::for_variant(wb_shift_core::modules::variant::WbVariant::Cn);
+        json!({ "enabled": automation_sync::is_enabled(&paths) })
+    })
+    .await
+    .unwrap_or(Value::Null)
 }
 
 /// 写同步开关。`enabled = false` 时只剩切号弹窗里的提示，库零写入。
 #[tauri::command(rename_all = "camelCase")]
-pub fn automation_sync_set_enabled(enabled: bool) -> Result<Value, String> {
-    let paths = SessionPaths::for_variant(wb_shift_core::modules::variant::WbVariant::Cn);
-    automation_sync::set_enabled(&paths, enabled)?;
-    Ok(json!({ "enabled": enabled }))
+pub async fn automation_sync_set_enabled(enabled: bool) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = SessionPaths::for_variant(wb_shift_core::modules::variant::WbVariant::Cn);
+        automation_sync::set_enabled(&paths, enabled)?;
+        Ok(json!({ "enabled": enabled }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }

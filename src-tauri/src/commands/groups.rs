@@ -251,8 +251,12 @@ pub async fn copy_linked_sessions(
 ///
 /// 供前端决定「是否先弹确认框」；最终把关仍在各写入口的实时判定。
 #[tauri::command(rename_all = "camelCase")]
-pub fn vscode_restart_precheck(target_account_ids: Vec<String>) -> Value {
-    session_groups::vscode_restart_precheck(&target_account_ids)
+pub async fn vscode_restart_precheck(target_account_ids: Vec<String>) -> Value {
+    tauri::async_runtime::spawn_blocking(move || {
+        session_groups::vscode_restart_precheck(&target_account_ids)
+    })
+    .await
+    .unwrap_or(Value::Null)
 }
 
 /// 预检：是否需要关闭 JetBrains IDE 才能安全执行写操作。
@@ -260,8 +264,12 @@ pub fn vscode_restart_precheck(target_account_ids: Vec<String>) -> Value {
 /// 与 VS Code 版同形（前端共用一套确认框）；JetBrains 的判定与目标账号无关——只要还有
 /// 装了插件且在运行的实例就得先关闭（IDEA / PyCharm 共用同一份数据目录）。
 #[tauri::command(rename_all = "camelCase")]
-pub fn jetbrains_restart_precheck(target_account_ids: Vec<String>) -> Value {
-    session_groups::jetbrains_restart_precheck(&target_account_ids)
+pub async fn jetbrains_restart_precheck(target_account_ids: Vec<String>) -> Value {
+    tauri::async_runtime::spawn_blocking(move || {
+        session_groups::jetbrains_restart_precheck(&target_account_ids)
+    })
+    .await
+    .unwrap_or(Value::Null)
 }
 
 /// 取消关联：从会话组移除一个成员，只解除管理关系，不删除账号内的会话内容。

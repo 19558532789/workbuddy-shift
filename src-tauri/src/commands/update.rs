@@ -7,15 +7,21 @@ use wb_shift_core::modules::update;
 
 /// GET /api/update/config —— 更新源配置（owner/repo/token）。
 #[tauri::command]
-pub fn get_github_config() -> Value {
-    update::load_github_config()
+pub async fn get_github_config() -> Value {
+    tauri::async_runtime::spawn_blocking(update::load_github_config)
+        .await
+        .unwrap_or(Value::Null)
 }
 
 /// POST /api/update/config —— 保存更新源配置。
 #[tauri::command]
-pub fn save_github_config(config: Value) -> Result<Value, String> {
-    update::save_github_config(&config).map_err(|e| e.to_string())?;
-    Ok(update::load_github_config())
+pub async fn save_github_config(config: Value) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        update::save_github_config(&config).map_err(|e| e.to_string())?;
+        Ok::<Value, String>(update::load_github_config())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// GET /api/update/check —— 检查 GitHub Releases 是否有新版本。
@@ -34,8 +40,12 @@ pub async fn check_update(
 
 /// GET /api/update/state —— 当前更新状态快照（前端首屏初始化 + 事件丢失兜底）。
 #[tauri::command]
-pub fn update_state() -> crate::update_service::UpdateSnapshot {
-    crate::update_service::snapshot()
+pub async fn update_state() -> crate::update_service::UpdateSnapshot {
+    match tauri::async_runtime::spawn_blocking(crate::update_service::snapshot).await {
+        Ok(snapshot) => snapshot,
+        // 阻塞任务仅在运行时关停 / 闭包 panic 时拿不到结果：兜底再读一次内存快照。
+        Err(_) => crate::update_service::snapshot(),
+    }
 }
 
 /// POST /api/update/download —— 启动更新包下载。
@@ -44,8 +54,10 @@ pub fn update_state() -> crate::update_service::UpdateSnapshot {
 /// 避免「填了代理但没点保存 → 检查通过、下载失败」（第三轮第 1 条）。
 /// 异步：立即返回，进度与阶段经 `update-state` 事件推送、托盘 tooltip 实时显示。
 #[tauri::command]
-pub fn update_download(app: tauri::AppHandle, proxy: Option<String>) -> Result<(), String> {
-    crate::update_service::start_download(&app, proxy)
+pub async fn update_download(app: tauri::AppHandle, proxy: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || crate::update_service::start_download(&app, proxy))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 /// POST /api/update/restart —— 安装已下载的更新包并重启应用。

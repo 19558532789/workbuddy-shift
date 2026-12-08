@@ -101,15 +101,54 @@ describe("SessionList 行渲染（R7-07 副标签）", () => {
   });
 });
 
-describe("SessionList 响应式列与长路径（2026-12-08）", () => {
-  it("宽屏有独立工作目录列；窄屏把状态/体积/工作目录/操作堆进会话信息", () => {
+describe("SessionList 容器查询三态（Q4 2026-12-08）", () => {
+  it("宽容器六列：表头与行共用同一组 grid 变量，状态/目录/体积/操作各自独立", () => {
     const markup = render([makeSession("s1", { cwd: "D:/very/long/project/path/with/many/segments" })]);
+    // 表头与行都挂同一个 grid 类与同一组容器变量（只有这一处来源）。
+    expect((markup.match(/class="wb-storage-grid/g) ?? []).length).toBeGreaterThanOrEqual(2);
+    expect(markup).toContain("--wb-storage-wide-columns");
+    expect(markup).toContain("--wb-storage-compact-columns");
+    // 六列模板的关键片段（由 WIDE_GRID 常量注入，不在 JSX 里另写）。
+    expect(markup).toContain("2.5rem minmax(16rem, 1.4fr)");
+    expect(markup).toContain("6.5rem minmax(9rem, 1fr)");
+    expect(markup).toContain("5.5rem 10rem");
+    // 宽容器独立列标签。
+    expect(markup).toContain(">状态<");
     expect(markup).toContain(">工作目录<");
-    expect(markup).toContain("min-[1600px]:block");
-    // 窄屏堆叠块的容器：状态 / 体积 / 工作目录 / 操作都在会话单元格内。
-    expect(markup).toContain("min-[1600px]:hidden");
+    expect(markup).toContain(">体积<");
     expect(markup).toContain("删除会话");
-    expect(markup).toContain("工作目录");
+  });
+
+  it("窄容器紧凑行：第二行合并时间/目录/体积/文件数，右侧只有两个图标按钮", () => {
+    const markup = render([
+      makeSession("s1", { cwd: "D:/very/long/project/path/with/many/segments", bytes: 2048, files: 2 }),
+    ], { initialExpandedId: null });
+    // 第二行的合并信息（时间 · 目录 · 体积 · 文件数）在 compact-only 区里。
+    expect(markup).toContain("wb-compact-only");
+    expect(markup).toContain("2 个文件");
+    expect(markup).toContain("2.00 KB");
+    // 图标按钮有可读标题，且不重复出现宽容器文字按钮的文案。
+    expect(markup).toContain("aria-label=\"在文件管理器中打开：D:\\very\\long\\project\\path\\with\\many\\segments\"");
+    expect(markup).toContain("aria-label=\"删除数据库行 + 全部资产 + 关联成员\"");
+    expect(markup).toContain("wb-compact-only-flex");
+    // 会话 id 不在 summary 里重复出现，只留在展开明细。
+    expect(markup).not.toContain(">s1<");
+  });
+
+  it("展开明细是行容器的直接子项：宽度 100%，从行左边缘到右边缘", () => {
+    const markup = render([
+      makeSession("s1", {
+        entries: [
+          { kind: "body", label: "正文", path: "D:/proj/session.jsonl", exists: true, bytes: 10, files: 1, mtimeMs: 1 },
+        ],
+      }),
+    ]);
+    // 明细块：w-full + 会话 id + 逐文件勾选都在同一块里。
+    expect(markup).toContain('class="w-full border-t border-border/60 bg-muted/20 px-3 py-2"');
+    expect(markup).toContain("会话 id");
+    expect(markup).toContain("删除选中子项（0）");
+    // summary grid 结束后紧接着明细块（没有被塞进「会话信息」单元格）。
+    expect(markup).toMatch(/<\/div><\/div><div class="w-full border-t border-border\/60 bg-muted\/20/);
   });
 
   it("长资产路径用 details/summary 省略显示，并有键盘可展开的完整路径", () => {
@@ -123,7 +162,6 @@ describe("SessionList 响应式列与长路径（2026-12-08）", () => {
     ]);
     expect(markup).toContain("<details");
     expect(markup).toContain("展开完整路径");
-    // summary 与展开后的完整文本各出现一次（同一路径可出现不止一次）。
     expect((markup.match(new RegExp(longPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g")) ?? []).length).toBeGreaterThanOrEqual(2);
     expect(markup).toContain("在文件夹中显示");
   });
@@ -159,10 +197,10 @@ describe("SessionList 选择与截断（R7-05）", () => {
     const markup = render(many);
     expect(markup).toContain("共 250 条");
     expect(markup).toContain("显示前 200 条");
-    expect(markup).toContain(">s000<");
-    expect(markup).toContain(">s199<");
+    expect(markup).toContain("标题 s000");
+    expect(markup).toContain("标题 s199");
     // 第 201 条之后不渲染（排序同值时按 id 升序，所以被截掉的是 s200+）。
-    expect(markup).not.toContain(">s249<");
+    expect(markup).not.toContain("标题 s249");
   });
 
   it("未选中时不渲染吸底动作栏", () => {

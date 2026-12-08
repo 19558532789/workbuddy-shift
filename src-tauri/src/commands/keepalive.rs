@@ -23,8 +23,13 @@ use wb_shift_core::modules::{refresh, refresh_activity};
 /// `lastCycle = null` 是正常情况（老版本 / 从未跑过 / 状态文件被删），不是错误：
 /// 前端显示「暂无轮次记录」，不得弹错。
 #[tauri::command]
-pub fn get_keepalive_state() -> refresh::KeepaliveStateSnapshot {
-    refresh::get_keepalive_state()
+pub async fn get_keepalive_state() -> refresh::KeepaliveStateSnapshot {
+    match tauri::async_runtime::spawn_blocking(refresh::get_keepalive_state).await {
+        Ok(snapshot) => snapshot,
+        // 阻塞任务仅在运行时关停 / 闭包 panic 时拿不到结果：兜底在当前线程再读一次，
+        // 不引入 `unwrap`（宿主层有 crate 级 deny）。
+        Err(_) => refresh::get_keepalive_state(),
+    }
 }
 
 /// 总览页「最近一次手动 / 后台续期」（R14 T01，**只读**）。
@@ -34,6 +39,9 @@ pub fn get_keepalive_state() -> refresh::KeepaliveStateSnapshot {
 ///
 /// 命令名 `get_refresh_activity` = 前端 `ROUTES` 的 key = `GET /api/refresh-activity`。
 #[tauri::command]
-pub fn get_refresh_activity() -> refresh_activity::RefreshActivitySnapshot {
-    refresh_activity::get_refresh_activity()
+pub async fn get_refresh_activity() -> refresh_activity::RefreshActivitySnapshot {
+    match tauri::async_runtime::spawn_blocking(refresh_activity::get_refresh_activity).await {
+        Ok(snapshot) => snapshot,
+        Err(_) => refresh_activity::get_refresh_activity(),
+    }
 }

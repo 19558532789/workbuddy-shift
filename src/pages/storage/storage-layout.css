@@ -1,0 +1,64 @@
+/*
+ * 存储表格的容器查询布局（Q4）。
+ *
+ * 为什么不用 Tailwind 的 `@min-[64rem]:` 任意变体：六列模板是从
+ * `WIDE_GRID` / `COMPACT_GRID` 常量经 CSS 变量注入的，scanner 看不到拼接后的完整类名，
+ * 生成不出对应规则。这里用原生 `@container` 作为唯一生效路径，断点仍是 64rem（约 1024px），
+ * 与容器宽度绑定而不是视口：侧栏折叠、窗口缩放、远程桌面都不会误判。
+ *
+ * 表头与行共用同一组 `.wb-storage-grid` + 同一组变量，不允许各写一套字面量。
+ */
+
+.wb-storage-table {
+  container-type: inline-size;
+}
+
+.wb-storage-grid {
+  display: grid;
+  align-items: start;
+  column-gap: 0.5rem;
+  grid-template-columns: var(
+    --wb-storage-compact-columns,
+    2.5rem minmax(0, 1fr) 4.5rem
+  );
+}
+
+.wb-storage-header {
+  align-items: center;
+}
+
+.wb-wide-only,
+.wb-wide-only-flex {
+  display: none;
+}
+
+.wb-compact-only {
+  display: block;
+}
+
+.wb-compact-only-flex {
+  display: flex;
+}
+
+@container (min-width: 64rem) {
+  .wb-storage-grid {
+    column-gap: 0.75rem;
+    grid-template-columns: var(
+      --wb-storage-wide-columns,
+      2.5rem minmax(16rem, 1.4fr) 6.5rem minmax(9rem, 1fr) 5.5rem 10rem
+    );
+  }
+
+  .wb-wide-only {
+    display: block;
+  }
+
+  .wb-wide-only-flex {
+    display: flex;
+  }
+
+  .wb-compact-only,
+  .wb-compact-only-flex {
+    display: none;
+  }
+}

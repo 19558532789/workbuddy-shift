@@ -30,8 +30,9 @@ import {
   type SelectionSummary,
 } from "./selection";
 import { SessionContextMenu } from "./session-context-menu";
-import { SessionRow } from "./session-row";
+import { SessionRow, STORAGE_GRID_STYLE } from "./session-row";
 import { SelectionBar } from "./selection-bar";
+import "./storage-layout.css";
 import {
   SORT_KEYS,
   defaultDirFor,
@@ -344,9 +345,13 @@ export function SessionList({
         </div>
       ) : null}
 
-      <div className="overflow-hidden rounded-xl border border-border/60">
-        <div className="grid grid-cols-[2.5rem_minmax(0,1fr)] items-center gap-x-2 bg-muted/40 px-1 text-[11px] text-muted-foreground min-[1600px]:grid-cols-[2.5rem_minmax(18rem,1.4fr)_7.5rem_minmax(12rem,1fr)_7rem_11.5rem] min-[1600px]:gap-x-3 min-[1600px]:px-0">
-          <div className="px-1 py-2 min-[1600px]:px-2">
+      <div
+        className="wb-storage-table overflow-hidden rounded-xl border border-border/60"
+        style={STORAGE_GRID_STYLE}
+      >
+        {/* 表头与行共用 `.wb-storage-grid` + 同一组列变量（见 storage-layout.css）。 */}
+        <div className="wb-storage-grid wb-storage-header bg-muted/40 px-1 text-[11px] text-muted-foreground">
+          <div className="px-1 py-2">
             <Checkbox
               checked={allVisibleSelected ? true : someVisibleSelected ? "indeterminate" : false}
               aria-label="全选当前筛选结果"
@@ -354,11 +359,13 @@ export function SessionList({
               onCheckedChange={handleHeaderToggle}
             />
           </div>
-          <div className="px-1 py-2 text-left font-medium min-[1600px]:px-3">会话</div>
-          <div className="hidden px-3 py-2 text-left font-medium min-[1600px]:block">状态</div>
-          <div className="hidden px-3 py-2 text-left font-medium min-[1600px]:block">工作目录</div>
-          <div className="hidden px-3 py-2 text-right font-medium min-[1600px]:block">体积</div>
-          <div className="hidden px-3 py-2 text-right font-medium min-[1600px]:block">操作</div>
+          <div className="px-1 py-2 text-left font-medium">会话</div>
+          {/* 窄容器第三列：只有「操作」标签；宽容器隐藏，让状态/目录/体积/操作各占一列。 */}
+          <div className="wb-compact-only px-1 py-2 text-right font-medium">操作</div>
+          <div className="wb-wide-only px-2 py-2 text-left font-medium">状态</div>
+          <div className="wb-wide-only px-2 py-2 text-left font-medium">工作目录</div>
+          <div className="wb-wide-only px-2 py-2 text-right font-medium">体积</div>
+          <div className="wb-wide-only px-2 py-2 text-right font-medium">操作</div>
         </div>
         <div>
           {grouped
