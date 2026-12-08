@@ -2,6 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
+import { formatPath } from "@/lib/format";
 import type { StorageSession } from "@/lib/types";
 
 import { SessionList } from "./session-list";
@@ -120,15 +121,17 @@ describe("SessionList 容器查询三态（Q4 2026-12-08）", () => {
   });
 
   it("窄容器紧凑行：第二行合并时间/目录/体积/文件数，右侧只有两个图标按钮", () => {
+    const cwd = "D:/very/long/project/path/with/many/segments";
     const markup = render([
-      makeSession("s1", { cwd: "D:/very/long/project/path/with/many/segments", bytes: 2048, files: 2 }),
+      makeSession("s1", { cwd, bytes: 2048, files: 2 }),
     ], { initialExpandedId: null });
     // 第二行的合并信息（时间 · 目录 · 体积 · 文件数）在 compact-only 区里。
     expect(markup).toContain("wb-compact-only");
     expect(markup).toContain("2 个文件");
     expect(markup).toContain("2.00 KB");
     // 图标按钮有可读标题，且不重复出现宽容器文字按钮的文案。
-    expect(markup).toContain("aria-label=\"在文件管理器中打开：D:\\very\\long\\project\\path\\with\\many\\segments\"");
+    // 目录展示跟着运行平台走：Windows 用反斜杠，CI 的 Linux 用原样正斜杠。
+    expect(markup).toContain(`aria-label="在文件管理器中打开：${formatPath(cwd)}"`);
     expect(markup).toContain("aria-label=\"删除数据库行 + 全部资产 + 关联成员\"");
     expect(markup).toContain("wb-compact-only-flex");
     // 会话 id 不在 summary 里重复出现，只留在展开明细。

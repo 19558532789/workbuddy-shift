@@ -632,15 +632,19 @@ fn sync_body_write_failure_keeps_pending_then_recovers() {
     let row_before = session_row(&env, &target_id);
     let target_before = body_bytes(&env, &target_id);
 
-    let ws = env.paths.projects_dir().join("ws-a");
-    std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let writable = std::fs::write(ws.join(".probe"), b"x").is_ok();
+    // FastForward 直接对目标正文追加，不经过工作目录的临时文件；
+    // 因此必须把正文本身设为只读，才能稳定触发「同步内容保存失败」，
+    // 只读工作目录在 append 路径上已经拦不住写入（CI 三平台实测）。
+    let body = env.body_path(&target_id);
+    let original = std::fs::metadata(&body).unwrap().permissions();
+    std::fs::set_permissions(&body, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let writable = std::fs::OpenOptions::new().append(true).open(&body).is_ok();
     let report = sync(
         &env,
         "uid-b",
         &[selection(&group_id, &token, SyncMode::FastForward)],
     );
-    std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&body, original).unwrap();
     if writable {
         // root / 特殊 ACL 环境：写保护无效，跳过断言。
         return;
