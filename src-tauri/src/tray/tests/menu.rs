@@ -51,7 +51,7 @@ fn flatten(rows: &[super::super::MenuRow]) -> Vec<String> {
 }
 
 /// 未签到：签到项带剩余数量并可点；结构符合清单目标（含「更多」子菜单，
-/// 根部以「退出应用」收尾，版本号收在「更多 → 关于」——R10-04）。
+/// 根部以「退出应用 + 强制退出」收尾，版本号收在「更多 → 关于」——R10-04 / Q2）。
 #[test]
 fn tray_menu_structure_when_pending() {
     let state = menu_state(
@@ -88,17 +88,20 @@ fn tray_menu_structure_when_pending() {
             format!("  [more-about] 关于 WorkBuddy Shift {version} (enabled=true)"),
             "----".to_string(),
             "[quit-app] 退出应用 (enabled=true, checked=None)".to_string(),
+            "[force-quit-app] 强制退出（可能中断未完成写入） (enabled=true, checked=None)"
+                .to_string(),
         ]
     );
 }
 
-/// R10-04：版本号不再占菜单根部的收尾位置。
+/// R10-04 + Q2：版本号不占菜单根部的位置，退出项之后只剩「强制退出」兜底。
 ///
-/// 两条硬约束（用户反馈的原文诉求是「最底下应该是退出，不是版本号」）：
-/// 1. 根部的最后一行是「退出应用」——不允许再往它后面挂任何项；
-/// 2. 「更多 → 关于 WorkBuddy Shift vX」可点且带版本号（版本号只取 crate 版本，不写死）。
+/// 三条硬约束（用户反馈的原文诉求是「最底下应该是退出，不是版本号」）：
+/// 1. 根部倒数第二行是「退出应用」——正常退出仍是首选；
+/// 2. 最后一行是始终可用的「强制退出」——窗口 / 托盘无响应时的兜底，不随忙态灰掉；
+/// 3. 「更多 → 关于 WorkBuddy Shift vX」可点且带版本号（版本号只取 crate 版本，不写死）。
 #[test]
-fn tray_menu_ends_with_quit_and_more_holds_about() {
+fn tray_menu_ends_with_force_quit_and_more_holds_about() {
     let state = menu_state(
         super::super::CheckinMenuItem {
             checked: 2,
@@ -112,20 +115,20 @@ fn tray_menu_ends_with_quit_and_more_holds_about() {
     );
     let rows = super::super::tray_menu_rows(&state);
 
-    // 1. 根部（跳过子菜单内部）的最后一行必须是退出项。
-    let last_root_item = rows
-        .iter()
-        .rev()
-        .find_map(|row| match row {
-            super::super::MenuRow::Item(item) => Some(item),
-            _ => None,
-        })
-        .expect("菜单里必须有根部普通项");
+    // 1. 根部（跳过子菜单内部）最后两个普通项：先「退出应用」，再「强制退出」。
+    let mut root_items = rows.iter().rev().filter_map(|row| match row {
+        super::super::MenuRow::Item(item) => Some(item),
+        _ => None,
+    });
+    let force_quit = root_items.next().expect("菜单里必须有根部普通项");
+    let quit = root_items.next().expect("退出项必须紧挨在强制退出之前");
     assert_eq!(
-        last_root_item.id, "quit-app",
-        "菜单根部必须以「退出应用」收尾"
+        force_quit.id, "force-quit-app",
+        "菜单根部必须以「强制退出」兜底收尾"
     );
-    assert_eq!(last_root_item.label, "退出应用");
+    assert!(force_quit.enabled, "强制退出必须始终可点");
+    assert_eq!(quit.id, "quit-app", "强制退出之前应是正常「退出应用」");
+    assert_eq!(quit.label, "退出应用");
 
     // 2. 版本号只出现在「更多」子菜单里，且是可点项（不再有禁用灰字的 tray-version）。
     let more = rows
