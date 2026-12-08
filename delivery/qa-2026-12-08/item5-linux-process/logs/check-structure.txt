@@ -1,0 +1,8 @@
+check-structure: 发现 7 处结构偏差
+  - crates/wb-shift-core/src/modules/codebuddy_cli/switch.rs: 实际 596 行，豁免表登记 549 行
+  - crates/wb-shift-core/src/modules/process/mod.rs: 实际 657 行，豁免表登记 649 行
+  - crates/wb-shift-core/src/modules/storage/tests/scan_bench.rs: 603 行（>500）未在 docs/ARCHITECTURE.md 豁免表登记
+  - crates/wb-shift-core/src/modules/variant.rs: 实际 853 行，豁免表登记 839 行
+  - src/pages/overview/overview-model.test.ts: 实际 622 行，豁免表登记 613 行
+  - src/pages/storage/session-list.tsx: 实际 493 行，豁免表登记 657 行
+  - src/pages/storage/session-list.tsx: 已降到 493 行（≤500），豁免表条目应删除

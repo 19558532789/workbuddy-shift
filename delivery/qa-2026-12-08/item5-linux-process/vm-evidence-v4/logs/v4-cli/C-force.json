@@ -1,0 +1,1 @@
+{"alreadyCurrent":false,"cliClosed":true,"closed":1,"dryRun":false,"message":"CodeBuddy CLI 默认账号已更新，并关闭正在运行的 CodeBuddy CLI（1 个进程）。请重新打开 CLI 后再发会话","ok":true,"previous":{"id":"acc-cn-a","name":"sandbox fixture A"},"regionChanged":false,"schemaVersion":1,"target":{"id":"acc-cn-b","name":"sandbox fixture B"}}

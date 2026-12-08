@@ -1,0 +1,42 @@
+## post-respawn 2026-12-08T04:43:05+08:00 bin=/home/user/wb-patched/target/debug/workbuddy-shift port=57934
+## systemctl --user: Failed to connect to bus: No such file or directory
+loop pid=10371 service pid=
+error: list of process IDs must follow -p
+
+Usage:
+ ps [options]
+
+ Try 'ps --help <simple|list|output|threads|misc|all>'
+  or 'ps --help <s|l|o|t|m|a>'
+ for additional help text.
+
+For more details see ps(1).
+service not up
+LISTEN 0      128        127.0.0.1:57934      0.0.0.0:*    users:(("workbuddy-shift",pid=10374,fd=7))
+### trigger switch restart:true
+### after switch: recorded pid=
+error: list of process IDs must follow -p
+
+Usage:
+ ps [options]
+
+ Try 'ps --help <simple|list|output|threads|misc|all>'
+  or 'ps --help <s|l|o|t|m|a>'
+ for additional help text.
+
+For more details see ps(1).
+service DEAD
+LISTEN 0      128        127.0.0.1:57934      0.0.0.0:*    users:(("workbuddy-shift",pid=10374,fd=7))
+### respawn log
+2026-12-08T04:43:05+08:00 respawned pid=10374
+### switch curl
+switch curl_exit=0 http=200
+### service stderr tail
+[switch] progress: 开始切换账号…
+[switch] progress: 正在关闭 WorkBuddy…
+[switch] progress: 正在同步界面设置…
+[switch] progress: 正在写入认证文件…
+[auth] write_account: existing is_object=true allAccounts_len=0
+[auth] write_account: merged allAccounts len=1
+[switch] progress: 正在启动 WorkBuddy…
+[switch] progress: 切换完成

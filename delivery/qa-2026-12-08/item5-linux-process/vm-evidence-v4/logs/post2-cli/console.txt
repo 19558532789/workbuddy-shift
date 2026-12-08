@@ -1,0 +1,34 @@
+## post-cli 2026-12-08T04:42:16+08:00 bin=/home/user/wb-patched/target/debug/workbuddy-shift
+### A dry-run
+EXIT=0
+{"alreadyCurrent":false,"current":{"id":"acc-cn-a","name":"sandbox fixture A"},"dryRun":true,"liveSessions":[],"ok":true,"processSnapshot":{"count":0,"heartbeatCount":0,"matchesHeartbeat":true,"pids":[],"processes":[],"selfTree":"refused"},"reason":null,"running":false,"schemaVersion":1,"target":{"id":"acc-cn-b","name":"sandbox fixture B"},"willClose":0,"wouldRefuse":false}
+
+### B live session refuse (expect exit 3)
+fake cli pid=10200
+EXIT=3
+{"dryRun":false,"liveSessions":[{"pid":10200,"startedAt":1796676137263}],"message":"有 1 个 CodeBuddy CLI 会话在运行；等任务结束后再切，或加 --force（当前会话会中断且不自动重开）","ok":false,"previous":{"id":"acc-cn-a","name":"sandbox fixture A"},"processSnapshot":{"count":1,"heartbeatCount":1,"matchesHeartbeat":true,"pids":[10200],"processes":[{"identity":"node","pid":10200}],"selfTree":"refused"},"refused":"live-session","schemaVersion":1,"target":{"id":"acc-cn-b","name":"sandbox fixture B"},"willClose":1}
+
+fake cli 10200 ALIVE (not killed)
+### C safe-target force
+EXIT=5
+{"dryRun":false,"message":"拒绝关闭 CodeBuddy CLI：目标进程 PID 10164 是 WorkBuddy Shift 的祖先进程，关闭它会把 WorkBuddy Shift 一起结束。本次未关闭 CLI、未改动任何账号状态；请从独立终端重新启动后再切号。","ok":false,"previous":{"id":"acc-cn-a","name":"sandbox fixture A"},"processSnapshot":{"count":1,"heartbeatCount":1,"matchesHeartbeat":true,"pids":[10200],"processes":[{"identity":"node","pid":10200}],"selfTree":"refused"},"refused":"self-tree","schemaVersion":1,"target":{"id":"acc-cn-b","name":"sandbox fixture B"}}
+
+fake cli 10200 ALIVE
+### state.json
+cat: /home/user/wb-item5/home/.codebuddy-rotate/state.json: No such file or directory
+
+### D ancestor rejection
+ancestor fake cli pid=10299
+### child result
+EXIT=5 SIGNAL=null
+STDOUT:
+{"dryRun":false,"message":"拒绝关闭 CodeBuddy CLI：目标进程 PID 10167 是 WorkBuddy Shift 的祖先进程，关闭它会把 WorkBuddy Shift 一起结束。本次未关闭 CLI、未改动任何账号状态；请从独立终端重新启动后再切号。","ok":false,"previous":{"id":"acc-cn-a","name":"sandbox fixture A"},"processSnapshot":{"count":2,"heartbeatCount":1,"matchesHeartbeat":false,"pids":[10200,10299],"processes":[{"identity":"node","pid":10200},{"identity":"node","pid":10299}],"selfTree":"refused"},"refused":"self-tree","schemaVersion":1,"target":{"id":"acc-cn-b","name":"sandbox fixture B"}}
+
+STDERR:
+[switch] 正在切换到 acc-cn-b …
+
+ANCESTOR 10299 ALIVE (zero signal)
+### D file hash diff
+### state.json after D
+cat: /home/user/wb-item5/home/.codebuddy-rotate/state.json: No such file or directory
+

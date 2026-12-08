@@ -1,0 +1,26 @@
+## trigger 2026-12-08T03:26:56+08:00
+recorded service pid=4174
+--- before: pid alive? ---
+  PID  PPID STAT COMMAND
+ 4174     1 Sl   /home/user/wb-linux-check/target/debug/workbuddy-shift serve --port 57921 --no-open
+--- before: ss port ---
+LISTEN 0      128        127.0.0.1:57921      0.0.0.0:*    users:(("workbuddy-shift",pid=4174,fd=7))
+--- POST /api/switch ---
+curl_exit=52 http=000 time=0.019683
+--- switch body ---
+
+--- after 2s: pid alive? ---
+  PID  PPID STAT COMMAND
+PID 4174 GONE AFTER SWITCH
+--- after: ss port ---
+PORT CLOSED AFTER SWITCH
+--- after: reconnect probe ---
+reprobe curl_exit=7 http=000
+RECONNECT FAILED
+--- service stderr tail ---
+[switch] progress: 开始切换账号…
+[switch] progress: 正在关闭 WorkBuddy…
+--- service stdout tail ---
+workbuddy-shift v0.9.0
+webui: http://127.0.0.1:57921
+按 Ctrl+C 停止服务。

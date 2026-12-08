@@ -1,0 +1,11 @@
+## dash kill repro 2026-12-08T04:44:18+08:00
+kill binary: /usr/bin/kill
+target1=10563 alive=yes
+$ /usr/bin/kill 15 10563 (no dash, mirrors linux_proc_io.rs:173-177 / linux_close.rs:93)
+kill: (15): No such process
+exit=1
+target1 alive after: no
+target2=10569 alive=yes
+$ /usr/bin/kill -15 10569 (dash, mirrors macos.rs:270)
+exit=0
+target2 alive after: no

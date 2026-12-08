@@ -1,0 +1,2 @@
+{"appVersion":"0.9.0","detail":"checked=2 candidates=2 requests=2 processed=0 skipped=2 skipped_by_reason={\"revoked\":2} scope=all elapsed_ms=3041 pid=29248","kind":"backend","message":"后台保活轮次完成","os":"linux","ts":1796682480651}
+{"appVersion":"0.9.0","detail":"variant=cn；已关闭 0 个进程；未残留已核实目标","kind":"backend","message":"关闭 WorkBuddy（Linux）","os":"linux","ts":1796682482632}

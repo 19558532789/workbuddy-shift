@@ -1,0 +1,3 @@
+
+running 1 test
+test modules::storage::tests::scan_bench::storage_scan_scale_bench ... BENCH_SCALE 190k MODE build ROOT D:\wb-shift-qa\2026-12-08\item4\fixtures\190k

@@ -1,0 +1,5 @@
+
+running 1 test
+BENCH_SCALE 190k MODE measure ROOT D:\wb-shift-qa\2026-12-08\item4\fixtures\190k
+test modules::storage::tests::scan_bench::storage_scan_scale_bench has been running for over 60 seconds
+ROUND 0 usage_ms=6824 background_ms=203 scan_ms=530249 sessions_ms=3331

@@ -1,0 +1,9 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.67s
+     Running unittests src\lib.rs (target\debug\deps\wb_shift_core-86cbeef99d04fb1f.exe)
+
+running 1 test
+test modules::storage::tests::scan_bench::storage_scan_scale_bench ... BENCH_SCALE 190k MODE build ROOT D:\wb-shift-qa\2026-12-08\item4\fixtures\190k
+error: test failed, to rerun pass `-p wb-shift-core --lib`
+
+Caused by:
+  process didn't exit successfully: `D:\workbuddy-shift\target\debug\deps\wb_shift_core-86cbeef99d04fb1f.exe storage_scan_scale_bench --ignored --nocapture --test-threads=1` (exit code: 0xffffffff)

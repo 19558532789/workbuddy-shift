@@ -1,0 +1,57 @@
+$ node scripts/build-companion.mjs clean && tsc && vite build
+[companion] 已删除 public/companion-demo/
+[36mvite v7.3.8 [32mbuilding client environment for production...[36m[39m
+transforming...
+[32m✓[39m 2962 modules transformed.
+rendering chunks...
+computing gzip size...
+[2mdist/[22m[32massets/bricolage-grotesque-vietnamese-wght-normal-BUzh504Q.woff2  [39m[1m[2m  8.61 kB[22m[1m[22m
+[2mdist/[22m[32mindex.html                                                        [39m[1m[2m 13.15 kB[22m[1m[22m[2m │ gzip:   5.22 kB[22m
+[2mdist/[22m[32massets/bricolage-grotesque-latin-ext-wght-normal-CcLUaPy7.woff2   [39m[1m[2m 18.67 kB[22m[1m[22m
+[2mdist/[22m[32massets/mascot-color-128-DiFUAGdi.png                              [39m[1m[2m 23.00 kB[22m[1m[22m
+[2mdist/[22m[32massets/bricolage-grotesque-latin-wght-normal-DLoelf7F.woff2       [39m[1m[2m 41.34 kB[22m[1m[22m
+[2mdist/[22m[32massets/codebuddy-cn-ide-icon-DhsbltOy.png                         [39m[1m[2m107.80 kB[22m[1m[22m
+[2mdist/[22m[32massets/workbuddy-official-icon-C0tPQ4rL.png                       [39m[1m[2m135.82 kB[22m[1m[22m
+[2mdist/[22m[32massets/mascot-mask-BIXkCmi2.png                                   [39m[1m[2m203.39 kB[22m[1m[22m
+[2mdist/[22m[35massets/sessions-DJL05Gcg.css                                      [39m[1m[2m  4.23 kB[22m[1m[22m[2m │ gzip:   1.21 kB[22m
+[2mdist/[22m[35massets/index-BKQdISEw.css                                         [39m[1m[2m115.88 kB[22m[1m[22m[2m │ gzip:  19.42 kB[22m
+[2mdist/[22m[36massets/skeleton-CIDdAPFM.js                                       [39m[1m[2m  0.23 kB[22m[1m[22m[2m │ gzip:   0.19 kB[22m
+[2mdist/[22m[36massets/dist-js-Bq93VCWv.js                                        [39m[1m[2m  0.34 kB[22m[1m[22m[2m │ gzip:   0.25 kB[22m
+[2mdist/[22m[36massets/dist-js-BPROllER.js                                        [39m[1m[2m  0.37 kB[22m[1m[22m[2m │ gzip:   0.23 kB[22m
+[2mdist/[22m[36massets/stacked-bar-visuals-DQsmvSJf.js                            [39m[1m[2m  0.72 kB[22m[1m[22m[2m │ gzip:   0.45 kB[22m
+[2mdist/[22m[36massets/input-hWw3F9XU.js                                          [39m[1m[2m  0.79 kB[22m[1m[22m[2m │ gzip:   0.44 kB[22m
+[2mdist/[22m[36massets/fetch-maps-Cakbg4sW.js                                     [39m[1m[2m  0.81 kB[22m[1m[22m[2m │ gzip:   0.42 kB[22m
+[2mdist/[22m[36massets/checkbox-Dc_9AQeR.js                                       [39m[1m[2m  0.98 kB[22m[1m[22m[2m │ gzip:   0.48 kB[22m
+[2mdist/[22m[36massets/tabs-BTE4TFpx.js                                           [39m[1m[2m  1.04 kB[22m[1m[22m[2m │ gzip:   0.48 kB[22m
+[2mdist/[22m[36massets/constants-ZSX_dlnP.js                                      [39m[1m[2m  1.15 kB[22m[1m[22m[2m │ gzip:   0.66 kB[22m
+[2mdist/[22m[36massets/credit-bar-palette-1ZY_VhvV.js                             [39m[1m[2m  1.18 kB[22m[1m[22m[2m │ gzip:   0.60 kB[22m
+[2mdist/[22m[36massets/alert-B1sEZkd3.js                                          [39m[1m[2m  1.75 kB[22m[1m[22m[2m │ gzip:   0.82 kB[22m
+[2mdist/[22m[36massets/alert-dialog-D3dambbN.js                                   [39m[1m[2m  2.01 kB[22m[1m[22m[2m │ gzip:   0.71 kB[22m
+[2mdist/[22m[36massets/supported-tools-BpfPyp_e.js                                [39m[1m[2m  2.51 kB[22m[1m[22m[2m │ gzip:   1.04 kB[22m
+[2mdist/[22m[36massets/sync-prefs-DrbbNBMJ.js                                     [39m[1m[2m  2.63 kB[22m[1m[22m[2m │ gzip:   1.37 kB[22m
+[2mdist/[22m[36massets/accordion-CdKUot6b.js                                      [39m[1m[2m  2.69 kB[22m[1m[22m[2m │ gzip:   1.23 kB[22m
+[2mdist/[22m[36massets/sort-C4CKA1bm.js                                           [39m[1m[2m  2.98 kB[22m[1m[22m[2m │ gzip:   1.48 kB[22m
+[2mdist/[22m[36massets/select-hWQfwyF-.js                                         [39m[1m[2m  3.40 kB[22m[1m[22m[2m │ gzip:   1.24 kB[22m
+[2mdist/[22m[36massets/renewal-status-CGAK-YxY.js                                 [39m[1m[2m  3.76 kB[22m[1m[22m[2m │ gzip:   1.65 kB[22m
+[2mdist/[22m[36massets/formatters-CH3qgtrc.js                                     [39m[1m[2m  4.26 kB[22m[1m[22m[2m │ gzip:   1.81 kB[22m
+[2mdist/[22m[36massets/credit-package-names-C9-M_E4x.js                           [39m[1m[2m  6.55 kB[22m[1m[22m[2m │ gzip:   3.06 kB[22m
+[2mdist/[22m[36massets/sections-CH-Q9Tjo.js                                       [39m[1m[2m 10.24 kB[22m[1m[22m[2m │ gzip:   3.81 kB[22m
+[2mdist/[22m[36massets/xlsx-D9164nvo.js                                           [39m[1m[2m 15.84 kB[22m[1m[22m[2m │ gzip:   5.99 kB[22m
+[2mdist/[22m[36massets/project-sync-preview-BdDl2ndo.js                           [39m[1m[2m 16.70 kB[22m[1m[22m[2m │ gzip:   6.28 kB[22m
+[2mdist/[22m[36massets/overview-B03KO7W6.js                                       [39m[1m[2m 35.43 kB[22m[1m[22m[2m │ gzip:  11.71 kB[22m
+[2mdist/[22m[36massets/router-BQxJ_WmR.js                                         [39m[1m[2m 39.04 kB[22m[1m[22m[2m │ gzip:  14.09 kB[22m
+[2mdist/[22m[36massets/storage-e-7y6fqN.js                                        [39m[1m[2m 51.50 kB[22m[1m[22m[2m │ gzip:  16.25 kB[22m
+[2mdist/[22m[36massets/token-stats-BMLhfwKb.js                                    [39m[1m[2m 56.79 kB[22m[1m[22m[2m │ gzip:  16.90 kB[22m
+[2mdist/[22m[36massets/credit-stats-BU9zvu01.js                                   [39m[1m[2m 65.33 kB[22m[1m[22m[2m │ gzip:  20.37 kB[22m
+[2mdist/[22m[36massets/sessions-UsDkd_mb.js                                       [39m[1m[2m106.19 kB[22m[1m[22m[2m │ gzip:  32.28 kB[22m
+[2mdist/[22m[36massets/index-DBT-7pay.js                                          [39m[1m[2m143.59 kB[22m[1m[22m[2m │ gzip:  45.57 kB[22m
+[2mdist/[22m[36massets/settings-_deGp28B.js                                       [39m[1m[2m144.82 kB[22m[1m[22m[2m │ gzip:  44.66 kB[22m
+[2mdist/[22m[36massets/ui-BbS_PiJ2.js                                             [39m[1m[2m148.98 kB[22m[1m[22m[2m │ gzip:  44.93 kB[22m
+[2mdist/[22m[36massets/accounts-DYvjv-Xa.js                                       [39m[1m[2m195.19 kB[22m[1m[22m[2m │ gzip:  59.36 kB[22m
+[2mdist/[22m[36massets/react-BbB0VUb3.js                                          [39m[1m[33m722.52 kB[39m[22m[2m │ gzip: 207.55 kB[22m
+
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-manualchunks
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+[32m✓ built in 1m 10s[39m

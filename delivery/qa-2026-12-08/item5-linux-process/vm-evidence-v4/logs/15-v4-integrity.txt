@@ -1,0 +1,5 @@
+# v4 integrity 2026-12-08T06:19:25+08:00
+-rw-r--r-- 1 user user 90588 Dec  8 06:19 /home/user/wb-item5/item5-v4.patch
+75e213256f55405f6aa73dec673e8205  /home/user/wb-item5/item5-v4.patch
+bytes=90588
+13

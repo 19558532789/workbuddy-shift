@@ -1,0 +1,25 @@
+   Compiling wb-shift-core v0.9.0 (D:\workbuddy-shift\crates\wb-shift-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 42s
+     Running unittests src\lib.rs (target\debug\deps\wb_shift_core-86cbeef99d04fb1f.exe)
+
+running 1 test
+test modules::storage::tests::scan_bench::storage_scan_scale_bench ... BENCH_SCALE 190k MODE measure ROOT D:\wb-shift-qa\2026-12-08\item4\fixtures\190k
+ROUND 0 usage_ms=6087 background_ms=389 scan_ms=18594 sessions_ms=2093
+ROUND 1 usage_ms=5365 background_ms=385 scan_ms=16702 sessions_ms=2359
+ROUND 2 usage_ms=5476 background_ms=353 scan_ms=15952 sessions_ms=1965
+
+thread 'modules::storage::tests::scan_bench::storage_scan_scale_bench' (47236) panicked at crates\wb-shift-core\src\modules\storage\tests\scan_bench.rs:467:5:
+assertion `left == right` failed: 会话资产条数与夹具不符
+  left: 22200
+ right: 22000
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    modules::storage::tests::scan_bench::storage_scan_scale_bench
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2279 filtered out; finished in 77.06s
+
+error: test failed, to rerun pass `-p wb-shift-core --lib`

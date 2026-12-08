@@ -1,0 +1,19 @@
+$ rustup target add x86_64-unknown-linux-gnu
+info: downloading component rust-std
+info: rolling back changes
+error: component download failed for rust-std-x86_64-unknown-linux-gnu: could not download file from 'https://mirrors.tuna.tsinghua.edu.cn/rustup/dist/2026-09-03/rust-std-1.98.1-x86_64-unknown-linux-gnu.tar.xz' to 'D:\Rust\rustup\downloads\fa3ff450172a16c026944030230c5069947af93c728d9179971d44e5e0cfb561.partial': http request returned an unsuccessful status code: 404
+
+排查记录（2026-12-08，Windows 本机）：
+1. 本机 rustup 1.29.3 为国内镜像打包版，默认 dist 指向 mirrors.tuna.tsinghua.edu.cn；
+   进程级覆盖 RUSTUP_DIST_SERVER（static.rust-lang.org / rsproxy.cn）均未被采纳，URL 仍走 tuna。
+2. HEAD 探测：官方 https://static.rust-lang.org/dist/2026-09-03/rust-std-1.98.1-x86_64-unknown-linux-gnu.tar.xz 返回 200；
+   tuna 同路径 404；USTC 403。
+3. 处置：从官方源手动下载 rust-std tar.xz（30,715,684 字节），解压后把
+   lib/rustlib/x86_64-unknown-linux-gnu 复制进 stable 与 1.98.1 两个工具链目录。
+4. 首次 `cargo check --target x86_64-unknown-linux-gnu` 仍失败：cc-rs 找不到
+   `x86_64-linux-gnu-gcc`（ring 0.17.14 / libsqlite3-sys 0.30.1 的 build script 要为目标编译 C）。
+   本机无 Linux 交叉 gcc（无 WSL 通用发行版，docker-desktop 守护进程停止，msys2/mingw 仅含 Windows 目标）。
+5. 处置（仅用于本机类型自查，不产出 Linux 链接产物）：把 CC_x86_64_unknown_linux_gnu /
+   CC_x86_64-unknown-linux-gnu / TARGET_CC 指向主机 mingw gcc 作为 build script 桩编译器。
+   `cargo check` 只做类型检查、不链接，不消费 C 目标文件；这一步不代表 Linux 链接已验证，
+   最终链接与运行仍以 Linux 云主机构建为准。

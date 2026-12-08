@@ -1,0 +1,3 @@
+   Compiling wb-shift-server v0.9.0 (D:\workbuddy-shift\crates\wb-shift-server)
+    Checking wb-shift-core v0.9.0 (D:\workbuddy-shift\crates\wb-shift-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 48.61s

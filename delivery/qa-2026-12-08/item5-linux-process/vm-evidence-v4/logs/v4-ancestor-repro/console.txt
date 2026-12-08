@@ -1,0 +1,24 @@
+## repro 2026-12-08T06:28:18+08:00 bin=/home/user/wb-v4/target/debug/workbuddy-shift
+fake cli pid=29311
+### ps tree before
+    1     0 dumb-init       /usr/local/bin/dumb-init -c -- /bin/bash -c ulimit -n ${BYTEFAAS_FUNC_ULIMIT:-20480} && exec runtime-agent /opt/bytefaas/run.sh
+   29    12 gem.sh          /bin/bash /opt/gem/gem.sh
+  722   705 bash            /bin/bash
+29305 29301 bash            bash /home/user/wb-item5/scripts/repro-ancestor-refusal.sh /home/user/wb-v4/target/debug/workbuddy-shift v4
+29307 29305 bash            bash /home/user/wb-item5/scripts/repro-ancestor-refusal.sh /home/user/wb-v4/target/debug/workbuddy-shift v4
+29311 29307 node            node /home/user/wb-item5/fakecli/@tencent-ai/codebuddy-code/index.js standalone
+### force run
+EXIT=0
+{"alreadyCurrent":false,"cliClosed":true,"closed":1,"dryRun":false,"message":"CodeBuddy CLI 默认账号已更新，并关闭正在运行的 CodeBuddy CLI（1 个进程）。请重新打开 CLI 后再发会话","ok":true,"previous":{"id":"acc-cn-a","name":"sandbox fixture A"},"regionChanged":false,"schemaVersion":1,"target":{"id":"acc-cn-b","name":"sandbox fixture B"}}
+
+### stderr
+[switch] 正在切换到 acc-cn-b …
+fake cli 29311 DEAD
+### hash diff
+3a4
+> c3dd87ba2f47993f0f670f41c59c1dafa3434f9e2fd1ed8921b2e01d54de6da0  /home/user/wb-item5/home/.codebuddy-rotate/state.json
+7c8,9
+< 50defe58acc9cdf211b0ff6b6d39d550016f08524d658b33d5006c2491649480  /home/user/wb-item5/home/.workbuddy-shift/accounts.json
+---
+> bfb800d0af90c022d726f6f503c4ad8d2d25da273bfc23c287d656e64a8e111f  /home/user/wb-item5/home/.npmrc
+> fe126a4806a140b698463ce6191e256503ab1a0dc2a57d656d186940d2078b94  /home/user/wb-item5/home/.workbuddy-shift/accounts.json

@@ -1,0 +1,30 @@
+{
+  "apiKeyHelper": "/home/user/wb-item5/home/.codebuddy-rotate/helper.cjs",
+  "env": {
+    "CODEBUDDY_INTERNET_ENVIRONMENT": "internal"
+  },
+  "hooks": {
+    "FinalStop": [
+      {
+        "hooks": [
+          {
+            "command": "sh '/home/user/wb-item5/home/.workbuddy-shift/hook.sh'",
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "command": "sh '/home/user/wb-item5/home/.workbuddy-shift/hook.sh'",
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ]
+  }
+}

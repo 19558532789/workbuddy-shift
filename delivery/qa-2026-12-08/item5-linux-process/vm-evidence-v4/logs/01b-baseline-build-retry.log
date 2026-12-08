@@ -1,0 +1,8 @@
+=== rebuild baseline 2026-12-08T03:25:44+08:00 commit=2619901f25cb17122d01a4129e0fba0a638949e9
+   Compiling wb-shift-server v0.9.0 (/home/user/wb-linux-check/crates/wb-shift-server)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 21.26s
+
+real	0m21.355s
+user	0m9.608s
+sys	0m1.437s
+EXIT=0

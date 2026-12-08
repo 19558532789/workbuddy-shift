@@ -1,0 +1,42 @@
+## post-cli 2026-12-08T05:08:56+08:00 bin=/home/user/wb-patched/target/debug/workbuddy-shift
+### A dry-run
+EXIT=0
+{"alreadyCurrent":false,"current":{"id":"acc-cn-a","name":"sandbox fixture A"},"dryRun":true,"liveSessions":[],"ok":true,"processSnapshot":{"count":0,"heartbeatCount":0,"matchesHeartbeat":true,"pids":[],"processes":[],"selfTree":"clear"},"reason":null,"running":false,"schemaVersion":1,"target":{"id":"acc-cn-b","name":"sandbox fixture B"},"willClose":0,"wouldRefuse":false}
+
+### B live session refuse (expect exit 3)
+fake cli pid=12858
+EXIT=3
+{"dryRun":false,"liveSessions":[{"pid":12858,"startedAt":1796677737723}],"message":"有 1 个 CodeBuddy CLI 会话在运行；等任务结束后再切，或加 --force（当前会话会中断且不自动重开）","ok":false,"previous":{"id":"acc-cn-a","name":"sandbox fixture A"},"processSnapshot":{"count":1,"heartbeatCount":1,"matchesHeartbeat":true,"pids":[12858],"processes":[{"identity":"node","pid":12858}],"selfTree":"clear"},"refused":"live-session","schemaVersion":1,"target":{"id":"acc-cn-b","name":"sandbox fixture B"},"willClose":1}
+
+fake cli 12858 ALIVE (not killed)
+### C safe-target force
+EXIT=0
+{"alreadyCurrent":false,"cliClosed":true,"closed":1,"dryRun":false,"message":"CodeBuddy CLI 默认账号已更新，并关闭正在运行的 CodeBuddy CLI（1 个进程）。请重新打开 CLI 后再发会话","ok":true,"previous":{"id":"acc-cn-a","name":"sandbox fixture A"},"regionChanged":false,"schemaVersion":1,"target":{"id":"acc-cn-b","name":"sandbox fixture B"}}
+
+fake cli 12858 KILLED
+### state.json
+{
+  "active": 1,
+  "activeAccountId": "acc-cn-b",
+  "updatedAt": 1796677738259
+}
+### D ancestor rejection
+ancestor fake cli pid=12968
+### child result
+(no child result)
+ANCESTOR 12968 DEAD
+### D file hash diff
+4c4
+< 36d1216177d2ec3311435cb75b29d0f6ce5115bc3eda8ef6f13ea44153afe7fc  /home/user/wb-item5/home/.codebuddy-rotate/state.json
+---
+> f0124bbac3caa3f952febf8a7dfadb1ee41e9a5ba5a1b2e5b0d1043021e06e92  /home/user/wb-item5/home/.codebuddy-rotate/state.json
+9c9
+< 6b5925660e4737be22344c4c43b8e0eb7884e5e27fbdf25cb19cbfda16902ea9  /home/user/wb-item5/home/.workbuddy-shift/accounts.json
+---
+> 25071a0de11afa3be998a90c5aba5e12722b5fd1e323a94ab24f77bb3c942032  /home/user/wb-item5/home/.workbuddy-shift/accounts.json
+### state.json after D
+{
+  "active": 1,
+  "activeAccountId": "acc-cn-b",
+  "updatedAt": 1796677739849
+}

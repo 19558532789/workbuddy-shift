@@ -1,0 +1,4 @@
+
+running 1 test
+BENCH_SCALE 1m MODE build ROOT D:\wb-shift-qa\2026-12-08\item4\fixtures\1m
+test modules::storage::tests::scan_bench::storage_scan_scale_bench has been running for over 60 seconds

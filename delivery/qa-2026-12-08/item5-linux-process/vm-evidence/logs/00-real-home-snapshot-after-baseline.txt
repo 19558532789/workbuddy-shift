@@ -1,0 +1,4 @@
+ABSENT /home/user/.workbuddy-shift
+ABSENT /home/user/.codebuddy
+ABSENT /home/user/.codebuddy-rotate
+ABSENT /home/user/.local/share/CodeBuddyExtension

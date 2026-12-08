@@ -1,0 +1,44 @@
+# snap-procs 2026-12-08T04:38:20+08:00
+## ss -ltnp
+State  Recv-Q Send-Q Local Address:Port  Peer Address:PortProcess                                   
+LISTEN 0      511        127.0.0.1:8079       0.0.0.0:*                                             
+LISTEN 0      511        127.0.0.1:8081       0.0.0.0:*                                             
+LISTEN 0      2048       127.0.0.1:8091       0.0.0.0:*    users:(("python-server",pid=605,fd=13))  
+LISTEN 0      511        127.0.0.1:18080      0.0.0.0:*                                             
+LISTEN 0      4096       127.0.0.1:18081      0.0.0.0:*    users:(("gost",pid=673,fd=3))            
+LISTEN 0      4096       127.0.0.1:8118       0.0.0.0:*    users:(("gost",pid=673,fd=7))            
+LISTEN 0      511        127.0.0.1:6080       0.0.0.0:*                                             
+LISTEN 0      4096       127.0.0.2:443        0.0.0.0:*                                             
+LISTEN 0      10         127.0.0.1:9222       0.0.0.0:*    users:(("chrome",pid=308,fd=78))         
+LISTEN 0      4096       127.0.0.1:62987      0.0.0.0:*                                             
+LISTEN 0      5          127.0.0.1:5900       0.0.0.0:*    users:(("Xvnc",pid=291,fd=9))            
+LISTEN 0      4096       127.0.0.1:10000      0.0.0.0:*    users:(("mcp_vm_server",pid=34,fd=3))    
+LISTEN 0      4096       127.0.0.2:80         0.0.0.0:*                                             
+LISTEN 0      128        127.0.0.1:57931      0.0.0.0:*    users:(("workbuddy-shift",pid=9581,fd=7))
+LISTEN 0      4096       127.0.0.1:10080      0.0.0.0:*                                             
+LISTEN 0      4096               *:8080             *:*    users:(("caddy",pid=32,fd=4))            
+LISTEN 0      4096               *:10901            *:*                                             
+LISTEN 0      4096               *:10900            *:*                                             
+LISTEN 0      5              [::1]:5900          [::]:*    users:(("Xvnc",pid=291,fd=10))           
+LISTEN 0      511            [::1]:8079          [::]:*                                             
+## recorded pids
+  PID  PPID     ELAPSED STAT COMMAND
+ 9581  9577       00:05 Ssl  /home/user/wb-patched/target/debug/workbuddy-shift serve --port 57931 --no-open
+  PID  PPID     ELAPSED STAT COMMAND
+ 9600  9577       00:01 Ss   /home/user/wb-item5/fake/usr/bin/workbuddy 3600
+  PID  PPID     ELAPSED STAT COMMAND
+ 9601  9577       00:01 Ss   /home/user/wb-item5/fake/usr/bin/workbuddy-ai 3600
+  PID  PPID     ELAPSED STAT COMMAND
+ 9602  9577       00:01 Ss   /home/user/wb-item5/fake/alt/path/workbuddy 3600
+  PID  PPID     ELAPSED STAT COMMAND
+PID 9603 GONE
+## pgrep workbuddy
+9573 /bin/bash -c bash /home/user/wb-item5/scripts/post-service.sh /home/user/wb-patched/target/debug/workbuddy-shift 57931 post 2>&1 | tail -80 __cc_rc=$?; pwd > '/tmp/cc_bash_pwd_3800578906.txt' 2>/dev/null; exit $__cc_rc
+9574 bash /home/user/wb-item5/scripts/post-service.sh /home/user/wb-patched/target/debug/workbuddy-shift 57931 post
+9577 bash /home/user/wb-item5/scripts/post-service.sh /home/user/wb-patched/target/debug/workbuddy-shift 57931 post
+9581 /home/user/wb-patched/target/debug/workbuddy-shift serve --port 57931 --no-open
+9600 /home/user/wb-item5/fake/usr/bin/workbuddy 3600
+9601 /home/user/wb-item5/fake/usr/bin/workbuddy-ai 3600
+9602 /home/user/wb-item5/fake/alt/path/workbuddy 3600
+## pgrep codebuddy-code
+(none)

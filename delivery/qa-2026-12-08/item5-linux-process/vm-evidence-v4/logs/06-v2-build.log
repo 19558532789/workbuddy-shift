@@ -1,0 +1,9 @@
+=== v2 patched build 2026-12-08T04:34:48+08:00 commit=2619901f25cb17122d01a4129e0fba0a638949e9
+   Compiling wb-shift-core v0.9.0 (/home/user/wb-patched/crates/wb-shift-core)
+   Compiling wb-shift-server v0.9.0 (/home/user/wb-patched/crates/wb-shift-server)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 34.77s
+
+real	0m34.873s
+user	0m21.640s
+sys	0m2.430s
+EXIT=0

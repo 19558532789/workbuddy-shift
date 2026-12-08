@@ -1,0 +1,181 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.62s
+     Running unittests src/lib.rs (target/debug/build/wb-shift-core/a754df699d54e434/out/wb_shift_core-a754df699d54e434)
+
+running 4 tests
+test modules::session_groups::tests::repair_session_links_is_a_noop_on_an_already_clean_store ... ok
+test modules::session_groups::tests::repair_session_links_missing_store_is_a_noop ... ok
+test modules::session_groups::tests::repair_session_links_refuses_structural_damage_without_touching_file ... ok
+test modules::session_groups::tests::repair_session_links_drops_dangling_pairs_and_persists ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 2243 filtered out; finished in 0.11s
+
+     Running tests/cli_auth_sync_e2e.rs (target/debug/build/wb-shift-core/21a02e61f0fbcffa/out/cli_auth_sync_e2e-21a02e61f0fbcffa)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/encrypted_export_sandbox.rs (target/debug/build/wb-shift-core/ac0dd319bf03808d/out/encrypted_export_sandbox-ac0dd319bf03808d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/token_stats_sandbox.rs (target/debug/build/wb-shift-core/a76446c37620d56a/out/token_stats_sandbox-a76446c37620d56a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.04s
+     Running unittests src/lib.rs (target/debug/build/wb-shift-core/a754df699d54e434/out/wb_shift_core-a754df699d54e434)
+
+running 80 tests
+test modules::token_stats::tests::ai_source_is_empty_and_error_free_when_roots_are_missing ... ok
+test modules::token_stats::tests::bounded_source_excludes_records_before_cutoff ... ok
+test modules::token_stats::tests::broken_index_file_degrades_to_file_attribution ... ok
+test modules::token_stats::tests::cache_read_accepts_nested_provider_details ... ok
+test modules::token_stats::tests::cache_write_uses_explicit_aliases_but_never_cache_miss ... ok
+test modules::token_stats::tests::cache_capacity_rejects_new_dirs_at_limit ... ok
+test modules::token_stats::tests::chained_copies_split_three_accounts ... ok
+test modules::token_stats::tests::cli_source_only_has_the_unassigned_account ... ok
+test modules::token_stats::tests::codebuddy_source_attributes_history_segments_in_library_namespace ... ok
+test modules::token_stats::tests::codebuddy_source_attributes_records_by_conversation_uid ... ok
+test modules::token_stats::tests::codebuddy_source_without_uid_index_keeps_unassigned_bucket ... ok
+test modules::token_stats::tests::clearing_removes_only_deleted_rows ... ok
+test modules::token_stats::tests::codebuddy_uid_index_fails_open_on_unreadable_db_file ... ok
+test modules::token_stats::tests::codebuddy_uid_index_reads_conversations_table ... ok
+test modules::token_stats::tests::concurrent_same_key_scans_once ... ok
+test modules::token_stats::tests::copied_jsonl_replay_is_attributed_to_the_first_file_account ... ok
+test modules::token_stats::tests::cross_variant_history_is_counted_once_and_keeps_its_origin ... ok
+test modules::token_stats::tests::decode_genie_workspace_recovers_unix_project_path ... ok
+test modules::token_stats::tests::deleted_session_is_merged_as_historical_once ... ok
+test modules::token_stats::tests::deleted_source_copy_still_attributes_history ... ok
+test modules::token_stats::tests::different_homes_do_not_share_results ... ok
+test modules::token_stats::tests::different_roots_do_not_share_cache ... ok
+test modules::token_stats::tests::different_windows_are_not_merged ... ok
+test modules::token_stats::tests::directory_without_mtime_is_not_cached ... ok
+test modules::token_stats::tests::disabled_flag_scans_real_dir_every_time ... ok
+test modules::token_stats::tests::disabling_keep_deleted_stops_new_markers_only ... ok
+test modules::token_stats::tests::empty_sources_return_empty_accounts ... ok
+test modules::token_stats::tests::env_flag_parsing ... ok
+test modules::token_stats::tests::codebuddy_uid_index_fails_open_on_missing_table_and_lock ... ok
+test modules::token_stats::tests::file_cache_includes_newly_created_files ... ok
+test modules::token_stats::tests::file_cache_invalidates_when_mtime_changes ... ok
+test modules::token_stats::tests::file_cache_picks_up_appended_records ... ok
+test modules::token_stats::tests::file_cache_reuses_parse_result_when_fingerprint_is_unchanged ... ok
+test modules::token_stats::tests::file_cache_stops_growing_at_its_caps ... ok
+test modules::token_stats::tests::files_older_than_the_window_are_not_read ... ok
+test modules::token_stats::tests::finish_drops_dead_entries_when_the_root_exists ... ok
+test modules::token_stats::tests::finish_keeps_entries_of_namespaces_whose_root_is_missing ... ok
+test modules::token_stats::tests::expired_window_rescans ... ok
+test modules::token_stats::tests::freshly_modified_directory_is_not_cached ... ok
+test modules::token_stats::tests::four_concurrent_callers_scan_once ... ok
+test modules::token_stats::tests::global_summary_equals_the_sum_of_accounts ... ok
+test modules::token_stats::tests::ide_client_source_only_counts_its_own_client_directory ... ok
+test modules::token_stats::tests::ide_copy_history_follows_the_origin_segment ... ok
+test modules::token_stats::tests::ide_source_merges_copied_session_history_as_a_union ... ok
+test modules::token_stats::tests::ide_source_reads_request_usage_and_skips_message_bodies ... ok
+test modules::token_stats::tests::ide_sources_share_one_fingerprint_set ... ok
+test modules::token_stats::tests::jsonl_root_candidates_differ_by_variant ... ok
+test modules::token_stats::tests::live_session_is_never_double_counted_from_history ... ok
+test modules::token_stats::tests::missing_data_root_never_marks_sessions_deleted ... ok
+test modules::token_stats::tests::missing_entry_falls_back_to_the_file_uid ... ok
+test modules::token_stats::tests::multi_root_source_deduplicates_across_roots ... ok
+test modules::token_stats::tests::newer_source_mtime_still_attributes_history_to_the_source ... ok
+test modules::token_stats::tests::newly_created_file_after_cache_is_discovered ... ok
+test modules::token_stats::tests::one_index_serves_every_source_in_a_round ... ok
+test modules::token_stats::tests::parse_errors_still_allow_marking_other_missing_sessions ... ok
+test modules::token_stats::tests::request_detail_backfills_file_title_after_usage ... ok
+test modules::token_stats::tests::request_detail_deduplicates_copied_session_history ... ok
+test modules::token_stats::tests::request_detail_key_only_present_for_detail_sources ... ok
+test modules::token_stats::tests::request_detail_rows_share_the_total_formula_and_sort_newest_first ... ok
+test modules::token_stats::tests::request_detail_skips_records_without_timestamp ... ok
+test modules::token_stats::tests::request_detail_thinking_falls_back_to_reasoning_tokens_and_defaults_to_zero ... ok
+test modules::token_stats::tests::request_detail_thinking_over_output_saturates_reply_to_zero ... ok
+test modules::token_stats::tests::request_detail_thinking_prefers_completion_thinking_tokens ... ok
+test modules::token_stats::tests::request_detail_window_keeps_only_the_newest_rows ... ok
+test modules::token_stats::tests::request_detail_window_stays_the_global_newest_after_any_arrival_order ... ok
+test modules::token_stats::tests::rescanning_the_same_session_never_double_counts ... ok
+test modules::token_stats::tests::reverse_sync_keeps_each_hop_with_its_owner ... ok
+test modules::token_stats::tests::second_scan_without_changes_hits_cache_zero_read_dirs ... ok
+test modules::token_stats::tests::session_titles_are_file_scoped_and_independent_from_usage_cutoff ... ok
+test modules::token_stats::tests::session_uid_index_reads_workbuddy_db ... ok
+test modules::token_stats::tests::source_deduplicates_copied_session_history ... ok
+test modules::token_stats::tests::source_excludes_subagents_and_counts_each_record_once ... ok
+test modules::token_stats::tests::get_statistics_returns_six_isolated_sources ... ok
+test modules::token_stats::tests::stats_roots_filter_keeps_only_existing_dirs_under_injected_home ... ok
+test modules::token_stats::tests::stats_roots_include_cli_and_cn_project_roots ... ok
+test modules::token_stats::tests::stats_roots_stay_under_injected_home ... ok
+test modules::token_stats::tests::statistics_attribute_codebuddy_library_without_touching_workbuddy ... ok
+test modules::token_stats::tests::unmapped_session_lands_in_the_unassigned_bucket ... ok
+test modules::token_stats::tests::usage_priority_aliases_and_raw_cache_write ... ok
+test modules::token_stats::tests::unlisted_days_share_the_all_window_entry ... ok
+
+test result: ok. 80 passed; 0 failed; 0 ignored; 0 measured; 2167 filtered out; finished in 1.91s
+
+     Running tests/cli_auth_sync_e2e.rs (target/debug/build/wb-shift-core/21a02e61f0fbcffa/out/cli_auth_sync_e2e-21a02e61f0fbcffa)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/encrypted_export_sandbox.rs (target/debug/build/wb-shift-core/ac0dd319bf03808d/out/encrypted_export_sandbox-ac0dd319bf03808d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/token_stats_sandbox.rs (target/debug/build/wb-shift-core/a76446c37620d56a/out/token_stats_sandbox-a76446c37620d56a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.08s
+     Running unittests src/lib.rs (target/debug/build/wb-shift-core/a754df699d54e434/out/wb_shift_core-a754df699d54e434)
+
+running 21 tests
+test modules::usage_origin::tests::attribute_returns_none_when_it_cannot_decide ... ok
+test modules::usage_origin::tests::backfill_chains_operation_log ... ok
+test modules::usage_origin::tests::backfill_marks_heuristic_entries ... ok
+test modules::usage_origin::tests::backfill_skips_unwritten_operations ... ok
+test modules::usage_origin::tests::backfill_without_data_marks_done ... ok
+test modules::usage_origin::tests::entries_over_limit_drop_the_oldest ... ok
+test modules::usage_origin::tests::gc_drops_only_dead_entries ... ok
+test modules::usage_origin::tests::gc_scoped_drops_dead_entries_of_scanned_namespaces ... ok
+test modules::usage_origin::tests::gc_scoped_keeps_namespaces_whose_source_root_is_missing ... ok
+test modules::usage_origin::tests::gc_scoped_keeps_unknown_namespaces_on_the_old_rule ... ok
+test modules::usage_origin::tests::inherit_chains_through_three_accounts ... ok
+test modules::usage_origin::tests::missing_or_broken_file_degrades_to_empty_index ... ok
+test modules::usage_origin::tests::namespace_mapping_is_single_sourced ... ok
+test modules::usage_origin::tests::namespace_of_key_matches_whole_prefix_segments ... ok
+test modules::usage_origin::tests::repeated_inherit_replaces_target_segments ... ok
+test modules::usage_origin::tests::reverse_sync_keeps_original_history_with_its_account ... ok
+test modules::usage_origin::tests::saved_file_matches_the_frozen_contract ... ok
+test modules::usage_origin::tests::segments_beyond_limit_collapse_and_mark_truncated ... ok
+test modules::usage_origin::tests::store_root_is_derived_from_backup_root ... ok
+test modules::vscode_session::tests::copy_records_usage_origin_under_the_backup_store_root ... ok
+test modules::session::tests::sync_records_usage_origin_for_the_target ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 2226 filtered out; finished in 0.09s
+
+     Running tests/cli_auth_sync_e2e.rs (target/debug/build/wb-shift-core/21a02e61f0fbcffa/out/cli_auth_sync_e2e-21a02e61f0fbcffa)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/encrypted_export_sandbox.rs (target/debug/build/wb-shift-core/ac0dd319bf03808d/out/encrypted_export_sandbox-ac0dd319bf03808d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/token_stats_sandbox.rs (target/debug/build/wb-shift-core/a76446c37620d56a/out/token_stats_sandbox-a76446c37620d56a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+EXIT=0

@@ -1,0 +1,10 @@
+## idle control 2026-12-08T03:27:19+08:00 pid=4271
+--- t0 ---
+LISTEN 0      128        127.0.0.1:57922      0.0.0.0:*    users:(("workbuddy-shift",pid=4271,fd=7))
+  PID  PPID STAT COMMAND
+ 4271  4269 Ssl  /home/user/wb-linux-check/target/debug/workbuddy-shift serve --port 57922 --no-open
+--- t+20s ---
+LISTEN 0      128        127.0.0.1:57922      0.0.0.0:*    users:(("workbuddy-shift",pid=4271,fd=7))
+  PID  PPID STAT COMMAND
+ 4271  4269 Ssl  /home/user/wb-linux-check/target/debug/workbuddy-shift serve --port 57922 --no-open
+accounts http=200

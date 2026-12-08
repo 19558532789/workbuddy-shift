@@ -1,0 +1,117 @@
+=== linux_proc tests 2026-12-08T05:07:27+08:00
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.76s
+     Running unittests src/lib.rs (target/debug/build/wb-shift-core/a754df699d54e434/out/wb_shift_core-a754df699d54e434)
+
+running 24 tests
+test modules::codebuddy_cli::linux_proc::tests::ide_and_self_and_cn_are_excluded ... ok
+test modules::codebuddy_cli::linux_proc::tests::bash_script_body_mentioning_package_does_not_match ... ok
+test modules::codebuddy_cli::linux_proc::tests::real_script_path_matches_cli ... ok
+test modules::codebuddy_cli::linux_proc::tests::refusal_message_has_stable_prefix ... ok
+test modules::codebuddy_cli::linux_proc::tests::no_targets_is_clear_not_refused ... ok
+test modules::codebuddy_cli::linux_proc::tests::target_matching_host_stem_flagged_as_host ... ok
+test modules::codebuddy_cli::linux_proc::tests::target_outside_ancestor_chain_is_not_refused ... ok
+test modules::codebuddy_cli::linux_proc::tests::target_that_is_direct_parent_is_refused ... ok
+test modules::process::linux_proc::linux_proc_close::tests::close_counts_only_actually_terminated_targets ... ok
+test modules::process::linux_proc::linux_proc_close::tests::pid_reuse_after_signal_skips_second_signal ... ok
+test modules::process::linux_proc::linux_proc_close::tests::recheck_probe_failure_propagates_with_signal_error ... ok
+test modules::process::linux_proc::linux_proc_close::tests::signal_err_then_recheck_gone_is_ok ... ok
+test modules::process::linux_proc::linux_proc_close::tests::signal_err_then_recheck_still_target_is_err ... ok
+test modules::process::linux_proc::tests::ancestor_chain_is_excluded ... ok
+test modules::process::linux_proc::tests::cn_and_ai_are_isolated_by_exact_exe_name ... ok
+test modules::process::linux_proc::tests::exe_unreadable_with_matching_argv0_is_unknown ... ok
+test modules::process::linux_proc::tests::exe_unreadable_with_unrelated_argv0_is_other ... ok
+test modules::process::linux_proc::tests::known_manual_path_matches_target ... ok
+test modules::process::linux_proc::tests::npm_launcher_node_process_is_interpreter ... ok
+test modules::process::linux_proc::tests::pid_reuse_is_not_still_target ... ok
+test modules::process::linux_proc::tests::self_image_name_and_crashpad_are_excluded ... ok
+test modules::process::linux_proc::tests::self_process_is_excluded ... ok
+test modules::process::linux_proc::tests::shell_wrapper_and_unrelated_matches_are_excluded ... ok
+test modules::process::linux_proc::linux_proc_close::tests::unknown_candidate_blocks_all_signals ... ok
+
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 2248 filtered out; finished in 1.08s
+
+     Running tests/cli_auth_sync_e2e.rs (target/debug/build/wb-shift-core/21a02e61f0fbcffa/out/cli_auth_sync_e2e-21a02e61f0fbcffa)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/encrypted_export_sandbox.rs (target/debug/build/wb-shift-core/ac0dd319bf03808d/out/encrypted_export_sandbox-ac0dd319bf03808d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/token_stats_sandbox.rs (target/debug/build/wb-shift-core/a76446c37620d56a/out/token_stats_sandbox-a76446c37620d56a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+EXIT=0
+=== codebuddy_cli tests
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.90s
+     Running unittests src/lib.rs (target/debug/build/wb-shift-core/a754df699d54e434/out/wb_shift_core-a754df699d54e434)
+
+running 39 tests
+test modules::codebuddy_cli::linux_proc::tests::ide_and_self_and_cn_are_excluded ... ok
+test modules::codebuddy_cli::linux_proc::tests::bash_script_body_mentioning_package_does_not_match ... ok
+test modules::codebuddy_cli::linux_proc::tests::real_script_path_matches_cli ... ok
+test modules::codebuddy_cli::linux_proc::tests::no_targets_is_clear_not_refused ... ok
+test modules::codebuddy_cli::linux_proc::tests::refusal_message_has_stable_prefix ... ok
+test modules::codebuddy_cli::linux_proc::tests::target_matching_host_stem_flagged_as_host ... ok
+test modules::codebuddy_cli::linux_proc::tests::target_outside_ancestor_chain_is_not_refused ... ok
+test modules::codebuddy_cli::linux_proc::tests::target_that_is_direct_parent_is_refused ... ok
+test modules::codebuddy_cli::tests::apply_cli_region_env_replaces_portal_root_base_url_with_openai_v2 ... ok
+test modules::codebuddy_cli::tests::codebuddy_cli_process_args_match_package_and_skip_ide ... ok
+test modules::codebuddy_cli::tests::empty_accounts_have_no_active_account ... ok
+test modules::codebuddy_cli::tests::apply_cli_region_env_writes_internal_for_cn_and_public_for_ai ... ok
+test modules::codebuddy_cli::tests::extracts_node_path_without_accepting_shell_noise ... ok
+test modules::codebuddy_cli::tests::fresh_heartbeat_marks_the_session_alive_and_stale_one_does_not ... ok
+test modules::codebuddy_cli::tests::helper_validation_errors_never_include_stdout_or_token ... ok
+test modules::codebuddy_cli::tests::invalid_settings_file_is_not_overwritten_or_leaked ... ok
+test modules::codebuddy_cli::tests::legacy_index_wraps_without_panicking ... ok
+test modules::codebuddy_cli::tests::legacy_windows_helper_requires_migration_even_when_logic_supports_ids ... ok
+test modules::codebuddy_cli::tests::manual_session_files_count_and_other_names_are_ignored ... ok
+test modules::codebuddy_cli::tests::missing_sessions_dir_is_not_an_error ... ok
+test modules::codebuddy_cli::tests::recognizes_legacy_windows_path_and_direct_cjs_path ... ok
+test modules::codebuddy_cli::tests::refusal_writes_no_state_and_propagates_message ... ok
+test modules::codebuddy_cli::tests::resolves_account_by_id_or_uid_and_returns_canonical_id ... ok
+test modules::codebuddy_cli::tests::restores_previous_file_after_failed_validation ... ok
+test modules::codebuddy_cli::tests::sessions_dir_is_the_single_join_point_under_codebuddy_home ... ok
+test modules::codebuddy_cli::tests::settings_account_token_rejects_empty_bearer_value ... ok
+test modules::codebuddy_cli::tests::settings_env_file_update_roundtrips_and_preserves_existing_fields ... ok
+test modules::codebuddy_cli::tests::settings_env_token_preserves_helper_and_other_env_values ... ok
+test modules::codebuddy_cli::tests::settings_env_token_rejects_non_object_env ... ok
+test modules::codebuddy_cli::tests::state_is_written_only_after_the_cli_is_closed ... ok
+test modules::codebuddy_cli::tests::state_prefers_account_id_over_legacy_index ... ok
+test modules::codebuddy_cli::tests::state_write_failure_reports_the_already_closed_cli ... ok
+test modules::codebuddy_cli::tests::sync_cli_runtime_cache_rewrites_endpoint_and_drops_internal_env_for_ai ... ok
+test modules::codebuddy_cli::tests::unreadable_sessions_dir_is_reported_as_no_session ... ok
+test modules::codebuddy_cli::tests::windows_current_account_is_derived_from_persisted_token ... ok
+test modules::codebuddy_cli::tests::windows_paths_compare_case_and_separator_insensitively ... ok
+test modules::codebuddy_cli::tests::windows_shell_metacharacters_also_require_a_safe_short_path ... ok
+test modules::codebuddy_cli::tests::windows_space_path_requires_a_space_free_short_path ... ok
+test modules::codebuddy_cli::tests::helper_selects_active_account_and_fails_without_selected_token ... ok
+
+test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 2233 filtered out; finished in 0.23s
+
+     Running tests/cli_auth_sync_e2e.rs (target/debug/build/wb-shift-core/21a02e61f0fbcffa/out/cli_auth_sync_e2e-21a02e61f0fbcffa)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/encrypted_export_sandbox.rs (target/debug/build/wb-shift-core/ac0dd319bf03808d/out/encrypted_export_sandbox-ac0dd319bf03808d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/token_stats_sandbox.rs (target/debug/build/wb-shift-core/a76446c37620d56a/out/token_stats_sandbox-a76446c37620d56a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+EXIT=0

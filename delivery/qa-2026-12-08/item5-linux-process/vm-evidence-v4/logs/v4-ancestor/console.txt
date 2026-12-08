@@ -1,0 +1,24 @@
+## v4 ancestor check 2026-12-08T06:27:24+08:00 bin=/home/user/wb-v4/target/debug/workbuddy-shift
+ancestor node pid=29000
+### child result
+EXIT=5 SIGNAL=null
+STDOUT:
+{"dryRun":false,"message":"拒绝关闭 CodeBuddy CLI：目标进程 PID 29000 是 WorkBuddy Shift 的祖先进程，关闭它会把 WorkBuddy Shift 一起结束。本次未关闭 CLI、未改动任何账号状态；请从独立终端重新启动后再切号。","ok":false,"previous":{"id":"acc-cn-b","name":"sandbox fixture B"},"processSnapshot":{"count":1,"heartbeatCount":1,"matchesHeartbeat":true,"pids":[29000],"processes":[{"identity":"node","pid":29000}],"selfTree":"refused"},"refused":"self-tree","schemaVersion":1,"target":{"id":"acc-cn-b","name":"sandbox fixture B"}}
+
+STDERR:
+[switch] 正在切换到 acc-cn-b …
+
+### parent evidence
+-- parent-before.txt
+pid=29000
+ppid=28990
+mode=ancestor
+argv=/opt/fnm/node-versions/v22.23.4/installation/bin/node /home/user/wb-item5/fakecli/@tencent-ai/codebuddy-code/index.js ancestor
+before=1796682444317
+-- parent-after.txt
+pid=29000
+reason=child-exited
+after=1796682444423
+-- parent-signal.txt ABSENT
+ANCESTOR 29000 ALIVE (zero signal)
+### hash diff (expect empty: zero writes)

@@ -1,0 +1,11 @@
+
+running 1 test
+BENCH_SCALE 13k MODE measure ROOT D:\wb-shift-qa\2026-12-08\item4\fixtures\13k
+ROUND 0 usage_ms=1997 background_ms=0 scan_ms=966 sessions_ms=0
+ROUND 1 usage_ms=1109 background_ms=0 scan_ms=1248 sessions_ms=0
+ROUND 2 usage_ms=1110 background_ms=0 scan_ms=1261 sessions_ms=0
+BENCH_JSON {"backgroundMs":0,"bytes":6693888,"clientBytes":6693888,"clientFiles":13074,"dirs":101,"files":13074,"protectedPending":false,"root":"D:\\wb-shift-qa\\2026-12-08\\item4\\fixtures\\13k","scale":"13k","scanMs":966,"scanTimings":{"catalogMs":1239,"probeMs":21,"sessionsMs":0,"totalMs":1260,"trashMs":0},"sessionCount":0,"sessionsMs":0,"usageMs":1109}
+test modules::storage::tests::scan_bench::storage_scan_scale_bench ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2249 filtered out; finished in 7.72s
+

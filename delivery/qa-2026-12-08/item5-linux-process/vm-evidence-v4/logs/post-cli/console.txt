@@ -1,0 +1,35 @@
+## post-cli 2026-12-08T04:41:16+08:00 bin=/home/user/wb-patched/target/debug/workbuddy-shift
+### A dry-run
+EXIT=0
+{"alreadyCurrent":false,"current":{"id":"acc-cn-a","name":"sandbox fixture A"},"dryRun":true,"liveSessions":[],"ok":true,"processSnapshot":{"count":0,"heartbeatCount":0,"matchesHeartbeat":true,"pids":[],"processes":[],"selfTree":"refused"},"reason":null,"running":false,"schemaVersion":1,"target":{"id":"acc-cn-b","name":"sandbox fixture B"},"willClose":0,"wouldRefuse":false}
+
+### B live session refuse (expect exit 3)
+fake cli pid=9971
+EXIT=3
+{"dryRun":false,"liveSessions":[{"pid":9971,"startedAt":1796676077715}],"message":"有 1 个 CodeBuddy CLI 会话在运行；等任务结束后再切，或加 --force（当前会话会中断且不自动重开）","ok":false,"previous":{"id":"acc-cn-a","name":"sandbox fixture A"},"processSnapshot":{"count":1,"heartbeatCount":1,"matchesHeartbeat":true,"pids":[9971],"processes":[{"identity":"node","pid":9971}],"selfTree":"refused"},"refused":"live-session","schemaVersion":1,"target":{"id":"acc-cn-b","name":"sandbox fixture B"},"willClose":1}
+
+fake cli 9971 ALIVE (not killed)
+### C safe-target force
+EXIT=4
+{"error":"未检测到 CodeBuddy CLI apiKeyHelper；请先在 ~/.codebuddy/settings.json 配置轮换 helper","ok":false,"schemaVersion":1}
+
+fake cli 9971 ALIVE
+### state.json
+cat: /home/user/wb-item5/home/.codebuddy-rotate/state.json: No such file or directory
+
+### D ancestor rejection
+ancestor fake cli pid=10070
+### child result
+EXIT=4 SIGNAL=null
+STDOUT:
+{"error":"未检测到 CodeBuddy CLI apiKeyHelper；请先在 ~/.codebuddy/settings.json 配置轮换 helper","ok":false,"schemaVersion":1}
+
+STDERR:
+[switch] 正在切换到 acc-cn-b …
+[cli] 未检测到 CodeBuddy CLI apiKeyHelper；请先在 ~/.codebuddy/settings.json 配置轮换 helper
+
+ANCESTOR 10070 ALIVE (zero signal)
+### D file hash diff
+### state.json after D
+cat: /home/user/wb-item5/home/.codebuddy-rotate/state.json: No such file or directory
+

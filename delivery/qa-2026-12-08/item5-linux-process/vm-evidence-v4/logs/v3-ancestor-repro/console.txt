@@ -1,0 +1,28 @@
+## repro 2026-12-08T05:10:05+08:00 bin=/home/user/wb-patched/target/debug/workbuddy-shift
+fake cli pid=14837
+### ps tree before
+    1     0 dumb-init       /usr/local/bin/dumb-init -c -- /bin/bash -c ulimit -n ${BYTEFAAS_FUNC_ULIMIT:-20480} && exec runtime-agent /opt/bytefaas/run.sh
+   29    12 gem.sh          /bin/bash /opt/gem/gem.sh
+  722   705 bash            /bin/bash
+12693     1 node            node /home/user/wb-item5/fake-launcher/bin/workbuddy-shift.js 3600
+12701 12693 workbuddy-shift /home/user/wb-item5/fake-launcher/bin/workbuddy-shift-linux-x64 3600
+14829    34 bash            /bin/bash -c bash /home/user/wb-item5/scripts/repro-ancestor-refusal.sh /home/user/wb-patched/target/debug/workbuddy-shift v3 2>&1 | tail -40 __cc_rc=$?; pwd > '/tmp/cc_bash_pwd_1857870250.txt' 2>/dev/null; exit $__cc_rc
+14830 14829 bash            bash /home/user/wb-item5/scripts/repro-ancestor-refusal.sh /home/user/wb-patched/target/debug/workbuddy-shift v3
+14833 14830 bash            bash /home/user/wb-item5/scripts/repro-ancestor-refusal.sh /home/user/wb-patched/target/debug/workbuddy-shift v3
+14837 14833 node            node /home/user/wb-item5/fakecli/@tencent-ai/codebuddy-code/index.js standalone
+### force run
+EXIT=0
+{"alreadyCurrent":true,"cliClosed":true,"closed":1,"dryRun":false,"message":"CodeBuddy CLI 默认账号已更新，并关闭正在运行的 CodeBuddy CLI（1 个进程）。请重新打开 CLI 后再发会话","ok":true,"previous":{"id":"acc-cn-b","name":"sandbox fixture B"},"regionChanged":false,"schemaVersion":1,"target":{"id":"acc-cn-b","name":"sandbox fixture B"}}
+
+### stderr
+[switch] 正在切换到 acc-cn-b …
+fake cli 14837 DEAD
+### hash diff
+4c4
+< f0124bbac3caa3f952febf8a7dfadb1ee41e9a5ba5a1b2e5b0d1043021e06e92  /home/user/wb-item5/home/.codebuddy-rotate/state.json
+---
+> 3587b66f63d562ec0215215850be43b3f26eaa0b6c5141fda184624395ff2960  /home/user/wb-item5/home/.codebuddy-rotate/state.json
+10c10
+< 25071a0de11afa3be998a90c5aba5e12722b5fd1e323a94ab24f77bb3c942032  /home/user/wb-item5/home/.workbuddy-shift/accounts.json
+---
+> 7382255b2d9f75fdfde6657b3d90823f3c37253e2d37544004be7de6548d5b38  /home/user/wb-item5/home/.workbuddy-shift/accounts.json

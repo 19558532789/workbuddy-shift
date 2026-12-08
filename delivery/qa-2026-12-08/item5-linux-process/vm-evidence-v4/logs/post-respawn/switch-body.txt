@@ -1,0 +1,1 @@
+{"account":"sandbox fixture B","backup":null,"ok":true,"settingsSync":{"reason":"缺少源账号或目标账号 uid","status":"skipped"},"variant":"cn"}

@@ -1,0 +1,6 @@
+# 改前真实家目录快照（隔离基线）
+# 记录时间见文件 mtime；判断服务/CLI 是否误写真实目录
+ABSENT /home/user/.workbuddy-shift
+ABSENT /home/user/.codebuddy
+ABSENT /home/user/.codebuddy-rotate
+ABSENT /home/user/.local/share/CodeBuddyExtension

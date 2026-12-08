@@ -1,0 +1,22 @@
+## repro 2026-12-08T04:43:53+08:00 bin=/home/user/wb-patched/target/debug/workbuddy-shift
+fake cli pid=10474
+### ps tree before
+    1     0 dumb-init       /usr/local/bin/dumb-init -c -- /bin/bash -c ulimit -n ${BYTEFAAS_FUNC_ULIMIT:-20480} && exec runtime-agent /opt/bytefaas/run.sh
+   29    12 gem.sh          /bin/bash /opt/gem/gem.sh
+  722   705 bash            /bin/bash
+10371     1 bash            bash /home/user/wb-item5/respawn-loop.sh /home/user/wb-patched/target/debug/workbuddy-shift 57934 /home/user/wb-item5/logs/post-respawn
+10374 10371 workbuddy-shift /home/user/wb-patched/target/debug/workbuddy-shift serve --port 57934 --no-open
+10466    34 bash            /bin/bash -c bash /home/user/wb-item5/scripts/repro-ancestor-refusal.sh /home/user/wb-patched/target/debug/workbuddy-shift post 2>&1 | tail -50 __cc_rc=$?; pwd > '/tmp/cc_bash_pwd_3424518357.txt' 2>/dev/null; exit $__cc_rc
+10467 10466 bash            bash /home/user/wb-item5/scripts/repro-ancestor-refusal.sh /home/user/wb-patched/target/debug/workbuddy-shift post
+10470 10467 bash            bash /home/user/wb-item5/scripts/repro-ancestor-refusal.sh /home/user/wb-patched/target/debug/workbuddy-shift post
+10474 10470 node            node /home/user/wb-item5/fakecli/@tencent-ai/codebuddy-code/index.js standalone
+### force run
+EXIT=5
+{"dryRun":false,"message":"拒绝关闭 CodeBuddy CLI：目标进程 PID 10467 是 WorkBuddy Shift 的祖先进程，关闭它会把 WorkBuddy Shift 一起结束。本次未关闭 CLI、未改动任何账号状态；请从独立终端重新启动后再切号。","ok":false,"previous":{"id":"acc-cn-a","name":"sandbox fixture A"},"processSnapshot":{"count":1,"heartbeatCount":1,"matchesHeartbeat":true,"pids":[10474],"processes":[{"identity":"node","pid":10474}],"selfTree":"refused"},"refused":"self-tree","schemaVersion":1,"target":{"id":"acc-cn-b","name":"sandbox fixture B"}}
+
+### stderr
+[switch] 正在切换到 acc-cn-b …
+fake cli 10474 ALIVE (not killed)
+### hash diff
+5a6
+> bfb800d0af90c022d726f6f503c4ad8d2d25da273bfc23c287d656e64a8e111f  /home/user/wb-item5/home/.npmrc

@@ -1,0 +1,99 @@
+{
+  "account": {
+    "accountType": "",
+    "areaInfoComplete": false,
+    "deployStatus": {
+      "detailMsg": "",
+      "statusCode": 0,
+      "statusMsg": ""
+    },
+    "idp": "",
+    "isAdmin": false,
+    "isCreator": false,
+    "isCurrentOneIdEnterprise": false,
+    "isCurrentOneIdPersonal": false,
+    "isFirstLogin": false,
+    "lastLogin": true,
+    "nickname": "synthetic-cn-b",
+    "oneidAccountId": "",
+    "phoneNumber": "",
+    "pluginEnabled": true,
+    "sso": {
+      "domain": "",
+      "domainModifiedTimes": 0
+    },
+    "type": "personal",
+    "uid": "100002",
+    "uin": ""
+  },
+  "accounts": [
+    {
+      "accountType": "",
+      "areaInfoComplete": false,
+      "deployStatus": {
+        "detailMsg": "",
+        "statusCode": 0,
+        "statusMsg": ""
+      },
+      "idp": "",
+      "isAdmin": false,
+      "isCreator": false,
+      "isCurrentOneIdEnterprise": false,
+      "isCurrentOneIdPersonal": false,
+      "isFirstLogin": false,
+      "lastLogin": true,
+      "nickname": "synthetic-cn-b",
+      "oneidAccountId": "",
+      "phoneNumber": "",
+      "pluginEnabled": true,
+      "sso": {
+        "domain": "",
+        "domainModifiedTimes": 0
+      },
+      "type": "personal",
+      "uid": "100002",
+      "uin": ""
+    }
+  ],
+  "allAccounts": [
+    {
+      "accountType": "",
+      "areaInfoComplete": false,
+      "deployStatus": {
+        "detailMsg": "",
+        "statusCode": 0,
+        "statusMsg": ""
+      },
+      "idp": "",
+      "isAdmin": false,
+      "isCreator": false,
+      "isCurrentOneIdEnterprise": false,
+      "isCurrentOneIdPersonal": false,
+      "isFirstLogin": false,
+      "lastLogin": true,
+      "nickname": "synthetic-cn-b",
+      "oneidAccountId": "",
+      "phoneNumber": "",
+      "pluginEnabled": true,
+      "sso": {
+        "domain": "",
+        "domainModifiedTimes": 0
+      },
+      "type": "personal",
+      "uid": "100002",
+      "uin": ""
+    }
+  ],
+  "auth": {
+    "accessToken": "fake-token-cn-b",
+    "domain": "cn.example.com",
+    "expiresIn": 0,
+    "lastRefreshTime": 0,
+    "notBeforePolicy": 0,
+    "refreshExpiresIn": 0,
+    "refreshToken": "fake-refresh-cn-b",
+    "scope": "openid profile offline_access email",
+    "sessionState": "",
+    "tokenType": "Bearer"
+  }
+}

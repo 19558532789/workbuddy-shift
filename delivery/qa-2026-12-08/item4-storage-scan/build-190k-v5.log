@@ -1,0 +1,9 @@
+
+running 1 test
+BENCH_SCALE 190k MODE build ROOT D:\wb-shift-qa\2026-12-08\item4\fixtures\190k
+test modules::storage::tests::scan_bench::storage_scan_scale_bench has been running for over 60 seconds
+BUILD_OK files=190001 dirs=14910 bytes=6327190208 elapsed_ms=63130
+test modules::storage::tests::scan_bench::storage_scan_scale_bench ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2284 filtered out; finished in 95.03s
+

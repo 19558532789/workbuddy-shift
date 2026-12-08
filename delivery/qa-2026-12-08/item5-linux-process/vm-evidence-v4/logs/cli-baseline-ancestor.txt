@@ -1,0 +1,46 @@
+## ancestor baseline 2026-12-08T03:28:33+08:00 bin=/home/user/wb-linux-check/target/debug/workbuddy-shift
+fake-cli pid=4347
+--- tree before child exits ---
+  PID  PPID STAT COMMAND
+ 4347  4344 Ssl  node /home/user/wb-item5/fakecli/@tencent-ai/codebuddy-code/index.js ancestor /home/user/wb-linux-check/target/debug/workbuddy-shift acc-cn-b
+4335 /bin/bash -c find /home/user/wb-item5/home/.codebuddy /home/user/wb-item5/home/.codebuddy-rotate -type f -exec sha256sum {} \; | sort -k2 > /home/user/wb-item5/logs/cli-baseline-ancestor-before.sha256 cat > /home/user/wb-item5/ancestor-baseline.sh <<'EOF' #!/bin/bash source /home/user/wb-item5/env.sh BIN=/home/user/wb-linux-check/target/debug/workbuddy-shift DIR=/home/user/wb-item5/fakecli rm -f "$DIR"/pid.txt "$DIR"/mode.txt "$DIR"/child-result.txt "$DIR"/standalone-exited.txt OUT=/home/user/wb-item5/logs/cli-baseline-ancestor.txt {   echo "## ancestor baseline $(date -Iseconds) bin=$BIN"   setsid node "$DIR/@tencent-ai/codebuddy-code/index.js" ancestor "$BIN" acc-cn-b < /dev/null > "$DIR/node-stdout.log" 2> "$DIR/node-stderr.log" &   sleep 2   if [ -f "$DIR/pid.txt" ]; then P=$(cat "$DIR/pid.txt"); else P="?"; fi   echo "fake-cli pid=$P"   echo "--- tree before child exits ---"   ps -o pid,ppid,stat,args -p "$P" 2>/dev/null || echo "PARENT GONE ALREADY"   pgrep -af "codebuddy-code/index.js" || true   echo "--- wait up to 20s for child result / parent death ---"   for i in $(seq 1 20); do     [ -f "$DIR/child-result.txt" ] && break     kill -0 "$P" 2>/dev/null || { echo "parent died at t+${i}s"; break; }     sleep 1   done   echo "--- after ---"   ps -o pid,ppid,stat,args -p "$P" 2>/dev/null || echo "PARENT ($P) DEAD"   echo "--- child-result.txt ---"   cat "$DIR/child-result.txt" 2>/dev/null || echo "(no child-result.txt: parent was killed before it could record)"   echo "--- node stderr ---"; cat "$DIR/node-stderr.log" 2>/dev/null   echo "--- shift binary still running? ---"   pgrep -af "target/debug/workbuddy-shift" || echo "no shift binary alive"   echo "--- state.json ---"; cat /home/user/wb-item5/home/.codebuddy-rotate/state.json 2>/dev/null || echo "(state.json absent)" } >> "$OUT" 2>&1 EOF chmod +x /home/user/wb-item5/ancestor-baseline.sh bash /home/user/wb-item5/ancestor-baseline.sh sleep 2; cat /home/user/wb-item5/logs/cli-baseline-ancestor.txt __cc_rc=$?; pwd > '/tmp/cc_bash_pwd_745178796.txt' 2>/dev/null; exit $__cc_rc
+4347 node /home/user/wb-item5/fakecli/@tencent-ai/codebuddy-code/index.js ancestor /home/user/wb-linux-check/target/debug/workbuddy-shift acc-cn-b
+--- wait up to 20s for child result / parent death ---
+--- after ---
+  PID  PPID STAT COMMAND
+ 4347  4344 Ssl  node /home/user/wb-item5/fakecli/@tencent-ai/codebuddy-code/index.js ancestor /home/user/wb-linux-check/target/debug/workbuddy-shift acc-cn-b
+--- child-result.txt ---
+EXIT=0
+{"alreadyCurrent":false,"cliClosed":false,"closed":0,"dryRun":false,"message":"CodeBuddy CLI 默认账号已更新。未发现正在运行的 CodeBuddy CLI，新开会话即可","ok":true,"previous":{"id":"acc-cn-a","name":"sandbox fixture A"},"regionChanged":false,"schemaVersion":1,"target":{"id":"acc-cn-b","name":"sandbox fixture B"}}
+--- node stderr ---
+--- shift binary still running? ---
+4271 /home/user/wb-linux-check/target/debug/workbuddy-shift serve --port 57922 --no-open
+4335 /bin/bash -c find /home/user/wb-item5/home/.codebuddy /home/user/wb-item5/home/.codebuddy-rotate -type f -exec sha256sum {} \; | sort -k2 > /home/user/wb-item5/logs/cli-baseline-ancestor-before.sha256 cat > /home/user/wb-item5/ancestor-baseline.sh <<'EOF' #!/bin/bash source /home/user/wb-item5/env.sh BIN=/home/user/wb-linux-check/target/debug/workbuddy-shift DIR=/home/user/wb-item5/fakecli rm -f "$DIR"/pid.txt "$DIR"/mode.txt "$DIR"/child-result.txt "$DIR"/standalone-exited.txt OUT=/home/user/wb-item5/logs/cli-baseline-ancestor.txt {   echo "## ancestor baseline $(date -Iseconds) bin=$BIN"   setsid node "$DIR/@tencent-ai/codebuddy-code/index.js" ancestor "$BIN" acc-cn-b < /dev/null > "$DIR/node-stdout.log" 2> "$DIR/node-stderr.log" &   sleep 2   if [ -f "$DIR/pid.txt" ]; then P=$(cat "$DIR/pid.txt"); else P="?"; fi   echo "fake-cli pid=$P"   echo "--- tree before child exits ---"   ps -o pid,ppid,stat,args -p "$P" 2>/dev/null || echo "PARENT GONE ALREADY"   pgrep -af "codebuddy-code/index.js" || true   echo "--- wait up to 20s for child result / parent death ---"   for i in $(seq 1 20); do     [ -f "$DIR/child-result.txt" ] && break     kill -0 "$P" 2>/dev/null || { echo "parent died at t+${i}s"; break; }     sleep 1   done   echo "--- after ---"   ps -o pid,ppid,stat,args -p "$P" 2>/dev/null || echo "PARENT ($P) DEAD"   echo "--- child-result.txt ---"   cat "$DIR/child-result.txt" 2>/dev/null || echo "(no child-result.txt: parent was killed before it could record)"   echo "--- node stderr ---"; cat "$DIR/node-stderr.log" 2>/dev/null   echo "--- shift binary still running? ---"   pgrep -af "target/debug/workbuddy-shift" || echo "no shift binary alive"   echo "--- state.json ---"; cat /home/user/wb-item5/home/.codebuddy-rotate/state.json 2>/dev/null || echo "(state.json absent)" } >> "$OUT" 2>&1 EOF chmod +x /home/user/wb-item5/ancestor-baseline.sh bash /home/user/wb-item5/ancestor-baseline.sh sleep 2; cat /home/user/wb-item5/logs/cli-baseline-ancestor.txt __cc_rc=$?; pwd > '/tmp/cc_bash_pwd_745178796.txt' 2>/dev/null; exit $__cc_rc
+4347 node /home/user/wb-item5/fakecli/@tencent-ai/codebuddy-code/index.js ancestor /home/user/wb-linux-check/target/debug/workbuddy-shift acc-cn-b
+--- state.json ---
+{
+  "active": 1,
+  "activeAccountId": "acc-cn-b",
+  "updatedAt": 1796671713737
+}## ancestor baseline (fixture v2) 2026-12-08T03:28:56+08:00 bin=/home/user/wb-linux-check/target/debug/workbuddy-shift
+fake-cli pid=4406
+--- tree t+2s ---
+  PID  PPID STAT COMMAND
+PARENT GONE ALREADY
+--- wait up to 20s ---
+parent died at t+1s
+--- after ---
+  PID  PPID STAT COMMAND
+PARENT (4406) DEAD
+--- child-result.txt ---
+(no child-result.txt: parent killed before recording)
+--- node stderr ---
+--- shift binary alive? ---
+4271 /home/user/wb-linux-check/target/debug/workbuddy-shift serve --port 57922 --no-open
+4399 /bin/bash -c ps -p 4347 -o pid,args 2>/dev/null || echo "4347 gone" cat > /home/user/wb-item5/home/.codebuddy-rotate/state.json <<'EOF' {   "active": 0,   "activeAccountId": "acc-cn-a",   "updatedAt": 1796671000000 } EOF cat > /home/user/wb-item5/ancestor-baseline.sh <<'EOF' #!/bin/bash source /home/user/wb-item5/env.sh export SHIFT_BIN=/home/user/wb-linux-check/target/debug/workbuddy-shift export SHIFT_TARGET=acc-cn-b DIR=/home/user/wb-item5/fakecli rm -f "$DIR"/pid.txt "$DIR"/mode.txt "$DIR"/child-result.txt "$DIR"/standalone-exited.txt OUT=/home/user/wb-item5/logs/cli-baseline-ancestor.txt {   echo "## ancestor baseline (fixture v2) $(date -Iseconds) bin=$SHIFT_BIN"   setsid node "$DIR/@tencent-ai/codebuddy-code/index.js" ancestor < /dev/null > "$DIR/node-stdout.log" 2> "$DIR/node-stderr.log" &   sleep 2   if [ -f "$DIR/pid.txt" ]; then P=$(cat "$DIR/pid.txt"); else P="?"; fi   echo "fake-cli pid=$P"   echo "--- tree t+2s ---"   ps -o pid,ppid,stat,args -p "$P" 2>/dev/null || echo "PARENT GONE ALREADY"   echo "--- wait up to 20s ---"   for i in $(seq 1 20); do     [ -f "$DIR/child-result.txt" ] && break     kill -0 "$P" 2>/dev/null || { echo "parent died at t+${i}s"; break; }     sleep 1   done   echo "--- after ---"   ps -o pid,ppid,stat,args -p "$P" 2>/dev/null || echo "PARENT ($P) DEAD"   echo "--- child-result.txt ---"   cat "$DIR/child-result.txt" 2>/dev/null || echo "(no child-result.txt: parent killed before recording)"   echo "--- node stderr ---"; cat "$DIR/node-stderr.log" 2>/dev/null   echo "--- shift binary alive? ---"   pgrep -af "target/debug/workbuddy-shift" || echo "no shift binary"   echo "--- state.json ---"; cat /home/user/wb-item5/home/.codebuddy-rotate/state.json 2>/dev/null } >> "$OUT" 2>&1 EOF bash /home/user/wb-item5/ancestor-baseline.sh; sleep 2; cat /home/user/wb-item5/logs/cli-baseline-ancestor.txt __cc_rc=$?; pwd > '/tmp/cc_bash_pwd_3822418225.txt' 2>/dev/null; exit $__cc_rc
+--- state.json ---
+{
+  "active": 1,
+  "activeAccountId": "acc-cn-b",
+  "updatedAt": 1796671736736
+}

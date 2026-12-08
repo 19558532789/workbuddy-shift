@@ -1,0 +1,10 @@
+# real home snap [pre-service] 2026-12-08T05:21:40+08:00 HOME=/home/user/wb-item5/home-v3-leak
+(ABSENT)
+# real home snap [after-service] 2026-12-08T05:21:43+08:00 HOME=/home/user/wb-item5/home-v3-leak
+(ABSENT)
+# real home snap [after-helper] 2026-12-08T05:21:43+08:00 HOME=/home/user/wb-item5/home-v3-leak
+(ABSENT)
+# real home snap [after-dryrun] 2026-12-08T05:21:43+08:00 HOME=/home/user/wb-item5/home-v3-leak
+(ABSENT)
+# real home snap [after-force] 2026-12-08T05:21:46+08:00 HOME=/home/user/wb-item5/home-v3-leak
+(ABSENT)

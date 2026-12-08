@@ -1,0 +1,23 @@
+## v4 sibling guard 2026-12-08T06:27:49+08:00 bin=/home/user/wb-v4/target/debug/workbuddy-shift
+sibling target pid=29155
+### process tree before
+29147    34 bash            /bin/bash -c cp /home/user/wb-item5/logs/v4-sibling/console.txt /home/user/wb-item5/logs/v4-sibling/console.run1-leftover.txt && bash /home/user/wb-item5/scripts/v4-sibling-guard.sh /home/user/wb-v4/target/debug/workbuddy-shift v4 __cc_rc=$?; pwd > '/tmp/cc_bash_pwd_912098215.txt' 2>/dev/null; exit $__cc_rc
+29149 29147 bash            bash /home/user/wb-item5/scripts/v4-sibling-guard.sh /home/user/wb-v4/target/debug/workbuddy-shift v4
+29151 29149 bash            bash /home/user/wb-item5/scripts/v4-sibling-guard.sh /home/user/wb-v4/target/debug/workbuddy-shift v4
+29155 29151 node            node /home/user/wb-item5/fakecli/@tencent-ai/codebuddy-code/index.js sibling
+### force run (bash parent, sibling target)
+EXIT=0
+{"alreadyCurrent":true,"cliClosed":true,"closed":1,"dryRun":false,"message":"CodeBuddy CLI 默认账号已更新，并关闭正在运行的 CodeBuddy CLI（1 个进程）。请重新打开 CLI 后再发会话","ok":true,"previous":{"id":"acc-cn-b","name":"sandbox fixture B"},"regionChanged":false,"schemaVersion":1,"target":{"id":"acc-cn-b","name":"sandbox fixture B"}}
+
+### stderr
+[switch] 正在切换到 acc-cn-b …
+sibling 29155 KILLED
+### hash diff
+4c4
+< d85e31c7dad60a730783bfa70fa3485486cebd1dcb751eed77032c92cbb40a99  /home/user/wb-item5/home/.codebuddy-rotate/state.json
+---
+> 1041fdf877276109979ab082b3e565ce230fcdfc4460bfed6beb303657d828dc  /home/user/wb-item5/home/.codebuddy-rotate/state.json
+9c9
+< 758920fab157e78bf4ab18c423d5d5a86f9de60fbac90158c786a7e708243ee0  /home/user/wb-item5/home/.workbuddy-shift/accounts.json
+---
+> 8586a2826907c5d32525985e122a5f8750ead1c42a49a581711c94cd7155b9d2  /home/user/wb-item5/home/.workbuddy-shift/accounts.json

@@ -1,0 +1,24 @@
+## post-respawn 2026-12-08T06:27:57+08:00 bin=/home/user/wb-v4/target/debug/workbuddy-shift port=57954
+## systemctl --user: Failed to connect to bus: No such file or directory
+loop pid=29245 service pid=29248
+  PID  PPID     ELAPSED COMMAND
+29248 29245       00:05 /home/user/wb-v4/target/debug/workbuddy-shift serve --port 57954 --no-open
+LISTEN 0      128        127.0.0.1:57954      0.0.0.0:*    users:(("workbuddy-shift",pid=29248,fd=7))
+### trigger switch restart:true
+### after switch: recorded pid=29248
+  PID  PPID     ELAPSED STAT COMMAND
+29248 29245       00:11 Ssl  /home/user/wb-v4/target/debug/workbuddy-shift serve --port 57954 --no-open
+LISTEN 0      128        127.0.0.1:57954      0.0.0.0:*    users:(("workbuddy-shift",pid=29248,fd=7))
+### respawn log
+2026-12-08T06:27:57+08:00 respawned pid=29248
+### switch curl
+switch curl_exit=0 http=200
+### service stderr tail
+[switch] progress: 开始切换账号…
+[switch] progress: 正在关闭 WorkBuddy…
+[switch] progress: 正在同步界面设置…
+[switch] progress: 正在写入认证文件…
+[auth] write_account: existing is_object=true allAccounts_len=0
+[auth] write_account: merged allAccounts len=1
+[switch] progress: 正在启动 WorkBuddy…
+[switch] progress: 切换完成

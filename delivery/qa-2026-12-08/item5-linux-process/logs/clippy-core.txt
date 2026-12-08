@@ -1,0 +1,2 @@
+    Checking wb-shift-core v0.9.0 (D:\workbuddy-shift\crates\wb-shift-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 48.98s

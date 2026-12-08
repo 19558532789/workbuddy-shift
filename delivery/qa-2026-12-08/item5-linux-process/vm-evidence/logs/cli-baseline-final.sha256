@@ -1,0 +1,20 @@
+# snap-files 2026-12-08T03:34:57+08:00 WB_SHIFT_HOME=/home/user/wb-item5/home
+a1aaebe5d6728c1dd534652f6c066659c0890fe1d764c39bef4f4cd135534c8b  /home/user/wb-item5/home/.codebuddy/local_storage/entry_3bab4ce61838088127d444e4cc042d6d.info
+ba435eeba5f795abfa1b763a01f682ae26d65d7bbe3d6c71a33b91637a45a411  /home/user/wb-item5/home/.codebuddy/local_storage/entry_933d5543e80177622c17a73869c0fad7.info
+cc45350cb9c3ad97b01e6a6a49e4a86723323d4300b54edce63eb5adac82c9ec  /home/user/wb-item5/home/.codebuddy-rotate/helper.cjs
+91106c138ca60400a1237dd49694f8b11be5acd662a89e98964f6baa2729efbb  /home/user/wb-item5/home/.codebuddy-rotate/state.json
+578473a8a6e24cc5dff6b4068f023ff9d65b62314d70f9d87c7d366345e5ab0a  /home/user/wb-item5/home/.codebuddy/sessions/4676.json
+17e75ad9f54ec17591bf37196637c1c806d8b52412569455b39acd05c4948800  /home/user/wb-item5/home/.codebuddy/settings.json
+bfb800d0af90c022d726f6f503c4ad8d2d25da273bfc23c287d656e64a8e111f  /home/user/wb-item5/home/.npmrc
+583b36fc4173be03471b8f2836913ede18709dc85bf957ac0fc734d52a07c3db  /home/user/wb-item5/home/.workbuddy-shift/accounts.json
+1006ebe5c0ebd2a03a285221d3c4420b74e184334723b38ea3785b38cb22581b  /home/user/wb-item5/home/.workbuddy-shift/credential-events.jsonl
+1dee6c95724c5d93ded2d777037e270eacf546b8d8774714e827f03452bbd768  /home/user/wb-item5/home/.workbuddy-shift/error.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /home/user/wb-item5/home/.workbuddy-shift/hook-backups/codebuddy.settings.json.absent
+ef689c64e4cac13d747894d470eea7289c84553700d3353b7e2d331cb97407ad  /home/user/wb-item5/home/.workbuddy-shift/hook.sh
+a6c804383355c72c68d266662d2e1cc183262faceb6f9aa7e84aab711551f550  /home/user/wb-item5/home/.workbuddy-shift/keepalive-state.json
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /home/user/wb-item5/home/.workbuddy-shift/locks/credentials.lock
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /home/user/wb-item5/home/.workbuddy-shift/locks/error-log.lock
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /home/user/wb-item5/home/.workbuddy-shift/locks/keepalive.lock
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /home/user/wb-item5/home/.workbuddy-shift/locks/refresh-audit.lock
+306178af72bf9d1452124e1346f98a3695a892566ba8de190b1af8c25b77b5f8  /home/user/wb-item5/home/.workbuddy-shift/rate_limit_state.json
+5624bada39d1d4302bb90ca024ba7587342e05a8b39fae3aaac0ce7422b760e0  /home/user/wb-item5/home/.workbuddy-shift/refresh-audit.jsonl

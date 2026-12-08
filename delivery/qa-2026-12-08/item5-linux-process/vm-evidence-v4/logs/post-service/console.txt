@@ -1,0 +1,41 @@
+## post-service 2026-12-08T04:38:16+08:00 bin=/home/user/wb-patched/target/debug/workbuddy-shift port=57931
+### commit
+2619901f25cb17122d01a4129e0fba0a638949e9
+### service pid=9581
+  PID  PPID     ELAPSED STAT COMMAND
+ 9581  9577       00:03 Ssl  /home/user/wb-patched/target/debug/workbuddy-shift serve --port 57931 --no-open
+LISTEN 0      128        127.0.0.1:57931      0.0.0.0:*    users:(("workbuddy-shift",pid=9581,fd=7))
+{"authMode":"api-key-helper","configured":true,"helperPresent":true,"helperSupportsAccountIds":true,"message":"CodeBuddy CLI 认证配置已更新；当前运行会话不会切换，请由 ACP 重新加载会话或重启 CLI 后生效","ok":true,"verified":true}
+helper HTTP=200
+### fixture pids: cn=9600 ai=9601 alt=9602 launcher=9603
+  PID  PPID     ELAPSED COMMAND
+ 9600  9577       00:01 /home/user/wb-item5/fake/usr/bin/workbuddy 3600
+ 9601  9577       00:01 /home/user/wb-item5/fake/usr/bin/workbuddy-ai 3600
+ 9602  9577       00:01 /home/user/wb-item5/fake/alt/path/workbuddy 3600
+### rotate status
+{"activeAccountId":"acc-cn-a","activeAccountName":"sandbox fixture A","cliConfigured":true,"config":{"active_guard_minutes":30,"check_interval_minutes":5,"cooldown_minutes":120,"enabled":false,"min_gap_hours":24,"min_remaining_credits":0,"min_urgency_hours":72},"lastCheckAt":null,"lastSwitchAt":null}
+HTTP=200
+### rotate run (expect disabled)
+{"status":"disabled"}
+HTTP=200
+### after switch
+  PID  PPID     ELAPSED STAT COMMAND
+ 9581  9577       00:09 Ssl  /home/user/wb-patched/target/debug/workbuddy-shift serve --port 57931 --no-open
+LISTEN 0      128        127.0.0.1:57931      0.0.0.0:*    users:(("workbuddy-shift",pid=9581,fd=7))
+fake-cn 9600 DEAD
+fake-ai 9601 ALIVE
+fake-alt 9602 ALIVE
+launcher 9603 DEAD
+### switch curl
+switch curl_exit=0 http=400 time=0.070880
+### switch body
+{"error":"kill -15 PID 9600 失败: kill: (15): No such process","ok":false}### service stderr tail
+[switch] progress: 开始切换账号…
+[switch] progress: 正在关闭 WorkBuddy…
+### file hash diff (header excluded)
+4a5
+> bfb800d0af90c022d726f6f503c4ad8d2d25da273bfc23c287d656e64a8e111f  /home/user/wb-item5/home/.npmrc
+7c8
+< a9034dbfee8b1e3a6e2eb13cf45867015177fd49717d676e272431c7e552703c  /home/user/wb-item5/home/.workbuddy-shift/error.log
+---
+> f9a7d11484501ead4c0c2318dac911f771fa7e13e8ac7e6fe2332d1ef5ff18f4  /home/user/wb-item5/home/.workbuddy-shift/error.log

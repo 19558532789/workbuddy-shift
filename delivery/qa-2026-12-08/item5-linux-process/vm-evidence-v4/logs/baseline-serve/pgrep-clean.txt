@@ -1,0 +1,5 @@
+### pgrep -af workbuddy (Cn pattern)
+4174 /home/user/wb-linux-check/target/debug/workbuddy-shift serve --port 57921 --no-open
+4195 /bin/bash -c cat > /home/user/wb-item5/logs/baseline-serve/list-pgrep.sh <<'EOF' #!/bin/bash echo "### pgrep -af workbuddy (Cn pattern)" pgrep -af workbuddy echo "### pgrep -af workbuddy-ai (Ai pattern)" pgrep -af workbuddy-ai EOF chmod +x /home/user/wb-item5/logs/baseline-serve/list-pgrep.sh bash /home/user/wb-item5/logs/baseline-serve/list-pgrep.sh | tee /home/user/wb-item5/logs/baseline-serve/pgrep-clean.txt __cc_rc=$?; pwd > '/tmp/cc_bash_pwd_1469305684.txt' 2>/dev/null; exit $__cc_rc
+### pgrep -af workbuddy-ai (Ai pattern)
+4195 /bin/bash -c cat > /home/user/wb-item5/logs/baseline-serve/list-pgrep.sh <<'EOF' #!/bin/bash echo "### pgrep -af workbuddy (Cn pattern)" pgrep -af workbuddy echo "### pgrep -af workbuddy-ai (Ai pattern)" pgrep -af workbuddy-ai EOF chmod +x /home/user/wb-item5/logs/baseline-serve/list-pgrep.sh bash /home/user/wb-item5/logs/baseline-serve/list-pgrep.sh | tee /home/user/wb-item5/logs/baseline-serve/pgrep-clean.txt __cc_rc=$?; pwd > '/tmp/cc_bash_pwd_1469305684.txt' 2>/dev/null; exit $__cc_rc

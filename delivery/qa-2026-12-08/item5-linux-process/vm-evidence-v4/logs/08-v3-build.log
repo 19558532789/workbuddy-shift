@@ -1,0 +1,9 @@
+=== v3 server build 2026-12-08T05:05:47+08:00
+   Compiling wb-shift-core v0.9.0 (/home/user/wb-patched/crates/wb-shift-core)
+   Compiling wb-shift-server v0.9.0 (/home/user/wb-patched/crates/wb-shift-server)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 26.98s
+
+real	0m27.080s
+user	0m10.489s
+sys	0m1.823s
+EXIT=0

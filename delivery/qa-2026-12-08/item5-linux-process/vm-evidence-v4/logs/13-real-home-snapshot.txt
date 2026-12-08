@@ -1,0 +1,17 @@
+# real home snapshot 2026-12-08T05:17:43+08:00 (fresh shell, HOME=/home/user)
+## /home/user/.workbuddy-shift
+total 60
+drwxr-xr-x  3 user user  4096 Dec  8 05:16 .
+drwxr-xr-x 20 user user  4096 Dec  8 05:09 ..
+-rw-r--r--  1 user user   287 Dec  8 05:09 error.log
+drwxr-xr-x  2 user user  4096 Dec  8 05:09 locks
+-rw-r--r--  1 user user 40960 Dec  8 05:09 token_history.db
+-rw-r--r--  1 user user    55 Dec  8 05:09 usage-origins.json
+857ac511be65377159b0ed6c74fcb9c77d6476cdc874a807fc7ed815187a820d  /home/user/.workbuddy-shift/error.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /home/user/.workbuddy-shift/locks/error-log.lock
+d02d9fea0a2b4ada67af4568098b2ccda1764f725e66006419feebcb3d0de919  /home/user/.workbuddy-shift/token_history.db
+345b54611832f534577fe5334b58f034a332614b27de492dad1936729307acf8  /home/user/.workbuddy-shift/usage-origins.json
+## /home/user/.codebuddy
+ls: cannot access '/home/user/.codebuddy': No such file or directory
+## /home/user/.codebuddy-rotate
+ls: cannot access '/home/user/.codebuddy-rotate': No such file or directory

@@ -1,0 +1,15 @@
+# leaked artifacts after cargo test repro 2026-12-08T05:25:46+08:00
+2026-12-08 05:23:31.3538780000  /home/user/.workbuddy-shift/credit_usage_snapshots.json
+2026-12-08 05:24:57.4867137230  /home/user/.workbuddy-shift/locks/error-log.lock
+2026-12-08 05:24:57.4916160000  /home/user/.workbuddy-shift/error.log
+2026-12-08 05:24:59.6330570000  /home/user/.workbuddy-shift/usage-origins.json
+2026-12-08 05:24:59.7163830000  /home/user/.workbuddy-shift/token_history.db
+120da6ff0066f3b18b73476fbd16092579e66d9411a387dbec917611f3b1dbc6  /home/user/.workbuddy-shift/credit_usage_snapshots.json
+94fc8eecc97ffc1e18c9907288715ca731f96b11c5aefd390320668bccc7894b  /home/user/.workbuddy-shift/error.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /home/user/.workbuddy-shift/locks/error-log.lock
+d02d9fea0a2b4ada67af4568098b2ccda1764f725e66006419feebcb3d0de919  /home/user/.workbuddy-shift/token_history.db
+072a76300d64fd64d667bfb6f74d7abcb3d4b4a16103d840b50e83d98710d362  /home/user/.workbuddy-shift/usage-origins.json
+=== error.log ===
+{"appVersion":"0.9.0","detail":"同步记录内容不一致：账号 u1 在同一组内出现多条有效成员记录；可到 设置 → 诊断与修复 → 修复同步记录 尝试修复","kind":"backend","message":"清理后同步关联记录失败","os":"linux","ts":1796678697483}
+=== origins ===
+{"version":1,"entries":{},"backfilledAt":1796678699630}

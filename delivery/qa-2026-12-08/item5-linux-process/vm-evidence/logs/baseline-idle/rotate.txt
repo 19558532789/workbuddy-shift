@@ -1,0 +1,6 @@
+## baseline rotate status 2026-12-08T03:29:18+08:00
+{"activeAccountId":"acc-cn-b","activeAccountName":"sandbox fixture B","cliConfigured":true,"config":{"active_guard_minutes":30,"check_interval_minutes":5,"cooldown_minutes":120,"enabled":false,"min_gap_hours":24,"min_remaining_credits":0,"min_urgency_hours":72},"lastCheckAt":null,"lastSwitchAt":null}
+HTTP=200
+## baseline rotate run (disabled expected)
+{"status":"disabled"}
+HTTP=200

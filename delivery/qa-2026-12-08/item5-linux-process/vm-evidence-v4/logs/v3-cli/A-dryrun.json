@@ -1,0 +1,1 @@
+{"alreadyCurrent":false,"current":{"id":"acc-cn-a","name":"sandbox fixture A"},"dryRun":true,"liveSessions":[],"ok":true,"processSnapshot":{"count":0,"heartbeatCount":0,"matchesHeartbeat":true,"pids":[],"processes":[],"selfTree":"clear"},"reason":null,"running":false,"schemaVersion":1,"target":{"id":"acc-cn-b","name":"sandbox fixture B"},"willClose":0,"wouldRefuse":false}

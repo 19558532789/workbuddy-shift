@@ -1,0 +1,5 @@
+=== pristine v3 rebuild 2026-12-08T05:15:02+08:00
+   Compiling wb-shift-core v0.9.0 (/home/user/wb-patched/crates/wb-shift-core)
+   Compiling wb-shift-server v0.9.0 (/home/user/wb-patched/crates/wb-shift-server)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 25.72s
+EXIT=0

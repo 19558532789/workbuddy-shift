@@ -1,0 +1,5 @@
+# v3 patch integrity 2026-12-08T05:17:57+08:00
+-rw-r--r-- 1 user user 86743 Dec  8 05:05 /home/user/wb-item5/item5-v3.patch
+2eb5520a256b8bf5e022763c3fc39d79  /home/user/wb-item5/item5-v3.patch
+bytes=86743
+13

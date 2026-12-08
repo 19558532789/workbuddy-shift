@@ -1,0 +1,88 @@
+   Compiling wb-shift-server v0.9.0 (D:\workbuddy-shift\crates\wb-shift-server)
+   Compiling wb-shift-core v0.9.0 (D:\workbuddy-shift\crates\wb-shift-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 14s
+     Running unittests src\main.rs (target\debug\deps\workbuddy_shift-639df1eefaad28a7.exe)
+
+running 79 tests
+test api::handlers::daily_activity::tests::dto_accepts_empty_body_and_ignores_extra_fields ... ok
+test api::state::tests::running_cache_keeps_two_variant_slots ... ok
+test api::state::tests::progress_is_recorded_and_survives_guard_drop ... ok
+test api::state::tests::running_cache_ttl_is_fifteen_seconds ... ok
+test api::state::tests::switch_state_only_allows_one_begin ... ok
+test api::state::tests::switch_run_guard_clears_flag_when_task_panics ... ok
+test api::tests::credential_save_request_defaults_to_no_probe ... ok
+test api::tests::display_patch_keeps_tri_state_semantics ... ok
+test api::tests::allowed_hosts_default_to_empty ... ok
+test api::tests::allowed_hosts_ignore_wildcards ... ok
+test api::tests::allowed_hosts_parsing_normalizes_entries ... ok
+test api::tests::prune_dto_requires_an_explicit_dry_run ... ok
+test api::tests::origin_policy_switches_on_extra_hosts ... ok
+test api::tests::oauth_start_request_keeps_old_body_compatible ... ok
+test api::tests::origin_guard_accepts_https_only_when_opted_in ... ok
+test api::tests::origin_guard_rejects_cross_site_browser_requests ... ok
+test api::tests::batch_delete_dto_takes_camel_case_group_ids ... ok
+test api::handlers::accounts::tests::import_encrypted_rejects_short_password_with_readable_error ... ok
+test api::tests::credential_save_rejects_unknown_variant_with_400 ... ok
+test api::tests::host_guard_accepts_extra_hosts_without_losing_loopback ... ok
+test api::handlers::accounts::tests::export_encrypted_requires_password_at_the_boundary ... ok
+test api::tests::host_guard_accepts_only_loopback_hosts ... ok
+test api::handlers::accounts::tests::import_encrypted_validates_password_before_touching_the_file ... ok
+test api::tests::query_param_decodes_escaped_values ... ok
+test api::handlers::daily_activity::tests::run_rejects_empty_body_with_400 ... ok
+test api::tests::prune_without_dry_run_is_rejected_at_the_boundary ... ok
+test api::handlers::accounts::tests::export_encrypted_rejects_unknown_fields ... ok
+test api::handlers::daily_activity::tests::run_rejects_untyped_body_at_the_boundary ... ok
+test api::tests::switch_dto_defaults_match_legacy_behavior ... ok
+test api::tests::switch_dto_accepts_webui_payload ... ok
+test api::handlers::accounts::tests::encrypted_routes_require_both_fields_at_the_boundary ... ok
+test api::tests::variant_request_defaults_to_cn ... ok
+test api::tests::variant_query_defaults_to_cn ... ok
+test api::tests::submitted_config_unwraps_webui_envelope ... ok
+test api::tests::web_checkin_status_preserves_exclusion_without_inventing_today_status ... ok
+test api::tests::web_checkin_status_preserves_failure_state ... ok
+test api::tests::web_checkin_status_row_carries_variant ... ok
+test api::tests::static_handler_sets_nosniff ... ok
+test api::tests::router_allows_loopback_requests_without_or_same_origin ... ok
+test cli::tests::limits_by_account_tolerates_missing_payload ... ok
+test cli::tests::account_entry_never_leaks_secrets ... ok
+test cli::tests::limits_by_account_drops_fields_and_keeps_empty_pool ... ok
+test api::tests::web_checkin_status_keeps_account_identity ... ok
+test cli::tests::account_entry_matches_cli_current_by_id_or_uid ... ok
+test cli::tests::account_entry_name_falls_back_to_nickname ... ok
+test api::tests::switch_returns_conflict_while_task_is_running ... ok
+test api::tests::switch_rejects_missing_account_id_without_occupying_state ... ok
+test cli::tests::options_read_equals_form_and_global_options ... ok
+test cli::tests::account_entry_reports_refresh_failure_only_when_present ... ok
+test cli::tests::matches_account_accepts_id_and_uid_only ... ok
+test cli::tests::options_split_flags_values_and_positionals ... ok
+test cli::tests::parse_timeout_defaults_and_validates ... ok
+test listen::tests::is_loopback_only_for_loopback_addresses ... ok
+test api::tests::router_rejects_cross_site_origin ... ok
+test api::tests::router_spa_fallback_serves_html_for_frontend_routes ... ok
+test listen::tests::resolve_listen_accepts_ip_literals ... ok
+test listen::tests::resolve_listen_applies_cli_port_only ... ok
+test cli::tests::registry_stem_accepts_pid_and_manual_files_only ... ok
+test listen::tests::resolve_listen_fallback_keeps_cli_port ... ok
+test cli::tests::live_sessions_returns_plain_records ... ok
+test api::tests::batch_delete_with_no_ids_reports_an_empty_result ... ok
+test cli::tests::options_treat_unknown_value_option_as_flag ... ok
+test listen::tests::resolve_listen_defaults_to_loopback ... ok
+test listen::tests::resolve_listen_falls_back_on_invalid_values ... ok
+test listen::tests::resolve_listen_prefers_cli_port ... ok
+test listen::tests::resolve_listen_warns_on_explicitly_empty_value ... ok
+test listen::tests::open_target_replaces_unspecified_host ... ok
+test api::handlers::daily_activity::tests::run_with_empty_accounts_returns_empty_rows ... ok
+test tests::cli_variant_defaults_to_cn ... ok
+test tests::cli_variant_reads_space_and_equals_forms ... ok
+test api::tests::unknown_api_route_returns_404_not_spa_fallback ... ok
+test api::tests::spa_fallback_serves_html_content_type ... ok
+test api::tests::router_rejects_non_loopback_host ... ok
+test tests::subcommand_skips_global_options ... ok
+test tests::command_args_are_sliced_after_subcommand ... ok
+test tests::ai_subcommands_are_recognized_before_serve ... ok
+test api::tests::switch_rejects_wrong_field_types ... ok
+test api::tests::static_handler_never_serves_files_outside_embedded_assets ... ok
+test api::state::tests::switch_run_guard_keeps_running_after_request_future_is_dropped ... ok
+
+test result: ok. 79 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+

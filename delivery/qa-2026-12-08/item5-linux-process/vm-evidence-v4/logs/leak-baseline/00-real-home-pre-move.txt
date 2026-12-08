@@ -1,0 +1,12 @@
+# pre-move real home 2026-12-08T05:20:33+08:00
+857ac511be65377159b0ed6c74fcb9c77d6476cdc874a807fc7ed815187a820d  /home/user/.workbuddy-shift/error.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /home/user/.workbuddy-shift/locks/error-log.lock
+d02d9fea0a2b4ada67af4568098b2ccda1764f725e66006419feebcb3d0de919  /home/user/.workbuddy-shift/token_history.db
+345b54611832f534577fe5334b58f034a332614b27de492dad1936729307acf8  /home/user/.workbuddy-shift/usage-origins.json
+total 60
+drwxr-xr-x  3 user user  4096 2026-12-08 05:16:27.485333939 +0800 .
+drwxr-xr-x 20 user user  4096 2026-12-08 05:19:05.463326183 +0800 ..
+-rw-r--r--  1 user user   287 2026-12-08 05:09:44.246427000 +0800 error.log
+drwxr-xr-x  2 user user  4096 2026-12-08 05:09:44.242090244 +0800 locks
+-rw-r--r--  1 user user 40960 2026-12-08 05:09:46.487451000 +0800 token_history.db
+-rw-r--r--  1 user user    55 2026-12-08 05:09:46.387617000 +0800 usage-origins.json

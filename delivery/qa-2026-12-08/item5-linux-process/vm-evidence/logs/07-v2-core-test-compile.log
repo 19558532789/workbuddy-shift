@@ -1,0 +1,974 @@
+=== v2 core test compile 2026-12-08T04:36:30+08:00
+   Compiling wb-shift-core v0.9.0 (/home/user/wb-patched/crates/wb-shift-core)
+error[E0659]: `ancestor_chain` is ambiguous
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:106:20
+    |
+106 |         assert_eq!(ancestor_chain(5001, &snapshot), vec![4000, 400, 4]);
+    |                    ^^^^^^^^^^^^^^ ambiguous name
+    |
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `ancestor_chain` could refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:66:9
+    |
+ 66 |     use super::super::*;
+    |         ^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+note: `ancestor_chain` could also refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:72:9
+    |
+ 72 |     use super::self_guard::*;
+    |         ^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+
+error[E0659]: `ancestor_chain` is ambiguous
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:108:20
+    |
+108 |         assert_eq!(ancestor_chain(7777, &snapshot), Vec::<u32>::new());
+    |                    ^^^^^^^^^^^^^^ ambiguous name
+    |
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `ancestor_chain` could refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:66:9
+    |
+ 66 |     use super::super::*;
+    |         ^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+note: `ancestor_chain` could also refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:72:9
+    |
+ 72 |     use super::self_guard::*;
+    |         ^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+
+error[E0659]: `ancestor_chain` is ambiguous
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:110:20
+    |
+110 |         assert_eq!(ancestor_chain(6001, &[(6001, 0)]), Vec::<u32>::new());
+    |                    ^^^^^^^^^^^^^^ ambiguous name
+    |
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `ancestor_chain` could refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:66:9
+    |
+ 66 |     use super::super::*;
+    |         ^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+note: `ancestor_chain` could also refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:72:9
+    |
+ 72 |     use super::self_guard::*;
+    |         ^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+
+error[E0659]: `ancestor_chain` is ambiguous
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:112:20
+    |
+112 |         assert_eq!(ancestor_chain(6001, &[]), Vec::<u32>::new());
+    |                    ^^^^^^^^^^^^^^ ambiguous name
+    |
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `ancestor_chain` could refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:66:9
+    |
+ 66 |     use super::super::*;
+    |         ^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+note: `ancestor_chain` could also refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:72:9
+    |
+ 72 |     use super::self_guard::*;
+    |         ^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+
+error[E0659]: `ancestor_chain` is ambiguous
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:119:20
+    |
+119 |         assert_eq!(ancestor_chain(1234, &[(1234, 1234)]), Vec::<u32>::new());
+    |                    ^^^^^^^^^^^^^^ ambiguous name
+    |
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `ancestor_chain` could refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:66:9
+    |
+ 66 |     use super::super::*;
+    |         ^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+note: `ancestor_chain` could also refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:72:9
+    |
+ 72 |     use super::self_guard::*;
+    |         ^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+
+error[E0659]: `ancestor_chain` is ambiguous
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:121:13
+    |
+121 |             ancestor_chain(1234, &[(1234, 5678), (5678, 1234)]),
+    |             ^^^^^^^^^^^^^^ ambiguous name
+    |
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `ancestor_chain` could refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:66:9
+    |
+ 66 |     use super::super::*;
+    |         ^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+note: `ancestor_chain` could also refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:72:9
+    |
+ 72 |     use super::self_guard::*;
+    |         ^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+
+error[E0659]: `ancestor_chain` is ambiguous
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:125:20
+    |
+125 |         assert_eq!(ancestor_chain(10, &ring), vec![20, 30]);
+    |                    ^^^^^^^^^^^^^^ ambiguous name
+    |
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `ancestor_chain` could refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:66:9
+    |
+ 66 |     use super::super::*;
+    |         ^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+note: `ancestor_chain` could also refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:72:9
+    |
+ 72 |     use super::self_guard::*;
+    |         ^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+
+error[E0659]: `ancestor_chain` is ambiguous
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:126:20
+    |
+126 |         assert_eq!(ancestor_chain(20, &ring), vec![30, 10]);
+    |                    ^^^^^^^^^^^^^^ ambiguous name
+    |
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `ancestor_chain` could refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:66:9
+    |
+ 66 |     use super::super::*;
+    |         ^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+note: `ancestor_chain` could also refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:72:9
+    |
+ 72 |     use super::self_guard::*;
+    |         ^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+
+error[E0659]: `ancestor_chain` is ambiguous
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:133:21
+    |
+133 |         let chain = ancestor_chain(10_000, &deep);
+    |                     ^^^^^^^^^^^^^^ ambiguous name
+    |
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `ancestor_chain` could refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:66:9
+    |
+ 66 |     use super::super::*;
+    |         ^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+note: `ancestor_chain` could also refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:72:9
+    |
+ 72 |     use super::self_guard::*;
+    |         ^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+
+error[E0659]: `ancestor_chain` is ambiguous
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:506:20
+    |
+506 |         assert_eq!(ancestor_chain(5001, &[(5001, 999_999)]), vec![999_999]);
+    |                    ^^^^^^^^^^^^^^ ambiguous name
+    |
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `ancestor_chain` could refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:66:9
+    |
+ 66 |     use super::super::*;
+    |         ^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+note: `ancestor_chain` could also refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:72:9
+    |
+ 72 |     use super::self_guard::*;
+    |         ^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+
+error[E0659]: `ancestor_chain` is ambiguous
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:509:13
+    |
+509 |             ancestor_chain(5001, &[(5001, 4000), (4000, 888_888)]),
+    |             ^^^^^^^^^^^^^^ ambiguous name
+    |
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `ancestor_chain` could refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:66:9
+    |
+ 66 |     use super::super::*;
+    |         ^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+note: `ancestor_chain` could also refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:72:9
+    |
+ 72 |     use super::self_guard::*;
+    |         ^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+
+error[E0659]: `ancestor_chain` is ambiguous
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:514:13
+    |
+514 |             ancestor_chain(5001, &[(5001, 4000), (5001, 5000)]),
+    |             ^^^^^^^^^^^^^^ ambiguous name
+    |
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `ancestor_chain` could refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:66:9
+    |
+ 66 |     use super::super::*;
+    |         ^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+note: `ancestor_chain` could also refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:72:9
+    |
+ 72 |     use super::self_guard::*;
+    |         ^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+
+error[E0659]: `ancestor_chain` is ambiguous
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:524:21
+    |
+524 |         let chain = ancestor_chain(5001, &snapshot);
+    |                     ^^^^^^^^^^^^^^ ambiguous name
+    |
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `ancestor_chain` could refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:66:9
+    |
+ 66 |     use super::super::*;
+    |         ^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+note: `ancestor_chain` could also refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:72:9
+    |
+ 72 |     use super::self_guard::*;
+    |         ^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+
+error[E0659]: `ancestor_chain` is ambiguous
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:528:17
+    |
+528 |         assert!(ancestor_chain(4000, &snapshot).is_empty());
+    |                 ^^^^^^^^^^^^^^ ambiguous name
+    |
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `ancestor_chain` could refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:66:9
+    |
+ 66 |     use super::super::*;
+    |         ^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+note: `ancestor_chain` could also refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:72:9
+    |
+ 72 |     use super::self_guard::*;
+    |         ^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+
+error[E0659]: `ancestor_chain` is ambiguous
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:542:21
+    |
+542 |         let chain = ancestor_chain(1000, &ring);
+    |                     ^^^^^^^^^^^^^^ ambiguous name
+    |
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `ancestor_chain` could refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:66:9
+    |
+ 66 |     use super::super::*;
+    |         ^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+note: `ancestor_chain` could also refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:72:9
+    |
+ 72 |     use super::self_guard::*;
+    |         ^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+
+error[E0659]: `ancestor_chain` is ambiguous
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:551:13
+    |
+551 |             ancestor_chain(1234, &[(1234, 1235), (1235, 1236), (1236, 1235)]),
+    |             ^^^^^^^^^^^^^^ ambiguous name
+    |
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `ancestor_chain` could refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:66:9
+    |
+ 66 |     use super::super::*;
+    |         ^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+note: `ancestor_chain` could also refer to the function imported here
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:72:9
+    |
+ 72 |     use super::self_guard::*;
+    |         ^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `ancestor_chain` to disambiguate
+
+error[E0061]: this function takes 0 arguments but 2 arguments were supplied
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:106:20
+    |
+106 |         assert_eq!(ancestor_chain(5001, &snapshot), vec![4000, 400, 4]);
+    |                    ^^^^^^^^^^^^^^ ----  --------- unexpected argument #2 of type `&[({integer}, {integer}); 5]`
+    |                                   |
+    |                                   unexpected argument #1 of type `{integer}`
+    |
+note: function defined here
+   --> crates/wb-shift-core/src/modules/process/linux_proc_io.rs:54:15
+    |
+ 54 | pub(crate) fn ancestor_chain() -> Option<Vec<u32>> {
+    |               ^^^^^^^^^^^^^^
+help: remove the extra arguments
+    |
+106 -         assert_eq!(ancestor_chain(5001, &snapshot), vec![4000, 400, 4]);
+106 +         assert_eq!(ancestor_chain(), vec![4000, 400, 4]);
+    |
+
+error[E0308]: mismatched types
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:106:53
+    |
+106 |         assert_eq!(ancestor_chain(5001, &snapshot), vec![4000, 400, 4]);
+    |                                                     ^^^^^^^^^^^^^^^^^^ expected `Option<Vec<u32>>`, found `Vec<{integer}>`
+    |
+    = note: expected enum `std::option::Option<Vec<u32>>`
+             found struct `Vec<{integer}>`
+help: call `Into::into` on this expression to convert `Vec<{integer}>` into `std::option::Option<Vec<u32>>`
+    |
+106 |         assert_eq!(ancestor_chain(5001, &snapshot), vec![4000, 400, 4].into());
+    |                                                                       +++++++
+
+error[E0061]: this function takes 0 arguments but 2 arguments were supplied
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:108:20
+    |
+108 |         assert_eq!(ancestor_chain(7777, &snapshot), Vec::<u32>::new());
+    |                    ^^^^^^^^^^^^^^ ----  --------- unexpected argument #2 of type `&[({integer}, {integer}); 5]`
+    |                                   |
+    |                                   unexpected argument #1 of type `{integer}`
+    |
+note: function defined here
+   --> crates/wb-shift-core/src/modules/process/linux_proc_io.rs:54:15
+    |
+ 54 | pub(crate) fn ancestor_chain() -> Option<Vec<u32>> {
+    |               ^^^^^^^^^^^^^^
+help: remove the extra arguments
+    |
+108 -         assert_eq!(ancestor_chain(7777, &snapshot), Vec::<u32>::new());
+108 +         assert_eq!(ancestor_chain(), Vec::<u32>::new());
+    |
+
+error[E0308]: mismatched types
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:108:53
+    |
+108 |         assert_eq!(ancestor_chain(7777, &snapshot), Vec::<u32>::new());
+    |                                                     ^^^^^^^^^^^^^^^^^ expected `Option<Vec<u32>>`, found `Vec<u32>`
+    |
+    = note: expected enum `std::option::Option<Vec<_>>`
+             found struct `Vec<_>`
+help: try wrapping the expression in `Some`
+    |
+108 |         assert_eq!(ancestor_chain(7777, &snapshot), Some(Vec::<u32>::new()));
+    |                                                     +++++                 +
+
+error[E0061]: this function takes 0 arguments but 2 arguments were supplied
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:110:20
+    |
+110 |         assert_eq!(ancestor_chain(6001, &[(6001, 0)]), Vec::<u32>::new());
+    |                    ^^^^^^^^^^^^^^ ----  ------------ unexpected argument #2 of type `&[({integer}, {integer}); 1]`
+    |                                   |
+    |                                   unexpected argument #1 of type `{integer}`
+    |
+note: function defined here
+   --> crates/wb-shift-core/src/modules/process/linux_proc_io.rs:54:15
+    |
+ 54 | pub(crate) fn ancestor_chain() -> Option<Vec<u32>> {
+    |               ^^^^^^^^^^^^^^
+help: remove the extra arguments
+    |
+110 -         assert_eq!(ancestor_chain(6001, &[(6001, 0)]), Vec::<u32>::new());
+110 +         assert_eq!(ancestor_chain(), Vec::<u32>::new());
+    |
+
+error[E0308]: mismatched types
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:110:56
+    |
+110 |         assert_eq!(ancestor_chain(6001, &[(6001, 0)]), Vec::<u32>::new());
+    |                                                        ^^^^^^^^^^^^^^^^^ expected `Option<Vec<u32>>`, found `Vec<u32>`
+    |
+    = note: expected enum `std::option::Option<Vec<_>>`
+             found struct `Vec<_>`
+help: try wrapping the expression in `Some`
+    |
+110 |         assert_eq!(ancestor_chain(6001, &[(6001, 0)]), Some(Vec::<u32>::new()));
+    |                                                        +++++                 +
+
+error[E0061]: this function takes 0 arguments but 2 arguments were supplied
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:112:20
+    |
+112 |         assert_eq!(ancestor_chain(6001, &[]), Vec::<u32>::new());
+    |                    ^^^^^^^^^^^^^^ ----  --- unexpected argument #2 of type `&[_; 0]`
+    |                                   |
+    |                                   unexpected argument #1 of type `{integer}`
+    |
+note: function defined here
+   --> crates/wb-shift-core/src/modules/process/linux_proc_io.rs:54:15
+    |
+ 54 | pub(crate) fn ancestor_chain() -> Option<Vec<u32>> {
+    |               ^^^^^^^^^^^^^^
+help: remove the extra arguments
+    |
+112 -         assert_eq!(ancestor_chain(6001, &[]), Vec::<u32>::new());
+112 +         assert_eq!(ancestor_chain(), Vec::<u32>::new());
+    |
+
+error[E0308]: mismatched types
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:112:47
+    |
+112 |         assert_eq!(ancestor_chain(6001, &[]), Vec::<u32>::new());
+    |                                               ^^^^^^^^^^^^^^^^^ expected `Option<Vec<u32>>`, found `Vec<u32>`
+    |
+    = note: expected enum `std::option::Option<Vec<_>>`
+             found struct `Vec<_>`
+help: try wrapping the expression in `Some`
+    |
+112 |         assert_eq!(ancestor_chain(6001, &[]), Some(Vec::<u32>::new()));
+    |                                               +++++                 +
+
+error[E0061]: this function takes 0 arguments but 2 arguments were supplied
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:119:20
+    |
+119 |         assert_eq!(ancestor_chain(1234, &[(1234, 1234)]), Vec::<u32>::new());
+    |                    ^^^^^^^^^^^^^^ ----  --------------- unexpected argument #2 of type `&[({integer}, {integer}); 1]`
+    |                                   |
+    |                                   unexpected argument #1 of type `{integer}`
+    |
+note: function defined here
+   --> crates/wb-shift-core/src/modules/process/linux_proc_io.rs:54:15
+    |
+ 54 | pub(crate) fn ancestor_chain() -> Option<Vec<u32>> {
+    |               ^^^^^^^^^^^^^^
+help: remove the extra arguments
+    |
+119 -         assert_eq!(ancestor_chain(1234, &[(1234, 1234)]), Vec::<u32>::new());
+119 +         assert_eq!(ancestor_chain(), Vec::<u32>::new());
+    |
+
+error[E0308]: mismatched types
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:119:59
+    |
+119 |         assert_eq!(ancestor_chain(1234, &[(1234, 1234)]), Vec::<u32>::new());
+    |                                                           ^^^^^^^^^^^^^^^^^ expected `Option<Vec<u32>>`, found `Vec<u32>`
+    |
+    = note: expected enum `std::option::Option<Vec<_>>`
+             found struct `Vec<_>`
+help: try wrapping the expression in `Some`
+    |
+119 |         assert_eq!(ancestor_chain(1234, &[(1234, 1234)]), Some(Vec::<u32>::new()));
+    |                                                           +++++                 +
+
+error[E0061]: this function takes 0 arguments but 2 arguments were supplied
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:121:13
+    |
+121 |             ancestor_chain(1234, &[(1234, 5678), (5678, 1234)]),
+    |             ^^^^^^^^^^^^^^ ----  ----------------------------- unexpected argument #2 of type `&[({integer}, {integer}); 2]`
+    |                            |
+    |                            unexpected argument #1 of type `{integer}`
+    |
+note: function defined here
+   --> crates/wb-shift-core/src/modules/process/linux_proc_io.rs:54:15
+    |
+ 54 | pub(crate) fn ancestor_chain() -> Option<Vec<u32>> {
+    |               ^^^^^^^^^^^^^^
+help: remove the extra arguments
+    |
+121 -             ancestor_chain(1234, &[(1234, 5678), (5678, 1234)]),
+121 +             ancestor_chain(),
+    |
+
+error[E0308]: mismatched types
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:122:13
+    |
+122 |             vec![5678]
+    |             ^^^^^^^^^^ expected `Option<Vec<u32>>`, found `Vec<{integer}>`
+    |
+    = note: expected enum `std::option::Option<Vec<u32>>`
+             found struct `Vec<{integer}>`
+help: call `Into::into` on this expression to convert `Vec<{integer}>` into `std::option::Option<Vec<u32>>`
+    |
+122 |             vec![5678].into()
+    |                       +++++++
+
+error[E0061]: this function takes 0 arguments but 2 arguments were supplied
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:125:20
+    |
+125 |         assert_eq!(ancestor_chain(10, &ring), vec![20, 30]);
+    |                    ^^^^^^^^^^^^^^ --  ----- unexpected argument #2 of type `&[({integer}, {integer}); 3]`
+    |                                   |
+    |                                   unexpected argument #1 of type `{integer}`
+    |
+note: function defined here
+   --> crates/wb-shift-core/src/modules/process/linux_proc_io.rs:54:15
+    |
+ 54 | pub(crate) fn ancestor_chain() -> Option<Vec<u32>> {
+    |               ^^^^^^^^^^^^^^
+help: remove the extra arguments
+    |
+125 -         assert_eq!(ancestor_chain(10, &ring), vec![20, 30]);
+125 +         assert_eq!(ancestor_chain(), vec![20, 30]);
+    |
+
+error[E0308]: mismatched types
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:125:47
+    |
+125 |         assert_eq!(ancestor_chain(10, &ring), vec![20, 30]);
+    |                                               ^^^^^^^^^^^^ expected `Option<Vec<u32>>`, found `Vec<{integer}>`
+    |
+    = note: expected enum `std::option::Option<Vec<u32>>`
+             found struct `Vec<{integer}>`
+help: call `Into::into` on this expression to convert `Vec<{integer}>` into `std::option::Option<Vec<u32>>`
+    |
+125 |         assert_eq!(ancestor_chain(10, &ring), vec![20, 30].into());
+    |                                                           +++++++
+
+error[E0061]: this function takes 0 arguments but 2 arguments were supplied
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:126:20
+    |
+126 |         assert_eq!(ancestor_chain(20, &ring), vec![30, 10]);
+    |                    ^^^^^^^^^^^^^^ --  ----- unexpected argument #2 of type `&[({integer}, {integer}); 3]`
+    |                                   |
+    |                                   unexpected argument #1 of type `{integer}`
+    |
+note: function defined here
+   --> crates/wb-shift-core/src/modules/process/linux_proc_io.rs:54:15
+    |
+ 54 | pub(crate) fn ancestor_chain() -> Option<Vec<u32>> {
+    |               ^^^^^^^^^^^^^^
+help: remove the extra arguments
+    |
+126 -         assert_eq!(ancestor_chain(20, &ring), vec![30, 10]);
+126 +         assert_eq!(ancestor_chain(), vec![30, 10]);
+    |
+
+error[E0308]: mismatched types
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:126:47
+    |
+126 |         assert_eq!(ancestor_chain(20, &ring), vec![30, 10]);
+    |                                               ^^^^^^^^^^^^ expected `Option<Vec<u32>>`, found `Vec<{integer}>`
+    |
+    = note: expected enum `std::option::Option<Vec<u32>>`
+             found struct `Vec<{integer}>`
+help: call `Into::into` on this expression to convert `Vec<{integer}>` into `std::option::Option<Vec<u32>>`
+    |
+126 |         assert_eq!(ancestor_chain(20, &ring), vec![30, 10].into());
+    |                                                           +++++++
+
+error[E0061]: this function takes 0 arguments but 2 arguments were supplied
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:133:21
+    |
+133 |         let chain = ancestor_chain(10_000, &deep);
+    |                     ^^^^^^^^^^^^^^ ------  ----- unexpected argument #2 of type `&Vec<(u32, u32)>`
+    |                                    |
+    |                                    unexpected argument #1 of type `{integer}`
+    |
+note: function defined here
+   --> crates/wb-shift-core/src/modules/process/linux_proc_io.rs:54:15
+    |
+ 54 | pub(crate) fn ancestor_chain() -> Option<Vec<u32>> {
+    |               ^^^^^^^^^^^^^^
+help: remove the extra arguments
+    |
+133 -         let chain = ancestor_chain(10_000, &deep);
+133 +         let chain = ancestor_chain();
+    |
+
+error[E0624]: method `len` is private
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:134:26
+    |
+134 |         assert_eq!(chain.len(), MAX_ANCESTOR_DEPTH);
+    |                          ^^^ private method
+    |
+   --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/option.rs:810:4
+    |
+    = note: private method defined here
+note: the method `len` exists on the type `Vec<u32>`
+   --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/vec/mod.rs:3054:4
+help: consider using `Option::expect` to unwrap the `Vec<u32>` value, panicking if the value is an `Option::None`
+    |
+134 |         assert_eq!(chain.expect("REASON").len(), MAX_ANCESTOR_DEPTH);
+    |                         +++++++++++++++++
+
+error[E0599]: no method named `first` found for enum `std::option::Option<T>` in the current scope
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:135:26
+    |
+135 |         assert_eq!(chain.first(), Some(&10_001));
+    |                          ^^^^^ method not found in `std::option::Option<Vec<u32>>`
+    |
+note: the method `first` exists on the type `Vec<u32>`
+   --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/slice/mod.rs:157:4
+help: consider using `Option::expect` to unwrap the `Vec<u32>` value, panicking if the value is an `Option::None`
+    |
+135 |         assert_eq!(chain.expect("REASON").first(), Some(&10_001));
+    |                         +++++++++++++++++
+
+error[E0599]: no method named `last` found for enum `std::option::Option<Vec<u32>>` in the current scope
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:136:26
+    |
+136 |         assert_eq!(chain.last(), Some(&(10_000 + MAX_ANCESTOR_DEPTH as u32)));
+    |                          ^^^^ `std::option::Option<Vec<u32>>` is not an iterator
+    |
+help: call `.into_iter()` first
+    |
+136 |         assert_eq!(chain.into_iter().last(), Some(&(10_000 + MAX_ANCESTOR_DEPTH as u32)));
+    |                          ++++++++++++
+
+error[E0061]: this function takes 0 arguments but 2 arguments were supplied
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:506:20
+    |
+506 |         assert_eq!(ancestor_chain(5001, &[(5001, 999_999)]), vec![999_999]);
+    |                    ^^^^^^^^^^^^^^ ----  ------------------ unexpected argument #2 of type `&[({integer}, {integer}); 1]`
+    |                                   |
+    |                                   unexpected argument #1 of type `{integer}`
+    |
+note: function defined here
+   --> crates/wb-shift-core/src/modules/process/linux_proc_io.rs:54:15
+    |
+ 54 | pub(crate) fn ancestor_chain() -> Option<Vec<u32>> {
+    |               ^^^^^^^^^^^^^^
+help: remove the extra arguments
+    |
+506 -         assert_eq!(ancestor_chain(5001, &[(5001, 999_999)]), vec![999_999]);
+506 +         assert_eq!(ancestor_chain(), vec![999_999]);
+    |
+
+error[E0308]: mismatched types
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:506:62
+    |
+506 |         assert_eq!(ancestor_chain(5001, &[(5001, 999_999)]), vec![999_999]);
+    |                                                              ^^^^^^^^^^^^^ expected `Option<Vec<u32>>`, found `Vec<{integer}>`
+    |
+    = note: expected enum `std::option::Option<Vec<u32>>`
+             found struct `Vec<{integer}>`
+help: call `Into::into` on this expression to convert `Vec<{integer}>` into `std::option::Option<Vec<u32>>`
+    |
+506 |         assert_eq!(ancestor_chain(5001, &[(5001, 999_999)]), vec![999_999].into());
+    |                                                                           +++++++
+
+error[E0061]: this function takes 0 arguments but 2 arguments were supplied
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:509:13
+    |
+509 |             ancestor_chain(5001, &[(5001, 4000), (4000, 888_888)]),
+    |             ^^^^^^^^^^^^^^ ----  -------------------------------- unexpected argument #2 of type `&[({integer}, {integer}); 2]`
+    |                            |
+    |                            unexpected argument #1 of type `{integer}`
+    |
+note: function defined here
+   --> crates/wb-shift-core/src/modules/process/linux_proc_io.rs:54:15
+    |
+ 54 | pub(crate) fn ancestor_chain() -> Option<Vec<u32>> {
+    |               ^^^^^^^^^^^^^^
+help: remove the extra arguments
+    |
+509 -             ancestor_chain(5001, &[(5001, 4000), (4000, 888_888)]),
+509 +             ancestor_chain(),
+    |
+
+error[E0308]: mismatched types
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:510:13
+    |
+510 |             vec![4000, 888_888]
+    |             ^^^^^^^^^^^^^^^^^^^ expected `Option<Vec<u32>>`, found `Vec<{integer}>`
+    |
+    = note: expected enum `std::option::Option<Vec<u32>>`
+             found struct `Vec<{integer}>`
+help: call `Into::into` on this expression to convert `Vec<{integer}>` into `std::option::Option<Vec<u32>>`
+    |
+510 |             vec![4000, 888_888].into()
+    |                                +++++++
+
+error[E0061]: this function takes 0 arguments but 2 arguments were supplied
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:514:13
+    |
+514 |             ancestor_chain(5001, &[(5001, 4000), (5001, 5000)]),
+    |             ^^^^^^^^^^^^^^ ----  ----------------------------- unexpected argument #2 of type `&[({integer}, {integer}); 2]`
+    |                            |
+    |                            unexpected argument #1 of type `{integer}`
+    |
+note: function defined here
+   --> crates/wb-shift-core/src/modules/process/linux_proc_io.rs:54:15
+    |
+ 54 | pub(crate) fn ancestor_chain() -> Option<Vec<u32>> {
+    |               ^^^^^^^^^^^^^^
+help: remove the extra arguments
+    |
+514 -             ancestor_chain(5001, &[(5001, 4000), (5001, 5000)]),
+514 +             ancestor_chain(),
+    |
+
+error[E0308]: mismatched types
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:515:13
+    |
+515 |             vec![4000]
+    |             ^^^^^^^^^^ expected `Option<Vec<u32>>`, found `Vec<{integer}>`
+    |
+    = note: expected enum `std::option::Option<Vec<u32>>`
+             found struct `Vec<{integer}>`
+help: call `Into::into` on this expression to convert `Vec<{integer}>` into `std::option::Option<Vec<u32>>`
+    |
+515 |             vec![4000].into()
+    |                       +++++++
+
+error[E0061]: this function takes 0 arguments but 2 arguments were supplied
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:524:21
+    |
+524 |         let chain = ancestor_chain(5001, &snapshot);
+    |                     ^^^^^^^^^^^^^^ ----  --------- unexpected argument #2 of type `&[({integer}, {integer}); 2]`
+    |                                    |
+    |                                    unexpected argument #1 of type `{integer}`
+    |
+note: function defined here
+   --> crates/wb-shift-core/src/modules/process/linux_proc_io.rs:54:15
+    |
+ 54 | pub(crate) fn ancestor_chain() -> Option<Vec<u32>> {
+    |               ^^^^^^^^^^^^^^
+help: remove the extra arguments
+    |
+524 -         let chain = ancestor_chain(5001, &snapshot);
+524 +         let chain = ancestor_chain();
+    |
+
+error[E0308]: mismatched types
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:525:27
+    |
+525 |         assert_eq!(chain, vec![4000]);
+    |                           ^^^^^^^^^^ expected `Option<Vec<u32>>`, found `Vec<{integer}>`
+    |
+    = note: expected enum `std::option::Option<Vec<u32>>`
+             found struct `Vec<{integer}>`
+help: call `Into::into` on this expression to convert `Vec<{integer}>` into `std::option::Option<Vec<u32>>`
+    |
+525 |         assert_eq!(chain, vec![4000].into());
+    |                                     +++++++
+
+error[E0599]: no method named `contains` found for enum `std::option::Option<T>` in the current scope
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:526:24
+    |
+526 |         assert!(!chain.contains(&0), "0 不是有效 PID：{chain:?}");
+    |                        ^^^^^^^^ method not found in `std::option::Option<Vec<u32>>`
+    |
+   ::: /home/user/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/option-ext-0.2.0/src/lib.rs:22:8
+    |
+ 22 |     fn contains<U>(&self, x: &U) -> bool where U: PartialEq<T>;
+    |        -------- the method is available for `std::option::Option<Vec<u32>>` here
+    |
+note: the method `contains` exists on the type `Vec<u32>`
+   --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/slice/mod.rs:2602:4
+    = help: items from traits can only be used if the trait is in scope
+help: consider using `Option::expect` to unwrap the `Vec<u32>` value, panicking if the value is an `Option::None`
+    |
+526 |         assert!(!chain.expect("REASON").contains(&0), "0 不是有效 PID：{chain:?}");
+    |                       +++++++++++++++++
+help: trait `OptionExt` which provides `contains` is implemented but not in scope; perhaps you want to import it
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:66:5
+    |
+ 66 +     use option_ext::OptionExt;
+    |
+
+error[E0061]: this function takes 0 arguments but 2 arguments were supplied
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:528:17
+    |
+528 |         assert!(ancestor_chain(4000, &snapshot).is_empty());
+    |                 ^^^^^^^^^^^^^^ ----  --------- unexpected argument #2 of type `&[({integer}, {integer}); 2]`
+    |                                |
+    |                                unexpected argument #1 of type `{integer}`
+    |
+note: function defined here
+   --> crates/wb-shift-core/src/modules/process/linux_proc_io.rs:54:15
+    |
+ 54 | pub(crate) fn ancestor_chain() -> Option<Vec<u32>> {
+    |               ^^^^^^^^^^^^^^
+help: remove the extra arguments
+    |
+528 -         assert!(ancestor_chain(4000, &snapshot).is_empty());
+528 +         assert!(ancestor_chain().is_empty());
+    |
+
+error[E0599]: no method named `is_empty` found for enum `std::option::Option<T>` in the current scope
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:528:49
+    |
+528 |         assert!(ancestor_chain(4000, &snapshot).is_empty());
+    |                                                 ^^^^^^^^ method not found in `std::option::Option<Vec<u32>>`
+    |
+note: the method `is_empty` exists on the type `Vec<u32>`
+   --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/vec/mod.rs:3079:4
+help: consider using `Option::expect` to unwrap the `Vec<u32>` value, panicking if the value is an `Option::None`
+    |
+528 |         assert!(ancestor_chain(4000, &snapshot).expect("REASON").is_empty());
+    |                                                +++++++++++++++++
+
+error[E0061]: this function takes 0 arguments but 2 arguments were supplied
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:542:21
+    |
+542 |         let chain = ancestor_chain(1000, &ring);
+    |                     ^^^^^^^^^^^^^^ ----  ----- unexpected argument #2 of type `&Vec<(u32, u32)>`
+    |                                    |
+    |                                    unexpected argument #1 of type `{integer}`
+    |
+note: function defined here
+   --> crates/wb-shift-core/src/modules/process/linux_proc_io.rs:54:15
+    |
+ 54 | pub(crate) fn ancestor_chain() -> Option<Vec<u32>> {
+    |               ^^^^^^^^^^^^^^
+help: remove the extra arguments
+    |
+542 -         let chain = ancestor_chain(1000, &ring);
+542 +         let chain = ancestor_chain();
+    |
+
+error[E0624]: method `len` is private
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:543:26
+    |
+543 |         assert_eq!(chain.len(), MAX_ANCESTOR_DEPTH, "必须在上限截断");
+    |                          ^^^ private method
+    |
+   --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/option.rs:810:4
+    |
+    = note: private method defined here
+note: the method `len` exists on the type `Vec<u32>`
+   --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/vec/mod.rs:3054:4
+help: consider using `Option::expect` to unwrap the `Vec<u32>` value, panicking if the value is an `Option::None`
+    |
+543 |         assert_eq!(chain.expect("REASON").len(), MAX_ANCESTOR_DEPTH, "必须在上限截断");
+    |                         +++++++++++++++++
+
+error[E0599]: no method named `sort_unstable` found for enum `std::option::Option<T>` in the current scope
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:545:17
+    |
+545 |         deduped.sort_unstable();
+    |                 ^^^^^^^^^^^^^ method not found in `std::option::Option<Vec<u32>>`
+    |
+note: the method `sort_unstable` exists on the type `Vec<u32>`
+   --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/slice/mod.rs:3146:4
+help: consider using `Option::expect` to unwrap the `Vec<u32>` value, panicking if the value is an `Option::None`
+    |
+545 |         deduped.expect("REASON").sort_unstable();
+    |                +++++++++++++++++
+
+error[E0599]: no method named `dedup` found for enum `std::option::Option<T>` in the current scope
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:546:17
+    |
+546 |         deduped.dedup();
+    |                 ^^^^^ method not found in `std::option::Option<Vec<u32>>`
+    |
+note: the method `dedup` exists on the type `Vec<u32>`
+   --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/vec/mod.rs:3721:4
+help: consider using `Option::expect` to unwrap the `Vec<u32>` value, panicking if the value is an `Option::None`
+    |
+546 |         deduped.expect("REASON").dedup();
+    |                +++++++++++++++++
+
+error[E0624]: method `len` is private
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:547:28
+    |
+547 |         assert_eq!(deduped.len(), chain.len(), "链里不能有重复：{chain:?}");
+    |                            ^^^ private method
+    |
+   --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/option.rs:810:4
+    |
+    = note: private method defined here
+note: the method `len` exists on the type `Vec<u32>`
+   --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/vec/mod.rs:3054:4
+help: consider using `Option::expect` to unwrap the `Vec<u32>` value, panicking if the value is an `Option::None`
+    |
+547 |         assert_eq!(deduped.expect("REASON").len(), chain.len(), "链里不能有重复：{chain:?}");
+    |                           +++++++++++++++++
+
+error[E0624]: method `len` is private
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:547:41
+    |
+547 |         assert_eq!(deduped.len(), chain.len(), "链里不能有重复：{chain:?}");
+    |                                         ^^^ private method
+    |
+   --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/option.rs:810:4
+    |
+    = note: private method defined here
+note: the method `len` exists on the type `Vec<u32>`
+   --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/vec/mod.rs:3054:4
+help: consider using `Option::expect` to unwrap the `Vec<u32>` value, panicking if the value is an `Option::None`
+    |
+547 |         assert_eq!(deduped.len(), chain.expect("REASON").len(), "链里不能有重复：{chain:?}");
+    |                                        +++++++++++++++++
+
+error[E0599]: no method named `contains` found for enum `std::option::Option<T>` in the current scope
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:548:24
+    |
+548 |         assert!(!chain.contains(&1000), "链里不能出现起点：{chain:?}");
+    |                        ^^^^^^^^ method not found in `std::option::Option<Vec<u32>>`
+    |
+   ::: /home/user/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/option-ext-0.2.0/src/lib.rs:22:8
+    |
+ 22 |     fn contains<U>(&self, x: &U) -> bool where U: PartialEq<T>;
+    |        -------- the method is available for `std::option::Option<Vec<u32>>` here
+    |
+note: the method `contains` exists on the type `Vec<u32>`
+   --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/slice/mod.rs:2602:4
+    = help: items from traits can only be used if the trait is in scope
+help: consider using `Option::expect` to unwrap the `Vec<u32>` value, panicking if the value is an `Option::None`
+    |
+548 |         assert!(!chain.expect("REASON").contains(&1000), "链里不能出现起点：{chain:?}");
+    |                       +++++++++++++++++
+help: trait `OptionExt` which provides `contains` is implemented but not in scope; perhaps you want to import it
+   --> crates/wb-shift-core/src/modules/process/windows/mod.rs:66:5
+    |
+ 66 +     use option_ext::OptionExt;
+    |
+
+error[E0061]: this function takes 0 arguments but 2 arguments were supplied
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:551:13
+    |
+551 |             ancestor_chain(1234, &[(1234, 1235), (1235, 1236), (1236, 1235)]),
+    |             ^^^^^^^^^^^^^^ ----  ------------------------------------------- unexpected argument #2 of type `&[({integer}, {integer}); 3]`
+    |                            |
+    |                            unexpected argument #1 of type `{integer}`
+    |
+note: function defined here
+   --> crates/wb-shift-core/src/modules/process/linux_proc_io.rs:54:15
+    |
+ 54 | pub(crate) fn ancestor_chain() -> Option<Vec<u32>> {
+    |               ^^^^^^^^^^^^^^
+help: remove the extra arguments
+    |
+551 -             ancestor_chain(1234, &[(1234, 1235), (1235, 1236), (1236, 1235)]),
+551 +             ancestor_chain(),
+    |
+
+error[E0308]: mismatched types
+   --> crates/wb-shift-core/src/modules/process/windows/tests/self_guard.rs:552:13
+    |
+552 |             vec![1235, 1236]
+    |             ^^^^^^^^^^^^^^^^ expected `Option<Vec<u32>>`, found `Vec<{integer}>`
+    |
+    = note: expected enum `std::option::Option<Vec<u32>>`
+             found struct `Vec<{integer}>`
+help: call `Into::into` on this expression to convert `Vec<{integer}>` into `std::option::Option<Vec<u32>>`
+    |
+552 |             vec![1235, 1236].into()
+    |                             +++++++
+
+Some errors have detailed explanations: E0061, E0308, E0599, E0624, E0659.
+For more information about an error, try `rustc --explain E0061`.
+error: could not compile `wb-shift-core` (lib test) due to 56 previous errors
+EXIT=101

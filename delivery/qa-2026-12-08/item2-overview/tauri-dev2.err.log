@@ -1,0 +1,14 @@
+     Running DevCommand (`cargo  run --no-default-features --color always --`)
+[1m[92m    Blocking[0m waiting for file lock on build directory
+[1m[92m   Compiling[0m wb-shift-core v0.9.0 (D:\workbuddy-shift\crates\wb-shift-core)
+[1m[96m    Building[0m [=======================> ] 538/541: wb-shif…                                                            [1m[92m   Compiling[0m workbuddy-shift-desktop v0.9.0 (D:\workbuddy-shift\src-tauri)
+[1m[96m    Building[0m [=======================> ] 539/541: workbud…[1m[96m    Building[0m [=======================> ] 540/541: workbud…                                                            [1m[93mwarning[0m[1m[97m: linker stderr: D:/mingw64/bin/../lib/gcc/x86_64-w64-mingw32/16.2.0/../../../../x86_64-w64-mingw32/bin/ld.exe: .rsrc merge failure: multiple non-default manifests[0m
+  [1m[96m|[0m
+  [1m[96m= [0m[1m[97mnote[0m: `#[warn(linker_messages)]` on by default
+
+[1m[96m    Building[0m [=======================> ] 540/541: workbud…                                                            [1m[93mwarning[0m: `workbuddy-shift-desktop` (bin "workbuddy-shift-desktop") generated 1 warning
+[1m[92m    Finished[0m `dev` profile [unoptimized + debuginfo] target(s) in 1m 56s
+[1m[92m     Running[0m `D:\workbuddy-shift\target\debug\workbuddy-shift-desktop.exe`
+[更新] 检查更新（force=false）
+[更新] 检查结果：UpToDate latest=None
+[1m[91merror[0m: process didn't exit successfully: `D:\workbuddy-shift\target\debug\workbuddy-shift-desktop.exe` (exit code: 0xffffffff)

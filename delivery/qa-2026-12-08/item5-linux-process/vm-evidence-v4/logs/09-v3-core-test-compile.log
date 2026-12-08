@@ -1,0 +1,8 @@
+=== v3 core test compile 2026-12-08T05:06:18+08:00
+   Compiling wb-shift-core v0.9.0 (/home/user/wb-patched/crates/wb-shift-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 04s
+  Executable unittests src/lib.rs (target/debug/build/wb-shift-core/a754df699d54e434/out/wb_shift_core-a754df699d54e434)
+  Executable tests/cli_auth_sync_e2e.rs (target/debug/build/wb-shift-core/21a02e61f0fbcffa/out/cli_auth_sync_e2e-21a02e61f0fbcffa)
+  Executable tests/encrypted_export_sandbox.rs (target/debug/build/wb-shift-core/ac0dd319bf03808d/out/encrypted_export_sandbox-ac0dd319bf03808d)
+  Executable tests/token_stats_sandbox.rs (target/debug/build/wb-shift-core/a76446c37620d56a/out/token_stats_sandbox-a76446c37620d56a)
+EXIT=0

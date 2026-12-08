@@ -1,0 +1,29 @@
+[
+  {
+    "access_token": "fake-token-cn-a",
+    "domain": "cn.example.com",
+    "email": "cn-a@example.com",
+    "id": "acc-cn-a",
+    "needs_relogin": true,
+    "needs_relogin_checked_at": 1796676286246,
+    "needs_relogin_fail_count": 1,
+    "needs_relogin_reason": "续期被拒（code=12153）：12153:refresh token failed:10000:token format error",
+    "needs_relogin_since": 1796676286246,
+    "nickname": "synthetic-cn-a",
+    "note": "sandbox fixture A",
+    "refresh_token": "fake-refresh-cn-a",
+    "uid": "100001",
+    "variant": "cn"
+  },
+  {
+    "access_token": "fake-token-cn-b",
+    "domain": "cn.example.com",
+    "email": "cn-b@example.com",
+    "id": "acc-cn-b",
+    "nickname": "synthetic-cn-b",
+    "note": "sandbox fixture B",
+    "refresh_token": "fake-refresh-cn-b",
+    "uid": "100002",
+    "variant": "cn"
+  }
+]

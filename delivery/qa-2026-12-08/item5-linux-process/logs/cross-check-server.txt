@@ -1,0 +1,6 @@
+    Checking tokio-rustls v0.26.4
+   Compiling wb-shift-server v0.9.0 (D:\workbuddy-shift\crates\wb-shift-server)
+    Checking hyper-rustls v0.27.9
+    Checking reqwest v0.12.28
+    Checking wb-shift-core v0.9.0 (D:\workbuddy-shift\crates\wb-shift-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 15.39s

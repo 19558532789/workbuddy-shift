@@ -1,0 +1,32 @@
+     Running DevCommand (`cargo  run --no-default-features --color always --`)
+[1m[92m   Compiling[0m wb-shift-core v0.9.0 (D:\workbuddy-shift\crates\wb-shift-core)
+[1m[92m   Compiling[0m workbuddy-shift-desktop v0.9.0 (D:\workbuddy-shift\src-tauri)
+[1m[92m   Compiling[0m companion-desktop v0.9.0 (D:\workbuddy-shift\crates\companion-desktop)
+[1m[96m    Building[0m [=======================> ] 534/541: compani…[1m[96m    Building[0m [=======================> ] 535/541: workbud…                                                            [1m[91merror[E0433][0m[1m[97m: cannot find type `Duration` in this scope[0m
+   [1m[96m--> [0mcrates\wb-shift-core\src\modules\codebuddy_cli\switch.rs:175:63
+    [1m[96m|[0m
+[1m[96m175[0m [1m[96m|[0m         let remaining = process::wait_windows_pids_gone(pids, Duration::from_secs(3));
+    [1m[96m|[0m                                                               [1m[91m^^^^^^^^[0m [1m[91muse of undeclared type `Duration`[0m
+    [1m[96m|[0m
+    [1m[96m= [0m[1m[97mnote[0m: struct `crate::modules::vscode_ext::switch::Duration` exists but is inaccessible
+[1m[96mhelp[0m: consider importing this struct
+    [1m[96m|[0m
+[1m[96m  3[0m [92m+ use std::time::Duration;[0m
+    [1m[96m|[0m
+
+[1m[96m    Building[0m [=======================> ] 535/541: workbud…                                                            [1m[91merror[E0433][0m[1m[97m: cannot find type `Duration` in this scope[0m
+   [1m[96m--> [0mcrates\wb-shift-core\src\modules\codebuddy_cli\switch.rs:188:68
+    [1m[96m|[0m
+[1m[96m188[0m [1m[96m|[0m         let leftover = process::wait_windows_pids_gone(&remaining, Duration::from_secs(2));
+    [1m[96m|[0m                                                                    [1m[91m^^^^^^^^[0m [1m[91muse of undeclared type `Duration`[0m
+    [1m[96m|[0m
+    [1m[96m= [0m[1m[97mnote[0m: struct `crate::modules::vscode_ext::switch::Duration` exists but is inaccessible
+[1m[96mhelp[0m: consider importing this struct
+    [1m[96m|[0m
+[1m[96m  3[0m [92m+ use std::time::Duration;[0m
+    [1m[96m|[0m
+
+[1m[96m    Building[0m [=======================> ] 535/541: workbud…[1m[96m    Building[0m [=======================> ] 536/541: wb-shif…[1m[96m    Building[0m [=======================> ] 537/541: wb-shif…                                                            [1m[97mFor more information about this error, try `rustc --explain E0433`.[0m
+[1m[96m    Building[0m [=======================> ] 537/541: wb-shif…                                                            [1m[91merror[0m: could not compile `wb-shift-core` (lib) due to 2 previous errors
+[1m[93mwarning[0m: build failed, waiting for other jobs to finish...
+[1m[96m    Building[0m [=======================> ] 538/541: compani…                                                            

@@ -1,0 +1,7 @@
+# v4 real-home post-run 2026-12-08T06:29:00+08:00
+== /home/user/.workbuddy-shift
+ls: cannot access '/home/user/.workbuddy-shift': No such file or directory
+== /home/user/.codebuddy
+ls: cannot access '/home/user/.codebuddy': No such file or directory
+== /home/user/.codebuddy-rotate
+ls: cannot access '/home/user/.codebuddy-rotate': No such file or directory

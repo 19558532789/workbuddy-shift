@@ -1,0 +1,56 @@
+## post-service 2026-12-08T06:26:47+08:00 bin=/home/user/wb-v4/target/debug/workbuddy-shift port=57953
+### commit
+2619901f25cb17122d01a4129e0fba0a638949e9
+### service pid=28652
+  PID  PPID     ELAPSED STAT COMMAND
+28652 28648       00:03 Ssl  /home/user/wb-v4/target/debug/workbuddy-shift serve --port 57953 --no-open
+LISTEN 0      128        127.0.0.1:57953      0.0.0.0:*    users:(("workbuddy-shift",pid=28652,fd=7))
+{"authMode":"api-key-helper","configured":true,"helperPresent":true,"helperSupportsAccountIds":true,"message":"CodeBuddy CLI 认证配置已更新；当前运行会话不会切换，请由 ACP 重新加载会话或重启 CLI 后生效","ok":true,"verified":true}
+helper HTTP=200
+### fixture pids: cn=28671 ai=28672 alt=28673 launcher=28674
+  PID  PPID     ELAPSED COMMAND
+28671 28648       00:02 /home/user/wb-item5/fake/usr/bin/workbuddy 3600
+28672 28648       00:01 /home/user/wb-item5/fake/usr/bin/workbuddy-ai 3600
+28673 28648       00:01 /home/user/wb-item5/fake/alt/path/workbuddy 3600
+28674 28648       00:01 node /home/user/wb-item5/fake-launcher/bin/workbuddy-shift.js 3600
+### rotate status
+{"activeAccountId":"acc-cn-a","activeAccountName":"sandbox fixture A","cliConfigured":true,"config":{"active_guard_minutes":30,"check_interval_minutes":5,"cooldown_minutes":120,"enabled":false,"min_gap_hours":24,"min_remaining_credits":0,"min_urgency_hours":72},"lastCheckAt":null,"lastSwitchAt":null}
+HTTP=200
+### rotate run (expect disabled)
+{"status":"disabled"}
+HTTP=200
+### after switch
+  PID  PPID     ELAPSED STAT COMMAND
+28652 28648       00:09 Ssl  /home/user/wb-v4/target/debug/workbuddy-shift serve --port 57953 --no-open
+LISTEN 0      128        127.0.0.1:57953      0.0.0.0:*    users:(("workbuddy-shift",pid=28652,fd=7))
+fake-cn 28671 DEAD
+fake-ai 28672 ALIVE
+fake-alt 28673 DEAD
+launcher 28674 ALIVE
+### switch curl
+switch curl_exit=0 http=200 time=0.171167
+### switch body
+{"account":"sandbox fixture B","backup":null,"ok":true,"settingsSync":{"reason":"缺少源账号或目标账号 uid","status":"skipped"},"variant":"cn"}### service stderr tail
+[switch] progress: 开始切换账号…
+[switch] progress: 正在关闭 WorkBuddy…
+[switch] progress: 正在同步界面设置…
+[switch] progress: 正在写入认证文件…
+[auth] write_account: existing is_object=true allAccounts_len=0
+[auth] write_account: merged allAccounts len=1
+[switch] progress: 正在启动 WorkBuddy…
+[switch] progress: 切换完成
+### file hash diff (header excluded)
+5c5,7
+< 44fe1108c018d0257546b1f94f37e770cd4b0606e11e0f5a32304b5a52648c44  /home/user/wb-item5/home/.workbuddy-shift/accounts.json
+---
+> 93acf740cffd00fe31d377c131ccd36b3bf1e032a70bb7946250d9ed1d7234aa  /home/user/wb-item5/home/.local/share/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info
+> bfb800d0af90c022d726f6f503c4ad8d2d25da273bfc23c287d656e64a8e111f  /home/user/wb-item5/home/.npmrc
+> a2af03e294c1a4fba53c056196621ec42abfc293b21fcad98fb101aec3d95b7e  /home/user/wb-item5/home/.workbuddy-shift/accounts.json
+7c9
+< e1e6c43a090ea35b2be1eb3b7bed4fd67bfb299f6ab4ee9dc1c13c00c4265f06  /home/user/wb-item5/home/.workbuddy-shift/error.log
+---
+> 60bafae00517669545da42b8b29317ae2d2b2df9a323f2ca47a46cee1c7a347e  /home/user/wb-item5/home/.workbuddy-shift/error.log
+14a17
+> e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /home/user/wb-item5/home/.workbuddy-shift/locks/session-ops-cn.lock
+16a20
+> 2585a0b30228a2562706d7ecf75abce2d6e1a4a1fe28a5d7f87f5c2c04d1e73d  /home/user/wb-item5/home/.workbuddy-shift/settings_sync_state.json

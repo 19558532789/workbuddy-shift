@@ -1,0 +1,2 @@
+{"authMode":"api-key-helper","configured":true,"helperPresent":true,"helperSupportsAccountIds":true,"message":"CodeBuddy CLI 认证配置已更新；当前运行会话不会切换，请由 ACP 重新加载会话或重启 CLI 后生效","ok":true,"verified":true}
+helper HTTP=200
