@@ -11,6 +11,8 @@ pub mod codebuddy_ide_session;
 pub mod codebuddy_ide_session_sync;
 pub mod config;
 pub mod credential_events;
+/// 凭据所有权（设备角色 / 每账号 owner+代次 / 单次消费 inflight / 刷新闸门）。
+pub mod credential_owner;
 pub mod credit_ledger;
 pub mod credit_usage;
 pub mod credits;

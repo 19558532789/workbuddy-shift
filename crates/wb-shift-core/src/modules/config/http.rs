@@ -66,6 +66,27 @@ fn http_client() -> &'static reqwest::Client {
     })
 }
 
+/// 传输层结果分类（刷新链路用：区分「确认没发出去」与「发出去了但结果未知」）。
+///
+/// - [`HttpTransportState::Completed`]：拿到了 HTTP 响应（含 4xx/5xx；是否业务失败由 body 判）；
+/// - [`HttpTransportState::NotSent`]：请求**确认未发出**（连接失败 / 客户端构造失败），可以安全重试；
+/// - [`HttpTransportState::Unknown`]：请求可能已到达服务端，但响应体/连接在拿到结果前丢失
+///   （超时、body 读取失败）。refresh token 一次性轮换下这一类**绝不能重试**。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HttpTransportState {
+    Completed,
+    NotSent,
+    Unknown,
+}
+
+/// 带传输分类的 HTTP 结果。
+#[derive(Debug, Clone)]
+pub(crate) struct ClassifiedHttpResponse {
+    pub body: Value,
+    pub status: Option<u16>,
+    pub transport: HttpTransportState,
+}
+
 /// 通用 HTTP 请求，返回解析后的 JSON。
 ///
 /// 行为对齐 Python 版：
@@ -120,26 +141,63 @@ async fn http_request_with_proxy_status(
     headers: Option<&HashMap<String, String>>,
     proxy: Option<&str>,
 ) -> (Value, Option<u16>) {
+    let classified = http_request_with_proxy_classified(url, method, body, headers, proxy).await;
+    (classified.body, classified.status)
+}
+
+/// 刷新链路专用：与 [`http_request_with_proxy_status`] 相同响应体，同时给出传输分类。
+///
+/// 旧 API 保持逐字兼容（[`http_request_with_status`] 仍返回 (Value, Option<u16>)）；
+/// 刷新请求走本函数，才能区分「连接失败（可安全重试）」与「超时 / 响应丢失（可能已消费
+/// refresh token，禁止重试）」——两者在旧返回值里都是 code = -1 + None。
+pub(crate) async fn http_request_with_status_classified(
+    url: &str,
+    method: &str,
+    body: Option<Value>,
+    headers: Option<&HashMap<String, String>>,
+) -> ClassifiedHttpResponse {
+    http_request_with_proxy_classified(url, method, body, headers, None).await
+}
+
+fn transport_state_for_send_error(error: &reqwest::Error) -> HttpTransportState {
+    // 只有「连接阶段失败 / 请求构造失败」能确认请求没有发出去。超时、body 读取失败、
+    // 其它发送期错误一律按 Unknown 处理：refresh token 一次性，宁可少重试。
+    if error.is_connect() || error.is_builder() {
+        HttpTransportState::NotSent
+    } else {
+        HttpTransportState::Unknown
+    }
+}
+
+async fn http_request_with_proxy_classified(
+    url: &str,
+    method: &str,
+    body: Option<Value>,
+    headers: Option<&HashMap<String, String>>,
+    proxy: Option<&str>,
+) -> ClassifiedHttpResponse {
     let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
     let client = match proxy.map(str::trim).filter(|value| !value.is_empty()) {
         Some(proxy) => match http_client_builder()
             .proxy(match reqwest::Proxy::all(proxy) {
                 Ok(proxy) => proxy,
                 Err(e) => {
-                    return (
-                        json!({"code": -1, "message": format!("代理地址无效: {e}")}),
-                        None,
-                    )
+                    return ClassifiedHttpResponse {
+                        body: json!({"code": -1, "message": format!("代理地址无效: {e}")}),
+                        status: None,
+                        transport: HttpTransportState::NotSent,
+                    }
                 }
             })
             .build()
         {
             Ok(client) => client,
             Err(e) => {
-                return (
-                    json!({"code": -1, "message": format!("代理客户端创建失败: {e}")}),
-                    None,
-                )
+                return ClassifiedHttpResponse {
+                    body: json!({"code": -1, "message": format!("代理客户端创建失败: {e}")}),
+                    status: None,
+                    transport: HttpTransportState::NotSent,
+                }
             }
         },
         None => http_client().clone(),
@@ -178,35 +236,58 @@ async fn http_request_with_proxy_status(
                     Some(values.join(", "))
                 }
             };
-            let text = resp.text().await.unwrap_or_default();
+            let text = match resp.text().await {
+                Ok(text) => text,
+                Err(e) => {
+                    return ClassifiedHttpResponse {
+                        body: json!({"code": -1, "message": error_chain(&e)}),
+                        status: Some(status),
+                        transport: HttpTransportState::Unknown,
+                    };
+                }
+            };
             match serde_json::from_str::<Value>(&text) {
                 // 合法 JSON：成功时逐字返回；错误时只做「夹带网页正文」这一项净化，
                 // 业务字段（`code` / `data`）一律不动 —— 404 回落、401 刷新重试的判定
                 // 依赖它们，改一个字节都会让既有分级失效。
                 Ok(payload) => {
                     if (200..300).contains(&status) {
-                        (payload, Some(status))
+                        ClassifiedHttpResponse {
+                            body: payload,
+                            status: Some(status),
+                            transport: HttpTransportState::Completed,
+                        }
                     } else {
                         // 必须把 `WWW-Authenticate` 一起传下去（issue #56）：网关的
                         // 「401 + Bearer error="invalid_token"」是判定「登录已失效」的
                         // 唯一信号，而网页有时被塞在 JSON 的 `message` / `data.message`
                         // 里而不是直接当正文返回。漏传这一项，这条响应就只能落到
                         // 「网关拦截」档，用户看不到「去重新登录」。
-                        (
-                            sanitize_error_payload(status, payload, www_authenticate.as_deref()),
-                            Some(status),
-                        )
+                        ClassifiedHttpResponse {
+                            body: sanitize_error_payload(
+                                status,
+                                payload,
+                                www_authenticate.as_deref(),
+                            ),
+                            status: Some(status),
+                            transport: HttpTransportState::Completed,
+                        }
                     }
                 }
                 // 不是 JSON：整页 HTML（登录页 / 网关错误页）、空响应、纯文本。
                 // 统一分类成结构化错误，用户看到的是分类文案，正文只进日志。
-                Err(_) => (
-                    failure_response_with_auth(status, &text, www_authenticate.as_deref()),
-                    Some(status),
-                ),
+                Err(_) => ClassifiedHttpResponse {
+                    body: failure_response_with_auth(status, &text, www_authenticate.as_deref()),
+                    status: Some(status),
+                    transport: HttpTransportState::Completed,
+                },
             }
         }
-        Err(e) => (json!({"code": -1, "message": error_chain(&e)}), None),
+        Err(e) => ClassifiedHttpResponse {
+            body: json!({"code": -1, "message": error_chain(&e)}),
+            status: None,
+            transport: transport_state_for_send_error(&e),
+        },
     }
 }
 

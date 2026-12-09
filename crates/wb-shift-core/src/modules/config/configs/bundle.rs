@@ -295,7 +295,7 @@ fn normalized_for_write(key: &str, cfg: &Value, bundle_version: u64) -> Value {
 /// 1. **理由**：导入校验要求白名单字段齐全，而新增字段在老设置包里必然不存在。
 ///    不豁免 == 所有存量设置包（用户手上那些文件）导出即废，属于破坏性回归；
 ///    豁免即可让「包的字段集合」向前兼容，包版本保持 2 而不是升 3。
-/// 2. **影响**：老包里这几个字段缺失时落成出厂默认值（`keepalive_max_idle_hours: 12`、
+/// 2. **影响**：老包里这几个字段缺失时落成出厂默认值（`keepalive_max_idle_hours: 72`、
 ///    `keepalive_shard_days: 7`、`keepalive_only_when_due: false`、抖动 `500/3000`、
 ///    保活排除名单为空），与改造前的行为完全等价，因此既不会让用户莫名关掉保活、
 ///    也不会改变请求节奏。代价是「包里显式写了默认值」与「包里没这个字段」在导入后
@@ -507,7 +507,7 @@ mod tests {
             "start_hour": 6,
             "end_hour": 12,
             "keepalive_days": keepalive_days,
-            "keepalive_max_idle_hours": 12,
+            "keepalive_max_idle_hours": 72,
             "lazy_refresh_hours": 12,
         })
     }
@@ -892,7 +892,7 @@ mod tests {
         )
         .expect("解析签到配置");
         assert_eq!(written["keepalive_days"], json!(0));
-        assert_eq!(written["keepalive_max_idle_hours"], json!(12));
+        assert_eq!(written["keepalive_max_idle_hours"], json!(72));
     }
 
     /// 老设置包（连 Q1/Q20/Q5 的新字段都没有）必须能导入，且新字段落为出厂默认。
@@ -927,7 +927,7 @@ mod tests {
             &std::fs::read_to_string(&paths.checkin_config).expect("读取签到配置"),
         )
         .expect("解析签到配置");
-        assert_eq!(written["keepalive_max_idle_hours"], json!(12));
+        assert_eq!(written["keepalive_max_idle_hours"], json!(72));
         assert_eq!(
             written["keepalive_shard_days"],
             json!(KEEPALIVE_SHARD_DAYS_DEFAULT)

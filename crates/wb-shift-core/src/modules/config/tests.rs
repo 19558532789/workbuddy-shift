@@ -372,8 +372,8 @@ fn keepalive_policy_migration_only_touches_memory() {
         migrated
             .get("keepalive_max_idle_hours")
             .and_then(Value::as_i64),
-        Some(12),
-        "旧配置必须补齐 12 小时闲置阈值：{migrated}"
+        Some(72),
+        "缺字段的旧配置必须补齐 72 小时闲置阈值：{migrated}"
     );
     assert_eq!(
         std::fs::read(&config_path).unwrap(),
@@ -388,10 +388,14 @@ fn keepalive_policy_migration_only_touches_memory() {
     .unwrap();
     let version_one = load_checkin_config_at(&config_path, &logs_path);
     assert_eq!(version_one["keepalive_days"], json!(7));
-    assert_eq!(version_one["keepalive_max_idle_hours"], json!(12));
-    assert_eq!(version_one[KEEPALIVE_POLICY_VERSION_FIELD], json!(3));
+    assert_eq!(version_one["keepalive_max_idle_hours"], json!(72));
+    assert_eq!(
+        version_one[KEEPALIVE_POLICY_VERSION_FIELD],
+        json!(KEEPALIVE_POLICY_VERSION)
+    );
 
-    // 已有版本号的 0 是用户的显式选择（关闭后台保活），不得改写。
+    // 已有版本号的 0 是用户的显式选择（关闭后台保活），不得改写；显式闲置值 96 也必须
+    // 保留（保守迁移只抬「旧默认 12 / 缺字段」，不覆盖用户显式选过的其它值）。
     std::fs::write(
         &config_path,
         r#"{"enabled": true, "keepalive_days": 0, "keepalive_max_idle_hours": 96, "keepalive_policy_version": 2}"#,
@@ -407,8 +411,8 @@ fn keepalive_policy_migration_only_touches_memory() {
         explicit_off
             .get("keepalive_max_idle_hours")
             .and_then(Value::as_i64),
-        Some(12),
-        "版本 2 配置补入闲置阈值时仍要保留显式关闭：{explicit_off}"
+        Some(96),
+        "显式闲置值 96 不得被默认值覆盖：{explicit_off}"
     );
 
     std::fs::write(
@@ -419,15 +423,31 @@ fn keepalive_policy_migration_only_touches_memory() {
     let version_three = load_checkin_config_at(&config_path, &logs_path);
     assert_eq!(version_three["keepalive_days"], json!(0));
     assert_eq!(version_three["keepalive_max_idle_hours"], json!(24));
-    assert_eq!(version_three[KEEPALIVE_POLICY_VERSION_FIELD], json!(3));
+    assert_eq!(
+        version_three[KEEPALIVE_POLICY_VERSION_FIELD],
+        json!(KEEPALIVE_POLICY_VERSION)
+    );
 
-    // 存量非 0 值不受迁移影响（只补版本号）。
+    // 旧默认 12 固化在版本 3 文件里：属于「看起来就是旧出厂默认」，迁移时抬到 72。
+    std::fs::write(
+        &config_path,
+        r#"{"enabled": true, "keepalive_days": 7, "keepalive_max_idle_hours": 12, "keepalive_policy_version": 3}"#,
+    )
+    .unwrap();
+    let legacy_default_idle = load_checkin_config_at(&config_path, &logs_path);
+    assert_eq!(
+        legacy_default_idle["keepalive_max_idle_hours"],
+        json!(72),
+        "旧默认 12 必须迁移到 72：{legacy_default_idle}"
+    );
+
+    // 存量非 0 值不受迁移影响（只补版本号）；缺字段的闲置阈值补到新默认 72。
     std::fs::write(&config_path, r#"{"enabled": true, "keepalive_days": 3}"#).unwrap();
     let kept = load_checkin_config_at(&config_path, &logs_path);
     assert_eq!(kept.get("keepalive_days").and_then(Value::as_i64), Some(3));
     assert_eq!(
         kept.get("keepalive_max_idle_hours").and_then(Value::as_i64),
-        Some(12)
+        Some(72)
     );
     assert_eq!(
         kept.get(KEEPALIVE_POLICY_VERSION_FIELD)

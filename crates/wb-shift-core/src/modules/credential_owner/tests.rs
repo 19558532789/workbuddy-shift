@@ -1,0 +1,407 @@
+//! credential_owner 单测：闸门矩阵 / inflight marker / 迁移语义 / 事件证据。
+
+use super::gate::{check_rt_request_readonly, gate_rt_request};
+use super::store;
+use super::*;
+use crate::modules::config::{store_dir, HOME_ENV_VAR};
+use crate::modules::refresh_audit::RefreshTrigger;
+use serde_json::{json, Value};
+
+struct Sandbox {
+    root: std::path::PathBuf,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl Sandbox {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "wb-shift-credential-owner-{}-{name}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).expect("创建沙箱目录");
+        let previous = std::env::var_os(HOME_ENV_VAR);
+        std::env::set_var(HOME_ENV_VAR, &root);
+        Self { root, previous }
+    }
+
+    fn store(&self) -> std::path::PathBuf {
+        crate::modules::config::store_dir()
+    }
+
+    fn account(&self, account: &Value) {
+        crate::modules::account::save_accounts(std::slice::from_ref(account)).expect("写账号库");
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var(HOME_ENV_VAR, value),
+            None => std::env::remove_var(HOME_ENV_VAR),
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+async fn lock_env() -> tokio::sync::MutexGuard<'static, ()> {
+    crate::modules::TEST_ENV_LOCK.lock().await
+}
+
+fn shift_account(id: &str, rt: &str) -> Value {
+    json!({
+        "id": id,
+        "uid": format!("uid-{id}"),
+        "variant": "cn",
+        "access_token": "at-1",
+        "refresh_token": rt,
+        "expiresAt": 1_700_000_000_000i64,
+    })
+}
+
+fn seed(account: &Value, owner: OwnerState, generation: u64, fingerprint: &str) {
+    let identity = store::account_key(account).expect("账号键");
+    store::update_owner_file(|accounts| {
+        accounts.insert(
+            identity,
+            OwnerRecord {
+                owner,
+                generation,
+                fingerprint: fingerprint.to_string(),
+                updated_at: 1,
+                updated_by: "test".to_string(),
+                reason: "test".to_string(),
+                rt_jti_prefix: String::new(),
+            },
+        );
+    })
+    .expect("写 owner 文件");
+}
+
+fn fingerprint(account: &Value) -> String {
+    store::fingerprint_of(account)
+}
+
+fn gate(account: &Value, trigger: RefreshTrigger) -> RtGateDecision {
+    gate_rt_request(account, trigger, None)
+}
+
+/// readonly：所有 trigger 都 Block(ReadOnlyDevice)，且事件里 allowed 行数 = 0。
+#[tokio::test]
+async fn readonly_blocks_every_trigger_with_zero_allowed_events() {
+    let _env = lock_env().await;
+    let sandbox = Sandbox::new("readonly");
+    let account = shift_account("acc-readonly", "rt-readonly");
+    sandbox.account(&account);
+    seed(&account, OwnerState::Shift, 3, &fingerprint(&account));
+    store::write_renewal_role(RenewalRole::ReadOnly).expect("写角色");
+    for trigger in [
+        RefreshTrigger::Keepalive,
+        RefreshTrigger::Manual,
+        RefreshTrigger::Verify,
+        RefreshTrigger::Travel,
+        RefreshTrigger::Credits,
+        RefreshTrigger::Checkin,
+        RefreshTrigger::Rotate,
+    ] {
+        assert_eq!(
+            gate(&account, trigger),
+            RtGateDecision::Block(RtBlock::ReadOnlyDevice),
+            "readonly 必须阻断 {trigger:?}"
+        );
+    }
+    let events = read_gate_events(&sandbox);
+    assert!(!events.is_empty(), "每个入口都要有事件证据");
+    assert!(
+        events
+            .iter()
+            .all(|event| event["decision"] == json!("blocked")),
+        "readonly 端不允许出现 allowed 行：{events:?}"
+    );
+    assert!(events
+        .iter()
+        .all(|event| event["role"] == json!("readonly")));
+}
+
+/// owner 文件缺失 = 迁移期：全部 unknown、0 RT。
+#[tokio::test]
+async fn missing_owner_file_blocks_as_migration() {
+    let _env = lock_env().await;
+    let sandbox = Sandbox::new("migration");
+    let account = shift_account("acc-migrate", "rt-migrate");
+    sandbox.account(&account);
+    assert_eq!(
+        gate(&account, RefreshTrigger::Keepalive),
+        RtGateDecision::Block(RtBlock::MigrationRequired)
+    );
+    assert!(super::renewal_ownership_snapshot()["accounts"][0]["allowed"] == json!(false));
+}
+
+/// owner 各状态矩阵：unknown / official_client / handoff_pending / response_unknown / revoked。
+#[tokio::test]
+async fn owner_state_matrix_blocks() {
+    let _env = lock_env().await;
+    let sandbox = Sandbox::new("states");
+    let cases = [
+        (OwnerState::Unknown, RtBlock::OwnerUnknown),
+        (OwnerState::OfficialClient, RtBlock::OfficialClientOwned),
+        (OwnerState::HandoffPending, RtBlock::HandoffPending),
+        (OwnerState::ResponseUnknown, RtBlock::ResponseUnknown),
+        (OwnerState::Revoked, RtBlock::Revoked),
+    ];
+    for (index, (owner, expected)) in cases.into_iter().enumerate() {
+        let account = shift_account(&format!("acc-state-{index}"), "rt-state");
+        sandbox.account(&account);
+        seed(&account, owner, 2, &fingerprint(&account));
+        assert_eq!(
+            gate(&account, RefreshTrigger::Manual),
+            RtGateDecision::Block(expected),
+            "owner={owner:?} 必须被阻断（Manual 也一样）"
+        );
+    }
+}
+
+/// shift + 指纹不一致 => GenerationMismatch；一致 => Allow(当前代次)。
+#[tokio::test]
+async fn shift_fingerprint_gate_and_allow_generation() {
+    let _env = lock_env().await;
+    let sandbox = Sandbox::new("fingerprint");
+    let account = shift_account("acc-fp", "rt-current");
+    sandbox.account(&account);
+    seed(&account, OwnerState::Shift, 7, "0000000000000000");
+    assert_eq!(
+        gate(&account, RefreshTrigger::Credits),
+        RtGateDecision::Block(RtBlock::GenerationMismatch)
+    );
+    seed(&account, OwnerState::Shift, 7, &fingerprint(&account));
+    assert_eq!(
+        gate(&account, RefreshTrigger::Credits),
+        RtGateDecision::Allow { generation: 7 }
+    );
+}
+
+/// 自己刚写的 inflight marker 必须被忽略（否则锁内复判永远 response_unknown）。
+#[tokio::test]
+async fn own_inflight_marker_is_ignored_but_fresh_other_marker_blocks_in_progress() {
+    let _env = lock_env().await;
+    let sandbox = Sandbox::new("inflight");
+    let account = shift_account("acc-inflight", "rt-inflight");
+    sandbox.account(&account);
+    seed(&account, OwnerState::Shift, 1, &fingerprint(&account));
+    let attempt_id =
+        begin_inflight_attempt(&account, RefreshTrigger::Keepalive, 1).expect("写 marker");
+    assert_eq!(
+        gate(&account, RefreshTrigger::Keepalive),
+        RtGateDecision::Block(RtBlock::RequestInProgress),
+        "另一个刷新正在进行时阻断"
+    );
+    assert_eq!(
+        gate_rt_request(&account, RefreshTrigger::Keepalive, Some(&attempt_id)),
+        RtGateDecision::Allow { generation: 1 },
+        "必须忽略自己的 attempt"
+    );
+    assert_eq!(
+        check_rt_request_readonly(&account, Some(&attempt_id)),
+        RtGateDecision::Allow { generation: 1 }
+    );
+    // 若把自己 attemptId 当成别人的（模拟串号）也必须 fail closed。
+    assert_eq!(
+        check_rt_request_readonly(&account, None),
+        RtGateDecision::Block(RtBlock::RequestInProgress)
+    );
+    finish_inflight_attempt(&account, &attempt_id);
+    assert_eq!(
+        gate(&account, RefreshTrigger::Keepalive),
+        RtGateDecision::Allow { generation: 1 },
+        "正常收尾后 marker 必须清掉"
+    );
+}
+
+/// 过期残留 marker（>5 分钟）且盘上凭据没前进 => response_unknown 并持久化。
+#[tokio::test]
+async fn stale_inflight_marker_blocks_response_unknown() {
+    let _env = lock_env().await;
+    let sandbox = Sandbox::new("stale");
+    let account = shift_account("acc-stale", "rt-stale");
+    sandbox.account(&account);
+    seed(&account, OwnerState::Shift, 4, &fingerprint(&account));
+    let _attempt = begin_inflight_attempt(&account, RefreshTrigger::Travel, 4).expect("写 marker");
+    // 模拟一次进程重启后的内存态（pending 凭据/时间源清空，磁盘文件保留）。
+    crate::modules::refresh::reset_process_state_for_test();
+    // 把 marker 的 startedAt 拨老（直接改文件内容）。
+    let path = store::marker_path_at(&store_dir(), "acc-stale");
+    let text = std::fs::read_to_string(&path).expect("读 marker");
+    let mut marker: Value = serde_json::from_str(&text).expect("解析");
+    marker["startedAt"] = json!(1_600_000_000_000i64);
+    std::fs::write(&path, marker.to_string()).expect("写回旧 marker");
+    assert_eq!(
+        gate(&account, RefreshTrigger::Travel),
+        RtGateDecision::Block(RtBlock::ResponseUnknown)
+    );
+}
+
+/// 刷新成功落盘后 owner 代次 +1、fingerprint=新 RT；revoked 粘性只有 OAuth 清除。
+#[tokio::test]
+async fn commit_advances_generation_and_revoked_is_sticky_until_oauth() {
+    let _env = lock_env().await;
+    let sandbox = Sandbox::new("commit");
+    let mut account = shift_account("acc-commit", "rt-old");
+    sandbox.account(&account);
+    seed(&account, OwnerState::Shift, 1, &fingerprint(&account));
+    account["refresh_token"] = json!("rt-new");
+    account["access_token"] = json!("at-new");
+    let generation = commit_refresh_success(&account, 1).expect("提交成功");
+    assert_eq!(generation, 2);
+    assert_eq!(
+        gate(&account, RefreshTrigger::Keepalive),
+        RtGateDecision::Allow { generation: 2 }
+    );
+    record_refresh_revoked(&account).expect("记吊销");
+    assert_eq!(
+        gate(&account, RefreshTrigger::Manual),
+        RtGateDecision::Block(RtBlock::Revoked)
+    );
+    // 续期成功与导入都不得把 revoked 洗白。
+    assert_eq!(commit_refresh_success(&account, 2).expect("不崩"), 2);
+    note_import(&account);
+    note_switch_outcome(&account, None, false).expect("不崩");
+    assert_eq!(
+        gate(&account, RefreshTrigger::Manual),
+        RtGateDecision::Block(RtBlock::Revoked)
+    );
+    // OAuth 重登是唯一清除路径。
+    account["refresh_token"] = json!("rt-oauth");
+    note_oauth_relogin(&account).expect("OAuth 写回");
+    assert_eq!(
+        gate(&account, RefreshTrigger::Manual),
+        RtGateDecision::Allow { generation: 1 }
+    );
+}
+
+/// 导入 => unknown/gen 0（revoked 保持）；官方 live 导入 => official_client。
+#[tokio::test]
+async fn import_states() {
+    let _env = lock_env().await;
+    let sandbox = Sandbox::new("import");
+    let account = shift_account("acc-import", "rt-import");
+    sandbox.account(&account);
+    seed(&account, OwnerState::Shift, 5, &fingerprint(&account));
+    note_import(&account);
+    assert_eq!(
+        gate(&account, RefreshTrigger::Keepalive),
+        RtGateDecision::Block(RtBlock::OwnerUnknown)
+    );
+    note_import_local(&account).expect("官方 live 导入");
+    assert_eq!(
+        gate(&account, RefreshTrigger::Keepalive),
+        RtGateDecision::Block(RtBlock::OfficialClientOwned)
+    );
+}
+
+/// 闸门事件固定 8 字段且不含 token / uid / 邮箱 / 路径。
+#[tokio::test]
+async fn gate_events_have_fixed_redacted_fields() {
+    let _env = lock_env().await;
+    let sandbox = Sandbox::new("events");
+    let account = shift_account("acc-event", "rt-event");
+    sandbox.account(&account);
+    seed(&account, OwnerState::Shift, 1, &fingerprint(&account));
+    let _ = gate(&account, RefreshTrigger::Keepalive);
+    let events = read_gate_events(&sandbox);
+    let event = events.last().expect("至少一条事件");
+    let object = event.as_object().expect("对象");
+    assert_eq!(object.len(), 8, "固定 8 字段：{event}");
+    assert_eq!(event["decision"], json!("allowed"));
+    assert_eq!(event["trigger"], json!("keepalive"));
+    assert_eq!(event["account"], json!(1));
+    for forbidden in ["uid", "email", "token", "path", "refreshToken"] {
+        assert!(event.get(forbidden).is_none(), "{event}");
+    }
+}
+
+/// 切号前置：shift 也要求指纹一致；official_client 只在“目标是当前 live 账号”时放行。
+#[tokio::test]
+async fn switch_precondition_requires_shift_fingerprint_and_live_noop() {
+    let _env = lock_env().await;
+    let sandbox = Sandbox::new("switch-precondition");
+    let account = shift_account("acc-switch-pre", "rt-1");
+    sandbox.account(&account);
+    seed(&account, OwnerState::Shift, 1, &fingerprint(&account));
+
+    assert!(
+        switch_precondition(&account, false).is_ok(),
+        "shift + 指纹一致应允许切号"
+    );
+    let mut tampered = account.clone();
+    tampered["refresh_token"] = json!("rt-other");
+    assert!(
+        switch_precondition(&tampered, false).is_err(),
+        "账号库被改成另一代（GenerationMismatch）时不得写进客户端"
+    );
+
+    seed(
+        &account,
+        OwnerState::OfficialClient,
+        1,
+        &fingerprint(&account),
+    );
+    assert!(
+        switch_precondition(&account, false).is_err(),
+        "official_client 非空操作切换必须拒绝（旧 RT 可能已被客户端轮换）"
+    );
+    assert!(
+        switch_precondition(&account, true).is_ok(),
+        "目标就是当前 live 账号时是空操作，允许"
+    );
+
+    let revoked = shift_account("acc-switch-revoked", "rt-r");
+    sandbox.account(&revoked);
+    seed(&revoked, OwnerState::Revoked, 1, &fingerprint(&revoked));
+    assert!(
+        switch_precondition(&revoked, true).is_err(),
+        "revoked 粘性：即使空操作也不得洗白"
+    );
+}
+
+/// snapshot 覆盖账号库全部账号（owner 表缺失的也出现为 unknown/allowed=false）。
+#[tokio::test]
+async fn ownership_snapshot_covers_all_accounts() {
+    let _env = lock_env().await;
+    let _sandbox = Sandbox::new("snapshot");
+    let first = shift_account("acc-snap-1", "rt-1");
+    let second = shift_account("acc-snap-2", "rt-2");
+    crate::modules::account::save_accounts(&[first.clone(), second.clone()]).expect("写账号库");
+    seed(&first, OwnerState::Shift, 1, &fingerprint(&first));
+    let snapshot = renewal_ownership_snapshot();
+    let entries = snapshot["accounts"].as_array().expect("数组");
+    assert_eq!(entries.len(), 2);
+    let unknown = entries
+        .iter()
+        .find(|entry| entry["accountId"] == json!("acc-snap-2"))
+        .expect("第二个账号");
+    assert_eq!(unknown["owner"], json!("unknown"));
+    assert_eq!(unknown["allowed"], json!(false));
+    assert!(unknown.get("uid").is_none(), "快照不得含 uid");
+}
+
+/// save_renewal_role 只接受白名单键 role。
+#[tokio::test]
+async fn save_role_rejects_invalid_values() {
+    let _env = lock_env().await;
+    let _sandbox = Sandbox::new("role");
+    assert!(save_renewal_role(&json!({"role": "primary"})).is_ok());
+    assert_eq!(load_renewal_role_with_defaults()["role"], json!("primary"));
+    let error = save_renewal_role(&json!({"role": "owner"})).expect_err("非法角色");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+fn read_gate_events(sandbox: &Sandbox) -> Vec<Value> {
+    let path = sandbox.store().join(REFRESH_GATE_EVENTS_FILE_NAME);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("解析事件行"))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}

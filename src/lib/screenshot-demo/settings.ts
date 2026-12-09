@@ -52,7 +52,7 @@ function checkinConfig(): CheckinConfig {
     checkin_start: "",
     checkin_end: "",
     keepalive_days: 7,
-    keepalive_max_idle_hours: 12,
+    keepalive_max_idle_hours: 72,
     keepalive_shard_days: 7,
     keepalive_only_when_due: false,
     lazy_refresh_hours: 12,

@@ -29,8 +29,8 @@ import { RestoreDefaultsRow } from "./restore-defaults";
  * `keepalive_days = 0`（配合保存时盖上的 `keepalive_policy_version >= 2`，
  * 见 `keepalive_user_disabled`）。其余三档只写 `keepalive_max_idle_hours`。
  *
- * 标准 12h 刻意与升级前的默认值**完全一致**：档位是新加的入口，选中「标准」
- * 写出的数字必须与老用户盘上本来就有的那份配置逐字节相同（升级无感的前提）。
+ * 出厂默认是 72h（决策 #19，原默认 12h）；12h / 4h 是用户显式可选的更密档位，
+ * 不属于默认值。老盘上固化的 12h 由 core 读路径保守迁移到 72h（显式选过的其它值保留）。
  */
 const KEEPALIVE_FREQUENCY_TIERS = [
   { value: "off", label: "关闭", hours: null },
@@ -49,7 +49,7 @@ type TierValue = (typeof KEEPALIVE_FREQUENCY_TIERS)[number]["value"];
  * 轮换压力都随之上来。
  */
 const HIGH_FREQUENCY_WARNING =
-  "低于 6 小时属于高频续期：单账号每天最多会续期 24 次，上游风控与 refresh token 轮换压力显著上升，账号更容易掉登录。只是不想令牌过期的话，「标准 12h」已经足够。此提示不会阻止保存。";
+  "低于 6 小时属于高频续期：单账号每天最多会续期 24 次，上游风控与 refresh token 轮换压力显著上升，账号更容易掉登录。只是不想令牌过期的话，「保守 72h」已经足够。此提示不会阻止保存。";
 
 /**
  * 当前配置落在哪一档。
@@ -230,7 +230,7 @@ export function KeepaliveCard() {
             <NumberSettingRow
               id="ka-keep-idle"
               spec={CHECKIN_NUMBER_FIELDS.keepalive_max_idle_hours}
-              description="小时；距上次续期超过这个时长就再续一次（1–720）。"
+              description="小时；距上次续期超过这个时长才做一次保活（1–720，出厂 72）。它只控制「多久没活动才续」，不影响到期维度：到期仍按 min(保活阈值, 寿命×25%) + 3 天硬兜底判定。"
               value={autosave.numDraft.keepalive_max_idle_hours ?? String(cfg.keepalive_max_idle_hours)}
               onChange={(text) => autosave.onNumberChange("keepalive_max_idle_hours", text)}
               onCommit={(raw, successTitle) =>

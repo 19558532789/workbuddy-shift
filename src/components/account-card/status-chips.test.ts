@@ -83,14 +83,14 @@ it("经真实卡片状态组件显示 25 小时逾期，续期后自动清除", 
     checkin_start: "",
     checkin_end: "",
     keepalive_days: 7,
-    keepalive_max_idle_hours: 12,
+    keepalive_max_idle_hours: 72,
     keepalive_shard_days: 7,
     keepalive_only_when_due: false,
     lazy_refresh_hours: 24,
   };
   const hour = 3_600_000;
-  const overdue = account({ refreshedAt: Date.now() - 25 * hour });
-  expect(render(overdue, null, keepalive)).toContain("已 25 小时未续期");
+  const overdue = account({ refreshedAt: Date.now() - 150 * hour });
+  expect(render(overdue, null, keepalive)).toContain("已 150 小时未续期");
   expect(render({ ...overdue, refreshedAt: Date.now() - hour }, null, keepalive))
     .not.toContain("小时未续期");
   expect(render({ ...overdue, needsRelogin: true }, null, keepalive))

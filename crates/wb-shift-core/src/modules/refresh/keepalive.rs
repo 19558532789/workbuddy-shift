@@ -28,10 +28,12 @@ use crate::modules::variant::WbVariant;
 
 use super::{
     has_confirmed_revocation, has_envelope_credential, has_relogin_marker, is_at_rest_temp,
-    refresh_account_token_with_trigger, refresh_outcome, REFRESH_OUTCOME_ACTIVE_CLIENT,
-    REFRESH_OUTCOME_ADOPTED, REFRESH_OUTCOME_KEPT_PLAINTEXT, REFRESH_OUTCOME_PERSIST_FAILED,
-    REFRESH_OUTCOME_SKIPPED_AT_REST, REFRESH_OUTCOME_SKIPPED_CREDENTIAL_LOCK,
-    REFRESH_OUTCOME_SKIPPED_ENCRYPTED, REFRESH_OUTCOME_SKIPPED_LIVE_UNREADABLE,
+    refresh_account_token_with_trigger, refresh_outcome, refresh_skip_reason,
+    REFRESH_OUTCOME_ACTIVE_CLIENT, REFRESH_OUTCOME_ADOPTED, REFRESH_OUTCOME_BLOCKED,
+    REFRESH_OUTCOME_KEPT_PLAINTEXT, REFRESH_OUTCOME_PERSIST_FAILED,
+    REFRESH_OUTCOME_RESPONSE_UNKNOWN, REFRESH_OUTCOME_SKIPPED_AT_REST,
+    REFRESH_OUTCOME_SKIPPED_CREDENTIAL_LOCK, REFRESH_OUTCOME_SKIPPED_ENCRYPTED,
+    REFRESH_OUTCOME_SKIPPED_LIVE_UNREADABLE,
 };
 
 pub(super) mod policy;
@@ -205,6 +207,22 @@ impl Conclusion {
             // Q23：账号正被官方客户端使用 —— 本轮 0 请求、0 写入，结论单列一档，
             // 便于结果面板与日志区分「因为激活态跳过」和「因为其它原因跳过」。
             Some(REFRESH_OUTCOME_ACTIVE_CLIENT) => Self::Skipped("active_client"),
+            // 闸门硬阻断：0 HTTP / 0 账号库写入。reason 取闸门机器码并映射到保活既有词表，
+            // 让「只读设备 / owner 不明 / 官方客户端持有」在轮次汇总里可区分。
+            Some(REFRESH_OUTCOME_BLOCKED) => Self::Skipped(match refresh_skip_reason(account) {
+                Some("readonly_device") => "readonly_device",
+                Some("official_client_owned" | "official_client_active") => "official_client",
+                Some("handoff_pending") => "handoff_pending",
+                Some("response_unknown") => "response_unknown",
+                Some("revoked") => "revoked",
+                Some("generation_mismatch") => "generation_mismatch",
+                Some("request_in_progress") => "request_in_progress",
+                Some("owner_unknown" | "migration_required" | "owner_state_unavailable") => {
+                    "owner_unknown"
+                }
+                _ => "blocked",
+            }),
+            Some(REFRESH_OUTCOME_RESPONSE_UNKNOWN) => Self::Skipped("response_unknown"),
             _ if has_relogin_marker(account) => Self::Skipped("revoked"),
             Some(REFRESH_OUTCOME_PERSIST_FAILED) => Self::Skipped("persist_failed"),
             Some(REFRESH_OUTCOME_ADOPTED) => Self::Processed("adopted"),
@@ -544,6 +562,10 @@ pub(super) async fn run_keepalive_cycle_at(
         // 落盘失败时返回值可能带内存中的新时间。下一轮拿盘上时间匹配，
         // 因此记请求前的时间，识别在别处已成功续期的账号。
         let renewed_at = policy::last_renewed_at(&account);
+        // 单测：契约要求 owner 缺失时零 RT；既有保活轮次用例关心的是「哪些账号该被处理」
+        // 而不是迁移期本身，因此这里 seed owner=shift（真实写 owner 文件 + 真实指纹）。
+        #[cfg(test)]
+        crate::modules::credential_owner::seed_owner_shift_for_test(&account);
         report.requests += 1;
         let fresh = refresh_account_token_with_trigger(account, trigger).await;
         let conclusion = Conclusion::from_refresh(&fresh);
@@ -751,9 +773,9 @@ mod tests {
         let free = json!({"id": "acc-free", "refresh_token": "rt-free"});
         let base = json!({
             "keepalive_days": 7,
-            "keepalive_max_idle_hours": 12,
+            "keepalive_max_idle_hours": 72,
             "keepalive_shard_days": 7,
-            "keepalive_policy_version": 3,
+            "keepalive_policy_version": 4,
             "keepalive_excluded_account_ids": [],
         });
 

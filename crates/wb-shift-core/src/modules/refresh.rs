@@ -134,13 +134,12 @@ use crate::modules::account::{
     REVOKED_REASON_PREFIX,
 };
 use crate::modules::auth_file;
-use crate::modules::config::{
-    http_request_with_status, is_html_failure, norm_ts, now_ms, RunFlagGuard,
-};
+use crate::modules::config::{is_html_failure, norm_ts, now_ms, RunFlagGuard};
 use crate::modules::credential_events::{
     self, ACTION_ADOPTED, ACTION_KEPT_PLAINTEXT, ACTION_REFRESHED, ACTION_REFRESH_FAILED,
     ACTION_SKIPPED_ENCRYPTED, REASON_INVALID_GRANT, REASON_MISSING_REFRESH_TOKEN, REASON_OK,
 };
+use crate::modules::credential_owner::{self, OwnerLookup, OwnerState, RtBlock, RtGateDecision};
 use crate::modules::refresh_audit::{
     self, RefreshAuditFields, RefreshAuditOutcome, RefreshTrigger,
 };
@@ -404,8 +403,14 @@ const REFRESH_OUTCOME_KEPT_PLAINTEXT: &str = "kept_plaintext";
 const REFRESH_OUTCOME_SKIPPED_ENCRYPTED: &str = "skipped_encrypted";
 /// R6-06 的临时账号副本（`__at_rest`）：绝刷新（会轮换掉客户端手里的令牌）。
 const REFRESH_OUTCOME_SKIPPED_AT_REST: &str = "skipped_at_rest";
-/// Q23：该账号在官方客户端里处于激活态，**自动**续期一律跳过（不改库、不发请求）。
+/// Q23：该账号在官方客户端里处于激活态（历史 outcome；新契约由闸门统一给 blocked）。
 const REFRESH_OUTCOME_ACTIVE_CLIENT: &str = "active_client";
+/// 闸门硬阻断：本次没有发 RT 请求（readonly / owner 不明 / 代次不符 / 结果未知 / 吊销…）。
+/// 宿主按 refreshSkipped=闸门机器码 + refreshOutcome="blocked" 投影；0 HTTP、0 账号库写入。
+const REFRESH_OUTCOME_BLOCKED: &str = "blocked";
+/// 刷新请求结果未知（超时 / 响应丢失 / 写回失败）：owner=response_unknown 并保留 inflight；
+/// 同进程下一次调用只重试持久化、不发 HTTP；进程重启后闸门直接阻断。
+const REFRESH_OUTCOME_RESPONSE_UNKNOWN: &str = "response_unknown";
 
 /// 本次刷新的机器可读结果；不是本文件产出的对象（或没走到刷新）时返回 `None`。
 ///
@@ -1399,6 +1404,23 @@ pub async fn verify_relogin(account_id: &str) -> Value {
         return json!({"accountId": account_id, "skipped": "revoked"});
     }
     let verified = refresh_account_token_with_trigger(current, RefreshTrigger::Verify).await;
+    // 统一闸门的硬阻断（readonly / 官方客户端持有 / owner 不明 / 结果未知 / 已吊销 / 代次不符）：
+    // 本次没有打接口，既不是成功也不是「复核失败」——不写冷却起点，如实报跳过原因。
+    if refresh_outcome(&verified) == Some(REFRESH_OUTCOME_BLOCKED) {
+        let skipped = match refresh_skip_reason(&verified) {
+            Some("official_client_owned" | "official_client_active") => "active_client",
+            Some(code) => code,
+            None => "blocked",
+        };
+        return json!({
+            "accountId": account_id,
+            "verified": false,
+            "skipped": skipped,
+            "reason": verified
+                .get("refresh_failed_reason")
+                .and_then(Value::as_str),
+        });
+    }
     if refresh_was_skipped(&verified) {
         // 抢不到凭据写入锁：本次**没有**真正复核。既不能当成成功（会清掉标记、谎报复核通过），
         // 也不能当成失败写冷却（会把真正的自愈往后推）。什么都不写，如实说「跳过了」。
@@ -1423,9 +1445,11 @@ pub async fn verify_relogin(account_id: &str) -> Value {
             "reason": Value::Null,
         });
     }
-    if refresh_outcome(&verified) == Some(REFRESH_OUTCOME_ACTIVE_CLIENT) {
-        // Q23：账号在客户端里激活 → 这次没有打接口，同样**不写**冷却起点。
-        // 写冷却会把「客户端还开着」误记成「复核失败」，而客户端一退出就该立刻恢复自愈。
+    if refresh_outcome(&verified) == Some(REFRESH_OUTCOME_ACTIVE_CLIENT)
+        || (refresh_outcome(&verified) == Some(REFRESH_OUTCOME_BLOCKED)
+            && refresh_skip_reason(&verified) == Some("official_client_active"))
+    {
+        // Q23 / 契约：账号在客户端里激活 → 这次没有打接口，同样不写冷却起点。
         return json!({
             "accountId": account_id,
             "verified": false,
@@ -1614,7 +1638,7 @@ fn live_identity_matches(account: &Value, root: &Value) -> bool {
 ///
 /// 身份不匹配时**不探测进程**：Windows 的探测在未命中时会起一次 PowerShell（3s 预算），
 /// 对「客户端登的是别的号」这种占多数的情况白花不起。
-fn account_active_in_client(account: &Value) -> bool {
+pub(crate) fn account_active_in_client(account: &Value) -> bool {
     let variant = crate::modules::account::variant_of(account);
     let live = match read_live_auth_state(variant) {
         LiveAuthState::Parsed(root) => root,
@@ -1650,14 +1674,127 @@ fn account_active_in_client(account: &Value) -> bool {
     active_client_decision(true, process_running, last_used_at, now_ms())
 }
 
-/// 命中激活态时的返回：**不发请求、不改账号库**，只放内存 outcome 与一行 `[refresh]` 日志。
-fn skip_active_client(mut account: Value) -> Value {
-    account[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_ACTIVE_CLIENT);
-    eprintln!(
-        "[refresh] 跳过自动续期：该账号正被官方客户端使用（live 身份匹配，且客户端进程在跑或 2 小时内用过）；\
-         用库内旧 refresh token 刷新会触发重放并吊销整个令牌族，手动入口「立即续期」仍可强制"
-    );
+/// 读 live 认证文件，取回「同身份 + 明文 + 可读」的凭据回填副本（不发请求、不落盘、不取锁）。
+///
+/// 安全交接（credential_owner::claim_shift_handoff）与 adopt 路径共用这一份解析口径，
+/// 避免两处各写一份信封判定。envelope / 读不出 / 身份不符 => None（必须走 OAuth）。
+pub(crate) fn adopt_plaintext_live_credentials(account: &Value) -> Option<Value> {
+    let variant = crate::modules::account::variant_of(account);
+    let root = match read_live_auth_state(variant) {
+        LiveAuthState::Parsed(root) => root,
+        LiveAuthState::Absent | LiveAuthState::Unreadable => return None,
+    };
+    if !auth_file::same_account(account, &root) {
+        return None;
+    }
+    let credentials = LiveCredentials::from_auth_file(&root)?;
+    if is_envelope_value(&credentials.access_token) {
+        return None;
+    }
+    let mut next = account.clone();
+    apply_live_credentials(&mut next, &credentials);
+    Some(next)
+}
+
+/// 闸门 Block 的返回：0 HTTP、0 账号库写入、0 needs_relogin 新标记；只放内存字段。
+///
+/// 宿主投影（refresh_result_meta 已支持）：refreshSkipped=机器码 /
+/// refreshSkippedReason=用户可读文案 / refreshOutcome="blocked"。不含 token / uid。
+fn gate_blocked(mut account: Value, block: RtBlock) -> Value {
+    let (code, message) = credential_owner::gate_block_user_message(block);
+    eprintln!("[refresh] 闸门拦截（{code}）：本次不发 refresh token 请求");
+    account[REFRESH_SKIPPED_FIELD] = json!(code);
+    account["refresh_failed_at"] = json!(now_ms());
+    account["refresh_failed_reason"] = json!(message);
+    account[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_BLOCKED);
     account
+}
+
+/// 被吊销 / 交接中账号在闸门阻断前的「先从官方客户端只读接回」尝试（ISS-10 决策 #13）。
+///
+/// 与主路径 adopt（[`decide_live_action`]）的差别：主路径是「库内旧、live 新」时回填；
+/// 这里是 owner 已被标成 revoked / handoff_pending 的账号，在闸门发任何 RT 请求之前，
+/// 先只读客户端 live 凭据尝试接回。**全程不发刷新请求、不写 live 文件**。
+enum RevokedAdopt {
+    /// 接回成功：凭据已回填并落盘，owner 转 OfficialClient；本次不发 RT 请求。
+    Adopted(Value),
+    /// live 是加密信封、拿不到明文：显式落 `needs_relogin` + 可执行文案，不假装接回。
+    NeedsRelogin(Value),
+    /// 不满足接回条件：live 缺/不可读、跨 uid、凭据不更新、或抢不到凭据写入锁。
+    KeepBlocked(Value),
+}
+
+async fn try_adopt_revoked_from_client(mut account: Value) -> RevokedAdopt {
+    let variant = crate::modules::account::variant_of(&account);
+    let live = match read_live_auth_state(variant) {
+        // 没有 live 文件 = 该档位没有登录的官方客户端；读不出 = 可能正在写，结论不可靠。
+        LiveAuthState::Absent | LiveAuthState::Unreadable => {
+            return RevokedAdopt::KeepBlocked(account)
+        }
+        LiveAuthState::Parsed(root) => root,
+    };
+    // 双向校验之一：uid 必须一致。跨 uid 一律拒绝接回（live 属于另一个账号），不改库。
+    if !auth_file::same_account(&account, &live) {
+        account[REFRESH_SKIPPED_FIELD] = json!("adopt_uid_mismatch");
+        account["refresh_failed_reason"] = json!("官方客户端当前登录的是另一个账号，未接回凭据。");
+        return RevokedAdopt::KeepBlocked(account);
+    }
+    let Some(credentials) = LiveCredentials::from_auth_file(&live) else {
+        return RevokedAdopt::KeepBlocked(account);
+    };
+    // 信封闸门：拿不到明文时显式降级 needs_relogin，绝不把信封当新凭据回填。
+    if is_envelope_value(&credentials.access_token) {
+        mark_relogin_required(
+            &mut account,
+            "官方客户端持有加密凭据，本工具无法解密；请在官方客户端确认登录态有效，或在账号菜单重新登录一次。".to_string(),
+        );
+        let _ = upsert_account(&account);
+        return RevokedAdopt::NeedsRelogin(account);
+    }
+    // 双向校验之二：live 凭据代次（新鲜度）必须比库里新；相等 / 更旧不接回。
+    if auth_file::CredentialFreshness::of_auth_file(&live)
+        .newer_than(&auth_file::CredentialFreshness::of_account(&account))
+        .is_none()
+    {
+        return RevokedAdopt::KeepBlocked(account);
+    }
+    // 凭据写入锁：账号库写回必须在锁序内；抢不到就维持阻断，不写标记。
+    let lock = match auth_file::try_acquire_credential_write_lock() {
+        Ok(lock) => lock,
+        Err(_) => return RevokedAdopt::KeepBlocked(account),
+    };
+    apply_live_credentials(&mut account, &credentials);
+    if persist_account_bounded(&account).await.is_err() {
+        // 落盘失败：不转 owner，保持阻断语义（凭据只在内存里，不假装已接回）。
+        return RevokedAdopt::KeepBlocked(account);
+    }
+    // owner 状态在锁外写：持 credentials.lock 期间不得再取任何其它锁（AGENTS.md 第 4 节）。
+    drop(lock);
+    if let Err(reason) = credential_owner::adopt_from_client(&account) {
+        eprintln!("[refresh] 接回后写入 owner 状态失败：{reason}");
+    }
+    account[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_ADOPTED);
+    credential_events::record_for_account(&account, ACTION_ADOPTED, REASON_OK);
+    RevokedAdopt::Adopted(account)
+}
+
+/// 闸门判定用的账号快照：调用方可能只带展示字段（缺 refresh_token），此时用账号库里的
+/// 完整记录算指纹；两处都缺 RT 时仍按原快照判（必然 fail closed）。
+fn gate_probe_account(account: &Value) -> Value {
+    let has_rt = account
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .is_some_and(|token| !token.trim().is_empty());
+    if has_rt {
+        return account.clone();
+    }
+    if let Some(stored) = account_identity(account)
+        .as_deref()
+        .and_then(crate::modules::account::find_account)
+    {
+        return stored;
+    }
+    account.clone()
 }
 
 // ---------------------------------------------------------------------------
@@ -2218,6 +2355,102 @@ async fn persist_account_bounded(account: &Value) -> std::io::Result<()> {
     Err(last_error.unwrap_or_else(|| std::io::Error::other("账号库写入失败")))
 }
 
+/// 同账号是否有「已拿到、但还没写进账号库」的新一代凭据（落盘失败后的恢复入口）。
+///
+/// 判据与 [`overlay_pending_credentials`] 同源：调用方手里的 RT 仍是那次**已消耗**的值，
+/// 或已经是缓存里的新 RT。两者都说明「这一代新凭据只存在于本进程内存」。
+fn pending_credentials_ready(account: &Value) -> bool {
+    let Some(identity) = account_identity(account) else {
+        return false;
+    };
+    let current_rt = account
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let store = pending_credentials_store();
+    store.get(&identity).is_some_and(|pending| {
+        current_rt == pending.consumed_refresh_token
+            || pending
+                .refresh_token
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|rt| rt == current_rt)
+    })
+}
+
+/// 落盘失败后的「仅重试持久化」：**不发 HTTP、不再消耗 refresh token**。
+///
+/// CONTRACT-V2-FROZEN 第 1.3 / F20 节：刷新成功但写回失败时保留 inflight；同进程下一次
+/// 调用必须先把这一代写进账号库，写成功才清 inflight 并推进 owner 代次。进程重启后
+/// inflight 残留会让闸门直接阻断（response_unknown），绝不在旧 RT 上重试。
+async fn retry_pending_persistence(mut account: Value, _trigger: RefreshTrigger) -> Value {
+    let identity = account_identity(&account);
+    match credential_owner::owner_state_lookup(&account) {
+        OwnerLookup::State(OwnerState::Shift | OwnerState::ResponseUnknown) => {}
+        OwnerLookup::State(OwnerState::Revoked) => {
+            // 吊销粘性：这一代 pending 凭据已无意义，丢弃并如实阻断。
+            if let Some(identity) = identity.as_deref() {
+                forget_pending_credentials(identity);
+            }
+            return gate_blocked(account, RtBlock::Revoked);
+        }
+        lookup => {
+            let block = match lookup {
+                OwnerLookup::Missing => RtBlock::MigrationRequired,
+                OwnerLookup::Unavailable => RtBlock::OwnerStateUnavailable,
+                OwnerLookup::NoIdentity => RtBlock::OwnerUnknown,
+                OwnerLookup::State(OwnerState::OfficialClient) => RtBlock::OfficialClientOwned,
+                OwnerLookup::State(OwnerState::HandoffPending) => RtBlock::HandoffPending,
+                _ => RtBlock::OwnerUnknown,
+            };
+            return gate_blocked(account, block);
+        }
+    }
+    let lock = match auth_file::try_acquire_credential_write_lock() {
+        Ok(lock) => lock,
+        Err(reason) => return refresh_skipped_by_credential_lock(account, reason),
+    };
+    let result = persist_account_bounded(&account).await;
+    drop(lock);
+    match result {
+        Ok(()) => {
+            if let Some(identity) = identity.as_deref() {
+                forget_pending_credentials(identity);
+            }
+            credential_owner::clear_inflight_attempt(&account);
+            let _ = credential_owner::commit_refresh_success(&account, 0);
+            account[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_REFRESHED);
+            credential_events::record_for_account(&account, ACTION_REFRESHED, REASON_OK);
+            eprintln!("[refresh] 落盘重试成功：采用进程内待落盘的新一代凭据（未发 HTTP）");
+            account
+        }
+        Err(error) => {
+            account["refresh_failed_at"] = json!(now_ms());
+            account["refresh_failed_reason"] = json!(persist_failure_message(&error));
+            account[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_PERSIST_FAILED);
+            let _ = credential_owner::record_refresh_response_unknown(&account, "persist_failed");
+            // 保留 inflight：重启后闸门阻断。
+            account
+        }
+    }
+}
+
+/// 单测「模拟进程重启」：清掉全部进程内状态（磁盘文件保留）。
+///
+/// 生产不编译。用途：响应丢失 / 写回失败用例在断言「重启后旧代重试 HTTP=0」前，
+/// 必须让进程内 pending 凭据、401 预约与网关拒绝候选都消失，否则测的是同进程恢复。
+#[cfg(test)]
+pub(crate) fn reset_process_state_for_test() {
+    pending_credentials_store().clear();
+    if let Some(reservations) = UNAUTHORIZED_REFRESH_TIMES.get() {
+        crate::modules::locks::recover(reservations).clear();
+    }
+    if let Some(candidates) = UNAUTHORIZED_REFRESH_CANDIDATES.get() {
+        crate::modules::locks::recover(candidates).clear();
+    }
+    set_unauthorized_clock_for_test(None);
+}
+
 /// 锁内写回的结论。
 #[derive(Debug)]
 enum WriteBack {
@@ -2399,6 +2632,16 @@ async fn refresh_account_token_inner(
     if has_confirmed_revocation(&account) {
         return account;
     }
+    // 输入快照可能落后于盘上（并发刷新/切号/重登刚写回）：盘上已是确定性吊销时直接
+    // 返回盘上记录，避免重复进入闸门/再次尝试（复核与 401 重试都走这里）。
+    if let Some(stored) = account_identity(&account)
+        .as_deref()
+        .and_then(crate::modules::account::find_account)
+    {
+        if has_confirmed_revocation(&stored) {
+            return stored;
+        }
+    }
     // ⓪ R6-06 契约：解密出的临时副本绝刷新（会轮换掉客户端手里的令牌）。
     if is_at_rest_temp(&account) {
         account[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_SKIPPED_AT_REST);
@@ -2409,13 +2652,10 @@ async fn refresh_account_token_inner(
     if has_envelope_credential(&account) {
         return skip_encrypted_credential(account);
     }
-    // ⓪'' Q23：客户端激活态账号禁止一切**自动**续期（不改库、不发请求）。
-    // 位置在两把锁之外：进程探测在 Windows 未命中时会起一次 PowerShell（3s 预算），
-    // 绝不能带着任何锁等它。手动入口（`RefreshTrigger::Manual`）刻意放行 —— 那是用户
-    // 显式意图（二次确认与风险提示在前端），强制续期后由服务端轮换、账号库跟着写回。
-    if trigger != RefreshTrigger::Manual && account_active_in_client(&account) {
-        return skip_active_client(account);
-    }
+    // ⓪'' Q23：客户端激活态不再在这里分「自动 / 手动」两套规则。唯一的刷新闸门
+    // （credential_owner::gate_rt_request）对 Manual 与自动触发执行**完全相同**的
+    // owner/代次判定；命中激活态时由闸门持久化 owner=official_client 并阻断（0 HTTP）。
+    // 旧的 `trigger != RefreshTrigger::Manual` 绕过已按 CONTRACT-V2-FROZEN 第 2 节删除。
     // 同账号进程内互斥：让同进程并发刷新排队，后进者在锁内通过 `accounts.json` 对账直接 adopt。
     let account_id = account_identity(&account);
     let _account_lock = match account_id.as_deref() {
@@ -2425,6 +2665,42 @@ async fn refresh_account_token_inner(
     // 排队期间前一次请求可能轮换成功却写盘失败。拿到单账号锁后才读取待落盘凭据，
     // 让后进者看到内存中已替换的 RT（issue #202）。
     overlay_pending_credentials(&mut account);
+    // 上一次刷新成功但写回账号库失败：同进程下一次调用**只重试持久化、不发 HTTP**
+    // （CONTRACT-V2-FROZEN 第 1.3 / F20 节）。必须排在闸门之前：此时 owner 已是
+    // response_unknown，先过闸门会把可本地恢复的账号判死。
+    if pending_credentials_ready(&account) {
+        return retry_pending_persistence(account, trigger).await;
+    }
+    // ⓪''' 快照落后于盘上（并发刷新/切号/重登刚写回）：先做**零请求**对账，能采信盘上
+    // 记录就直接返回（adopt），避免 stale 快照被闸门判成 generation_mismatch 把正常
+    // 并发误伤成阻断；盘上已吊销/信封也在这里一次处理。
+    if let Some(stored) = account_id
+        .as_deref()
+        .and_then(crate::modules::account::find_account)
+    {
+        // 输入快照缺 RT 时不在这里 adopt：下面的「缺 refresh token」分支会沿用既有语义
+        // （先把盘上 RT 补进本次请求再刷新），否则调用方会拿到一份没续期过的旧凭据。
+        let input_has_rt = account
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .is_some_and(|token| !token.trim().is_empty());
+        match reconcile_with_stored_account(&account, Some(stored), now_ms()) {
+            StoredReconcile::SkipEncrypted(s) => return skip_encrypted_credential(s),
+            StoredReconcile::Adopt(s) | StoredReconcile::AdoptMarked(s) if !input_has_rt => {
+                account = s;
+            }
+            StoredReconcile::Adopt(mut s) => {
+                s[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_ADOPTED);
+                credential_events::record_for_account(&s, ACTION_ADOPTED, REASON_OK);
+                return s;
+            }
+            StoredReconcile::AdoptMarked(mut s) => {
+                s[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_REFRESHED);
+                return s;
+            }
+            StoredReconcile::Proceed(merged) => account = merged,
+        }
+    }
     let mut previous_access_token = account
         .get("access_token")
         .and_then(|value| value.as_str())
@@ -2498,15 +2774,41 @@ async fn refresh_account_token_inner(
         return account;
     }
 
-    // ① 先抢锁：抢不到时一个字都还没写、接口也还没打（见上面的两条硬约束）。
+    // ① 锁外预判闸门：任何 trigger（含 Manual）同规则；Block 时 0 HTTP、0 账号库写入。
+    // 闸门内部只写它自己的 owner 迁移证据与 gate-events，不碰 credentials.lock。
+    let generation =
+        match credential_owner::gate_rt_request(&gate_probe_account(&account), trigger, None) {
+            RtGateDecision::Allow { generation } => generation,
+            // 被吊销 / 交接中：阻断前先尝试只读从官方客户端接回（决策 #13）；不满足条件
+            // （缺/不可读、跨 uid、信封、凭据不更新、锁忙）才落既有阻断或 needs_relogin。
+            RtGateDecision::Block(block @ (RtBlock::Revoked | RtBlock::HandoffPending)) => {
+                match try_adopt_revoked_from_client(account).await {
+                    RevokedAdopt::Adopted(next) | RevokedAdopt::NeedsRelogin(next) => return next,
+                    RevokedAdopt::KeepBlocked(next) => return gate_blocked(next, block),
+                }
+            }
+            RtGateDecision::Block(block) => return gate_blocked(account, block),
+        };
+    // ② 写单次消费日志：落盘成功才允许构造请求（写失败 => blocked inflight_write_failed）。
+    // 必须先写 inflight、后抢 credentials.lock —— 持锁期间不得再取任何其它锁（AGENTS.md 第 4 节）。
+    let attempt_id = match credential_owner::begin_inflight_attempt(&account, trigger, generation) {
+        Ok(attempt_id) => attempt_id,
+        Err(block) => return gate_blocked(account, block),
+    };
+
+    // ③ 抢 credentials.lock：抢不到时立刻清掉 inflight（确认没发请求）并立即失败。
     #[cfg(test)]
     if credential_lock_busy_override_matches(&account) {
+        credential_owner::finish_inflight_attempt(&account, &attempt_id);
         return refresh_skipped_by_credential_lock(account, "测试注入：凭据锁忙".to_string());
     }
 
     let lock = match auth_file::try_acquire_credential_write_lock() {
         Ok(lock) => lock,
-        Err(reason) => return refresh_skipped_by_credential_lock(account, reason),
+        Err(reason) => {
+            credential_owner::finish_inflight_attempt(&account, &attempt_id);
+            return refresh_skipped_by_credential_lock(account, reason);
+        }
     };
 
     // ② 锁内重读 `accounts.json` 并对账：同账号并发刷新/切换/重登可能刚把最新凭据或标记落盘，
@@ -2520,6 +2822,8 @@ async fn refresh_account_token_inner(
     {
         let mut stored = stored.clone();
         stored[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_REFRESHED);
+        drop(lock);
+        credential_owner::finish_inflight_attempt(&stored, &attempt_id);
         return stored;
     }
     // 写回基线：进入临界区那一刻盘上的凭据代次（`None` = 当时盘上还没有这条记录）。
@@ -2529,10 +2833,12 @@ async fn refresh_account_token_inner(
     match reconcile_with_stored_account(&account, stored, now_ms()) {
         StoredReconcile::SkipEncrypted(s) => {
             drop(lock);
+            credential_owner::finish_inflight_attempt(&s, &attempt_id);
             return skip_encrypted_credential(s);
         }
         StoredReconcile::Adopt(mut s) => {
             drop(lock);
+            credential_owner::finish_inflight_attempt(&s, &attempt_id);
             let recovered_token = s.get("access_token").and_then(Value::as_str);
             if cfg!(windows) && recovered_token != previous_access_token.as_deref() {
                 let _ = crate::modules::codebuddy_cli::sync_windows_env_for_account(
@@ -2546,6 +2852,7 @@ async fn refresh_account_token_inner(
         }
         StoredReconcile::AdoptMarked(mut s) => {
             drop(lock);
+            credential_owner::finish_inflight_attempt(&s, &attempt_id);
             s[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_REFRESHED);
             return s;
         }
@@ -2593,6 +2900,7 @@ async fn refresh_account_token_inner(
             // 锁（`ensure_no_process_env_override` / settings 读改写会取另一把），
             // 否则与切号写回形成锁序反转。诊断字段仍在同步之后写，`account` 不能提前 move。
             drop(lock);
+            credential_owner::finish_inflight_attempt(&account, &attempt_id);
             if cfg!(windows) {
                 let _ = crate::modules::codebuddy_cli::sync_windows_env_for_account(
                     &account,
@@ -2609,6 +2917,7 @@ async fn refresh_account_token_inner(
             // 不 `upsert_account`、不写 `needs_relogin`、不发请求：文件正在被写时，
             // 任何持久化结论都可能是错的；本次凭据仍可用，等下一次保活再看。
             drop(lock);
+            credential_owner::finish_inflight_attempt(&account, &attempt_id);
             account[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_SKIPPED_LIVE_UNREADABLE);
             eprintln!("[refresh] 跳过刷新：认证文件存在但无法解析（可能正在被客户端写入）");
             return account;
@@ -2618,6 +2927,7 @@ async fn refresh_account_token_inner(
             // 才能解）。不 `upsert_account`（否则会把 adopt 的旧行为又带回来）、不写
             // `needs_relogin`、不发请求；只留一个内存诊断值供保活与诊断包区分。
             drop(lock);
+            credential_owner::finish_inflight_attempt(&account, &attempt_id);
             account[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_KEPT_PLAINTEXT);
             eprintln!("[refresh] 保留账号库明文：官方客户端已换用加密信封凭据");
             credential_events::record_for_account(&account, ACTION_KEPT_PLAINTEXT, REASON_OK);
@@ -2627,12 +2937,26 @@ async fn refresh_account_token_inner(
             // R6-01：live 是信封且不该刷新（来源非 oauth / 库内已是信封）。
             // 与 KeepPlaintext 同一处置：不发请求、不改库、不写标记。
             drop(lock);
+            credential_owner::finish_inflight_attempt(&account, &attempt_id);
             account[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_SKIPPED_ENCRYPTED);
             eprintln!("[refresh] 跳过刷新：凭据为客户端加密信封态（不改库、不发请求）");
             credential_events::record_for_account(&account, ACTION_SKIPPED_ENCRYPTED, REASON_OK);
             return account;
         }
         LiveAction::RefreshAsBefore => {}
+    }
+
+    // ④ 持锁后、构造请求前的**只读**复判：持 credentials.lock 期间不得再取任何其它锁
+    // （AGENTS.md 第 4 节 / auth_file/sync.rs 文件头），因此这里只做无锁原子读
+    // （owner / inflight 文件整份替换，读一致），不写迁移证据。
+    if let RtGateDecision::Block(block) =
+        credential_owner::check_rt_request_readonly(&account, Some(&attempt_id))
+    {
+        drop(lock);
+        credential_owner::finish_inflight_attempt(&account, &attempt_id);
+        // 事件证据在锁外补写（重新读当前状态，保证 gate-events 有这一条 blocked）。
+        let _ = credential_owner::gate_rt_request(&account, trigger, Some(&attempt_id));
+        return gate_blocked(account, block);
     }
 
     let headers = refresh_headers(&account, &rt);
@@ -2642,39 +2966,65 @@ async fn refresh_account_token_inner(
     // 单测据这个计数器断言「adopt 时 0 次刷新请求」（生产不编译）。
     #[cfg(test)]
     REFRESH_HTTP_CALLS.fetch_add(1, Ordering::SeqCst);
-    let (resp, status) =
-        http_request_with_status(&url, "POST", Some(json!({})), Some(&headers)).await;
-    audit.http_status = status;
+    let response = crate::modules::config::http_request_with_status_classified(
+        &url,
+        "POST",
+        Some(json!({})),
+        Some(&headers),
+    )
+    .await;
+    let resp = response.body;
+    audit.http_status = response.status;
     audit.outcome = Some(RefreshAuditOutcome::Temporary);
 
-    // ③' 传输结果未知（`code == -1`）不算失败（issue #202 第 4 条）：请求可能已经到达
-    // 服务端并轮换了 refresh token。先对账，本地已经出现新一代凭据就按「已成功」处理。
-    if response_code(&resp) == Some(-1) {
-        if let Some((mut reconciled, needs_persist)) =
-            reconcile_transport_unknown(&account, baseline.as_ref())
-        {
-            let persisted = if needs_persist {
-                persist_account_bounded(&reconciled).await.is_ok()
-            } else {
-                true
-            };
-            if persisted {
-                if let Some(key) = account_id.as_deref() {
-                    forget_pending_credentials(key);
-                }
-                drop(lock);
-                reconciled[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_ADOPTED);
-                credential_events::record_for_account(&reconciled, ACTION_ADOPTED, REASON_OK);
-                eprintln!(
-                    "[refresh] 传输结果未知，但本地已出现新一代凭据：按已对账处理（不标失败）"
-                );
-                return reconciled;
-            }
-            // 对账到了新凭据却写不进去：保留在内存里继续走正常收尾（下面还会再尝试写回，
-            // 且这条路径绝不会写 `needs_relogin`）。
-            eprintln!("[refresh] 传输结果未知且对账到的凭据没能落盘：按暂时失败处理");
-            account = reconciled;
+    // ③' 传输分类（契约第 3 节 / F20）：
+    // - NotSent：连接失败 / 请求未构造 => **确认没发出**，沿用 temporary 失败通道，可安全重试；
+    // - Unknown：超时 / 响应体丢失 => 服务端可能已消费 refresh token。先做纯本地对账
+    //   （已有新一代证据就按成功处理）；否则 owner=response_unknown、**保留 inflight**，
+    //   同进程下一次只重试持久化、进程重启后闸门直接阻断，绝不在旧代上重试 HTTP。
+    match response.transport {
+        crate::modules::config::HttpTransportState::NotSent => {
+            // 确认未发出：下面按既有 temporary 失败处理（不写 needs_relogin）。
         }
+        crate::modules::config::HttpTransportState::Unknown => {
+            if let Some((mut reconciled, needs_persist)) =
+                reconcile_transport_unknown(&account, baseline.as_ref())
+            {
+                let persisted = if needs_persist {
+                    persist_account_bounded(&reconciled).await.is_ok()
+                } else {
+                    true
+                };
+                if persisted {
+                    if let Some(key) = account_id.as_deref() {
+                        forget_pending_credentials(key);
+                    }
+                    drop(lock);
+                    if credential_owner::commit_refresh_success(&reconciled, generation).is_ok() {
+                        credential_owner::finish_inflight_attempt(&reconciled, &attempt_id);
+                    }
+                    reconciled[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_ADOPTED);
+                    credential_events::record_for_account(&reconciled, ACTION_ADOPTED, REASON_OK);
+                    eprintln!(
+                        "[refresh] 传输结果未知，但本地已出现新一代凭据：按已对账处理（不标失败）"
+                    );
+                    return reconciled;
+                }
+                // 对账到了新凭据却写不进去：保留在内存里继续走正常收尾（不标失败、不标吊销）。
+                eprintln!("[refresh] 传输结果未知且对账到的凭据没能落盘：按暂时失败处理");
+                account = reconciled;
+            }
+            // 本地无法证明新一代：持久化 response_unknown 证据；**不清 inflight**。
+            account[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_RESPONSE_UNKNOWN);
+            account["refresh_failed_at"] = json!(now_ms());
+            account["refresh_failed_reason"] =
+                json!("上一次续期请求结果未知（超时或响应丢失），已停止该账号的自动续期；请重新登录（OAuth）恢复。");
+            drop(lock);
+            let _ =
+                credential_owner::record_refresh_response_unknown(&account, "transport_unknown");
+            return account;
+        }
+        crate::modules::config::HttpTransportState::Completed => {}
     }
 
     let recovered = apply_refresh_response(&mut account, &resp);
@@ -2716,6 +3066,7 @@ async fn refresh_account_token_inner(
                 .as_deref()
                 .and_then(crate::modules::account::find_account)
                 .unwrap_or(account);
+            credential_owner::finish_inflight_attempt(&adopted, &attempt_id);
             adopted[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_ADOPTED);
             credential_events::record_for_account(&adopted, ACTION_ADOPTED, REASON_OK);
             return adopted;
@@ -2743,8 +3094,38 @@ async fn refresh_account_token_inner(
     if persisted || !recovered {
         account[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_REFRESHED);
     }
-    // ③ 账号库已经落盘，临界区到此结束；后面的 CLI 配置同步与凭据无关，不必持锁。
+    // ④ 账号库已经落盘，临界区到此结束；后面的 owner 迁移 / inflight 清理 / CLI 同步
+    // 都必须在 drop(credentials.lock) 之后做（持锁期间不得再取 owner 文件锁）。
     drop(lock);
+    // 结果已处置时的 owner 迁移与 inflight 清理（CONTRACT-V2-FROZEN 第 1.3 / 3 节）：
+    // - 成功且已落盘 => 清 inflight + shift 代次 +1（fingerprint=新 RT）；
+    // - 成功但写回失败 => owner=response_unknown 且**保留 inflight**（重启后闸门阻断）；
+    // - 吊销 => 清 inflight + owner=revoked（粘性，只有 OAuth 清除）；
+    // - 暂时失败 / 确认未发出 => 清 inflight，owner 不变（沿既有 temporary 通道）。
+    if recovered && persisted {
+        // 先写 owner 状态、成功后才删 marker（审计 P1-1）：反序崩溃会留下
+        // 「盘上新代 vs owner 旧指纹」=> 永久 GenerationMismatch，账号再也刷不了。
+        match credential_owner::commit_refresh_success(&account, generation) {
+            Ok(_) => credential_owner::finish_inflight_attempt(&account, &attempt_id),
+            Err(error) => {
+                eprintln!(
+                    "[refresh] owner 代次写入失败，保留 inflight 以便重启后 fail closed：{error}"
+                );
+            }
+        }
+    } else if recovered {
+        let _ = credential_owner::record_refresh_response_unknown(&account, "persist_failed");
+    } else if revoked {
+        // 先写 revoked 再删 marker：反序崩溃会让「已吊销」的账号在 marker 消失后再发一次。
+        match credential_owner::record_refresh_revoked(&account) {
+            Ok(()) => credential_owner::finish_inflight_attempt(&account, &attempt_id),
+            Err(error) => {
+                eprintln!("[refresh] revoked owner 状态写入失败，保留 inflight：{error}");
+            }
+        }
+    } else {
+        credential_owner::finish_inflight_attempt(&account, &attempt_id);
+    }
     // 凭据事件（R6-01/R6-03 契约）在锁外记：临界区只该覆盖「写凭据」，
     // 不要把另一个文件的读改写也塞进 `credentials.lock`。
     // - 成功 → `refreshed/ok`，**但只在新凭据确实落盘时记**（issue #202：没落盘不算成功，
@@ -3025,6 +3406,51 @@ fn should_spawn_verify(stale: bool, has_rt: bool, marked: bool) -> bool {
 mod tests {
     use super::keepalive::{policy::*, run_keepalive_cycle_at, KEEPALIVE_LOCK_FILE};
     use super::*;
+    // -----------------------------------------------------------------------
+    // 迁移期测试 seed（契约 §3：owner 文件缺失 => 全部 unknown 零 RT）
+    // -----------------------------------------------------------------------
+    //
+    // 既有刷新/保活用例关心的是刷新内部逻辑，不是「首次升级迁移期」本身。契约要求
+    // owner 缺失时阻断所有 RT，因此这些用例必须先 seed owner=shift（**真实写 owner
+    // 文件 + 真实 RT 指纹**，闸门仍然逐条判定，没有放宽）。需要测试「owner 缺失 /
+    // 非 shift」行为的用例请直接调用 `super::` 下的真入口。
+    fn seed_gate_owner(account: &Value) {
+        if is_at_rest_temp(account) {
+            return;
+        }
+        // 调用方快照可能缺 refresh_token（要靠账号库补齐）：seed 也用同一份 probe。
+        credential_owner::seed_owner_shift_for_test(&gate_probe_account(account));
+    }
+
+    async fn refresh_account_token(account: Value) -> Value {
+        seed_gate_owner(&account);
+        super::refresh_account_token(account).await
+    }
+
+    async fn refresh_account_token_with_trigger(account: Value, trigger: RefreshTrigger) -> Value {
+        seed_gate_owner(&account);
+        super::refresh_account_token_with_trigger(account, trigger).await
+    }
+
+    async fn ensure_fresh_token(account: Value, cfg: &Value) -> Value {
+        seed_gate_owner(&account);
+        super::ensure_fresh_token(account, cfg).await
+    }
+
+    async fn ensure_fresh_token_with_trigger(
+        account: Value,
+        cfg: &Value,
+        trigger: RefreshTrigger,
+    ) -> Value {
+        seed_gate_owner(&account);
+        super::ensure_fresh_token_with_trigger(account, cfg, trigger).await
+    }
+
+    async fn refresh_after_unauthorized(account: Value, trigger: RefreshTrigger) -> Option<Value> {
+        seed_gate_owner(&account);
+        super::refresh_after_unauthorized(account, trigger).await
+    }
+
     use crate::modules::config::load_checkin_config;
     use crate::modules::session_link::try_lock_file;
     use std::ffi::OsString;
@@ -4056,6 +4482,215 @@ mod tests {
         assert!(!has_relogin_marker(&stored[0]));
     }
 
+    /// ISS-10 决策 #13：被吊销账号 + 客户端同 uid、且凭据代次更新 → 只读接回（adopt），
+    /// 而不是落 `needs_relogin`；0 刷新请求、live 文件一字节不动；owner 转 OfficialClient。
+    #[tokio::test]
+    async fn revoked_adopts_same_uid_newer_live_credentials() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let variant = WbVariant::Cn;
+
+        const STORE_REFRESHED_AT: i64 = 1_700_000_000_000;
+        const LIVE_REFRESHED_AT: i64 = STORE_REFRESHED_AT + 60_000;
+        const LIVE_EXPIRES_AT: i64 = STORE_REFRESHED_AT + 7_200_000;
+
+        let account = json!({
+            "id": "acc-revoked-adopt",
+            "uid": "uid-revoked-adopt",
+            "variant": "cn",
+            "access_token": "at-old",
+            "refresh_token": "rt-old",
+            "expiresAt": STORE_REFRESHED_AT + 3_600_000i64,
+            "refreshedAt": STORE_REFRESHED_AT,
+        });
+        crate::modules::account::save_accounts(std::slice::from_ref(&account))
+            .expect("写入沙箱账号库");
+        credential_owner::seed_owner_state_for_test(&account, OwnerState::Revoked);
+
+        let live_path = write_live_auth_file(
+            variant,
+            &live_auth_json(
+                "uid-revoked-adopt",
+                "at-new",
+                "rt-new",
+                LIVE_REFRESHED_AT,
+                LIVE_EXPIRES_AT,
+            ),
+        );
+        let live_before = std::fs::read(&live_path).expect("读取 live 认证文件");
+
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        // 直调生产入口：测试包装器会先把 owner 覆盖成 Shift，冲掉这里种的 Revoked。
+        let adopted = super::refresh_account_token(account).await;
+
+        assert_eq!(
+            refresh_outcome(&adopted),
+            Some(REFRESH_OUTCOME_ADOPTED),
+            "同 uid 且 live 更新时被吊销账号必须走 adopt"
+        );
+        assert_eq!(
+            REFRESH_HTTP_CALLS.load(Ordering::SeqCst),
+            calls_before,
+            "adopt 绝不允许发刷新请求"
+        );
+        assert_eq!(
+            std::fs::read(&live_path).expect("读取 live 认证文件"),
+            live_before,
+            "接回只读 live：一个字节都不许写"
+        );
+
+        let stored = crate::modules::account::load_accounts();
+        assert_eq!(stored.len(), 1, "adopt 不得追加/删除账号");
+        assert_eq!(stored[0]["access_token"], "at-new");
+        assert_eq!(stored[0]["refresh_token"], "rt-new");
+        assert_eq!(stored[0]["refreshedAt"], LIVE_REFRESHED_AT);
+        assert!(!has_relogin_marker(&stored[0]));
+
+        let records = match credential_owner::read_owner_file() {
+            credential_owner::OwnerFileState::Loaded(records) => records,
+            other => panic!("owner 文件必须已加载：{other:?}"),
+        };
+        let key = credential_owner::account_key(&stored[0]).expect("账号键");
+        assert_eq!(
+            records[&key].owner,
+            OwnerState::OfficialClient,
+            "接回后 owner 必须记为 official_client"
+        );
+    }
+
+    /// ISS-10 决策 #13：live 属于另一个 uid（跨账号）→ 必须拒绝接回：不回填凭据、不转
+    /// owner、维持既有阻断，绝不把 A 的凭据写进 B。
+    #[tokio::test]
+    async fn revoked_rejects_cross_uid_live_credentials() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let variant = WbVariant::Cn;
+
+        const STORE_REFRESHED_AT: i64 = 1_700_000_000_000;
+        const LIVE_REFRESHED_AT: i64 = STORE_REFRESHED_AT + 60_000;
+
+        let account = json!({
+            "id": "acc-revoked-cross",
+            "uid": "uid-revoked-cross",
+            "variant": "cn",
+            "access_token": "at-old",
+            "refresh_token": "rt-old",
+            "expiresAt": STORE_REFRESHED_AT + 3_600_000i64,
+            "refreshedAt": STORE_REFRESHED_AT,
+        });
+        crate::modules::account::save_accounts(std::slice::from_ref(&account))
+            .expect("写入沙箱账号库");
+        credential_owner::seed_owner_state_for_test(&account, OwnerState::Revoked);
+
+        // live 是另一个账号（uid-live-other），时间戳更新但身份不符。
+        write_live_auth_file(
+            variant,
+            &live_auth_json(
+                "uid-live-other",
+                "at-other",
+                "rt-other",
+                LIVE_REFRESHED_AT,
+                STORE_REFRESHED_AT + 7_200_000,
+            ),
+        );
+
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        // 直调生产入口：测试包装器会先把 owner 覆盖成 Shift，冲掉这里种的 Revoked。
+        let blocked = super::refresh_account_token(account).await;
+
+        assert_eq!(
+            refresh_outcome(&blocked),
+            Some(REFRESH_OUTCOME_BLOCKED),
+            "跨 uid 必须拒绝接回，落既有阻断"
+        );
+        assert_eq!(
+            REFRESH_HTTP_CALLS.load(Ordering::SeqCst),
+            calls_before,
+            "被拒时不得发刷新请求"
+        );
+
+        let stored = crate::modules::account::load_accounts();
+        assert_eq!(
+            stored[0]["access_token"], "at-old",
+            "跨 uid 不得回填 live 凭据"
+        );
+        assert_eq!(stored[0]["refresh_token"], "rt-old");
+        let records = match credential_owner::read_owner_file() {
+            credential_owner::OwnerFileState::Loaded(records) => records,
+            other => panic!("owner 文件必须已加载：{other:?}"),
+        };
+        let key = credential_owner::account_key(&stored[0]).expect("账号键");
+        assert_eq!(
+            records[&key].owner,
+            OwnerState::Revoked,
+            "跨 uid 拒绝后 owner 必须保持 revoked"
+        );
+    }
+
+    /// ISS-10 决策 #13：live 是加密信封（`$wbEncrypted`）、拿不到明文 → 显式降到
+    /// `needs_relogin` 并给可执行文案，绝不假装接回；库内明文不被信封覆盖。
+    #[tokio::test]
+    async fn revoked_downgrades_to_relogin_when_live_is_envelope() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let variant = WbVariant::Cn;
+
+        const STORE_REFRESHED_AT: i64 = 1_700_000_000_000;
+        const LIVE_REFRESHED_AT: i64 = STORE_REFRESHED_AT + 60_000;
+
+        let account = json!({
+            "id": "acc-revoked-envelope",
+            "uid": "uid-revoked-envelope",
+            "variant": "cn",
+            "access_token": "at-plain",
+            "refresh_token": "rt-plain",
+            "expiresAt": STORE_REFRESHED_AT + 3_600_000i64,
+            "refreshedAt": STORE_REFRESHED_AT,
+        });
+        crate::modules::account::save_accounts(std::slice::from_ref(&account))
+            .expect("写入沙箱账号库");
+        credential_owner::seed_owner_state_for_test(&account, OwnerState::HandoffPending);
+
+        let envelope = serde_json::json!({
+            "account": { "uid": "uid-revoked-envelope" },
+            "auth": {
+                "accessToken": { "$wbEncrypted": "ciphertext", "envelope": "v1" },
+                "refreshToken": { "$wbEncrypted": "rt-ciphertext", "envelope": "v1" },
+                "lastRefreshTime": LIVE_REFRESHED_AT,
+                "expiresAt": STORE_REFRESHED_AT + 7_200_000,
+            },
+        });
+        write_live_auth_file(
+            variant,
+            &serde_json::to_string_pretty(&envelope).expect("序列化信封"),
+        );
+
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        // 直调生产入口：测试包装器会先把 owner 覆盖成 Shift，冲掉这里种的 HandoffPending。
+        let downgraded = super::refresh_account_token(account).await;
+
+        assert_eq!(
+            REFRESH_HTTP_CALLS.load(Ordering::SeqCst),
+            calls_before,
+            "信封不可解时不得发刷新请求"
+        );
+        assert!(
+            has_relogin_marker(&downgraded),
+            "信封拿不到明文时必须显式落 needs_relogin"
+        );
+        let reason = downgraded
+            .get("needs_relogin_reason")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(!reason.is_empty(), "降级必须带可执行文案");
+
+        let stored = crate::modules::account::load_accounts();
+        assert_eq!(
+            stored[0]["access_token"], "at-plain",
+            "库内明文不得被信封覆盖"
+        );
+    }
+
     /// 验收 2：live 文件存在但内容不是合法 JSON → 跳过本次：不发请求、不改账号库、
     /// 不写 `needs_relogin`（文件可能正在被官方客户端写，任何结论都不可靠）。
     #[tokio::test]
@@ -4222,10 +4857,22 @@ mod tests {
     }
 
     /// 把某个账号写进沙箱账号库，返回写入后的账号库字节（用于「一个字节都不许动」的断言）。
+    ///
+    /// 同时 seed owner=shift：迁移期契约要求 owner 缺失时阻断全部 RT，而本文件绝大多数
+    /// 用例关心的是刷新/保活内部逻辑，不是首次升级现场。需要验证「owner 缺失 => 0 RT」的
+    /// 用例不要走本 helper（直接写账号库并断言 blocked）。
     fn seed_accounts(account: &Value) -> Vec<u8> {
         crate::modules::account::save_accounts(std::slice::from_ref(account))
             .expect("写入沙箱账号库");
+        seed_gate_owner(account);
         std::fs::read(crate::modules::config::accounts_file()).expect("读取账号库")
+    }
+
+    /// 多账号批量 seed：直接 save_accounts 的用例（保活矩阵等）用它补 owner=shift。
+    fn seed_gate_owners(accounts: &[Value]) {
+        for account in accounts {
+            seed_gate_owner(account);
+        }
     }
 
     /// 单测里把刷新请求引到本机不可达端口（只对指定账号生效，绝不打真实网关）。
@@ -6260,6 +6907,7 @@ mod tests {
             })
             .collect();
         crate::modules::account::save_accounts(&accounts).expect("写入 12 个沙箱账号");
+        seed_gate_owners(&accounts);
         let response = json!({"code": 0, "data": {
             "accessToken": uuid::Uuid::new_v4().simple().to_string(),
             "refreshToken": uuid::Uuid::new_v4().simple().to_string(),
@@ -6316,7 +6964,8 @@ mod tests {
             &uuid::Uuid::new_v4().simple().to_string(),
         );
         account["expiresAt"] = json!(now_ms() + 27 * DAY_MS);
-        account["refreshedAt"] = json!(now_ms() - 13 * HOUR_MS);
+        // 出厂闲置默认已是 72 小时：这里把上次活动压到 80 小时前，保证按闲置判定进入候选。
+        account["refreshedAt"] = json!(now_ms() - 80 * HOUR_MS);
         let before = seed_accounts(&account);
         let (url, requests, server) = spawn_mock_refresh_server(
             vec![
@@ -6424,7 +7073,9 @@ mod tests {
             "expiresAt": now + 27 * DAY_MS,
             "refreshedAt": now - 13 * HOUR_MS,
         });
-        crate::modules::account::save_accounts(&[account]).expect("写入沙箱账号");
+        seed_gate_owner(&account);
+        crate::modules::account::save_accounts(std::slice::from_ref(&account))
+            .expect("写入沙箱账号");
         let before = crate::modules::account::load_accounts();
         let lock_path = crate::modules::config::store_dir()
             .join("locks")
@@ -6469,6 +7120,7 @@ mod tests {
         relogin["needs_relogin"] = json!(true);
         accounts.push(relogin);
         crate::modules::account::save_accounts(&accounts).expect("写入 12 个沙箱账号");
+        seed_gate_owners(&accounts);
         let before = crate::modules::account::load_accounts();
 
         let next_access = format!("synthetic-access-{}", uuid::Uuid::new_v4().simple());
@@ -6630,9 +7282,9 @@ mod tests {
             &uuid::Uuid::new_v4().simple().to_string(),
             &uuid::Uuid::new_v4().simple().to_string(),
         );
-        // 到期时间未知 + 闲置很久：出厂口径下该续期（不依赖分片日）。
+        // 到期时间未知 + 闲置很久：出厂口径（默认 72 小时闲置）下该续期（不依赖分片日）。
         account["expiresAt"] = Value::Null;
-        account["refreshedAt"] = json!(now - 48 * HOUR_MS);
+        account["refreshedAt"] = json!(now - 80 * HOUR_MS);
         seed_accounts(&account);
         let cfg = load_checkin_config();
         assert!(keepalive_should_process(&account, &cfg, now));
@@ -7655,16 +8307,17 @@ mod tests {
             &synthetic_rt("first001-qa"),
         );
         seed_accounts(&account);
+        let rotated_rt = synthetic_rt("rotated2-qa");
         let next = json!({"code": 0, "data": {
             "accessToken": uuid::Uuid::new_v4().simple().to_string(),
-            "refreshToken": synthetic_rt("rotated2-qa"),
+            "refreshToken": rotated_rt.clone(),
             "expiresIn": 7200,
         }});
-        let (url, _, server) =
+        let (url, requests, server) =
             spawn_mock_refresh_server(vec![(200, next), (503, json!({"code": 503}))], 30).await;
         let _override_guard = RefreshUrlOverrideGuard::set(id, url);
         crate::modules::account::fail_injection::fail_next_saves(10);
-        let (first, _) = tokio::join!(
+        let (first, second) = tokio::join!(
             refresh_account_token(account.clone()),
             refresh_account_token(account),
         );
@@ -7675,6 +8328,23 @@ mod tests {
             Some(REFRESH_OUTCOME_PERSIST_FAILED)
         );
 
+        // 契约（F20）：排队调用拿到内存中的新一代后**只重试持久化、不再发 HTTP**——
+        // 旧 RT 不能在结果未知时再上送一次；因此 mock 只应收到第一次刷新那 1 个请求。
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "排队调用不得对上游再发一次刷新请求"
+        );
+        assert_eq!(
+            refresh_outcome(&second),
+            Some(REFRESH_OUTCOME_PERSIST_FAILED),
+            "写盘仍失败时按 persist_failed 返回，不得报成功：{second}"
+        );
+        assert_eq!(
+            second["refresh_token"], rotated_rt,
+            "排队调用必须使用内存中的新一代凭据（旧 RT 不得再被上送）"
+        );
+
         let path = crate::modules::config::store_dir()
             .join(crate::modules::refresh_audit::REFRESH_AUDIT_FILE_NAME);
         let text = std::fs::read_to_string(path).expect("读取脱敏刷新审计");
@@ -7682,11 +8352,8 @@ mod tests {
             .lines()
             .map(|row| serde_json::from_str(row).unwrap())
             .collect();
-        assert_eq!(audit.len(), 2);
-        assert_eq!(
-            audit[1]["prevRtJti"], "rotated2",
-            "排队调用应使用内存中的新一代凭据"
-        );
+        assert_eq!(audit.len(), 1, "只有第一次真的发出了 HTTP 请求：{audit:?}");
+        assert_eq!(audit[0]["prevRtJti"], "first001", "{audit:?}");
     }
 
     /// 用例 B-3b：删除账号必须顺手清掉它的进程内待落盘凭据。
@@ -7860,6 +8527,92 @@ mod tests {
         );
         assert_eq!(result["refresh_token"], "RT1", "{result}");
         assert_eq!(refresh_outcome(&result), Some(REFRESH_OUTCOME_REFRESHED));
+    }
+
+    /// F20 核心验收：上游已消费 RT 但响应丢失（请求到达后连接被断开）=> 模拟进程重启后，
+    /// 旧代 RT 的重试 HTTP 次数必须为 0（先 request_in_progress，残余 marker 过期后
+    /// response_unknown），而不是拿旧 RT 再刷一次。
+    #[tokio::test]
+    async fn response_lost_after_upstream_consumption_never_replays_old_generation() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let account = refresh_fixture("acc-response-lost", "AT1", "RT1");
+        seed_accounts(&account);
+
+        // mock：读到请求后**不写响应**直接断开连接 => 传输层 Unknown（请求可能已被服务端消费）。
+        let (url, server) = spawn_refresh_server_with_hook(MockReply::Hangup, || {}).await;
+        let _override_guard = RefreshUrlOverrideGuard::set("acc-response-lost", url);
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        let first = refresh_account_token(account.clone()).await;
+        server.abort();
+
+        assert_eq!(
+            REFRESH_HTTP_CALLS.load(Ordering::SeqCst),
+            calls_before + 1,
+            "第一次请求确实发出：{first}"
+        );
+        assert_eq!(
+            refresh_outcome(&first),
+            Some(REFRESH_OUTCOME_RESPONSE_UNKNOWN),
+            "响应丢失必须按结果未知处理：{first}"
+        );
+        assert!(
+            matches!(
+                crate::modules::credential_owner::read_inflight_marker("acc-response-lost"),
+                crate::modules::credential_owner::InflightMarkerState::Present(_)
+            ),
+            "结果未知必须保留持久 inflight marker（重启后据此 fail closed）"
+        );
+
+        // 模拟进程重启：只清进程内状态；marker / owner 状态都在盘上。
+        reset_process_state_for_test();
+        let calls_after_restart = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        let second = refresh_account_token(account.clone()).await;
+        assert_eq!(
+            REFRESH_HTTP_CALLS.load(Ordering::SeqCst),
+            calls_after_restart,
+            "重启后旧代 RT 的重试次数必须为 0：{second}"
+        );
+        assert_eq!(
+            refresh_outcome(&second),
+            Some(REFRESH_OUTCOME_BLOCKED),
+            "{second}"
+        );
+        assert_eq!(
+            refresh_skip_reason(&second),
+            Some("request_in_progress"),
+            "5 分钟内的 marker 先按「另一个刷新进行中」阻断：{second}"
+        );
+
+        // 把 marker 拨老（模拟崩溃残留超过 5 分钟）：仍必须 0 请求，并升级为 response_unknown。
+        let dir = crate::modules::config::store_dir().join("inflight");
+        for entry in std::fs::read_dir(&dir).expect("读 inflight 目录").flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|v| v.to_str()) != Some("json") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("读 marker");
+            let mut value: Value = serde_json::from_str(&text).expect("解析 marker");
+            value["startedAt"] = json!(1_600_000_000_000i64);
+            std::fs::write(&path, value.to_string()).expect("写回旧 marker");
+        }
+        let calls_before_stale = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        let third = refresh_account_token(account).await;
+        assert_eq!(
+            REFRESH_HTTP_CALLS.load(Ordering::SeqCst),
+            calls_before_stale,
+            "残余 marker 过期后也只能阻断，不得重放旧代：{third}"
+        );
+        assert_eq!(
+            refresh_outcome(&third),
+            Some(REFRESH_OUTCOME_BLOCKED),
+            "{third}"
+        );
+        assert_eq!(
+            refresh_skip_reason(&third),
+            Some("response_unknown"),
+            "{third}"
+        );
     }
 
     /// 用例 B-7：刷新期限的优先级与 `0` 占位值。
@@ -8230,14 +8983,14 @@ mod tests {
         assert_eq!(summary["candidates"], json!(1), "{summary}");
         assert_eq!(summary["processed"], json!(0), "{summary}");
         assert_eq!(
-            summary["skipped"]["active_client"],
+            summary["skipped"]["official_client"],
             json!(1),
-            "跳过原因必须是 active_client：{summary}"
+            "闸门阻断原因映射为 official_client 跳过：{summary}"
         );
         assert_eq!(summary["needsRelogin"], json!(0), "{summary}");
         let account_row = &summary["accounts"][0];
         assert_eq!(account_row["status"], "skipped", "{summary}");
-        assert_eq!(account_row["reason"], "active_client", "{summary}");
+        assert_eq!(account_row["reason"], "official_client", "{summary}");
         assert_eq!(
             std::fs::read(crate::modules::config::accounts_file()).expect("读取账号库"),
             before,
@@ -8253,12 +9006,13 @@ mod tests {
         );
     }
 
-    /// Q23 逃生口：手动「立即续期」（`RefreshTrigger::Manual`）不受激活态闸门约束。
+    /// 契约（CONTRACT-V2-FROZEN 第 2 节）：Manual **不得**绕过 active-client 闸门。
     ///
-    /// 这一条是「宁可少续」的兜底：误判激活时用户仍能强制拿新令牌，二次确认与风险提示
-    /// 由前端负责（Q8），core 侧只保证**能刷**。
+    /// 旧实现把 Manual 当逃生口；v2 之后手动「立即续期」与自动触发走完全相同的
+    /// owner/代次判定，命中 active_client 时 0 请求、0 账号库写入，只在响应里给
+    /// refreshSkipped=official_client_active 与恢复文案（恢复靠安全交接或 OAuth）。
     #[tokio::test]
-    async fn manual_refresh_forces_active_client_account() {
+    async fn manual_refresh_is_blocked_by_same_active_client_gate() {
         let _env = lock_env().await;
         let _sandbox = SandboxHome::new();
         let account = active_client_fixture("acc-active-manual");
@@ -8277,18 +9031,13 @@ mod tests {
 
         assert_eq!(
             requests.load(Ordering::SeqCst),
-            1,
-            "手动续期必须真的发一次请求（否则逃生口不存在）"
+            0,
+            "Manual 与自动触发同规则：active_client 必须 0 请求"
         );
+        assert_eq!(refresh_outcome(&refreshed), Some(REFRESH_OUTCOME_BLOCKED));
         assert_eq!(
-            refresh_outcome(&refreshed),
-            Some(REFRESH_OUTCOME_REFRESHED),
-            "手动续期照旧走刷新路径"
-        );
-        assert_eq!(
-            crate::modules::account::find_account("acc-active-manual").expect("账号仍在库里")
-                ["access_token"],
-            "AT-forced"
+            refresh_skip_reason(&refreshed),
+            Some("official_client_active")
         );
     }
 
@@ -8323,9 +9072,11 @@ mod tests {
             0,
             "临期判定命中也不许对激活态账号发刷新请求"
         );
+        assert_eq!(refresh_outcome(&ensured), Some(REFRESH_OUTCOME_BLOCKED));
         assert_eq!(
-            refresh_outcome(&ensured),
-            Some(REFRESH_OUTCOME_ACTIVE_CLIENT)
+            refresh_skip_reason(&ensured),
+            Some("official_client_active"),
+            "激活态由统一闸门阻断（机器码 official_client_active）"
         );
         assert_eq!(
             ensured["access_token"], "at-active",

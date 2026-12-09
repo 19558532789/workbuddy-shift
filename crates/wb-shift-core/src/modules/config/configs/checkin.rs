@@ -17,8 +17,10 @@ use crate::modules::locks;
 /// - 存量用户文件里的 `0` 大概率是 `save_checkin_config` 把出厂默认值固化下来的整份配置
 ///   （保存路径写的是 `merge_checkin_config` 的结果），不能当成「用户显式关闭」；
 /// - 反向同理：文件里带 `>= 2` 时那个 0 就是用户的显式选择，读路径一个字节都不许改写；
-/// - 版本 3 增加闲置阈值；版本 2 的显式关闭必须继续保留。
-pub const KEEPALIVE_POLICY_VERSION: i64 = 3;
+/// - 版本 3 增加闲置阈值；版本 2 的显式关闭必须继续保留；
+/// - 版本 4 把闲置默认从 12 小时抬到 72 小时：迁移是**保守**的——只把「等于旧默认 12
+///   （或字段缺失）」的值改成 72，用户显式设过的其它值（24 / 96 / 720 等）一律保留。
+pub const KEEPALIVE_POLICY_VERSION: i64 = 4;
 
 /// 内部字段名：保活政策版本（**不进设置页、不进设置包**）。
 pub const KEEPALIVE_POLICY_VERSION_FIELD: &str = "keepalive_policy_version";
@@ -26,8 +28,14 @@ pub const KEEPALIVE_POLICY_VERSION_FIELD: &str = "keepalive_policy_version";
 /// `keepalive_days` 出厂默认值（天）：`expiresAt` 剩余不足 7 天即进入保活候选。
 pub const KEEPALIVE_DEFAULT_DAYS: i64 = 7;
 
-/// 闲置保活的默认间隔（小时）。
-pub const KEEPALIVE_MAX_IDLE_HOURS_DEFAULT: i64 = 12;
+/// 闲置保活的默认间隔（小时）：72 小时（决策 #19，原默认 12 小时）。
+pub const KEEPALIVE_MAX_IDLE_HOURS_DEFAULT: i64 = 72;
+
+/// 上一版出厂默认闲置间隔（小时）：**只读迁移判据**，不参与任何新写路径。
+///
+/// 读路径迁移时，只有盘上原始值等于这个旧默认（或字段缺失）才抬到 [`KEEPALIVE_MAX_IDLE_HOURS_DEFAULT`]；
+/// 用户显式设过的其它值一律保留（见 [`migrate_legacy_keepalive`] 的注释）。
+pub(crate) const LEGACY_KEEPALIVE_MAX_IDLE_HOURS_DEFAULT: i64 = 12;
 
 /// 闲置保活间隔的上界（小时）。
 pub const KEEPALIVE_MAX_IDLE_HOURS_MAX: i64 = 720;
@@ -291,7 +299,18 @@ pub(crate) fn migrate_legacy_keepalive(merged: &mut Value, raw_input: Option<&Va
         .unwrap_or(0);
     rewrite_legacy_keepalive_days(merged, stored_version < 2);
     if stored_version < KEEPALIVE_POLICY_VERSION {
-        merged["keepalive_max_idle_hours"] = json!(KEEPALIVE_MAX_IDLE_HOURS_DEFAULT);
+        // 保守迁移（决策 #19）：只把「看起来就是旧出厂默认」的闲置间隔抬到 72 小时。
+        // 判据取盘上**原始值**：字段缺失，或显式等于旧默认 12，才迁移；用户显式设过的
+        // 其它值（24 / 96 / 720 等）一律保留、不覆盖。非数字 / 非法值按「缺失」处理。
+        let stored_idle = raw_input
+            .and_then(|value| value.get("keepalive_max_idle_hours"))
+            .and_then(Value::as_i64);
+        let is_old_default = stored_idle
+            .map(|hours| hours == LEGACY_KEEPALIVE_MAX_IDLE_HOURS_DEFAULT)
+            .unwrap_or(true);
+        if is_old_default {
+            merged["keepalive_max_idle_hours"] = json!(KEEPALIVE_MAX_IDLE_HOURS_DEFAULT);
+        }
     }
     merged[KEEPALIVE_POLICY_VERSION_FIELD] = json!(KEEPALIVE_POLICY_VERSION);
 }

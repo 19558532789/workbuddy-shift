@@ -28,7 +28,7 @@ function account(patch: Partial<AccountMeta> = {}): AccountMeta {
     enterpriseName: null,
     expiresAt: null,
     refreshExpiresAt: null,
-    refreshedAt: NOW - 25 * HOUR,
+    refreshedAt: NOW - 150 * HOUR,
     createdAt: null,
     needsRelogin: false,
     needsReloginReason: null,
@@ -42,7 +42,7 @@ function config(patch: Partial<CheckinConfig> = {}): CheckinConfig {
     checkin_start: "",
     checkin_end: "",
     keepalive_days: 7,
-    keepalive_max_idle_hours: 12,
+    keepalive_max_idle_hours: 72,
     keepalive_shard_days: 7,
     keepalive_only_when_due: false,
     lazy_refresh_hours: 24,
@@ -132,7 +132,7 @@ describe("keepaliveOverdueChip 到期判据（Q9）", () => {
 describe("keepaliveOverdueChip 退化判据（expiresAt 缺失）", () => {
   it("falls back to the idle criterion with the same text as before", () => {
     expect(keepaliveOverdueChip(account(), config(), NOW)).toEqual({
-      label: "已 25 小时未续期",
+      label: "已 150 小时未续期",
       hint: KEEPALIVE_OVERDUE_HINT,
       level: "warning",
       criterion: "idle",

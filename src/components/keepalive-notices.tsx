@@ -12,7 +12,7 @@ type KeepaliveConfig = Pick<CheckinConfig, "keepalive_days" | "keepalive_max_idl
  * （见 `account-card/keepalive-overdue-chip.ts`），两处不能混用。
  */
 export function keepaliveWarningHours(config: KeepaliveConfig): number {
-  const hours = Math.max(1, Math.min(720, config.keepalive_max_idle_hours ?? 12));
+  const hours = Math.max(1, Math.min(720, config.keepalive_max_idle_hours ?? 72));
   return Math.max(6, hours * 2);
 }
 

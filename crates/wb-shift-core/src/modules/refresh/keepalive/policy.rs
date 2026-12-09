@@ -537,13 +537,13 @@ mod tests {
         })
     }
 
-    /// 在出厂口径上覆盖若干字段（缺省 = 改造前的配置形状）。
+    /// 在出厂口径上覆盖若干字段（缺省 = 出厂配置形状，闲置默认 72 小时）。
     fn cfg_with(extra: Value) -> Value {
         let mut cfg = json!({
             "keepalive_days": 7,
-            "keepalive_max_idle_hours": 12,
+            "keepalive_max_idle_hours": 72,
             "keepalive_shard_days": 7,
-            "keepalive_policy_version": 3,
+            "keepalive_policy_version": 4,
         });
         if let (Some(base), Some(patch)) = (cfg.as_object_mut(), extra.as_object()) {
             for (key, value) in patch {
@@ -555,11 +555,11 @@ mod tests {
 
     #[test]
     fn only_when_due_turns_off_the_idle_dimension() {
-        // 闲置 63h > 12h：出厂口径下该账号是候选。
+        // 闲置 80h > 72h：出厂口径下该账号是候选。
         let idle = json!({
             "id": "acc-idle",
             "expiresAt": NOW + 600 * HOUR_MS,
-            "refreshedAt": NOW - 63 * HOUR_MS,
+            "refreshedAt": NOW - 80 * HOUR_MS,
         });
         let default_cfg = cfg_with(json!({}));
         assert!(!keepalive_only_when_due(&default_cfg));
@@ -686,8 +686,8 @@ mod tests {
             healthy_account(NOW),
             // 临期账号：剩余 2 天。
             json!({"id": "acc-near", "expiresAt": NOW + 2 * DAY_MS, "refreshedAt": NOW - 30 * DAY_MS}),
-            // `expiresAt` 不可用的历史账号：只能退化到旧闲置判据。
-            json!({"id": "acc-no-expiry", "refreshedAt": NOW - 25 * HOUR_MS}),
+            // `expiresAt` 不可用的历史账号：只能退化到旧闲置判据（150h > 72h 阈值的两倍 144h）。
+            json!({"id": "acc-no-expiry", "refreshedAt": NOW - 150 * HOUR_MS}),
         ];
 
         // 出厂口径（`keepalive_only_when_due` 缺省 false）：健康账号**不再**被报
@@ -700,8 +700,8 @@ mod tests {
         assert_eq!(by_default[0]["remainingHours"], json!(48));
         assert_eq!(by_default[1]["account"], json!(3));
         assert_eq!(by_default[1]["criterion"], json!("idle"));
-        assert_eq!(by_default[1]["hours"], json!(25));
-        assert_eq!(by_default[1]["thresholdHours"], json!(24));
+        assert_eq!(by_default[1]["hours"], json!(150));
+        assert_eq!(by_default[1]["thresholdHours"], json!(144));
 
         // 开启「仅在临期时续期」：闲置维度不参与续期，兜底也不再报它。
         let only_due = keepalive_overdue_accounts(
