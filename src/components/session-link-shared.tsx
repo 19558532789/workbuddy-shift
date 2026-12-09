@@ -38,6 +38,11 @@ export interface SessionLinksMeta {
   /** 关联存储状态；unavailable 时父组件常驻提示原因 */
   storeStatus: SessionLinksPreview["storeStatus"] | null;
   storeError: string;
+  /**
+   * 上次勾选记忆中、本次预览已不存在而被剔除的组数（ISS-11-C）。
+   * 父组件在顶部摘要里说明；0 表示没有记忆或记忆全部有效。
+   */
+  droppedRemembered: number;
 }
 
 /** 判定结果的中文标签（与 core 的 verdict 一一对应，只表达状态，动作交给摘要句）。 */
@@ -158,6 +163,57 @@ export function isActionable(group: SessionLinkPreviewGroup): boolean {
 export function isDirectlySyncable(group: SessionLinkPreviewGroup): boolean {
   return isActionable(group) && primaryMode(group) === "fastForward";
 }
+
+/**
+ * 关联会话预览的分档计数（ISS-11-A）。
+ *
+ * 口径全部来自后端 `verdict`（由后端 `versionStatus` 判定得出），前端不另算状态：
+ * - `behind`：`fastForward`，目标副本落后、可安全快进；
+ * - `diverge`：`diverge`，双方都改过，必须显式勾选才覆盖；
+ * - 其余档位只计数，不进可同步候选。
+ */
+export interface LinkGroupCounts {
+  behind: number;
+  diverge: number;
+  ahead: number;
+  identical: number;
+  unknown: number;
+}
+
+export function countLinkGroups(groups: readonly SessionLinkPreviewGroup[]): LinkGroupCounts {
+  const counts: LinkGroupCounts = { behind: 0, diverge: 0, ahead: 0, identical: 0, unknown: 0 };
+  for (const group of groups) {
+    if (group.verdict === "fastForward") counts.behind += 1;
+    else if (group.verdict === "diverge") counts.diverge += 1;
+    else counts[group.verdict] += 1;
+  }
+  return counts;
+}
+
+/**
+ * 防遗忘拦截条件（ISS-11-B）：存在可安全快进的组、但一项都没勾。
+ *
+ * 只数 `isDirectlySyncable` 的快进项；用户明确不勾的分歧组不算「遗忘」，不拦。
+ * 同一次弹窗内只拦一次：选择「仍然切换」后调用方置位，不再进入这里。
+ */
+export function shouldPromptUnsynced(syncableCount: number, selectedCount: number): boolean {
+  return syncableCount > 0 && selectedCount === 0;
+}
+
+/**
+ * 成员相对安全来源的关系文案（与后端 `versionStatus` 一一对应，只翻译、不放宽写入许可）。
+ *
+ * `unknown` 恒为「无法判定」：系统判不出先后时不覆盖任何一份，前端也不补模式。
+ */
+export const MEMBER_RELATION_LABEL: Record<SessionGroupMemberDetail["versionStatus"], string> = {
+  latest: "与来源一致",
+  behind: "落后于来源",
+  diverge: "分叉",
+  missing: "内容缺失",
+  unknown: "无法判定",
+  stale: "已失效",
+  superseded: "已替代",
+};
 
 /**
  * 决定切号弹窗初始化时该关联会话是否默认预先勾选（#165 方案 3）。

@@ -81,6 +81,8 @@ export function SessionGroupCard({ group, selected, onSelect, onRequestDelete, s
       <p className="mt-1 flex flex-wrap items-center gap-1.5 text-xs tabular-nums text-muted-foreground">
         <span data-content-count>{describeContentCount(group.recordCount ?? null, group.contentRepairs, group.contentDiagnostic)}</span>
         {group.contentRepairs && (group.contentRepairs.merged > 0 || group.contentRepairs.dropped > 0) && <Badge variant="warning" className="text-[10px]">{CONTENT_STATE_LABEL.damaged}</Badge>}
+        {/* 条数取最新副本（ISS-07-A）：代表副本按 activity_at 最大的那份，不代表所有账号内容一致。 */}
+        <span className="text-[10px] text-muted-foreground/80" title="条数取活动时间最新的那份副本，不代表所有账号内容一致">条数取最新副本</span>
       </p>
       {/* 正文不可验证时在卡片上直接给出「哪一行 + 哪个文件」：与组详情、同步预览共用同一份
           诊断。这里只放纯文本——整张卡是 `<button>`，不能再嵌可点的「在文件夹中显示」，

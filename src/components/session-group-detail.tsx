@@ -4,7 +4,7 @@ import { DemoAction } from "@/components/demo-action";
 import { MessagePreview } from "@/components/message-preview";
 import { CodeBuddyAiIdeMark, CodeBuddyCnIdeMark, VscodeExtAiMark, VscodeExtMark, WorkBuddyAiMark, WorkBuddyMark } from "@/components/product-marks";
 import { SessionContentDiagnosticBlock } from "@/components/session-content-diagnostic";
-import { CONTENT_STATE_LABEL, describeContentCount } from "@/components/session-link-shared";
+import { CONTENT_STATE_LABEL, describeContentCount, MEMBER_RELATION_LABEL } from "@/components/session-link-shared";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
@@ -20,6 +20,7 @@ import { accountVariant, variantIsIntl, variantLabel } from "@/lib/variant";
 import type { SessionGroupClient, SessionGroupCurrentAccount, SessionGroupDetail, SessionGroupMemberDetail, SessionGroupUnifyPlan } from "@/lib/types";
 import { BLOCKED_POLICY_NOTICE, describeBlockedTargets, unifyConfirmBlocked } from "@/pages/sessions/blocked-target";
 import type { RebuildLinkRequest } from "@/pages/sessions/blocked-target";
+import { overwriteList, unchangedTargets } from "@/pages/sessions/unify-lists";
 import { MemberDiffSection, useGroupMemberDiffs } from "@/pages/sessions/group-member-diff";
 import { divergenceCountsText, extraLinesOfMember, keptBranchesOf, unifyConfirmText, writtenMemberIds } from "@/pages/sessions/unify-scope";
 import "./session-group-detail.css";
@@ -148,7 +149,9 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
   const rebuildTarget = blockedTargets.find((target) => target.memberId === rebuildTargetId) ?? null;
   const confirmBlocked = unifyConfirmBlocked(blockedTargets);
   const changedTargets = props.unifyPlan?.targets.filter((target) => target.preview?.verdict !== "identical") ?? [];
-  const overwrittenTargets = props.unifyPlan?.targets.filter((target) => target.preview?.availableModes.some((mode) => mode === "overwrite" || mode === "unifyOverwrite")) ?? [];
+  /** 覆盖 / 不受影响清单（ISS-07-B2）：口径见 `@/pages/sessions/unify-lists`，unknown 不进覆盖清单。 */
+  const overwriteEntries = props.unifyPlan ? overwriteList(props.unifyPlan) : [];
+  const unchangedNames = props.unifyPlan ? unchangedTargets(props.unifyPlan) : [];
   /**
    * 确认框的「改谁 / 不改谁」（issue #75 / T09）：`syncCount` 是**真正会写入**的目标数
    * （与执行侧挑模式的判据同一份，见 `writtenMemberIds`），`kept` 是本次不会覆盖、
@@ -314,7 +317,9 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
                         </DropdownMenu>
                       </div>
                     </div>
-                    <div className="mt-1 flex flex-wrap items-center justify-between gap-1.5"><span className="flex items-center gap-1.5 text-xs tabular-nums text-muted-foreground"><span data-content-count>{describeContentCount(member.recordCount, member.contentRepairs, member.contentDiagnostic)}</span>{member.contentState === "damaged" && <Badge variant="warning" className="text-[10px]">{CONTENT_STATE_LABEL.damaged}</Badge>}</span>{divergence && commonMemberIds.has(member.memberId) ? <Badge variant="warning" className="text-[10px]">共同旧版</Badge> : branchIndex != null ? <Badge variant="outline" data-branch-badge className="text-[10px]">分支 {branchIndex + 1}</Badge> : (!conflict || !member.canBeSource) && <MemberStatus status={status} equal={equal} />}</div>
+                    <div className="mt-1 flex flex-wrap items-center justify-between gap-1.5"><span className="flex items-center gap-1.5 text-xs tabular-nums text-muted-foreground"><span data-content-count>{describeContentCount(member.recordCount, member.contentRepairs, member.contentDiagnostic)}</span>{member.contentState === "damaged" && <Badge variant="warning" className="text-[10px]">{CONTENT_STATE_LABEL.damaged}</Badge>}</span><span className="flex flex-wrap items-center gap-1">{divergence && commonMemberIds.has(member.memberId) ? <Badge variant="warning" className="text-[10px]">共同旧版</Badge> : branchIndex != null ? <Badge variant="outline" data-branch-badge className="text-[10px]">分支 {branchIndex + 1}</Badge> : <MemberStatus status={status} equal={equal} />}<Badge variant="outline" data-member-relation className="text-[10px]">{MEMBER_RELATION_LABEL[member.versionStatus]}</Badge></span></div>
+                    {/* 状态原因直接摊在卡片上（ISS-07-A）：不必展开二级菜单才知道这份副本为什么落后 / 分叉 / 无法判定。 */}
+                    {member.reason && <p data-member-reason className="mt-1 break-words text-[11px] leading-4 text-muted-foreground">{member.reason}</p>}
                     {/* 正文不可验证时把「文件在哪、坏在哪一行」直接摊在卡片上（issue #45）：
                         用户不必先展开详情，也不必回来问作者要路径。 */}
                     {member.contentDiagnostic && <SessionContentDiagnosticBlock diagnostic={member.contentDiagnostic} className="mt-1.5" />}
@@ -343,7 +348,9 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
                       </CollapsibleContent>
                     </Collapsible>
                     {isActive && member.versionStatus === "behind" && batchSource && <p className="mt-1.5 flex items-start gap-1 text-[11px] leading-4 text-muted-foreground"><ArrowRight className="mt-0.5 size-3 shrink-0" /><span className="break-words">可从「{batchSource.accountName}」同步</span></p>}
-                    {conflict && member.canBeSource && <Button variant="outline" size="sm" className="mt-1.5 h-7 px-2 text-xs" disabled={props.busy || !!props.unifyLoading} onClick={() => props.onPrepareUnify(member)}>{props.unifyLoading === member.memberId ? <Loader2 className="size-3.5 animate-spin" /> : null}{commonMemberIds.has(member.memberId) ? "以旧版为准" : "以此为准"}</Button>}
+                    {/* 「以此账号为准」唯一入口（ISS-07-B2，决策 #10：不留两套）：每个活跃可读成员都可发起；
+                        写入仍走现有 unifyOverwrite 通道与备份，unknown 目标在确认框里被拒绝、不补模式。 */}
+                    {isActive && member.canBeSource && <Button variant="outline" size="sm" className="mt-1.5 h-7 px-2 text-xs" disabled={props.busy || !!props.unifyLoading} onClick={() => props.onPrepareUnify(member)}>{props.unifyLoading === member.memberId ? <Loader2 className="size-3.5 animate-spin" /> : null}以此账号为准</Button>}
                   </article>
               </li>;
             })}
@@ -360,7 +367,7 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
           <DemoAction className="w-full"><Button size="sm" className="h-8 w-full bg-brand text-xs text-brand-foreground hover:bg-brand/90" disabled={props.busy} onClick={props.onBatchSync}><RefreshCw className={`size-3.5 ${props.busy ? "animate-spin" : ""}`} />同步到 {behind.length} 个落后账号</Button></DemoAction>
           <div className="flex items-center justify-between gap-2"><p className="min-w-0 truncate text-[11px] text-muted-foreground" title={`${batchSource.accountName} → ${behind.map((member) => member.accountName).join("、")}`}>{batchSource.accountName} → {behind.length} 个账号</p><PopoverTrigger asChild><Button variant="outline" size="sm" className="h-8 shrink-0 text-xs" disabled={detail.addTargets.length === 0} onClick={openAdd}><Plus className="size-3.5" />关联新账号</Button></PopoverTrigger></div>
         </> : conflict ? <>
-          <p className="text-center text-xs text-muted-foreground">在上方选择一个副本，统一其他账号</p>
+          <p className="text-center text-xs text-muted-foreground">在成员卡片上选择一个副本作为准，统一其他账号</p>
           <PopoverTrigger asChild><Button variant="outline" size="sm" className="h-8 w-full text-xs" disabled={detail.addTargets.length === 0} onClick={openAdd}><Plus className="size-3.5" />关联新账号</Button></PopoverTrigger>
         </> : <>
           <PopoverTrigger asChild><Button variant="outline" size="sm" className="h-8 w-full text-xs" disabled={detail.addTargets.length === 0} onClick={openAdd}><Link2 className="size-3.5" />关联新账号</Button></PopoverTrigger>
@@ -403,7 +410,20 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
           <AlertTitle className="text-xs leading-4">{restartNotice.title}</AlertTitle>
           <AlertDescription className="text-[11px] leading-4 text-warning-foreground">{restartNotice.description}</AlertDescription>
         </Alert>}
-        {overwrittenTargets.length > 0 && <p className="text-sm text-danger">其中 {overwrittenTargets.length} 个账号有独有内容；确认后，它们现有的会话内容会被完整替换。</p>}
+        {overwriteEntries.length > 0 && <p className="text-sm text-danger">其中 {overwriteEntries.length} 个账号有独有内容；确认后，它们现有的会话内容会被完整替换。</p>}
+        {/* 覆盖清单逐名列明（ISS-07-B2）：不只给个数；不受影响的相同副本也单列出来。 */}
+        {overwriteEntries.length > 0 && (
+          <ul data-unify-overwrite-list className="space-y-1 text-xs text-danger">
+            {overwriteEntries.map((entry) => (
+              <li key={entry.memberId}>· {entry.accountName}（{entry.action}）</li>
+            ))}
+          </ul>
+        )}
+        {unchangedNames.length > 0 && (
+          <p data-unify-unchanged className="text-xs text-muted-foreground">
+            {`不受影响：${unchangedNames.join("、")}（内容相同，跳过）`}
+          </p>
+        )}
         {blockedTargets.length > 0 && <div role="alert" className="space-y-2 rounded-lg bg-muted p-3 text-sm">
           <p className="font-medium">{blockedTargets.length} 个账号暂时无法写入</p>
           <p className="text-xs leading-4 text-muted-foreground">{BLOCKED_POLICY_NOTICE}</p>
@@ -420,7 +440,7 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
         {blockedTargets.length === 0 && <p className="text-xs text-muted-foreground">将更新 {changedTargets.length} 个账号。执行前会重新校验各副本内容；若内容已变化，操作会停止并报告结果。</p>}
         <AlertDialogFooter>
           <AlertDialogCancel disabled={props.busy}>取消</AlertDialogCancel>
-          <DemoAction><Button variant={overwrittenTargets.length > 0 ? "destructive" : "default"} disabled={props.busy || confirmBlocked} title={confirmBlocked ? "先处理上面列出的账号：系统无法确认内容先后时不会覆盖" : undefined} onClick={() => void props.onConfirmUnify()}>{props.busy ? "处理中…" : restartNotice?.willRestart ? "确认同步并重启" : "确认统一"}</Button></DemoAction>
+          <DemoAction><Button variant={overwriteEntries.length > 0 ? "destructive" : "default"} disabled={props.busy || confirmBlocked} title={confirmBlocked ? "先处理上面列出的账号：系统无法确认内容先后时不会覆盖" : undefined} onClick={() => void props.onConfirmUnify()}>{props.busy ? "处理中…" : restartNotice?.willRestart ? "确认同步并重启" : "确认统一"}</Button></DemoAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

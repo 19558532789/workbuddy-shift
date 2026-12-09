@@ -3,11 +3,14 @@ import { describe, expect, it } from "vitest";
 import {
   buildSelections,
   CONTENT_STATE_LABEL,
+  countLinkGroups,
   describeContentCount,
   isActionable,
   isDirectlySyncable,
+  MEMBER_RELATION_LABEL,
   primaryMode,
   shouldDefaultSelect,
+  shouldPromptUnsynced,
   summarySentence,
 } from "./session-link-shared";
 import type { SessionLinkPreviewGroup, SessionSyncMode } from "@/lib/types";
@@ -264,5 +267,37 @@ describe("describeContentCount", () => {
   it("状态词表里 damaged 与 unavailable 不是同一档", () => {
     expect(CONTENT_STATE_LABEL.damaged).toBe("部分损坏");
     expect(CONTENT_STATE_LABEL.unavailable).toBe("无法确认");
+  });
+});
+
+describe("countLinkGroups（ISS-11-A 摘要计数）", () => {
+  it("按后端 verdict 分档计数，前端不另算状态", () => {
+    const counts = countLinkGroups([
+      group({ verdict: "fastForward" }),
+      group({ verdict: "fastForward" }),
+      group({ verdict: "diverge" }),
+      group({ verdict: "ahead" }),
+      group({ verdict: "identical" }),
+      group({ verdict: "unknown" }),
+    ]);
+    expect(counts).toEqual({ behind: 2, diverge: 1, ahead: 1, identical: 1, unknown: 1 });
+  });
+
+  it("MEMBER_RELATION_LABEL 覆盖全部 versionStatus，unknown 恒为无法判定", () => {
+    expect(Object.keys(MEMBER_RELATION_LABEL).sort()).toEqual(
+      ["behind", "diverge", "latest", "missing", "stale", "superseded", "unknown"].sort(),
+    );
+    expect(MEMBER_RELATION_LABEL.unknown).toBe("无法判定");
+  });
+});
+
+describe("shouldPromptUnsynced（ISS-11-B 防遗忘拦截）", () => {
+  it("有可快进项且勾选 0 时拦截", () => {
+    expect(shouldPromptUnsynced(2, 0)).toBe(true);
+  });
+
+  it("无可快进项不拦；已有勾选不拦；分歧组不计入可同步候选", () => {
+    expect(shouldPromptUnsynced(0, 0)).toBe(false);
+    expect(shouldPromptUnsynced(2, 1)).toBe(false);
   });
 });

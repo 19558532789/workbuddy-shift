@@ -97,10 +97,20 @@ export function buildSyncToasts(report: SyncToastReport, targetName?: string): S
     toasts.push({ tone: "success", title: headline, description: detail });
   }
   if (skipped > 0) {
+    // 逐组给后端 reasonCode 对应的文案（ISS-07-A）：不只说「已跳过」；组名优先取报告 groups 里的标题。
+    const skippedItems = (report.skipped ?? []) as { groupId?: string; message?: string }[];
+    const groupTitleOf = (groupId?: string) =>
+      report.groups?.find((group) => group.groupId === groupId)?.title ?? groupId ?? "未知会话";
+    const skipReasons = skippedItems
+      .filter((item) => item.message)
+      .slice(0, 2)
+      .map((item) => `${groupTitleOf(item.groupId)}：${item.message}`);
     toasts.push({
       tone: "warning",
       title: `有 ${skipped} 项跳过`,
-      description: "预览过期或复核后不再符合安全条件的项不会计为成功。",
+      description: skipReasons.length > 0
+        ? skipReasons.join("；")
+        : "预览过期或复核后不再符合安全条件的项不会计为成功。",
     });
   }
   if (skippedGroups.length > 0) {
