@@ -96,6 +96,17 @@ pub async fn copy_sessions(
 ///
 /// 与 `copy_sessions` 同形，只多一个 `sourceAccountId`：源 uid 取自该账号，
 /// 不再从目标档登录态读取，支持国内版 ↔ 国际版。写入侧仍以目标账号为准。
+///
+/// **为什么这里允许 `too_many_arguments`**（第 9 节四项）：
+/// 1. **理由**：8 个参数是 `CopySessionsCrossRequest` 的逐字段镜像（新增的
+///    `confirmLargeSessions` 与既有四个布尔/数组开关同层）；收 struct 会改变 IPC 与 HTTP 两处
+///    契约形状，`check-api-contract.mjs` 会把两宿主判成不同源。
+/// 2. **影响**：最坏的错法是 `migrate_session_ids`（迁移：源账号不再显示）与
+///    `confirm_large_sessions`（只是多问一次）写反——前者会改变源账号的会话可见性，属不可逆副作用。
+/// 3. **后续计划**：下一轮把四个布尔开关收成 `CopyAuxFlags`、把两个 `Vec<String>` 收成
+///    `CopySelection { session_ids, migrate_session_ids }`，参数降到 6 个以内后删除本条豁免。
+/// 4. **登记位置**：本注释 + AGENTS.md 第 9 节豁免索引表。
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "camelCase")]
 pub async fn copy_sessions_cross(
     source_account_id: String,

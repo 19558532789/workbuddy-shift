@@ -259,6 +259,16 @@ pub(crate) fn qa_resolve_child_test_name(exe: &Path) -> String {
 }
 
 /// 跑一个子进程轮次；断言退出码 0，并返回它打印的 JSON 结果行。
+///
+/// **为什么这里允许 `too_many_arguments`**（第 9 节四项）：
+/// 1. **理由**：8 个参数就是「子进程环境」的全部输入（exe、child name、home、refresh URL、
+///    api base、account id 与两个轮次参数）。少传一个，子进程就会读到真实 home 或真实 URL——
+///    这正是这批 QA 用例要防的事故，所以参数必须逐个显式可见。
+/// 2. **影响**：最坏的错法是把 `home` 与两个 URL 写反；那会让用例在真实账号库上跑，属于
+///    「测试污染真实数据」级别的事故。参数名已足以逐条对照，但相邻两个 `&str` 仍无类型区分度。
+/// 3. **后续计划**：本文件并入 `environment` 结构体后收成 `QaChildSpec`（exe/home/urls/account 四组），
+///    参数降到 4 个以内再删本条豁免。
+/// 4. **登记位置**：本注释 + `AGENTS.md` 第 9 节豁免索引表。**仅测试代码**，不影响生产路径。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn qa_run_child_round(
     exe: &Path,

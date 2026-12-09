@@ -225,6 +225,9 @@ companion-core → companion-runtime → companion-desktop → src-tauri（仅�
 | `crates/wb-shift-core/src/modules/session_groups/sync.rs` 的 `#[allow(clippy::too_many_arguments)]`（`sync_pair`） | 8 个参数就是「显式配对同步」的请求面，Tauri command 与 HTTP handler 各有一份逐字段映射；`source_member_id` / `target_member_id` 写反会把同步方向反过来（覆盖来源会话）。后续只随「多目标」升级一起改。四件事在函数上方 doc 的同名小节。 |
 | `crates/wb-shift-core/src/modules/session/exec/backup.rs` 的 `#[allow(clippy::too_many_arguments)]`（`create_sync_backup`） | 8 个参数与 `SyncBackupManifest` 的字段一一对应（目录三件、正文路径、两个时间戳、基线 ref）；两个相邻 `i64` 时间戳写反会让「这次写入有没有生效」判到另一个时间。后续收成 `ManifestTimes`。四件事在函数上方 doc 的同名小节。 |
 | `src-tauri/src/commands/groups.rs` 的 `#[allow(clippy::too_many_arguments)]`（`sync_session_group_pair`） | 这是 Tauri 命令的参数表本身 = IPC 契约，收 struct 会改变 IPC 形状；5 个 `String` 无类型区分度，靠三处契约脚本与 core 侧 `resolve_pair` 复核兜底。四件事在函数上方 doc 的同名小节。 |
+| `src-tauri/src/commands/switch.rs` 的 `#[allow(clippy::too_many_arguments)]`（`switch_account`） | ISS-04 加的 `confirmLargeSessions` 让参数到 8 个；这是 `SwitchRequest` 的逐字段镜像，收 struct 会改 IPC 形状。最坏错法：`archiveClaimed` 与 `confirmLargeSessions` 两个相邻 `Option<bool>` 写反（前者会多写归档、后者只是多问一次，都不 panic）。后续收成 `SwitchExtras`。四件事在函数上方 doc 的同名小节。 |
+| `src-tauri/src/commands/sessions.rs` 的 `#[allow(clippy::too_many_arguments)]`（`copy_sessions_cross`） | 同上，8 个参数是 `CopySessionsCrossRequest` 的镜像。最坏错法：`migrateSessionIds` 与 `confirmLargeSessions` 写反——迁移会让源账号不再显示该会话（不可逆副作用）。后续收成 `CopyAuxFlags` + `CopySelection`。四件事在函数上方 doc 的同名小节。 |
+| `crates/wb-shift-core/src/modules/credits/tests/qa_brake_support.rs` 的 `#[allow(clippy::too_many_arguments)]`（`qa_run_child_round`） | **仅测试代码**（`cfg(test)` 子进程夹具）：8 个参数是「子进程环境」的全部输入（exe、child_name、home、refresh_url、api_base、account_id 与两个轮次参数），少传一个子进程就会读到真实 home 或真实 URL，正是这类 QA 用例要防的事故；打包成 struct 只会多一层与断言无关的样板。四件事写在函数上方 doc 的同名小节。产线并不过这条 lint（测试目标才过）。 |
 | `scripts/check-structure.mjs` 的 `LEGACY_NAME_EXCEPTIONS`，`session_link/legacy_import/detect.rs` 一条 | 只读识别上一代工具的旧数据目录名、旧会话 id 占位符与旧总摘要前缀，用于兼容转换；不写旧目录。三项 `reason` / `impact` / `plan` 就写在表项里。 |
 
 > **「不在表里」不等于「允许」。**
@@ -240,13 +243,16 @@ companion-core → companion-runtime → companion-desktop → src-tauri（仅�
 > R13 重构轮（p12）按各处注释里已经写好的「后续计划」**真正消掉**了其中 6 处，改用参数
 > 结构体（`storage/sessions.rs` 的 `ScanCtx` + `IdSets`、`codebuddy_ide_session_sync/db_register.rs`
 > 的 `RegisterPair`、`session/copy/db.rs` 的 `CopyRowInput`、`session/sync/preview.rs` 的
-> `PreviewInput` + `Side`，后者一次消掉三处）。对应 6 行已从上表删除，剩余 **7 处 / 7 行**，
+> `PreviewInput` + `Side`，后者一次消掉三处）。对应 6 行已从上表删除，剩余 **10 处 / 10 行**
+> （ISS-04 新增 2 处：`switch_account` 与 `copy_sessions_cross` 各多一个 `confirmLargeSessions`，
+> 已按第 9 节四项在函数 doc 里写清并登记本表；另 1 处 `qa_brake_support.rs` 是此前**未登记**的
+> `cfg(test)` 子进程夹具，本轮补齐四项并登记，不是新增 allow），
 > 穷举关系不变：`grep -rn "allow(clippy::too_many_arguments)" crates/ src-tauri/ | wc -l`
-> 应得 7，与本表行数相等（无锚点的朴素 grep 也直接可用——被收掉的那几处文件里，注释改写成
+> 应得 10，与本表行数相等（无锚点的朴素 grep 也直接可用——被收掉的那几处文件里，注释改写成
 > 「clippy 的 `too_many_arguments` 豁免」，不再复述带 `allow(...)` 的字面量，否则朴素 grep
-> 会把历史说明也算成一条例外）。**没有**新增任何 `allow` 来压新的 clippy 告警。
+> 会把历史说明也算成一条例外）。除这 2 处外**没有**新增任何 `allow` 来压新的 clippy 告警。
 
-复核方式（两个数字必须相等，2026-12-03 重构后实测 **7 / 7**）：
+复核方式（两个数字必须相等，2026-12-10 ISS-04 后实测 **10 / 10**）：
 `grep -rn "allow(clippy::too_many_arguments)" crates/ src-tauri/ | wc -l` 得到的条数，
 与本表里带 `too_many_arguments` 的行数逐条对照，行的粒度是「函数」而不是「文件」。
 `clippy::module_inception` 现存 **0** 处（仅剩的那条不触发的 allow 已删），因此本表**不应**再出现该类目。
@@ -258,6 +264,7 @@ companion-core → companion-runtime → companion-desktop → src-tauri（仅�
 | 命令名/路径/handler 四方一致 | `node scripts/check-command-routes.mjs` | test.yml · lint job |
 | 请求体 DTO ↔ Tauri 参数一致、弱类型边界已登记 | `node scripts/check-api-contract.mjs` | test.yml · lint job |
 | 生产代码不得 `lock().unwrap()` | `node scripts/check-rust-locks.mjs` | test.yml · lint job |
+| 所有 RT 请求只有唯一闸门入口（readonly / owner / 代次 / Manual 无放行特例；refresh URL 只出现在 refresh.rs） | `node scripts/check-rt-gate.mjs` | test.yml · lint job |
 | 宿主层零 `unwrap/expect` | crate 级 clippy deny + `-D warnings` | 本机 + CI clippy |
 | 共享 clippy lint | `[workspace.lints]` + 各 crate 继承 | `cargo clippy` |
 | 前端 hooks/未使用变量/类型问题 | `pnpm run lint`（ESLint，warnings ≤ 9） | test.yml · frontend-tests |
@@ -321,6 +328,7 @@ companion-core → companion-runtime → companion-desktop → src-tauri（仅�
 | `docs/ARCHITECTURE.md` | 分层/模块职责、依赖方向、API 双通道、数据存储、权限边界、长文件豁免表 |
 | `docs/DEVELOPMENT.md` | 环境、开发命令、验证矩阵、CI 门禁、发版与 npm 流程 |
 | `docs/release-smoke.md` | 发版后验收：跑什么、怎么读结论区块与 ⛔、失败类别 A–J 与处置闸门、演练办法 |
+| `docs/OPERATING-GUIDE.md` | 用户使用指南：续期主机/只读副机、账号所有权与代次、安全交接、旧导出/备份处置、12153 vs 网关 401、OAuth 恢复次序与不可保证的外部风险 |
 | `docs/docker.md` | Docker 形态：镜像构建、数据卷、局域网/反代访问、UID/GID、已知限制与安全须知 |
 | `docs/companion.md` | 内置悬浮窗的模块、构建、运行时标识、用户目录、演示桥 |
 | `scripts/README.md` | 一键启动/停止、构建/打包/图标/诊断脚本索引 |

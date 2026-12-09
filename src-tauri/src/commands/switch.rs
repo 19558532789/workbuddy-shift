@@ -18,6 +18,19 @@ use wb_shift_core::modules::{session, switch};
 ///
 /// async + spawn_blocking：切换中关闭/启动 WorkBuddy 会阻塞数十秒，
 /// 若在同步 command（主线程）执行会卡死整个 UI（loading 遮罩无法渲染）。
+///
+/// **为什么这里允许 `too_many_arguments`**（第 9 节四项）：
+/// 1. **理由**：8 个参数就是 Tauri IPC 的请求面，逐字对应 `SwitchRequest` 的字段；收成 struct 会改变
+///    IPC 形状（`check-command-routes.mjs` 逐条比对命令名/路径/DTO），前端与 WebUI 两条通道要一起改，
+///    而本轮只做增量参数，不动既有契约。
+/// 2. **影响**：最坏的错法是把 `archive_claimed`（认领后是否补齐归档）与 `confirm_large_sessions`
+///    （大文件确认）两个相邻 `Option<bool>` 写反——前者会多写目标账号的归档，后者只是多问一次。
+///    两者都有 `Option<bool>` 缺省 false，写反不会 panic，只会静默改变行为。
+/// 3. **后续计划**：下一轮把 `archiveClaimed` / `confirmLargeSessions` 合成一个显式的
+///    `SwitchExtras { archive_claimed, confirm_large_sessions }`（缺省值在 core 侧展开），
+///    届时参数降到 7 个以内并删除本条豁免。
+/// 4. **登记位置**：本注释 + AGENTS.md 第 9 节豁免索引表。
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "camelCase")]
 pub async fn switch_account(
     app: tauri::AppHandle,
