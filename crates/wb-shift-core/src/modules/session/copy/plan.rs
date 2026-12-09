@@ -100,6 +100,8 @@ pub(in crate::modules::session) fn run_copy(
     // 主动迁移成功项（issue #59）：与复制分开上报，前端才能说清"搬过去了"而不是"复制了"。
     let mut migrated: Vec<Value> = Vec::new();
     let mut errors: Vec<Value> = Vec::new();
+    // ≥1GB 待确认项：不进失败列表，宿主据此弹确认框。
+    let mut needs_confirm: Vec<Value> = Vec::new();
     // 可「显式忽略」的失败（账本写入）：前端据此给「仍然复制」按钮。
     let mut aux_failed: Vec<Value> = Vec::new();
     // 解析失败的操作日志无法对应到具体会话：继续复制会绕过 pending 去重，
@@ -119,7 +121,7 @@ pub(in crate::modules::session) fn run_copy(
             let outcome = if migrate_ids.iter().any(|id| id == cid) {
                 migrate_one_session(&context, cid)
             } else {
-                copy_one_session(&context, cid)
+                copy_one_session(&context, cid, options.confirm_large_sessions)
             };
             match outcome {
                 Ok(CopyOutcome::Copied {
@@ -197,6 +199,20 @@ pub(in crate::modules::session) fn run_copy(
                     }
                     migrated.push(item);
                 }
+                Ok(CopyOutcome::NeedsConfirm {
+                    source_session_id,
+                    confirm,
+                }) => {
+                    needs_confirm.push(json!({
+                        "id": source_session_id,
+                        "sizeBytes": confirm.size_bytes,
+                        "estTime": confirm.est_time,
+                        "estMemPeakBytes": confirm.est_mem_peak_bytes,
+                        "diskNeededBytes": confirm.disk_needed_bytes,
+                        "interruptRisk": confirm.interrupt_risk,
+                        "warnings": confirm.warnings,
+                    }));
+                }
                 Err(error) => {
                     // 账本写入失败是唯一带「显式忽略」出口的失败：报告里点明可忽略，
                     // 前端据此给「仍然复制（不带用量与中断记录）」按钮。
@@ -221,6 +237,10 @@ pub(in crate::modules::session) fn run_copy(
     // 只有本次真的迁移了才出现该字段（旧调用方看不到新字段，报告形状逐字兼容）。
     if !migrated.is_empty() {
         report["migrated"] = json!(migrated);
+    }
+    // ≥1GB 待确认项：仅在存在时下发，旧调用方忽略新字段。
+    if !needs_confirm.is_empty() {
+        report["needsConfirm"] = json!(needs_confirm);
     }
     // 跨档复制在报告里带两侧档位；同档报告保持原字段（逐字不变）。
     if source.variant != target.variant {
@@ -412,5 +432,11 @@ pub(in crate::modules::session) enum CopyOutcome {
         backup: Option<String>,
         cleanup_state: String,
         cleanup_error: Option<String>,
+    },
+    /// ≥1GB 未显式确认：需要用户在确认框勾选继续；大小 / 预计耗时 / 内存峰值 / 需要磁盘 /
+    /// 中断后果五要素随结果回传，宿主据此弹确认框（确认后随请求再次进入复制路径）。
+    NeedsConfirm {
+        source_session_id: String,
+        confirm: PreflightConfirm,
     },
 }

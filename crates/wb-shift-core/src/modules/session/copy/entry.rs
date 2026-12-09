@@ -38,6 +38,12 @@ pub struct CopyOptions {
     /// 框里点「跳过并继续」（默认按钮是「取消」）之后，调用方才传 `true`；此时被跳过的行
     /// 会带行号与字节数记账，进复制报告与操作日志。
     pub drop_damaged_lines: bool,
+    /// ≥1GB 复制是否已由用户在确认框显式勾选继续。
+    ///
+    /// **默认 `false`**（与 `drop_damaged_lines` 同口径）：缺省保持旧行为，只有确认路径
+    /// 才由调用方传 `true`。core 不读环境变量决定用户行为；环境变量只留给 CLI / 测试等价
+    /// 开关，由宿主层解析后回传本参数。
+    pub confirm_large_sessions: bool,
 }
 
 impl Default for CopyOptions {
@@ -59,6 +65,8 @@ impl CopyOptions {
             copy_memory,
             // 默认拒绝：跳过坏行必须由用户逐次确认，不能作为默认行为。
             drop_damaged_lines: false,
+            // 默认不确认：大文件必须先在确认框勾选继续，不能作为默认行为。
+            confirm_large_sessions: false,
         }
     }
 
@@ -83,6 +91,12 @@ impl CopyOptions {
     /// 显式打开/关闭中断记录复制（默认随 `ignore_aux` 反向取值）。
     pub fn with_copy_interruptions(mut self, copy_interruptions: bool) -> Self {
         self.copy_interruptions = copy_interruptions;
+        self
+    }
+
+    /// 显式标记「≥1GB 大文件已经用户在确认框勾选继续」（默认 `false`）。
+    pub fn with_confirm_large_sessions(mut self, confirmed: bool) -> Self {
+        self.confirm_large_sessions = confirmed;
         self
     }
 }

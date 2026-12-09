@@ -77,6 +77,7 @@ fn plan_outcome(env: &Env, group_id: &str, token: &str, mode: SyncMode) -> SyncI
             preview_token: token.to_string(),
             mode,
         },
+        false,
     )
 }
 
@@ -86,6 +87,7 @@ fn rejected_message(outcome: SyncItemOutcome) -> String {
         SyncItemOutcome::Rejected { message } => message,
         SyncItemOutcome::Skipped { message, .. } => panic!("应为拒绝，实际是跳过：{message}"),
         SyncItemOutcome::Validated { .. } => panic!("应为拒绝，实际通过了校验"),
+        SyncItemOutcome::NeedsConfirm { .. } => panic!("应为拒绝，实际待确认"),
     }
 }
 
@@ -269,6 +271,7 @@ fn skipped_parts(outcome: SyncItemOutcome) -> (&'static str, String) {
         } => (reason, message),
         SyncItemOutcome::Rejected { message } => panic!("应为跳过，实际是被拒绝：{message}"),
         SyncItemOutcome::Validated { .. } => panic!("应为跳过，实际通过了校验"),
+        SyncItemOutcome::NeedsConfirm { .. } => panic!("应为跳过，实际待确认"),
     }
 }
 

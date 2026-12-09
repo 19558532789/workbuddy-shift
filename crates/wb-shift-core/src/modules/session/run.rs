@@ -47,6 +47,7 @@ pub(super) fn sync_sessions_for_switch_at(
     let mut synced: Vec<Value> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();
     let mut errors: Vec<Value> = Vec::new();
+    let mut needs_confirm: Vec<Value> = Vec::new();
     if selections.is_empty() {
         return Ok(json!({ "synced": synced, "skipped": skipped, "errors": errors }));
     }
@@ -116,7 +117,7 @@ pub(super) fn sync_sessions_for_switch_at(
         }
         None => {
             for selection in selections {
-                match plan_sync_selection(&context, store.as_ref(), selection) {
+                match plan_sync_selection(&context, store.as_ref(), selection, false) {
                     SyncItemOutcome::Validated {
                         mode,
                         verdict,
@@ -138,6 +139,17 @@ pub(super) fn sync_sessions_for_switch_at(
                         "message": message,
                         "verdict": verdict.map(SyncVerdict::as_str),
                     })),
+                    SyncItemOutcome::NeedsConfirm { confirm } => {
+                        needs_confirm.push(json!({
+                            "groupId": selection.group_id,
+                            "sizeBytes": confirm.size_bytes,
+                            "estTime": confirm.est_time,
+                            "estMemPeakBytes": confirm.est_mem_peak_bytes,
+                            "diskNeededBytes": confirm.disk_needed_bytes,
+                            "interruptRisk": confirm.interrupt_risk,
+                            "warnings": confirm.warnings,
+                        }));
+                    }
                     SyncItemOutcome::Rejected { message } => {
                         errors.push(json!({ "groupId": selection.group_id, "error": message }))
                     }
@@ -149,6 +161,9 @@ pub(super) fn sync_sessions_for_switch_at(
     let unfinished_after = session_link::pending_operations(paths, variant);
     let recovery_fields = recovery_report_fields(store_broken, &recovery, unfinished_after.len());
     let mut report = json!({ "synced": synced, "skipped": skipped, "errors": errors });
+    if !needs_confirm.is_empty() {
+        report["needsConfirm"] = json!(needs_confirm);
+    }
     apply_recovery_fields(&mut report, recovery_fields);
     // 本轮同步之后再扫一遍：当前项的清理失败/保护残留必须出现在报告里。
     report["temporaryFiles"] = json!(session_backup::maintain(paths, variant));
@@ -246,6 +261,7 @@ pub(super) fn sync_sessions_cross_at(
     let mut synced: Vec<Value> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();
     let mut errors: Vec<Value> = Vec::new();
+    let mut needs_confirm: Vec<Value> = Vec::new();
     if selections.is_empty() {
         return Ok(json!({ "synced": synced, "skipped": skipped, "errors": errors }));
     }
@@ -326,7 +342,7 @@ pub(super) fn sync_sessions_cross_at(
         }
         None => {
             for selection in selections {
-                match plan_sync_selection(&context, store.as_ref(), selection) {
+                match plan_sync_selection(&context, store.as_ref(), selection, false) {
                     SyncItemOutcome::Validated {
                         mode,
                         verdict,
@@ -348,6 +364,17 @@ pub(super) fn sync_sessions_cross_at(
                         "message": message,
                         "verdict": verdict.map(SyncVerdict::as_str),
                     })),
+                    SyncItemOutcome::NeedsConfirm { confirm } => {
+                        needs_confirm.push(json!({
+                            "groupId": selection.group_id,
+                            "sizeBytes": confirm.size_bytes,
+                            "estTime": confirm.est_time,
+                            "estMemPeakBytes": confirm.est_mem_peak_bytes,
+                            "diskNeededBytes": confirm.disk_needed_bytes,
+                            "interruptRisk": confirm.interrupt_risk,
+                            "warnings": confirm.warnings,
+                        }));
+                    }
                     SyncItemOutcome::Rejected { message } => {
                         errors.push(json!({ "groupId": selection.group_id, "error": message }))
                     }
@@ -359,6 +386,9 @@ pub(super) fn sync_sessions_cross_at(
     let unfinished_after = session_link::pending_operations(target.paths, variant);
     let recovery_fields = recovery_report_fields(store_broken, &recovery, unfinished_after.len());
     let mut report = json!({ "synced": synced, "skipped": skipped, "errors": errors });
+    if !needs_confirm.is_empty() {
+        report["needsConfirm"] = json!(needs_confirm);
+    }
     apply_recovery_fields(&mut report, recovery_fields);
     report["temporaryFiles"] = json!(session_backup::maintain(target.paths, variant));
     if let Some(items) = report.get_mut("synced").and_then(Value::as_array_mut) {

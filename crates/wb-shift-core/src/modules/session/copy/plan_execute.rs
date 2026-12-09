@@ -1,12 +1,17 @@
 //! 复制执行与恢复重放：逐会话写入、操作日志推进、关联组与基线提交。
 use crate::modules::usage_origin;
 
+use super::super::sync::preflight_system_for;
 use super::plan::{ClaimSource, CopyContext, CopyOutcome};
 use super::*;
 /// 复制单个会话：预分配 UUID → 持久化操作 → 正文 → 数据库 → 映射 → 关联/基线。
+///
+/// `confirm_large_sessions` 来自请求参数（缺省 `false` 保持旧行为）：≥1GB 未确认时
+/// 预检返回 `NeedsConfirm` 五要素，确认后随请求再次进入复制路径。
 pub(in crate::modules::session) fn copy_one_session(
     context: &CopyContext,
     cid: &str,
+    confirm_large_sessions: bool,
 ) -> Result<CopyOutcome, String> {
     let paths = context.paths;
     // 上一次未完成的同一请求：只复用，不新建第二个副本。
@@ -30,6 +35,23 @@ pub(in crate::modules::session) fn copy_one_session(
     let Some(source_path) = find_project_jsonl(context.source_paths, cid) else {
         return Err("会话内容不存在，未复制".to_string());
     };
+    // 大文件预检（读取/分配大缓冲之前完成）：物理内存/磁盘不足给差额；≥1GB 未确认回传
+    // 五要素；探测不到现场容量时走宽容兜底，沿用旧口径。
+    let preflight_system =
+        preflight_system_for(&context.paths.data_root).unwrap_or(PreflightSystem {
+            available_mem_bytes: u64::MAX,
+            free_disk_bytes: u64::MAX,
+        });
+    match preflight_copy_source(&source_path, confirm_large_sessions, &preflight_system)? {
+        PreflightOutcome::Allowed => {}
+        PreflightOutcome::NeedsConfirm(confirm) => {
+            return Ok(CopyOutcome::NeedsConfirm {
+                source_session_id: cid.to_string(),
+                confirm,
+            });
+        }
+        PreflightOutcome::Rejected(message) => return Err(message),
+    }
     // 大文件不把整份正文读进内存：摘要口径只取 normalized（去重用），正文留给流式两遍写入。
     // 严格校验失败时只在**内存里**做一次可解释的容错修复（源文件一字不改）；
     // 修不出来就按原样拒绝，错误外壳与前端的既有提示保持一致。

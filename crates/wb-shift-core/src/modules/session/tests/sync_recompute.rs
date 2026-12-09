@@ -46,6 +46,7 @@ fn plan_outcome_between_reads(
             preview_token: token.to_string(),
             mode,
         },
+        false,
         between_reads,
     )
 }

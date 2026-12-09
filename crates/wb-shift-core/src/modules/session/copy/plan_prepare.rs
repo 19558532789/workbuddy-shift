@@ -105,6 +105,28 @@ pub(in crate::modules::session) fn finish_backup_cleanup(
     session_backup::cleanup_after_success(paths, variant, lifecycle)
 }
 
+/// 复制预检：源正文大小口径（磁盘 = 源 × 1.2，内存峰值按复制口径估算）。
+///
+/// `confirmed` 来自请求参数（缺省 `false` 保持旧行为），core 不读环境变量决定用户行为：
+/// 物理约束不足 → `Rejected(差额)`；≥1GB 未确认 → `NeedsConfirm(五要素)`；容量探测结果
+/// 由调用方通过 [`PreflightSystem`] 注入。
+pub(in crate::modules::session) fn preflight_copy_source(
+    source_path: &Path,
+    confirmed: bool,
+    system: &PreflightSystem,
+) -> Result<PreflightOutcome, String> {
+    let source_len = std::fs::metadata(source_path)
+        .map_err(|error| format!("内容信息读取失败：{error}"))?
+        .len();
+    Ok(preflight_large_transfer(
+        source_len,
+        0,
+        TransferMode::Copy,
+        confirmed,
+        system,
+    ))
+}
+
 /// 维护入口补清成功后，把仍写着 pending 路径的成功项改成 cleaned / null。
 ///
 /// `symlink_metadata` 把符号链接也视为「还在」，避免把拒绝删除的链接目标标成已清理。
@@ -148,5 +170,100 @@ pub(in crate::modules::session) fn report_cleanup(
             "pending",
             Some(reason.clone()),
         ),
+    }
+}
+
+/// 复制预检接线用例：磁盘 = 源 × 1.2、内存峰值 3×，不足给差额。
+#[cfg(test)]
+mod preflight_copy_tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    fn ample_system() -> PreflightSystem {
+        PreflightSystem {
+            available_mem_bytes: 16 * GIB,
+            free_disk_bytes: 64 * GIB,
+        }
+    }
+
+    /// <64 MiB 走 helper 直接放行（helper 读真实元数据）。
+    #[test]
+    fn copy_small_file_is_allowed_via_helper() {
+        let root = std::env::temp_dir().join(format!("wb-copy-preflight-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("src.jsonl");
+        std::fs::write(&source, vec![b'x'; 100 * 1024]).unwrap();
+
+        let outcome = preflight_copy_source(&source, false, &ample_system());
+        assert!(
+            matches!(outcome, Ok(PreflightOutcome::Allowed)),
+            "小文件应放行，实际 {outcome:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 源不存在：helper 返回读取失败错误，不进入预检判定。
+    #[test]
+    fn copy_missing_source_errors_before_preflight() {
+        let outcome = preflight_copy_source(
+            Path::new("does-not-exist-copy-source.jsonl"),
+            false,
+            &ample_system(),
+        );
+        assert!(outcome.is_err());
+    }
+
+    /// 复制磁盘口径 = 源 × 1.2；内存峰值 = 3× 源。
+    #[test]
+    fn copy_disk_is_1_2_times_source_and_mem_three_times() {
+        let source = 1_200 * MIB;
+        let outcome =
+            preflight_large_transfer(source, 0, TransferMode::Copy, false, &ample_system());
+        let PreflightOutcome::NeedsConfirm(confirm) = outcome else {
+            panic!("应需确认，实际 {outcome:?}");
+        };
+        assert_eq!(confirm.disk_needed_bytes, source * 12 / 10);
+        assert_eq!(confirm.est_mem_peak_bytes, source * 3);
+    }
+
+    /// 1.2 GiB 未确认 → 需确认；确认后放行。
+    #[test]
+    fn copy_1_2_gib_needs_confirm_then_allowed() {
+        let source = (1.2 * GIB as f64) as u64;
+        let outcome =
+            preflight_large_transfer(source, 0, TransferMode::Copy, false, &ample_system());
+        assert!(matches!(outcome, PreflightOutcome::NeedsConfirm(..)));
+        let confirmed =
+            preflight_large_transfer(source, 0, TransferMode::Copy, true, &ample_system());
+        assert_eq!(confirmed, PreflightOutcome::Allowed);
+    }
+
+    /// 内存 / 磁盘不足：拒绝文案带「还差」差额。
+    #[test]
+    fn copy_shortfall_rejects_with_delta() {
+        let source = 2 * GIB;
+        let tight_mem = PreflightSystem {
+            available_mem_bytes: GIB,
+            free_disk_bytes: 64 * GIB,
+        };
+        let rejected = preflight_large_transfer(source, 0, TransferMode::Copy, false, &tight_mem);
+        let PreflightOutcome::Rejected(reason) = rejected else {
+            panic!("内存不足应拒绝，实际 {rejected:?}");
+        };
+        assert!(reason.contains("可用物理内存不足"), "{reason}");
+        assert!(reason.contains("还差"), "{reason}");
+
+        let tight_disk = PreflightSystem {
+            available_mem_bytes: 16 * GIB,
+            free_disk_bytes: GIB,
+        };
+        let rejected = preflight_large_transfer(source, 0, TransferMode::Copy, false, &tight_disk);
+        let PreflightOutcome::Rejected(reason) = rejected else {
+            panic!("磁盘不足应拒绝，实际 {rejected:?}");
+        };
+        assert!(reason.contains("磁盘空间不足"), "{reason}");
+        assert!(reason.contains("还差"), "{reason}");
     }
 }

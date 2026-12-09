@@ -487,47 +487,18 @@ fn file_ends_with_newline(path: &Path) -> Result<bool, String> {
     Ok(byte[0] == b'\n')
 }
 
-/// 大文件同步预检：文件大小策略 + 可用物理内存（Q1 P2）。
+/// 现场可用物理内存与目标盘可用空间，注入给预检纯函数判定物理约束。
 ///
-/// 按**字节**判定，不用「GB」口头值：
-/// - `>= 2_000_000_000`：拒绝，提示归档/拆分；
-/// - `1_000_000_000 .. 2_000_000_000`：必须显式确认（`WB_SHIFT_SYNC_LARGE_CONFIRM=1`），
-///   生产默认不自动确认；
-/// - `>= 64 MB`：可用物理内存 < 1 GiB 直接拒绝。Rust 分配失败会 `abort()`，无法捕获，
-///   只能在预检拦住。
-fn preflight_sync_source(source: &Path, target_len: u64) -> Result<(), String> {
-    let source_len = std::fs::metadata(source)
-        .map_err(|error| format!("内容信息读取失败：{error}"))?
-        .len();
-    if source_len >= 2_000_000_000 {
-        return Err(format!(
-            "会话内容 {:.2} GB（{source_len} 字节）超过单次同步上限 2 GB（十进制），请先归档或拆分该会话后再同步",
-            source_len as f64 / 1_000_000_000.0
-        ));
-    }
-    if source_len >= 1_000_000_000 && !large_sync_confirmed() {
-        return Err("会话内容超过 1 GB，需要二次确认后才能同步：确认后设置环境变量 WB_SHIFT_SYNC_LARGE_CONFIRM=1 再试（生产默认不自动确认）".to_string());
-    }
-    if source_len >= session_link::STREAM_VERIFY_THRESHOLD_BYTES {
-        let available = available_memory_bytes();
-        if let Some(available) = available {
-            eprintln!(
-                "[sync] 大文件预检 availableMB={} sourceLen={} targetLen={}",
-                available / (1024 * 1024),
-                source_len,
-                target_len
-            );
-            if available < 1024 * 1024 * 1024 {
-                return Err("可用物理内存不足 1 GiB，已停止同步；请关闭其它应用后重试".to_string());
-            }
-        }
-    }
-    Ok(())
-}
-
-/// `WB_SHIFT_SYNC_LARGE_CONFIRM=1`：只允许测试脚本自动确认 1–2 GB 十进制区间。
-fn large_sync_confirmed() -> bool {
-    std::env::var("WB_SHIFT_SYNC_LARGE_CONFIRM").as_deref() == Ok("1")
+/// 任一项取不到时返回 `None`；调用方走宽容兜底（沿用旧口径：探测不到容量时不做物理
+/// 容量门禁，只保留分级确认判定）。本模块不读环境变量决定用户行为，确认与否只由请求
+/// 参数 `confirm_large_sessions` 决定。
+pub(in crate::modules::session) fn preflight_system_for(dir: &Path) -> Option<PreflightSystem> {
+    let available_mem = available_memory_bytes()?;
+    let free_disk = free_disk_bytes(dir)?;
+    Some(PreflightSystem {
+        available_mem_bytes: available_mem,
+        free_disk_bytes: free_disk,
+    })
 }
 
 /// 可用物理内存；非 Windows 或取不到时返回 `None`（no-op，不能让非 Windows 编译失败）。
@@ -549,6 +520,49 @@ fn available_memory_bytes() -> Option<u64> {
 #[cfg(not(windows))]
 fn available_memory_bytes() -> Option<u64> {
     None
+}
+
+/// 目标盘可用磁盘空间；非 Windows 或取不到时返回 `None`。
+#[cfg(windows)]
+fn free_disk_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_available: u64 = 0;
+    // SAFETY: `free_available` 是栈上 u64；宽字符串以 NUL 结尾，指针在调用期间有效。
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        None
+    } else {
+        Some(free_available)
+    }
+}
+
+#[cfg(not(windows))]
+fn free_disk_bytes(_dir: &Path) -> Option<u64> {
+    None
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetDiskFreeSpaceExW(
+        lp_directory_name: *const u16,
+        lp_free_bytes_available: *mut u64,
+        lp_total_number_of_bytes: *mut u64,
+        lp_total_number_of_free_bytes: *mut u64,
+    ) -> i32;
 }
 
 /// 校验通过后的执行计划：写入阶段与报告所需的全部已核对信息。
@@ -606,17 +620,24 @@ pub(in crate::modules::session) enum SyncItemOutcome {
         message: String,
         verdict: Option<SyncVerdict>,
     },
+    /// ≥1GB 未显式确认：需要用户在确认框勾选继续；大小 / 预计耗时 / 内存峰值 / 需要磁盘 /
+    /// 中断后果五要素随结果回传，宿主据此弹确认框（确认后随请求再次进入计划阶段）。
+    NeedsConfirm { confirm: PreflightConfirm },
     /// 入参或凭据非法、模式越权：拒绝，不静默执行。
     Rejected { message: String },
 }
 
 /// 重新校验单条选择：凭据、身份、成员、基线、正文逐项核对（design §5.2）。
+///
+/// `confirm_large_sessions` 来自请求参数（缺省 `false` 保持旧行为）：≥1GB 未确认时
+/// 预检返回 `NeedsConfirm`，确认后随请求再次进入计划阶段。
 pub(in crate::modules::session) fn plan_sync_selection(
     context: &SyncContext,
     store: Option<&LinkStore>,
     selection: &SyncSelection,
+    confirm_large_sessions: bool,
 ) -> SyncItemOutcome {
-    plan_sync_selection_with_hook(context, store, selection, || {})
+    plan_sync_selection_with_hook(context, store, selection, confirm_large_sessions, || {})
 }
 
 /// 计划校验主体；`between_reads` 只在「仅来源变动、准备重算一次」时被调用一次。
@@ -627,6 +648,7 @@ pub(in crate::modules::session) fn plan_sync_selection_with_hook(
     context: &SyncContext,
     store: Option<&LinkStore>,
     selection: &SyncSelection,
+    confirm_large_sessions: bool,
     between_reads: impl FnOnce(),
 ) -> SyncItemOutcome {
     let paths = context.paths;
@@ -851,9 +873,30 @@ pub(in crate::modules::session) fn plan_sync_selection_with_hook(
         let target_len = std::fs::metadata(&target_path)
             .map(|meta| meta.len())
             .unwrap_or(0);
-        // P2：文件大小策略 + 可用物理内存预检（在读取/分配大缓冲之前完成）。
-        if let Err(message) = preflight_sync_source(&source_path, target_len) {
-            return SyncItemOutcome::Rejected { message };
+        // 大文件预检（读取/分配大缓冲之前完成）：64MB–1GB 查物理内存/磁盘并给差额；
+        // ≥1GB 未确认 → 回传五要素；>2GB 额外警示。探测不到现场容量时走宽容兜底，
+        // 沿用旧口径（旧代码取不到内存就跳过物理门禁）。
+        let preflight_mode = if selection.mode == SyncMode::FastForward {
+            TransferMode::SyncAppend
+        } else {
+            TransferMode::SyncFull
+        };
+        let preflight_system = preflight_system_for(&paths.data_root).unwrap_or(PreflightSystem {
+            available_mem_bytes: u64::MAX,
+            free_disk_bytes: u64::MAX,
+        });
+        match preflight_large_transfer(
+            source_len,
+            target_len,
+            preflight_mode,
+            confirm_large_sessions,
+            &preflight_system,
+        ) {
+            PreflightOutcome::Allowed => {}
+            PreflightOutcome::NeedsConfirm(confirm) => {
+                return SyncItemOutcome::NeedsConfirm { confirm };
+            }
+            PreflightOutcome::Rejected(message) => return SyncItemOutcome::Rejected { message },
         }
         // FastForward 的硬前提：目标行数是来源的严格有序前缀、目标以换行结尾。
         // 任一不满足就退回整写（P0）——绝不对未知内容做 append。
@@ -1262,5 +1305,137 @@ mod q1_tail_tests {
         assert_eq!(merged.line_digests.len(), 40);
         assert_eq!(merged.total_digest, full_snapshot.normalized.total_digest);
         std::fs::remove_dir_all(&root).ok();
+    }
+}
+
+/// 同步计划预检接线用例：三档放行 / 需确认 / 警示，物理不足给差额，追加与整写磁盘口径。
+#[cfg(test)]
+mod preflight_wiring_tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    fn ample_system() -> PreflightSystem {
+        PreflightSystem {
+            available_mem_bytes: 16 * GIB,
+            free_disk_bytes: 64 * GIB,
+        }
+    }
+
+    /// <64 MiB 直接放行：不看确认参数，与旧行为逐字一致。
+    #[test]
+    fn small_sync_under_threshold_is_allowed_without_confirm() {
+        let outcome =
+            preflight_large_transfer(32 * MIB, 0, TransferMode::SyncFull, false, &ample_system());
+        assert_eq!(outcome, PreflightOutcome::Allowed);
+    }
+
+    /// 1.2 GiB：未确认 → 五要素回传；确认后放行。
+    #[test]
+    fn sync_1_2_gib_needs_confirm_then_allowed() {
+        let size = (1.2 * GIB as f64) as u64;
+        let outcome =
+            preflight_large_transfer(size, 0, TransferMode::SyncFull, false, &ample_system());
+        let PreflightOutcome::NeedsConfirm(confirm) = outcome else {
+            panic!("1.2 GiB 未确认应需确认，实际 {outcome:?}");
+        };
+        assert_eq!(confirm.size_bytes, size);
+        assert!(confirm.est_mem_peak_bytes > 0);
+        assert!(confirm.disk_needed_bytes > 0);
+        assert!(!confirm.interrupt_risk.is_empty());
+        assert!(
+            confirm.warnings.is_empty(),
+            "1.2 GiB 不到 2 GiB，不应有分钟级警示"
+        );
+
+        let confirmed =
+            preflight_large_transfer(size, 0, TransferMode::SyncFull, true, &ample_system());
+        assert_eq!(confirmed, PreflightOutcome::Allowed);
+    }
+
+    /// 2.2 GiB：不硬拒；未确认带分钟级 / 临时文件警示，确认后放行。
+    #[test]
+    fn sync_2_2_gib_unconfirmed_carries_warning_then_allows() {
+        let size = (2.2 * GIB as f64) as u64;
+        let outcome =
+            preflight_large_transfer(size, 0, TransferMode::SyncFull, false, &ample_system());
+        let PreflightOutcome::NeedsConfirm(confirm) = outcome else {
+            panic!("2.2 GiB 未确认应需确认，实际 {outcome:?}");
+        };
+        assert!(confirm.warnings.iter().any(|w| w.contains("分钟级")));
+        assert!(confirm.warnings.iter().any(|w| w.contains("临时文件")));
+
+        let confirmed =
+            preflight_large_transfer(size, 0, TransferMode::SyncFull, true, &ample_system());
+        assert_eq!(confirmed, PreflightOutcome::Allowed);
+    }
+
+    /// 整写磁盘口径 = 目标 + 临时 + 备份（源 + 目标 + 源）。
+    #[test]
+    fn sync_full_disk_basis_uses_target_and_two_source() {
+        let source = 1_200 * MIB;
+        let target = 300 * MIB;
+        let outcome = preflight_large_transfer(
+            source,
+            target,
+            TransferMode::SyncFull,
+            false,
+            &ample_system(),
+        );
+        let PreflightOutcome::NeedsConfirm(confirm) = outcome else {
+            panic!("应需确认，实际 {outcome:?}");
+        };
+        assert_eq!(confirm.disk_needed_bytes, source + target + source);
+    }
+
+    /// 追加磁盘口径 = 目标 + 尾段 + 备份（目标 + 源 + 源）。
+    #[test]
+    fn sync_append_disk_basis_uses_target_and_two_source() {
+        let source = 1_200 * MIB;
+        let target = 300 * MIB;
+        let outcome = preflight_large_transfer(
+            source,
+            target,
+            TransferMode::SyncAppend,
+            false,
+            &ample_system(),
+        );
+        let PreflightOutcome::NeedsConfirm(confirm) = outcome else {
+            panic!("应需确认，实际 {outcome:?}");
+        };
+        assert_eq!(confirm.disk_needed_bytes, target + source + source);
+    }
+
+    /// 内存不足：拒绝文案带「还差」具体差额。
+    #[test]
+    fn sync_memory_shortfall_rejects_with_delta() {
+        let tight_mem = PreflightSystem {
+            available_mem_bytes: 32 * MIB,
+            free_disk_bytes: 64 * GIB,
+        };
+        let rejected =
+            preflight_large_transfer(1_200 * MIB, 0, TransferMode::SyncAppend, false, &tight_mem);
+        let PreflightOutcome::Rejected(reason) = rejected else {
+            panic!("内存不足应拒绝，实际 {rejected:?}");
+        };
+        assert!(reason.contains("可用物理内存不足"), "{reason}");
+        assert!(reason.contains("还差"), "{reason}");
+    }
+
+    /// 磁盘不足：拒绝文案带「还差」具体差额。
+    #[test]
+    fn sync_disk_shortfall_rejects_with_delta() {
+        let tight_disk = PreflightSystem {
+            available_mem_bytes: 16 * GIB,
+            free_disk_bytes: GIB,
+        };
+        let rejected =
+            preflight_large_transfer(1_200 * MIB, 0, TransferMode::SyncFull, false, &tight_disk);
+        let PreflightOutcome::Rejected(reason) = rejected else {
+            panic!("磁盘不足应拒绝，实际 {rejected:?}");
+        };
+        assert!(reason.contains("磁盘空间不足"), "{reason}");
+        assert!(reason.contains("还差"), "{reason}");
     }
 }
