@@ -19,6 +19,7 @@ pub mod diagnostics;
 pub mod error_log;
 pub mod export_file;
 pub mod export_import;
+pub mod failure;
 pub mod jetbrains;
 pub mod launcher;
 pub mod limits;
@@ -39,6 +40,7 @@ pub mod relogin;
 /// 正文 id 改写（逐行精确等值替换）：两条通道（IDE / WorkBuddy 会话）共用的唯一实现。
 pub(crate) mod rewrite;
 pub mod rotate;
+pub mod runtime_marker;
 pub mod session;
 pub mod session_backup;
 pub mod session_groups;
