@@ -1,9 +1,64 @@
 //! 复制执行与恢复重放：逐会话写入、操作日志推进、关联组与基线提交。
+use crate::modules::runtime_marker;
+use crate::modules::update::APP_VERSION;
 use crate::modules::usage_origin;
+use std::path::{Path, PathBuf};
 
 use super::super::sync::preflight_system_for;
 use super::plan::{ClaimSource, CopyContext, CopyOutcome};
 use super::*;
+
+/// ISS-06 运行标记作用域守卫：操作离开作用域（正常返回 / 错误返回 / 展开 unwind）时删除标记。
+///
+/// - 绑定在栈上，不依赖 future 存活：函数 `return`（含 `?` 提前返回）时 Drop 必然执行；
+/// - 标记写入失败只记日志、不中断业务：begin 失败后守卫不再触发 finish（盘上没有标记）；
+/// - finish 失败同样只记日志：清理失败不回滚业务、不改变既有错误文案。
+///
+/// 标记家目录取操作存储根的父目录（生产即 `home_dir()`，单测即临时根），不读进程级
+/// `WB_SHIFT_HOME`：并行单测之间互不串扰，也不会误写真实账号库。
+///
+/// 取舍：切号流程内部会再走复制 / 同步入口，内层标记覆盖外层同一份文件，内层结束即清除；
+/// 外层切换在子步骤之后的短写回窗口崩溃可能不留标记——该窗口只做认证写回与启动，
+/// 不在本模块扩大标记栈结构去覆盖。
+pub(in crate::modules::session) struct OperationMarker {
+    home: Option<PathBuf>,
+    active: bool,
+}
+
+impl OperationMarker {
+    /// 操作开始：落盘运行标记。失败不返回错误，业务照常推进。
+    pub(in crate::modules::session) fn begin(
+        operation: &str,
+        account_ref: Option<&str>,
+        session_ids: &[String],
+        home: Option<&Path>,
+    ) -> Self {
+        match runtime_marker::begin(operation, account_ref, session_ids, Some(APP_VERSION), home) {
+            Ok(()) => Self {
+                home: home.map(PathBuf::from),
+                active: true,
+            },
+            Err(error) => {
+                eprintln!("[runtime-marker] 写入运行标记失败（不影响本次操作）：{error}");
+                Self {
+                    home: home.map(PathBuf::from),
+                    active: false,
+                }
+            }
+        }
+    }
+}
+
+impl Drop for OperationMarker {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Err(error) = runtime_marker::finish(self.home.as_deref()) {
+            eprintln!("[runtime-marker] 清理运行标记失败（不影响本次操作）：{error}");
+        }
+    }
+}
 /// 复制单个会话：预分配 UUID → 持久化操作 → 正文 → 数据库 → 映射 → 关联/基线。
 ///
 /// `confirm_large_sessions` 来自请求参数（缺省 `false` 保持旧行为）：≥1GB 未确认时
@@ -14,6 +69,15 @@ pub(in crate::modules::session) fn copy_one_session(
     confirm_large_sessions: bool,
 ) -> Result<CopyOutcome, String> {
     let paths = context.paths;
+    // ISS-06：任何写入前先落运行标记；守卫随函数返回（含错误路径）清理，进程被连带结束 /
+    // OOM 退出时标记保留到下次启动横幅。
+    let marker_home = context.paths.store_root.parent();
+    let _marker = OperationMarker::begin(
+        "复制会话",
+        context.target_account_id.as_deref(),
+        &[cid.to_string()],
+        marker_home,
+    );
     // 上一次未完成的同一请求：只复用，不新建第二个副本。
     if let Some(operation) = session_link::find_pending_operation(
         context.pending,

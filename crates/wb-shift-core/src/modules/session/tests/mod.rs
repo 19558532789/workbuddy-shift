@@ -344,6 +344,9 @@ include!("q1.rs");
 // ISS-01/02 回归：流式复制摘要一致、零副作用兜底放弃、discard 判定。
 include!("stream_copy.rs");
 
+// ISS-06 运行标记接线：成功路径清理 / 崩溃模拟 / begin 失败不中断业务。
+include!("runtime_marker.rs");
+
 // ---- 旧签名 shim（测试专用） ----
 
 /// 显式打开「连账本一起复制」（R6-08 之前的旧口径）的复制入口。

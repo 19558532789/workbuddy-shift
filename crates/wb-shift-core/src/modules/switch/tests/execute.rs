@@ -243,3 +243,60 @@ fn claim_archive_without_restart_is_rejected_explicitly() {
     let (copy, sync, archive) = reject_session_writes_without_restart(true, true, true);
     assert!(copy.is_some() && sync.is_some() && archive.is_some());
 }
+
+/// ISS-06 守卫生命周期：`begin` 落运行标记，守卫 Drop 时清理；`begin` 失败不 panic。
+#[test]
+fn operation_marker_begin_finish_clears_on_drop() {
+    use crate::modules::runtime_marker;
+
+    let dir = TempDir::new("marker-lifecycle");
+    let home = Some(dir.0.as_path());
+
+    let marker = super::execute::OperationMarker::begin(
+        "切换账号",
+        Some("acc-1"),
+        &["sess-1".to_string()],
+        home,
+    );
+    assert!(
+        runtime_marker::marker_file_at(&dir.0).exists(),
+        "begin 后标记必须存在"
+    );
+    drop(marker);
+    assert!(
+        !runtime_marker::marker_file_at(&dir.0).exists(),
+        "守卫 Drop 后标记必须删除"
+    );
+}
+
+/// ISS-06：目录不可写时 `begin` 返回 Err；守卫吞掉错误后业务照常（构造 / 析构不 panic）。
+#[test]
+fn operation_marker_begin_failure_does_not_panic() {
+    use crate::modules::runtime_marker;
+
+    let dir = TempDir::new("marker-begin-fail");
+
+    // home 指向一个文件路径：`create_dir_all` 必然失败，模拟目录不可写。
+    let file_home = dir.0.join("not-a-dir");
+    std::fs::write(&file_home, "x").expect("写入占位文件");
+    let result = runtime_marker::begin(
+        "切换账号",
+        Some("acc-1"),
+        &["sess-1".to_string()],
+        None,
+        Some(file_home.as_path()),
+    );
+    assert!(result.is_err(), "目录不可写时 begin 必须返回 Err");
+
+    let marker = super::execute::OperationMarker::begin(
+        "切换账号",
+        Some("acc-1"),
+        &["sess-1".to_string()],
+        Some(dir.0.as_path()),
+    );
+    drop(marker);
+    assert!(
+        !runtime_marker::marker_file_at(&dir.0).exists(),
+        "begin 失败后盘上不得留下标记"
+    );
+}

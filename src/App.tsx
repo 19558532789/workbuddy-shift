@@ -15,6 +15,7 @@ const SettingsPage = lazy(() => import("@/pages/settings"));
 const StoragePage = lazy(() => import("@/pages/storage"));
 import { AppIconMark } from "@/components/product-marks";
 import { LegacyImportNotice } from "@/components/legacy-import-notice";
+import { UncleanExitBanner } from "@/components/unclean-exit-banner";
 import { Badge } from "@/components/ui/badge";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -142,6 +143,8 @@ function Layout() {
       <WebviewDegradedNotice insetForTitleBar={hasUnifiedTitleBar} />
       {/* 旧版关联数据的一次性提示（issue #58）：只读检测、可「稍后再看」，绝不自动写入。 */}
       <LegacyImportNotice insetForTitleBar={hasUnifiedTitleBar} />
+      {/* 上次异常退出横幅（ISS-06）：订阅启动事件，可关闭；不自动重放写入。 */}
+      <UncleanExitBanner insetForTitleBar={hasUnifiedTitleBar} />
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {hasUnifiedTitleBar ? (
           <div

@@ -13,12 +13,62 @@
 use super::plan::*;
 use super::*;
 use crate::modules::automation_sync;
+use crate::modules::runtime_marker;
+use crate::modules::update::APP_VERSION;
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// 阻断分支的统一提示：引导到「设置 → 未完成的写入」，并区分可直接结束与需人工处理。
 const PENDING_WRITES_HINT: &str =
     "请在「设置 → 未完成的写入」处理；未写入任何内容的记录可直接结束，正文已写入或归属异常的需人工处理";
+
+/// ISS-06 运行标记作用域守卫：离开作用域（正常返回 / 阻断错误返回 / 展开 unwind）时删除标记。
+///
+/// 与会话侧的守卫同口径：绑定在栈上，不依赖 future 存活；标记写入 / 清理失败都只记日志，
+/// 不中断切换、不改变既有错误文案。切号内部走的复制 / 同步入口各自维护自己的标记，
+/// 守卫不在此做跨模块共享（与 `locks` helper 各组件一份的既有约定一致）。
+///
+/// 标记家目录取操作存储根的父目录（生产即 `home_dir()`，单测即临时根），不读进程级
+/// `WB_SHIFT_HOME`：并行单测之间互不串扰。
+pub(in crate::modules::switch) struct OperationMarker {
+    home: Option<PathBuf>,
+    active: bool,
+}
+
+impl OperationMarker {
+    pub(in crate::modules::switch) fn begin(
+        operation: &str,
+        account_ref: Option<&str>,
+        session_ids: &[String],
+        home: Option<&Path>,
+    ) -> Self {
+        match runtime_marker::begin(operation, account_ref, session_ids, Some(APP_VERSION), home) {
+            Ok(()) => Self {
+                home: home.map(PathBuf::from),
+                active: true,
+            },
+            Err(error) => {
+                eprintln!("[runtime-marker] 写入运行标记失败（不影响本次操作）：{error}");
+                Self {
+                    home: home.map(PathBuf::from),
+                    active: false,
+                }
+            }
+        }
+    }
+}
+
+impl Drop for OperationMarker {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Err(error) = runtime_marker::finish(self.home.as_deref()) {
+            eprintln!("[runtime-marker] 清理运行标记失败（不影响本次操作）：{error}");
+        }
+    }
+}
 
 /// 测试专用：阻断回滚触发的启动次数。
 #[cfg(test)]
@@ -109,6 +159,17 @@ pub fn switch_account(
         account::find_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
     // 档位以账号自身为准：签名里的参数无法表达「用 A 档位操作 B 档位账号」。
     let variant = account::variant_of(&acc);
+    // ISS-06：关进程 / 写凭据前先落运行标记；守卫随切换返回（含阻断错误路径）清理。
+    let marker_home = SessionPaths::for_variant(variant)
+        .store_root
+        .parent()
+        .map(PathBuf::from);
+    let _marker = OperationMarker::begin(
+        "切换账号",
+        Some(account_id),
+        copy_session_ids,
+        marker_home.as_deref(),
+    );
     // 凭据所有权前置闸：只读副机一律不许把凭据写进官方客户端；已确认吊销、
     // 上次请求结果未知、交接中、迁移期未验证的账号也不能被当作“最新一代”交出去
     // （写进去等于让客户端拿旧 RT 去刷，正是 issue #88 的时间线）。这里只读状态，

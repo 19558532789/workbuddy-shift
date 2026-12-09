@@ -4,6 +4,7 @@
 //! 先恢复未完成操作、再逐项校验并执行。恢复逻辑本身在 `recovery`，这里只负责调用顺序，
 //! 避免 `sync` 与 `exec` 互相依赖形成环。
 
+use super::copy::OperationMarker;
 use super::copy::*;
 use super::exec::execute_sync_item;
 use super::recovery::{
@@ -51,6 +52,14 @@ pub(super) fn sync_sessions_for_switch_at(
     if selections.is_empty() {
         return Ok(json!({ "synced": synced, "skipped": skipped, "errors": errors }));
     }
+    // ISS-06：写入前先落运行标记；守卫随编排返回（含部分跳过 / 错误路径）清理。
+    let marker_session_ids: Vec<String> = selections.iter().map(|s| s.group_id.clone()).collect();
+    let _marker = OperationMarker::begin(
+        "同步会话",
+        target_acc.get("id").and_then(Value::as_str),
+        &marker_session_ids,
+        paths.store_root.parent(),
+    );
     if variant == WbVariant::Ai && !session_copy_supported_at(&paths.data_root) {
         return Err(format!(
             "{SESSION_SYNC_UNSUPPORTED}（档位 {}）",
@@ -265,6 +274,14 @@ pub(super) fn sync_sessions_cross_at(
     if selections.is_empty() {
         return Ok(json!({ "synced": synced, "skipped": skipped, "errors": errors }));
     }
+    // ISS-06：写入前先落运行标记；守卫随编排返回（含部分跳过 / 错误路径）清理。
+    let marker_session_ids: Vec<String> = selections.iter().map(|s| s.group_id.clone()).collect();
+    let _marker = OperationMarker::begin(
+        "同步会话",
+        target.account_id.as_deref(),
+        &marker_session_ids,
+        target.paths.store_root.parent(),
+    );
     // 与复制同一条门禁：仅当目标账号是目标档当前登录账号时才要求关闭客户端
     // （源档只读，运行中的源客户端不影响读取安全）。
     if app_running_blocks_target_write(target.paths, target.variant, &target.uid, &is_app_running) {

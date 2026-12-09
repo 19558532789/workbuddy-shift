@@ -3,6 +3,7 @@ mod commands;
 mod companion;
 #[cfg(target_os = "macos")]
 mod instance_lock;
+mod pending_switch;
 #[cfg(desktop)]
 mod tray;
 mod update_service;
@@ -302,9 +303,66 @@ pub fn run() {
                 // 闸门不满足时 `maybe_spawn` 的第一条语句即返回，默认启动零行为变化。
                 update_service::maybe_spawn(app.handle());
             }
+            // ISS-06：启动时消费上次异常退出标记。有记录才向前端发横幅事件；无记录静默；
+            // 读取 / 解析失败只记日志，不阻断启动（一次文件读，不影响启动性能）。
+            match modules::runtime_marker::take_unclean(None) {
+                Ok(Some(unclean)) => {
+                    let suggestion = match unclean.suggestion {
+                        modules::runtime_marker::MarkerNextStep::ViewLogs => "viewLogs",
+                        modules::runtime_marker::MarkerNextStep::RetryOperation => "retryOperation",
+                    };
+                    let _ = app.handle().emit(
+                        "unclean-exit",
+                        serde_json::json!({
+                            "operation": unclean.operation,
+                            "startedAt": unclean.started_at,
+                            "suggestion": suggestion,
+                        }),
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("[runtime-marker] 读取异常退出标记失败（不影响启动）：{error}");
+                }
+            }
             // README 截图模式只渲染前端虚构数据，禁止读取账号后执行签到、轮换或保活。
             if !is_screenshot_demo() {
                 spawn_background_loops(app.handle().clone());
+                // ISS-03：接上一轮被 self_guard 拒绝、落盘待续跑的切号请求（窗口内、幂等）。
+                let resume_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    pending_switch::resume_if_pending(&resume_app);
+                });
+                // ISS-09：启动环境自检（探测路径 / 数据目录可写 / WebView2 子进程 / WMI），
+                // 失败项进错误日志与诊断包；只记录结论，不据此改业务行为。
+                tauri::async_runtime::spawn(async {
+                    let facts = wb_shift_core::modules::process::env_self_check();
+                    let failed: Vec<String> = facts
+                        .as_array()
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter(|item| {
+                                    item.get("ok").and_then(|v| v.as_bool()) != Some(true)
+                                })
+                                .map(|item| {
+                                    let probe =
+                                        item.get("probe").and_then(|v| v.as_str()).unwrap_or("?");
+                                    let detail =
+                                        item.get("detail").and_then(|v| v.as_str()).unwrap_or("");
+                                    format!("{probe}: {detail}")
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let summary = if failed.is_empty() {
+                        "环境自检全部通过".to_string()
+                    } else {
+                        format!("环境自检未通过：{}", failed.join("；"))
+                    };
+                    modules::error_log::record("startup", "环境自检", &summary);
+                    eprintln!("[startup] {summary}");
+                });
             }
             Ok(())
         })
@@ -465,6 +523,12 @@ pub fn run() {
             commands::export_diagnostics,
             commands::get_credential_config,
             commands::save_credential_config,
+            // T08/T09/T10：续期主机 / 只读副机与每账号凭据所有权（CONTRACT-V2-FROZEN 第 4 节）。
+            // 命令名 = ROUTES key = HTTP 路径三处逐字一致；全部 async + spawn_blocking。
+            commands::get_renewal_policy,
+            commands::save_renewal_policy,
+            commands::get_renewal_ownership,
+            commands::claim_renewal_handoff,
             companion::get_companion_enabled,
             companion::set_companion_enabled,
             companion::open_companion_settings,
