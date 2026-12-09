@@ -145,6 +145,15 @@ mod tests {
     // 每个文件不是独立模块（改成 `mod` 就要给每个文件补一套导入、helper 也要逐文件重复）。
     // 另一个作用是控制文件规模：新增一组用例时可以单独开一个文件，不必因为几行测试
     // 把某个测试文件推过 500 行硬线、再去 `docs/ARCHITECTURE.md` 登记豁免。
+    /// 迁移期契约：owner 缺失会阻断全部 RT；本模块用例关心业务刷新路径，保存账号后
+    /// 统一 seed owner=shift（真实写 owner 文件 + 真指纹，闸门仍逐条判定；测迁移期本身
+    /// 的用例在 refresh/credential_owner 模块，不在这里）。
+    fn seed_owner_shift_for_saved_accounts() {
+        for account in crate::modules::account::load_accounts() {
+            crate::modules::credential_owner::seed_owner_shift_for_test(&account);
+        }
+    }
+
     include!("tests/fixtures.rs");
     include!("tests/resources.rs");
     include!("tests/http.rs");

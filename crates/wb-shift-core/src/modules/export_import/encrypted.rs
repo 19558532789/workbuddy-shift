@@ -41,6 +41,7 @@ use super::export::validate_export_path;
 use super::import::{merge_import_records, parse_accounts_json, probe_records};
 use super::ImportResult;
 use crate::modules::account;
+use crate::modules::auth_file;
 use crate::modules::config::atomic_write_bytes;
 
 /// 加密导出/导入的最短口令长度（按**字符**计，不按字节：中文口令两位也算两位）。
@@ -261,10 +262,17 @@ pub async fn probe_backup(backup: &DecryptedBackup) -> Vec<Value> {
 ///
 /// 账号库在**这里**才重新读取：探活可能持续十几秒，用旧快照合并会覆盖掉期间新增的账号。
 pub fn merge_backup(backup: DecryptedBackup, probes: Vec<Value>) -> Result<ImportResult, String> {
+    // 与刷新/切号共用 credentials.lock（见 import::import_accounts 注释）。
+    let lock = auth_file::try_acquire_credential_write_lock()
+        .map_err(|reason| format!("凭据写入正忙（{reason}），本次导入未改动账号库；请稍后重试"))?;
     let mut accounts = account::load_accounts();
+    let before = super::import::ownership_snapshot(&accounts);
     let mut result = backup.merge_into(&mut accounts)?;
     result.probes = probes;
     account::save_accounts(&accounts).map_err(|error| format!("保存账号库失败：{error}"))?;
+    drop(lock);
+    // 加密备份同样是“历史 RT 副本”：导入只恢复账号资料，不恢复刷新能力。
+    super::import::note_imported_ownership(&before, &accounts);
     Ok(result)
 }
 

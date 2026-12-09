@@ -75,6 +75,15 @@ mod tests {
     use super::config::*;
     use super::cycle::*;
     use super::status::*;
+    /// 迁移期契约：owner 缺失会阻断全部 RT；本模块用例关心业务刷新路径，保存账号后
+    /// 统一 seed owner=shift（真实写 owner 文件 + 真指纹，闸门仍逐条判定；测迁移期本身
+    /// 的用例在 refresh/credential_owner 模块，不在这里）。
+    fn seed_owner_shift_for_saved_accounts() {
+        for account in crate::modules::account::load_accounts() {
+            crate::modules::credential_owner::seed_owner_shift_for_test(&account);
+        }
+    }
+
     include!("tests/cycle.rs");
     include!("tests/missing_credentials.rs");
     include!("tests/unauthorized_refresh.rs");

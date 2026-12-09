@@ -69,6 +69,7 @@ async fn credits_three_consecutive_401s_force_only_one_refresh() {
     });
     crate::modules::account::save_accounts(std::slice::from_ref(&account))
         .expect("写入沙箱账号库");
+    seed_owner_shift_for_saved_accounts();
     let (refresh_url, refresh_server) = spawn_single_refresh_stub(
         200,
         json!({
@@ -146,6 +147,7 @@ async fn credits_does_not_retry_request_after_revoked_refresh() {
     });
     crate::modules::account::save_accounts(std::slice::from_ref(&account))
         .expect("写入沙箱账号库");
+    seed_owner_shift_for_saved_accounts();
     let (refresh_url, refresh_server) = spawn_single_refresh_stub(
         401,
         json!({"code": 12153, "message": "invalid_grant"}),

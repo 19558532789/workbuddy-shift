@@ -2,6 +2,8 @@
 
 use super::*;
 
+use crate::modules::auth_file;
+
 /// 凭据字段的第三方别名（按优先级）：BuddyRelay 之类工具导出的是 camelCase。
 ///
 /// 只用于**补齐**规范键，绝不覆盖已有合法 `access_token` / `refresh_token`。
@@ -220,10 +222,53 @@ pub fn merge_import_records(
 /// **不做探活**（Q25 之前的既有行为）：离线导入、旧调用方、以及"只想先备份账号"的
 /// 场景都走这条路径。要带探活请用 [`import_accounts_probed`]。
 pub fn import_accounts(text: &str, indexes: &[usize]) -> Result<ImportResult, String> {
+    // 与刷新/切号共用 credentials.lock：导入是整条记录的替换，不能和「刷新拿到新代
+    // 正在写回」交叉读写，否则会用导入快照盖掉刚续期的新令牌（issue #202 的形态）。
+    // 抢不到就立即失败、一个字节都不写；owner 状态（另一把锁）在释放凭据锁之后写。
+    let lock = auth_file::try_acquire_credential_write_lock()
+        .map_err(|reason| format!("凭据写入正忙（{reason}），本次导入未改动账号库；请稍后重试"))?;
     let mut accounts = account::load_accounts();
+    let before = ownership_snapshot(&accounts);
     let result = merge_import_records(&mut accounts, text, indexes)?;
     account::save_accounts(&accounts).map_err(|e| format!("保存账号库失败：{e}"))?;
+    drop(lock);
+    note_imported_ownership(&before, &accounts);
     Ok(result)
+}
+
+/// 导入前快照：账号 id → 明文 RT 指纹（用于识别本次真正新增/替换的账号）。
+pub(super) fn ownership_snapshot(accounts: &[Value]) -> Vec<(String, String)> {
+    accounts
+        .iter()
+        .filter_map(|account| {
+            account::get_str(account, "id").map(|id| {
+                (
+                    id,
+                    crate::modules::credential_owner::credential_fingerprint_of(account),
+                )
+            })
+        })
+        .collect()
+}
+
+/// 导入落盘后的所有权迁移：**任何新增或凭据变化的账号一律标 unknown（零 RT）**。
+///
+/// 旧导出/备份/第三方号池里的 RT 无法证明代次，也不能证明没有被别的客户端消费过；
+/// 它只能作为“账号资料备份”入库，不能直接获得刷新能力。已确认吊销的账号保持 revoked
+/// —— 导入不得把“已拒绝的 family”洗白（用户必须重新 OAuth 授权才能恢复）。
+pub(super) fn note_imported_ownership(before: &[(String, String)], accounts: &[Value]) {
+    for account in accounts {
+        let Some(id) = account::get_str(account, "id") else {
+            continue;
+        };
+        let fingerprint = crate::modules::credential_owner::credential_fingerprint_of(account);
+        let unchanged = before
+            .iter()
+            .any(|(before_id, before_fp)| before_id == &id && before_fp == &fingerprint);
+        if !unchanged {
+            crate::modules::credential_owner::note_import(account);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -556,9 +601,15 @@ pub async fn import_accounts_probed(
     }
     let records = parse_accounts_json(text)?;
     let probes = probe_records(&records, indexes).await;
+    // 探活可能持续十几秒；合并/写回这一段必须与刷新写回互斥（见 import_accounts 注释）。
+    let lock = auth_file::try_acquire_credential_write_lock()
+        .map_err(|reason| format!("凭据写入正忙（{reason}），本次导入未改动账号库；请稍后重试"))?;
     let mut accounts = account::load_accounts();
+    let before = ownership_snapshot(&accounts);
     let mut result = merge_import_records(&mut accounts, text, indexes)?;
     result.probes = probes;
     account::save_accounts(&accounts).map_err(|e| format!("保存账号库失败：{e}"))?;
+    drop(lock);
+    note_imported_ownership(&before, &accounts);
     Ok(result)
 }

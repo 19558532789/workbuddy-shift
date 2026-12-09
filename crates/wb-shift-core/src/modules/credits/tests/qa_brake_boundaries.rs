@@ -27,6 +27,7 @@ async fn qa_brake_keepalive_is_not_starved_by_gate() {
     // 之前就被内联刷新一次，那样测到的是惰性续期而不是「闸门是否挡住 401 路径」。
     let healthy = qa_account(account_id, 27 * 24 * QA_HOUR_MS, QA_HOUR_MS);
     crate::modules::account::save_accounts(std::slice::from_ref(&healthy)).expect("写入沙箱账号库");
+    seed_owner_shift_for_saved_accounts();
     crate::modules::config::save_checkin_config(&json!({
         "keepalive_days": 7,
         "keepalive_max_idle_hours": 720,
@@ -89,6 +90,7 @@ async fn qa_brake_keepalive_is_not_starved_by_gate() {
     // ⇒ 到期维度命中，且小于 3 天硬兜底，与「今天轮到哪一片」无关。
     let due = qa_account(account_id, 10 * 60 * 1000, QA_HOUR_MS);
     crate::modules::account::save_accounts(std::slice::from_ref(&due)).expect("改写成临期账号");
+    seed_owner_shift_for_saved_accounts();
     let keeps_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
     let summary = crate::modules::refresh::run_keepalive_cycle().await;
     let keepalive_delta = REFRESH_HTTP_CALLS.load(Ordering::SeqCst) - keeps_before;
@@ -126,6 +128,7 @@ async fn qa_brake_revoked_still_marks_relogin_and_never_arms_gate() {
         QA_HOUR_MS,
     )])
     .expect("写入沙箱账号库");
+    seed_owner_shift_for_saved_accounts();
     crate::modules::config::save_checkin_config(&json!({
         "keepalive_days": 7,
         "keepalive_max_idle_hours": 720,
@@ -288,6 +291,7 @@ async fn qa_brake_lazy_refresh_runs_before_gate_and_is_not_401_triggered() {
     // 10 分钟后到期（远小于 lazy_refresh_hours=24h）⇒ 惰性路径必刷。
     crate::modules::account::save_accounts(&[qa_account(account_id, 10 * 60 * 1000, QA_HOUR_MS)])
         .expect("写入沙箱账号库");
+    seed_owner_shift_for_saved_accounts();
 
     let refresh_hits = Arc::new(AtomicUsize::new(0));
     let (refresh_url, refresh_task) =

@@ -468,6 +468,7 @@
     async fn run_refresh_case(id: &str, uid: &str, now: i64, live: &std::path::Path, activity_resp: (u16, Value), is_status: bool) -> Vec<(String, String)> {
         let acc = json!({"id": id, "uid": uid, "variant": "cn", "access_token": "AT1", "refresh_token": "RT1", "expiresAt": now + 48 * 3600 * 1000, "refreshedAt": now - 120_000});
         crate::modules::account::save_accounts(std::slice::from_ref(&acc)).expect("save");
+    seed_owner_shift_for_saved_accounts();
         let _ = std::fs::remove_file(live);
         let (live_c, uid_s) = (live.to_path_buf(), uid.to_string());
         let (ep, log, srv) = spawn_checkin_stub(move |i, path, _| {
@@ -487,6 +488,7 @@
         let (_sb, now, live) = (SandboxHome::new(), now_ms(), WbVariant::Cn.auth_file_path());
         let disk = json!({"id": "acc-ci-cd", "uid": "uid-ci-cd", "variant": "cn", "access_token": "AT1", "refresh_token": "RT1", "needs_relogin": true, "needs_relogin_fail_count": 1, "needs_relogin_checked_at": now - 10_000});
         crate::modules::account::save_accounts(std::slice::from_ref(&disk)).expect("save");
+    seed_owner_shift_for_saved_accounts();
         write_live_cn(&live, "uid-ci-cd", "AT2", now - 1_000, now + 7_200_000);
         let (ep0, log0, srv0) = spawn_checkin_stub(|_, _, _| (401, json!({"code": 401}))).await;
         *crate::modules::locks::recover(&CHECKIN_ENDPOINT_OVERRIDE) = Some(("acc-ci-cd".into(), ep0));

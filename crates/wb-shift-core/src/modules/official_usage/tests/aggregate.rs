@@ -390,6 +390,7 @@
         });
         crate::modules::account::save_accounts(std::slice::from_ref(&account))
             .expect("写入沙箱账号库");
+    seed_owner_shift_for_saved_accounts();
 
         let page1_rows: Vec<Value> = (0..OFFICIAL_USAGE_PAGE_SIZE)
             .map(|idx| {

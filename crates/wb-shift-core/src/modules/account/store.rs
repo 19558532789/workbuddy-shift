@@ -163,6 +163,14 @@ pub fn delete_account(account_id: &str) -> Result<(), String> {
     // 缓存还得留给它下一次落盘用。
     if let Some(removed) = removed {
         crate::modules::refresh::discard_pending_credentials(&removed);
+        // 账号已不存在：所有权/代次记录必须一起清掉，否则同名新账号（同 uid 重登）
+        // 会继承一条无法解释的旧 owner 状态。只清本地状态，不动账号库以外任何文件。
+        crate::modules::credential_owner::forget_account(
+            removed
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or(account_id),
+        );
     }
     Ok(())
 }
@@ -172,6 +180,11 @@ pub fn import_local(variant: WbVariant) -> Result<Value, String> {
     let acc = crate::modules::auth_file::import_from_auth_file(variant)
         .ok_or("未读取到本地 WorkBuddy 登录信息")?;
     let saved = save_collected_account(acc).map_err(|e| e.to_string())?;
+    // 本机导入读的是官方客户端 live 登录态：凭据仍由官方客户端持有 → 所有权记
+    // official_client（Shift 不得替它续期），state 写失败时安全方向是 unknown（同样零 RT）。
+    if let Err(error) = crate::modules::credential_owner::note_import_local(&saved) {
+        eprintln!("[credential-owner] 本机导入所有权状态写入失败（将按 unknown 处理）：{error}");
+    }
     Ok(account_meta(&saved))
 }
 

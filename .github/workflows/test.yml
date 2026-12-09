@@ -140,6 +140,8 @@ jobs:
           node scripts/check-command-routes.mjs
           node scripts/check-api-contract.mjs
           node scripts/check-rust-locks.mjs
+          # 刷新令牌闸门：refresh URL 唯一入口、调用点必须带 gate/inflight、Manual 无放行特例。
+          node scripts/check-rt-gate.mjs
           node scripts/check-structure.mjs
           node scripts/check-companion-contract.mjs
           # 发布校验脚本的名字规则自测：预发布版本（0.2.1-rc.1）也要被认成带版本号的安装包。

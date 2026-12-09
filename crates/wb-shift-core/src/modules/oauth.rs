@@ -330,7 +330,18 @@ pub async fn oauth_poll(login_id: &str) -> Value {
             Err(error) => return fail_oauth(login_id, error),
         },
         None => match account::save_collected_account(account) {
-            Ok(saved) => account::account_meta(&saved),
+            Ok(saved) => {
+                // 首次扫码添加 = 新授权 family：所有权归 Shift（只读设备仍会被 role 闸门拦住）。
+                if let Err(error) = crate::modules::credential_owner::note_oauth_relogin(&saved) {
+                    return fail_oauth(
+                        login_id,
+                        format!(
+                            "账号已保存，但续期所有权状态写入失败（后续续期会被闸门暂停）：{error}"
+                        ),
+                    );
+                }
+                account::account_meta(&saved)
+            }
             Err(error) => return fail_oauth(login_id, format!("保存账号失败: {error}")),
         },
     };

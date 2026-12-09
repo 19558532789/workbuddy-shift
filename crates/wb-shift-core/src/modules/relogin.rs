@@ -114,10 +114,22 @@ const REFRESHED_AT_FIELD: &str = "refreshedAt";
 pub fn apply_relogin(target_account_id: &str, collected: &Value) -> Result<Value, String> {
     // 凭据写入互斥：覆盖「重读 → 校验 → 写回」这三步。抢不到立即失败（不等待、不重试），
     // 且此时一个字节都没写——与 `auth_file/sync.rs` 文件头的产品决策一致。
-    let _lock = auth_file::try_acquire_credential_write_lock()?;
+    let lock = auth_file::try_acquire_credential_write_lock()?;
     let saved = apply_relogin_at(&accounts_file(), target_account_id, collected)?;
     // 盘上已经是全新一代：上一次刷新「拿到但没落盘」的缓存彻底过时，清掉它。
     refresh::discard_pending_credentials(&saved);
+    // 锁序硬约束（AGENTS.md 第 4 节）：credentials.lock 持锁期间不得再取任何其它锁。
+    // 所有权状态写入会取 credential-owner.lock，因此必须先释放凭据锁再写 owner；
+    // 写 owner 失败时凭据已落盘，按 fail-closed 返回错误（下一次闸门会阻断）。
+    drop(lock);
+    // 扫码重登 = **新的授权 family**：这是唯一允许清除「已确认吊销」粘性状态的路径。
+    // 所有权状态写不进去时绝不能假装成功：下一次 gate 会按 owner_state_unavailable /
+    // unknown fail closed，但错误必须让用户看见（凭据已经写回，可重试本操作或先修目录权限）。
+    if let Err(error) = crate::modules::credential_owner::note_oauth_relogin(&saved) {
+        return Err(format!(
+            "重新登录已写入最新凭据，但续期所有权状态写入失败（后续续期会被闸门暂停）：{error}"
+        ));
+    }
     Ok(account_meta(&saved))
 }
 

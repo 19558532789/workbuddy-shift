@@ -396,6 +396,7 @@
             "needs_relogin_checked_at": now - 10_000,
         });
         account::save_accounts(std::slice::from_ref(&account)).expect("save");
+    seed_owner_shift_for_saved_accounts();
         sb.write_live("uid-travel-cooldown", "AT2", now - 1_000, now + 7_200_000);
         let (ep, log, srv) =
             spawn_travel_stub(|_, _, _, _| (401, json!({"code": 401, "message": "unauthorized"})))
@@ -429,6 +430,7 @@
             "refreshedAt": now - 120_000,
         });
         account::save_accounts(std::slice::from_ref(&stale_claim)).expect("save claim");
+    seed_owner_shift_for_saved_accounts();
         sb.write_live("uid-travel-claim", "AT2", now - 5_000, now + 48 * 3600 * 1000);
         let (ep, log_claim, srv) = spawn_travel_stub(|_, _, path, _| {
             if path.ends_with("/status") {
@@ -461,6 +463,7 @@
             "refreshedAt": now - 120_000,
         });
         account::save_accounts(std::slice::from_ref(&fresh_depart)).expect("save depart");
+    seed_owner_shift_for_saved_accounts();
         let _ = std::fs::remove_file(&live_path);
         let live_for_stub = live_path.clone();
         let (ep, log_depart, srv) = spawn_travel_stub(move |idx, _, path, auth| {

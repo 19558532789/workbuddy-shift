@@ -23,6 +23,7 @@ async fn qa_brake_a_single_round_writes_gateway_rejected_audit_and_notification(
         QA_HOUR_MS,
     )])
     .expect("写入沙箱账号库");
+    seed_owner_shift_for_saved_accounts();
 
     let refresh_hits = Arc::new(AtomicUsize::new(0));
     let (refresh_url, refresh_task) =
@@ -157,6 +158,7 @@ async fn qa_brake_b_window_is_six_hours_not_ten_minutes() {
         QA_HOUR_MS,
     )])
     .expect("写入沙箱账号库");
+    seed_owner_shift_for_saved_accounts();
 
     let refresh_hits = Arc::new(AtomicUsize::new(0));
     let (refresh_url, refresh_task) =
@@ -241,6 +243,7 @@ async fn qa_brake_c_gate_is_shared_across_processes() {
         QA_HOUR_MS,
     )])
     .expect("写入沙箱账号库");
+    seed_owner_shift_for_saved_accounts();
 
     let refresh_hits = Arc::new(AtomicUsize::new(0));
     let (refresh_url, refresh_task) =
