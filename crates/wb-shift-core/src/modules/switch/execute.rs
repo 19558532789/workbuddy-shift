@@ -13,6 +13,48 @@
 use super::plan::*;
 use super::*;
 use crate::modules::automation_sync;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// 阻断分支的统一提示：引导到「设置 → 未完成的写入」，并区分可直接结束与需人工处理。
+const PENDING_WRITES_HINT: &str =
+    "请在「设置 → 未完成的写入」处理；未写入任何内容的记录可直接结束，正文已写入或归属异常的需人工处理";
+
+/// 测试专用：阻断回滚触发的启动次数。
+#[cfg(test)]
+static ROLLBACK_LAUNCH_CALLS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) fn reset_rollback_launch_calls() {
+    ROLLBACK_LAUNCH_CALLS.store(0, Ordering::SeqCst);
+}
+#[cfg(test)]
+pub(crate) fn rollback_launch_calls() -> usize {
+    ROLLBACK_LAUNCH_CALLS.load(Ordering::SeqCst)
+}
+
+/// 阻断前回滚：认证文件尚未写回（本次还没动凭据），按来源账号重新拉起客户端，避免把
+/// 用户留在无客户端的状态。测试构建下只计数、不真正拉起进程。
+fn relaunch_on_block(variant: WbVariant) {
+    #[cfg(test)]
+    {
+        let _ = variant;
+        ROLLBACK_LAUNCH_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    #[cfg(not(test))]
+    {
+        let _ = crate::modules::process::launch_workbuddy(variant, None);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_relaunch_on_block(variant: WbVariant) {
+    relaunch_on_block(variant);
+}
+
+#[cfg(test)]
+pub(crate) fn pending_writes_hint() -> &'static str {
+    PENDING_WRITES_HINT
+}
 
 /// 切换账号。
 ///
@@ -67,6 +109,18 @@ pub fn switch_account(
         account::find_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
     // 档位以账号自身为准：签名里的参数无法表达「用 A 档位操作 B 档位账号」。
     let variant = account::variant_of(&acc);
+    // 凭据所有权前置闸：只读副机一律不许把凭据写进官方客户端；已确认吊销、
+    // 上次请求结果未知、交接中、迁移期未验证的账号也不能被当作“最新一代”交出去
+    // （写进去等于让客户端拿旧 RT 去刷，正是 issue #88 的时间线）。这里只读状态，
+    // 不发任何请求；真正的写回仍由 write_back_credentials 在 credentials.lock 内完成。
+    //
+    // “目标就是当前 live 账号”是唯一允许 official_client 继续的情形：那是一次空操作
+    // 切换（不覆盖认证文件），客户端手里的代次不受影响。其它 official_client 目标
+    // 必须走安全交接/OAuth，因为库里的副本可能已被客户端轮换过。
+    let target_is_current_live = auth_file::read_auth_file(variant)
+        .as_ref()
+        .is_some_and(|root| auth_file::same_account(&acc, root));
+    credential_owner::switch_precondition(&acc, target_is_current_live)?;
     let backup = auth_file::backup_auth_file(variant);
 
     let mut copy_report: Option<Value> = None;
@@ -82,8 +136,9 @@ pub fn switch_account(
         let recovery = match session::recover_pending_session_operations(variant) {
             Ok(report) => report,
             Err(error) => {
+                relaunch_on_block(variant);
                 return Err(format!(
-                    "无法恢复未完成的会话写入（{error}），已暂停切换与启动 WorkBuddy；请稍后重试"
+                    "无法恢复未完成的会话写入（{error}），已暂停切换；已按原账号重新拉起 WorkBuddy。{PENDING_WRITES_HINT}"
                 ));
             }
         };
@@ -93,8 +148,9 @@ pub fn switch_account(
         }
         if blocking {
             let detail = recovery_blocking_detail(&recovery);
+            relaunch_on_block(variant);
             return Err(format!(
-                "检测到无法安全恢复的会话写入（{detail}），已暂停切换与启动 WorkBuddy；请先处理该会话后再试"
+                "检测到无法安全恢复的会话写入（{detail}），已暂停切换；已按原账号重新拉起 WorkBuddy。{PENDING_WRITES_HINT}"
             ));
         }
         // 本次是否请求了会话写入；同时记下写入前已存在的未完成记录，供写入后比对。
@@ -123,8 +179,9 @@ pub fn switch_account(
                         if error.starts_with(LOCK_BUSY_MESSAGE_PREFIX)
                             || error.starts_with(LOCK_UNAVAILABLE_MESSAGE_PREFIX) =>
                     {
+                        relaunch_on_block(variant);
                         return Err(format!(
-                            "无法独占会话操作（{error}），已暂停切换与启动 WorkBuddy；请稍后重试"
+                            "无法独占会话操作（{error}），已暂停切换；已按原账号重新拉起 WorkBuddy。{PENDING_WRITES_HINT}"
                         ));
                     }
                     Err(error) => json!({"error": error}),
@@ -141,8 +198,9 @@ pub fn switch_account(
                         if error.starts_with(LOCK_BUSY_MESSAGE_PREFIX)
                             || error.starts_with(LOCK_UNAVAILABLE_MESSAGE_PREFIX) =>
                     {
+                        relaunch_on_block(variant);
                         return Err(format!(
-                            "无法独占会话操作（{error}），已暂停切换与启动 WorkBuddy；请稍后重试"
+                            "无法独占会话操作（{error}），已暂停切换；已按原账号重新拉起 WorkBuddy。{PENDING_WRITES_HINT}"
                         ));
                     }
                     // 同步失败不阻断切换：契约与成功路径同形，错误挂在 errors 里。
@@ -176,8 +234,9 @@ pub fn switch_account(
                     if error.starts_with(LOCK_BUSY_MESSAGE_PREFIX)
                         || error.starts_with(LOCK_UNAVAILABLE_MESSAGE_PREFIX) =>
                 {
+                    relaunch_on_block(variant);
                     return Err(format!(
-                        "无法独占会话操作（{error}），已暂停切换与启动 WorkBuddy；请稍后重试"
+                        "无法独占会话操作（{error}），已暂停切换；已按原账号重新拉起 WorkBuddy。{PENDING_WRITES_HINT}"
                     ));
                 }
                 // 其它失败不阻断切换（归档是补齐动作）：契约与成功路径同形，错误挂在 errors 里。
@@ -201,8 +260,9 @@ pub fn switch_account(
                 session_link::pending_operations(&ops_paths, variant),
             );
             if !created.is_empty() {
+                relaunch_on_block(variant);
                 return Err(format!(
-                    "本次会话写入未完成（{}），已暂停切换与启动 WorkBuddy；请重试，下次切号会先完成恢复",
+                    "本次会话写入未完成（{}），已暂停切换；已按原账号重新拉起 WorkBuddy。{PENDING_WRITES_HINT}",
                     unfinished_writes_detail(&created)
                 ));
             }
@@ -251,9 +311,58 @@ pub fn switch_account(
     };
 
     progress("正在写入认证文件…");
-    // 写回是唯一会改动官方登录态的一步：抢凭据写入锁 → 锁内重读 → 校验快照未过时 → 原子写。
-    // 抢不到锁或快照已被刷新超越都返回 Err（不写入、不返回成功），见 issue #202。
-    auth_file::write_back_credentials(&acc, variant)?;
+    // 覆盖 live 之前先取证：当前 live 账号的明文凭据若可读且更新，先 adopt 回账号库
+    // （不发刷新请求、不取 credentials.lock）。这样“切走”不会在库里留下上一代 RT；
+    // 拿不到明文（信封/读不出/身份不明）时下一次状态记为 handoff_pending，切回必须
+    // 重新授权或走安全交接，不能把无法证明的代次交给客户端。
+    let previous_live = auth_file::read_auth_file(variant).and_then(|root| {
+        account::load_accounts().into_iter().find(|candidate| {
+            account::variant_of(candidate) == variant && auth_file::same_account(candidate, &root)
+        })
+    });
+    let target_id = account::get_str(&acc, "id");
+    let previous_live_id = previous_live
+        .as_ref()
+        .and_then(|live| account::get_str(live, "id"));
+    let mut previous_live_verified = false;
+    if let Some(previous) = previous_live
+        .as_ref()
+        .filter(|previous| account::get_str(previous, "id") != target_id)
+    {
+        if let Some(adopted) = credential_owner::adopt_live_credentials(previous) {
+            if account::upsert_account(&adopted).is_ok() {
+                previous_live_verified = true;
+            }
+        }
+    }
+    // 目标账号**就是**官方客户端当前登录的账号时，写回是空操作：库里的副本可能已被客户端
+    // 轮换过，用它覆盖 live 等于把上一代 RT 交给客户端（issue #88 的形态）。此时不写认证
+    // 文件，只把所有权记为 official_client 并继续后面的启动/会话步骤。
+    let already_logged_in = target_id.is_some() && target_id == previous_live_id;
+    // **先落所有权意图，再写认证文件**：写回成功后到状态记录之间若进程崩溃，盘上会
+    // 出现「live 已交给客户端、owner 仍是 shift」的窗口 —— 下一次续期就会拿旧副本去刷。
+    // 先把 target 记为 official_client、切走的 live 账号记为 official_client/handoff_pending，
+    // 写回失败时这些账号也只是 fail closed（需要重新交接/OAuth），不会误放行 RT。
+    let ownership_recorded = match credential_owner::note_switch_outcome(
+        &acc,
+        previous_live
+            .as_ref()
+            .filter(|_previous| previous_live_id.as_deref() != target_id.as_deref()),
+        previous_live_verified,
+    ) {
+        Ok(()) => true,
+        Err(error) => {
+            // 状态写不进去就不写认证文件：否则会出现证明不了的交接现场。
+            return Err(format!(
+                "无法记录续期所有权交接（已暂停切换，WorkBuddy 认证文件未改动）：{error}"
+            ));
+        }
+    };
+    if !already_logged_in {
+        // 写回是唯一会改动官方登录态的一步：抢凭据写入锁 → 锁内重读 → 校验快照未过时 → 原子写。
+        // 抢不到锁或快照已被刷新超越都返回 Err（不写入、不返回成功），见 issue #202。
+        auth_file::write_back_credentials(&acc, variant)?;
+    }
     if restart {
         progress("正在启动 WorkBuddy…");
         launch_workbuddy(variant, Some(&progress))?;
@@ -269,6 +378,10 @@ pub fn switch_account(
         "account": account::account_display_name(&acc),
         "variant": variant.as_str(),
         "backup": backup.map(|p| p.to_string_lossy().to_string()),
+        // 切换 = 把该 family 的续期所有权交给官方客户端；Shift 之后对它发 RT 必须是 0。
+        // 需要 Shift 重新接管时，按 OPERATING-GUIDE 的“安全交接 / 重新授权”步骤操作。
+        "renewalOwner": "official_client",
+        "renewalOwnerRecorded": ownership_recorded,
     });
     if let Some(c) = copy_report {
         result["sessionCopy"] = c;

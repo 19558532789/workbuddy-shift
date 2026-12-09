@@ -24,6 +24,7 @@ mod plan_prepare;
 mod preview;
 mod repair;
 mod same_content;
+mod stream;
 
 pub(in crate::modules::session) use body::*;
 pub(in crate::modules::session) use db::*;
@@ -44,6 +45,8 @@ pub(in crate::modules::session) use plan::{ClaimSource, CopyContext, CopyOutcome
 pub(in crate::modules::session) use plan_execute::*;
 pub(in crate::modules::session) use plan_prepare::*;
 pub(in crate::modules::session) use preview::*;
+// ≥64MB 流式两遍复制：内存只与一行相关，不把正文读进内存。
+pub(in crate::modules::session) use stream::*;
 // 源正文兜底（严格校验失败时的容错修复）：只被 `copy_one_session` 调用。
 pub(in crate::modules::session) use repair::repair_source_snapshot;
 // 复制前的内容级去重（issue #22）：目标账号已有同标题 / 同目录 / 同正文的未关联会话时

@@ -30,14 +30,25 @@ pub(in crate::modules::session) fn copy_one_session(
     let Some(source_path) = find_project_jsonl(context.source_paths, cid) else {
         return Err("会话内容不存在，未复制".to_string());
     };
+    // 大文件不把整份正文读进内存：摘要口径只取 normalized（去重用），正文留给流式两遍写入。
     // 严格校验失败时只在**内存里**做一次可解释的容错修复（源文件一字不改）；
     // 修不出来就按原样拒绝，错误外壳与前端的既有提示保持一致。
-    let (snapshot, source_repaired) = match session_link::read_content_snapshot(&source_path, cid) {
-        ContentState::Ready(snapshot) => (snapshot, None),
-        ContentState::Missing => return Err("会话内容不存在，未复制".to_string()),
-        ContentState::Unavailable(reason) => {
-            // 第三个参数是「用户是否已显式确认跳过坏行」：默认 false，与改造前等价。
-            repair_source_snapshot(&source_path, cid, &reason, context.drop_damaged_lines)?
+    let source_is_large = is_large_source(&source_path);
+    let (snapshot, source_repaired) = if source_is_large {
+        match session_link::read_content_summary_masking(&source_path, cid, &[]) {
+            ContentState::Ready(snapshot) => (snapshot, None),
+            ContentState::Missing => return Err("会话内容不存在，未复制".to_string()),
+            ContentState::Unavailable(reason) => {
+                repair_source_snapshot(&source_path, cid, &reason, context.drop_damaged_lines)?
+            }
+        }
+    } else {
+        match session_link::read_content_snapshot(&source_path, cid) {
+            ContentState::Ready(snapshot) => (snapshot, None),
+            ContentState::Missing => return Err("会话内容不存在，未复制".to_string()),
+            ContentState::Unavailable(reason) => {
+                repair_source_snapshot(&source_path, cid, &reason, context.drop_damaged_lines)?
+            }
         }
     };
     // 专家绑定只做**展示判定**（R5-13）：不改写任何列、不复制专家包、不参与跳过决策。
@@ -228,30 +239,49 @@ pub(in crate::modules::session) fn finish_copy_from_body(
     copy_usage: bool,
     copy_interruptions: bool,
 ) -> Result<(Option<&'static str>, Option<&'static str>), String> {
-    // 复制可能归一最后一条 assistant 消息的 `incomplete`，所以「本次写入的正文摘要」
-    // 不一定等于源快照摘要：
-    // 校验基准与关联基线一律用待写入文本算出的那一份（见 `copy_body`）。
-    let body = copy_body(
-        snapshot,
-        &operation.source.session_id,
-        &operation.target.session_id,
-    )?;
+    let old_id = operation.source.session_id.clone();
+    let new_id = operation.target.session_id.clone();
+    // 大文件走流式两遍：先写 `*.tmp-<uuid>`，摘要落盘后再改名；小文件维持整份内存路径。
+    let stream_tmp_raw: Option<(PathBuf, CopyBody)> = if is_large_source(source_path) {
+        Some(prepare_stream_tmp(
+            source_path,
+            source_paths,
+            paths,
+            &old_id,
+            &new_id,
+            &normalize_stamp(),
+        )?)
+    } else {
+        None
+    };
+    let stream_tmp: Option<PathBuf>;
+    let body = match stream_tmp_raw {
+        Some((tmp, body)) => {
+            stream_tmp = Some(tmp);
+            body
+        }
+        None => {
+            stream_tmp = None;
+            copy_body(snapshot, &old_id, &new_id)?
+        }
+    };
     // 期望摘要必须**先于正文落盘**：万一写成功而操作记录没存下来，恢复会拿源摘要去
     // 核验归一后的正文，把它误判成「被其它程序改动」而永久阻塞（不可重试的错误）。
     operation.expected_content_digest = body.normalized.total_digest.clone();
     operation.expected_record_count = body.normalized.record_count;
     session_link::save_operation(paths, operation)?;
-    write_copy_body(
-        &body,
-        source_path,
-        source_paths,
-        paths,
-        &operation.target.session_id,
-    )?;
+    match stream_tmp {
+        Some(tmp) => {
+            finalize_stream_tmp(&tmp, &body, source_path, source_paths, paths, &new_id)?;
+        }
+        None => {
+            write_copy_body(&body, source_path, source_paths, paths, &new_id)?;
+        }
+    }
     advance_operation(paths, operation, OpPhase::BodyWritten)?;
-    // 活跃时间取**本次写入的那份正文**（`CopyBody::text`）里最新的一条记录时间戳：
+    // 活跃时间取**本次写入的那份正文**里最新的一条记录时间戳：
     // 与落盘字节同源，不在写库阶段回读目标文件（那时客户端可能已经在写，会 TOCTOU）。
-    let body_latest_at = session_link::latest_record_timestamp(&body.text);
+    let body_latest_at = body.latest_at;
     let normalized = body.normalized;
 
     let (aux_note, space_note) = match insert_session_copy(CopyRowInput {

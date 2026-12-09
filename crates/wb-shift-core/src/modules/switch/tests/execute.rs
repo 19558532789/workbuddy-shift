@@ -184,6 +184,16 @@ fn newly_unfinished_writes_only_counts_this_switch() {
     assert!(!pending_operation_ids(&paths, WbVariant::Cn).contains("op-ai"));
 }
 
+/// 阻断回滚：每次阻断分支只触发一次启动；提示文案指向「设置 → 未完成的写入」。
+#[test]
+fn blocking_relaunch_starts_client_once_and_hints_pending_writes() {
+    use super::execute;
+    execute::reset_rollback_launch_calls();
+    execute::test_relaunch_on_block(WbVariant::Cn);
+    assert_eq!(execute::rollback_launch_calls(), 1);
+    assert!(execute::pending_writes_hint().contains("未完成的写入"));
+}
+
 /// restart=false 携带同步意图 → 与复制同样显式拒绝，且契约与成功路径同形。
 #[test]
 fn session_writes_without_restart_are_rejected_explicitly() {

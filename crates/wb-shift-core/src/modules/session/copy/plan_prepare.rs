@@ -15,7 +15,8 @@ pub(in crate::modules::session) fn member_is_valid(
     let Some(body) = find_project_jsonl(paths, &member.session_id) else {
         return false;
     };
-    match session_link::read_content_snapshot(&body, &member.session_id) {
+    // 只判定「正文可验证」，不取正文：走摘要入口，大文件不读正文。
+    match session_link::read_content_digests(&body, &member.session_id) {
         ContentState::Ready(_) => {}
         ContentState::Missing | ContentState::Unavailable(_) => return false,
     }

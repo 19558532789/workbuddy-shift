@@ -13,6 +13,19 @@ use super::exec::*;
 use super::recovery::{abandon_operation_with, cleanup_finished_operation};
 use super::*;
 
+/// 复制记录是否属于「零副作用」：阶段未越过 BodyWritten、目标正文缺失、目标会话行未创建。
+///
+/// 满足才允许手动结束（结束不会留下孤儿行或覆盖残留）；已写入正文、或已建行的复制记录
+/// 不允许结束——那需要自动恢复或人工处理，不能由用户手动放弃。
+fn zero_side_effect_copy(paths: &SessionPaths, operation: &Operation) -> bool {
+    if operation.phase >= OpPhase::BodyWritten {
+        return false;
+    }
+    let body_exists = find_project_jsonl(paths, &operation.target.session_id).is_some();
+    let row_exists = super::copy::session_row_owner(paths, &operation.target.session_id).is_some();
+    !body_exists && !row_exists
+}
+
 /// 用户手动结束一次「卡住」的同步写入的结果。
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +69,28 @@ pub fn discard_unfinished_sync(
         .ok_or_else(|| "找不到这条操作记录，可能已被清理".to_string())?;
     if !operation.phase.is_unfinished() {
         return Err("这次写入已经结束，不需要再处理".to_string());
+    }
+    // 复制记录：只有「零副作用」（未写正文、未建行）才允许手动结束，结束是干净的；
+    // 已留下正文或会话行的复制记录必须走自动恢复或人工处理，这里拒绝。
+    if operation.kind == OPERATION_KIND_COPY {
+        if !zero_side_effect_copy(paths, &operation) {
+            return Err(
+                "目标正文或会话记录已经写入，不能手动结束；请先按提示恢复，或交给人工处理"
+                    .to_string(),
+            );
+        }
+        let id = operation.operation_id.clone();
+        abandon_operation_with(
+            paths,
+            &mut operation,
+            "用户手动结束了这次未完成的复制：未写入任何内容，结束是干净的",
+        );
+        cleanup_finished_operation(paths, operation.variant, &operation);
+        return Ok(DiscardedOperation {
+            operation_id: id,
+            backup_kept: false,
+            note: "已结束。这条记录没有写入任何内容，结束是干净的。".to_string(),
+        });
     }
     if operation.kind != OPERATION_KIND_SYNC {
         return Err("只支持结束未完成的同步；复制的中断记录请按提示恢复，不要手动结束".to_string());
@@ -200,8 +235,16 @@ where
                     }
                 })
                 .filter(|title| !title.trim().is_empty());
+            // 同步记录默认可结束；复制记录只有零副作用（未写正文、未建行）才可结束。
+            let discardable = if operation.kind == OPERATION_KIND_SYNC {
+                true
+            } else if operation.kind == OPERATION_KIND_COPY {
+                zero_side_effect_copy(&variant_paths, &operation)
+            } else {
+                false
+            };
             PendingWrite {
-                discardable: operation.kind == OPERATION_KIND_SYNC,
+                discardable,
                 operation_id: operation.operation_id,
                 kind: operation.kind,
                 target_session_id: operation.target.session_id,

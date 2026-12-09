@@ -135,7 +135,9 @@ pub(in crate::modules::session) fn classify(context: &CopyContext, cid: &str) ->
             "找不到会话正文文件",
         );
     };
-    let ContentState::Ready(snapshot) = session_link::read_content_snapshot(&source_path, cid)
+    // 预览只做可校验判定与内容身份比较，不写正文：走摘要入口，大文件不读正文。
+    let ContentState::Ready(snapshot) =
+        session_link::read_content_summary_masking(&source_path, cid, &[])
     else {
         return PlanDecision::new(
             CopyPlan::NeedsReview,

@@ -362,6 +362,20 @@ pub(super) fn recover_copy_operation(
             ) {
                 Ok(body) => body,
                 Err(error) => {
+                    // 零副作用判定来自现场状态：正文未写成（BodyCheck::Absent）、阶段未越过
+                    // BodyWritten、目标会话行也未创建。满足时放弃该记录，不把它留在待恢复队列
+                    // 里永久阻断启动；判据不依赖错误文案。
+                    let row_exists =
+                        session_row_owner(paths, &operation.target.session_id).is_some();
+                    let zero_side_effect = operation.phase < OpPhase::BodyWritten && !row_exists;
+                    if zero_side_effect {
+                        abandon_operation_with(
+                            paths,
+                            &mut operation,
+                            "未写入任何内容（源正文不可用或无法校验），已放弃该操作",
+                        );
+                        return RecoverOutcome::Abandoned(operation_id);
+                    }
                     fail_operation(paths, &mut operation, &error);
                     return needs(error, false);
                 }

@@ -24,10 +24,14 @@ pub(in crate::modules::session) fn target_body_path(
     }
 }
 
-/// 复制正文的「待写入文本 + 归一化摘要」：两者出自同一次计算，校验基准只能取这一份。
+/// 复制正文的「待写入文本 + 归一化摘要 + 最新时间戳」：两者出自同一次计算，校验基准只能取这一份。
 pub(in crate::modules::session) struct CopyBody {
+    /// 待写入正文；流式大文件路径不持有正文（为 `String::new()`），写入后只消费
+    /// [`Self::normalized`] 与 [`Self::latest_at`]。
     pub(in crate::modules::session) text: String,
     pub(in crate::modules::session) normalized: NormalizedContent,
+    /// 正文里最新一条记录的毫秒时间戳（流式路径来自逐行累加器，与整篇解析同口径）。
+    pub(in crate::modules::session) latest_at: Option<i64>,
 }
 
 /// 算出副本要写的正文与它的期望摘要。
@@ -55,6 +59,9 @@ pub(in crate::modules::session) fn copy_body(
     // 先取走正文所有权：未命中改写时直接复用这块内存（A6/A7 的峰值目标），
     // 命中时改写结果成为唯一副本，旧缓冲区当场释放。
     let source_text = snapshot.text;
+    if source_text.trim().is_empty() {
+        return Err("源正文未读取（大文件应走流式路径）".to_string());
+    }
     let text = match rewrite_ids_in_text(&source_text, cid, new_cid) {
         std::borrow::Cow::Borrowed(_) => source_text,
         std::borrow::Cow::Owned(rewritten) => {
@@ -65,7 +72,12 @@ pub(in crate::modules::session) fn copy_body(
     let text = normalize_body_tail_owned(text, NORMALIZE_REASON_COPY);
     let normalized = session_link::normalize_jsonl(&text, new_cid)
         .map_err(|reason| format!("复制后的内容无法校验（{reason}），未复制"))?;
-    Ok(CopyBody { text, normalized })
+    let latest_at = session_link::latest_record_timestamp(&text);
+    Ok(CopyBody {
+        text,
+        normalized,
+        latest_at,
+    })
 }
 
 /// 复制/同步共用的场景标记：写进 `_meta.incompleteNormalized.reason`，便于事后追溯

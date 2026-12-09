@@ -1030,7 +1030,7 @@ pub fn read_content_snapshot_masking(
 pub const STREAM_VERIFY_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 
 /// 流式校验开关：`WB_SHIFT_STREAM_VERIFY=0` 关闭（回到整份回读校验），缺省开启。
-pub fn stream_verify_enabled() -> bool {
+pub(crate) fn stream_verify_enabled() -> bool {
     !matches!(
         std::env::var("WB_SHIFT_STREAM_VERIFY").as_deref(),
         Ok("0") | Ok("false") | Ok("FALSE")
@@ -1353,6 +1353,68 @@ pub(crate) fn read_content_summary_masking(
     read_content_snapshot_masking(path, own_session_id, sibling_ids)
 }
 
+/// 流式复制第一遍的现场判定结果：末条 assistant 行索引（0-based）与记录数。
+pub(crate) struct StreamSourceMeta {
+    pub last_assistant_line: Option<usize>,
+    pub record_count: usize,
+}
+
+/// 流式复制第一遍：逐行校验源正文合法性，定位最后一条 assistant 消息行。
+///
+/// 与 [`stream_digests_masking`] 同一套逐行解析口径；只回传第二遍归一需要的行号与条数，
+/// 不把正文读进内存（内存只与一行相关）。任何一行解析失败即按既有口径拒绝。
+pub(crate) fn inspect_stream_source(path: &Path) -> Result<StreamSourceMeta, String> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path).map_err(|error| format!("内容读取失败：{error}"))?;
+    let reader = std::io::BufReader::new(file);
+    let mut last_assistant_line: Option<usize> = None;
+    let mut record_count = 0usize;
+    for (index, line) in reader.lines().enumerate() {
+        let raw = line.map_err(|error| format!("内容读取失败：{error}"))?;
+        let line = raw.strip_suffix('\r').unwrap_or(&raw);
+        if line.trim().is_empty() {
+            return Err(format!("第 {} 行为空，内容可能不完整", index + 1));
+        }
+        probe_line_timestamp(line, index + 1, false)?;
+        if is_assistant_message(line) {
+            last_assistant_line = Some(index);
+        }
+        record_count += 1;
+    }
+    Ok(StreamSourceMeta {
+        last_assistant_line,
+        record_count,
+    })
+}
+
+/// 单行的末条 assistant `incomplete` 归一：语义与 [`normalize_last_incomplete`] 相同，
+/// 但只作用于传入的这一行，供流式复制第二遍逐行调用。
+///
+/// 命中条件（类型/角色/状态/字面量均可定位）任一不满足即返回 `None`，原样保留该行。
+pub(crate) fn normalize_line_incomplete(line: &str, at: &str, reason: &str) -> Option<String> {
+    let record: serde_json::Value = serde_json::from_str(line).ok()?;
+    let object = record.as_object()?;
+    if object.get("type").and_then(serde_json::Value::as_str) != Some("message") {
+        return None;
+    }
+    if object.get("role").and_then(serde_json::Value::as_str) != Some("assistant") {
+        return None;
+    }
+    if object.get("status").and_then(serde_json::Value::as_str) != Some("incomplete") {
+        return None;
+    }
+    let (status_start, status_end) = top_level_value_span(line, "status")?;
+    if &line[status_start..status_end] != INCOMPLETE_STATUS_LITERAL {
+        return None;
+    }
+    let mut patched = String::with_capacity(line.len() + 64);
+    patched.push_str(&line[..status_start]);
+    patched.push_str(COMPLETED_STATUS_LITERAL);
+    patched.push_str(&line[status_end..]);
+    let marker = serde_json::json!({"at": at, "reason": reason});
+    with_incomplete_meta(&patched, marker)
+}
+
 /// 流式读取整份文件的原始字节摘要（不建树、不解析 JSON）：1.98 GB 约 4 秒。
 pub(crate) fn hash_file_stream(path: &Path) -> Result<String, String> {
     use std::io::Read;
@@ -1423,17 +1485,9 @@ pub fn read_content_snapshot_masking_diag(
     sibling_ids: &[String],
     policy: ReadPolicy,
 ) -> (ContentState, Option<ContentDiagnostic>) {
-    // Q1：预览 / 组矩阵只需要摘要，GB 级正文不得为了「诊断行号」把整份读进内存。
-    // 大文件统一走流式摘要（`text` 为空，诊断按 None 处理）；小文件保留原有诊断口径。
-    let large = std::fs::metadata(path)
-        .map(|meta| meta.len() >= STREAM_VERIFY_THRESHOLD_BYTES && stream_verify_enabled())
-        .unwrap_or(false);
-    if large {
-        return (
-            read_content_summary_masking(path, own_session_id, sibling_ids),
-            None,
-        );
-    }
+    // 本入口是「要正文」的写路径读取：必须无条件整份读取（0.9.0 行为），不得按大小
+    // 短路成空正文——短路会让复制拿不到正文而必然失败（ISS-01）。只算摘要的调用方
+    // 必须走 [`read_content_summary_masking`] / [`read_content_digests`]，不得经本入口。
     note_real_read();
     let before = match std::fs::metadata(path) {
         Ok(meta) => meta,

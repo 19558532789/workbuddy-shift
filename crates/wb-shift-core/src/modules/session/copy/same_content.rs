@@ -163,8 +163,9 @@ pub(in crate::modules::session) fn find_same_content_session(
         let Some(path) = find_project_jsonl(context.paths, candidate_id) else {
             continue;
         };
+        // 只比较内容身份（逐行摘要），不读正文：走摘要入口，大文件不把正文读进内存。
         if let ContentState::Ready(snapshot) =
-            session_link::read_content_snapshot(&path, candidate_id)
+            session_link::read_content_summary_masking(&path, candidate_id, &[])
         {
             if comparable_digest(&snapshot.normalized) == expected {
                 return Some((candidate_id.to_string(), snapshot));

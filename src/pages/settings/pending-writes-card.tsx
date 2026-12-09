@@ -113,7 +113,9 @@ export function PendingWritesContent() {
                     ) : null}
                     {!item.discardable ? (
                       <div className="text-[11px] leading-5 text-muted-foreground">
-                        复制的中断记录牵涉新建的会话行，请按提示恢复，不要在这里结束。
+                        {item.kind === "copy"
+                          ? "目标正文或会话记录已经写入，不能手动结束；请先按提示恢复，或交给人工处理。"
+                          : "复制的中断记录牵涉新建的会话行，请按提示恢复，不要在这里结束。"}
                       </div>
                     ) : null}
                   </div>
@@ -147,6 +149,11 @@ export function PendingWritesContent() {
                 如果目标内容在中断时可能被改写过，工具会保留备份（不会自动覆盖或删除），
                 你可以稍后按备份手动还原。
               </span>
+              {confirming?.kind === "copy" ? (
+                <span className="block">
+                  这条记录没有写入任何内容，结束是干净的。
+                </span>
+              ) : null}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

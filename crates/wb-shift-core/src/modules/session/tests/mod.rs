@@ -341,6 +341,9 @@ fn copy(env: &Env, target_uid: &str, ids: &[&str]) -> Value {
 // Q1：大文件流式化 / 追加写 / 崩溃注入（2026-12-08）。
 include!("q1.rs");
 
+// ISS-01/02 回归：流式复制摘要一致、零副作用兜底放弃、discard 判定。
+include!("stream_copy.rs");
+
 // ---- 旧签名 shim（测试专用） ----
 
 /// 显式打开「连账本一起复制」（R6-08 之前的旧口径）的复制入口。
