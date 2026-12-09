@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { WbVariant } from "../types";
+import type { ShiftErrorInfo, WbVariant } from "../types";
+import { parseShiftError } from "../types/shift-error";
 import { DEMO_UNAVAILABLE_MESSAGE, demoModeEnabled } from "../demo-mode";
 import { screenshotDemoResponse } from "../screenshot-demo/index";
 import { failureFromResponse, structuredFailureOf } from "./failure";
@@ -218,6 +219,12 @@ const ROUTES: Record<string, Route> = {
   // R6-06：按需解密开关。只读写三个布尔位，不触发解密、不回传 token。
   get_credential_config: { method: "GET", path: "/api/credential-config" },
   save_credential_config: { method: "POST", path: "/api/credential-config" },
+  // T08/T09/T10：续期主机 / 只读副机与每账号凭据所有权（CONTRACT-V2-FROZEN 第 4 节）。
+  // 命令名 = ROUTES key = HTTP 路径三处逐字一致；POST 的请求体是明确 DTO（role / accountId）。
+  get_renewal_policy: { method: "GET", path: "/api/renewal-policy" },
+  save_renewal_policy: { method: "POST", path: "/api/renewal-policy" },
+  get_renewal_ownership: { method: "GET", path: "/api/renewal-ownership" },
+  claim_renewal_handoff: { method: "POST", path: "/api/renewal-ownership/claim" },
 };
 
 /**
@@ -306,4 +313,18 @@ export function asError(e: unknown): string {
   if (typeof e === "string") return e;
   if (e instanceof Error) return e.message;
   return JSON.stringify(e ?? "未知错误");
+}
+
+/**
+ * 结构化读取抛出值的 `message` / `code` / `hint`（ISS-05）。
+ *
+ * `message` 口径与 {@link asError} 逐字一致；额外读出宿主信封增量下发的 `code`
+ * （`SHIFT-<模块>-<原因>`）与 `hint`（下一步 + 入口路径）。字段缺失安全降级、不抛错：
+ * Tauri 通道只回 String 时，从文案里提取错误码；提取不到即为 `null`，不造假码。
+ *
+ * **不要**用它替换既有 `asError()` 调用点——那是五十多处既有契约；新呈现层
+ * （展开列表 / 阻断对话框）从这里取结构化字段。
+ */
+export function shiftErrorOf(e: unknown): ShiftErrorInfo {
+  return parseShiftError(e);
 }
