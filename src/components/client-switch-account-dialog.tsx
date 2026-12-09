@@ -18,8 +18,15 @@ import { busyCopy, emptyStateHint, notLoggedInHint, statusNoticeFor } from "@/co
 import { reportClientSwitchResult, type ClientSwitchResult } from "@/components/client-switch-account-result";
 import type { ClientSwitchClient, ClientSwitchStatus } from "@/components/client-switch-account-types";
 import { buildGroups, SessionCopyTab } from "@/components/session-copy-tab";
-import type { SessionLinksMeta } from "@/components/session-link-shared";
+import {
+  countLinkGroups,
+  isDirectlySyncable,
+  shouldPromptUnsynced,
+  type SessionLinksMeta,
+} from "@/components/session-link-shared";
 import { SessionSyncSection } from "@/components/session-sync-section";
+import { SwitchSyncSummary } from "@/components/switch-sync-summary";
+import { SwitchUnsyncedGuard } from "@/components/switch-unsynced-guard";
 import * as api from "@/lib/api";
 import { displayName } from "@/lib/account-display";
 import { toggleGroupSelection, toggleSessionSelection, toggleSetKey } from "@/lib/session-selection";
@@ -116,6 +123,9 @@ export function ClientSwitchAccountDialog({
   const [syncSelections, setSyncSelections] = useState<SessionSyncSelection[]>([]);
   /** 已勾选的关联会话（结果反馈里回显会话名）。 */
   const [syncGroups, setSyncGroups] = useState<SessionLinkPreviewGroup[]>([]);
+  /** 防遗忘拦截：本次弹窗内是否已确认过「不同步也切换」；只拦一次（ISS-11-B）。 */
+  const [guardDismissed, setGuardDismissed] = useState(false);
+  const [guardOpen, setGuardOpen] = useState(false);
 
   function toggleAutoRestart(next: boolean) {
     setAutoRestart(next);
@@ -130,6 +140,8 @@ export function ClientSwitchAccountDialog({
     setCollapsed(new Set());
     setDataRoot(undefined);
     setError("");
+    setGuardDismissed(false);
+    setGuardOpen(false);
     setLoadingSessions(true);
     const fetchSessions = isVscode
       ? api.listVscodeSessions
@@ -220,6 +232,19 @@ export function ClientSwitchAccountDialog({
   const syncCount = syncSelections.length;
   /** 覆盖项数量：底部摘要据此提示风险。 */
   const overwriteCount = syncSelections.filter((item) => item.mode === "overwrite").length;
+  // 顶部摘要计数（ISS-11-A）：分档来自后端 verdict，前端不另算状态。
+  const linkCounts = countLinkGroups(syncGroups);
+  const syncableCount = syncGroups.filter(isDirectlySyncable).length;
+  const needsGuard = shouldPromptUnsynced(syncableCount, syncCount);
+
+  /** 确认入口：有可快进项却一项没勾时先拦一次；选择「仍然切换」后本次弹窗内不再打扰。 */
+  function requestConfirm() {
+    if (needsGuard && !guardDismissed) {
+      setGuardOpen(true);
+      return;
+    }
+    void doSwitch();
+  }
   /** 关联会话 tab 是否可用：区块不可用（能力判定不通过）时回落到仅复制会话。 */
   const linksAvailable = linksMeta?.available ?? true;
   const running = status?.running === true;
@@ -353,6 +378,10 @@ export function ClientSwitchAccountDialog({
         )}
 
         <div className="min-h-0 space-y-3 overflow-x-hidden overflow-y-auto">
+          {/* 顶部常驻摘要（ISS-11-A）：落后 / 分歧计数直接取预览结果，不新增接口。 */}
+          {linksAvailable && linksMeta && !linksMeta.error && (
+            <SwitchSyncSummary counts={linkCounts} droppedRemembered={linksMeta.droppedRemembered} />
+          )}
           {linksAvailable ? (
             <Tabs
               value={tab}
@@ -430,13 +459,25 @@ export function ClientSwitchAccountDialog({
             </Button>
             {/* 勾了复制却没选会话时仍然拦住；只要还有同步项可执行就允许确认。 */}
             <Button
-              onClick={doSwitch}
+              onClick={requestConfirm}
               disabled={busy || (copyEnabled && copyCount === 0 && syncCount === 0)}
             >
               {busy ? "切换中…" : "确认切换"}
             </Button>
           </div>
         </DialogFooter>
+
+        {/* 防遗忘拦截（ISS-11-B）：有可快进项却一项没勾时先确认一次；同一次弹窗内只拦一次。 */}
+        <SwitchUnsyncedGuard
+          open={guardOpen}
+          count={syncableCount}
+          onProceed={() => {
+            setGuardDismissed(true);
+            setGuardOpen(false);
+            void doSwitch();
+          }}
+          onBack={() => setGuardOpen(false)}
+        />
       </DialogContent>
     </Dialog>
   );

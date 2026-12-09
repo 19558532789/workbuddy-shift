@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   isDefaultArchiveSyncEnabled,
+  readRememberedSyncGroupIds,
+  restoreRememberedGroupIds,
   setDefaultArchiveSyncEnabled,
+  writeRememberedSyncGroupIds,
 } from "./sync-prefs";
 
 describe("sync-prefs (#165 方案 3)", () => {
@@ -104,5 +107,67 @@ describe("sync-prefs (#165 方案 3)", () => {
       configurable: true,
     });
     expect(isDefaultArchiveSyncEnabled()).toBe(false);
+  });
+});
+
+describe("sync-prefs（ISS-11-C 勾选记忆）", () => {
+  const store = new Map<string, string>();
+  const originalLocalStorage = globalThis.localStorage;
+  const originalWindow = globalThis.window;
+
+  beforeEach(() => {
+    store.clear();
+    const fakeLocalStorage = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, val: string) => { store.set(key, String(val)); },
+      removeItem: (key: string) => { store.delete(key); },
+      clear: () => store.clear(),
+      get length() { return store.size; },
+      key: (index: number) => Array.from(store.keys())[index] ?? null,
+    };
+    Object.defineProperty(globalThis, "localStorage", { value: fakeLocalStorage, writable: true, configurable: true });
+    Object.defineProperty(globalThis, "window", { value: new EventTarget(), writable: true, configurable: true });
+  });
+
+  afterEach(() => {
+    store.clear();
+    Object.defineProperty(globalThis, "localStorage", { value: originalLocalStorage, writable: true, configurable: true });
+    Object.defineProperty(globalThis, "window", { value: originalWindow, writable: true, configurable: true });
+  });
+
+  it("写入后按「账号 + 档位」读回，去重并保序", () => {
+    writeRememberedSyncGroupIds("acc-1", "cn", ["g-b", "g-a", "g-b"]);
+    expect(readRememberedSyncGroupIds("acc-1", "cn")).toEqual(["g-b", "g-a"]);
+  });
+
+  it("不同账号或不同档位互不污染", () => {
+    writeRememberedSyncGroupIds("acc-1", "cn", ["g-a"]);
+    writeRememberedSyncGroupIds("acc-2", "cn", ["g-b"]);
+    writeRememberedSyncGroupIds("acc-1", "ai", ["g-c"]);
+
+    expect(readRememberedSyncGroupIds("acc-1", "cn")).toEqual(["g-a"]);
+    expect(readRememberedSyncGroupIds("acc-2", "cn")).toEqual(["g-b"]);
+    expect(readRememberedSyncGroupIds("acc-1", "ai")).toEqual(["g-c"]);
+  });
+
+  it("损坏 JSON / 非数组一律回退空数组", () => {
+    store.set("workbuddy-shift.sync.remembered.acc-1:cn", "{not-json");
+    expect(readRememberedSyncGroupIds("acc-1", "cn")).toEqual([]);
+    store.set("workbuddy-shift.sync.remembered.acc-1:cn", `{"groupId":"g-a"}`);
+    expect(readRememberedSyncGroupIds("acc-1", "cn")).toEqual([]);
+  });
+
+  it("记忆只存 groupId：落盘内容不含预览凭据", () => {
+    writeRememberedSyncGroupIds("acc-1", "cn", ["g-a", "g-b"]);
+    const raw = globalThis.localStorage.getItem("workbuddy-shift.sync.remembered.acc-1:cn") ?? "";
+    expect(raw).not.toContain("previewToken");
+    expect(raw).not.toContain("token");
+    expect(JSON.parse(raw)).toEqual(["g-a", "g-b"]);
+  });
+
+  it("restoreRememberedGroupIds：保留仍存在的组，剔除失效项并计数", () => {
+    const result = restoreRememberedGroupIds(["g-a", "g-gone", "g-b"], ["g-a", "g-b"]);
+    expect(result.kept).toEqual(["g-a", "g-b"]);
+    expect(result.dropped).toBe(1);
   });
 });

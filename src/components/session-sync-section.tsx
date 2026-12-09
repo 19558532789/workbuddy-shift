@@ -15,7 +15,12 @@ import {
   type SessionLinksMeta,
 } from "@/components/session-link-shared";
 import * as api from "@/lib/api";
-import { isDefaultArchiveSyncEnabled } from "@/lib/sync-prefs";
+import {
+  isDefaultArchiveSyncEnabled,
+  readRememberedSyncGroupIds,
+  restoreRememberedGroupIds,
+  writeRememberedSyncGroupIds,
+} from "@/lib/sync-prefs";
 import { displayName } from "@/lib/account-display";
 import { cn } from "@/lib/utils";
 import { accountVariant } from "@/lib/variant";
@@ -81,11 +86,22 @@ export function SessionSyncSection({
   const [preview, setPreview] = useState<SessionLinksPreview | null>(null);
   /** 用户逐项勾选状态；仅在可勾选项上生效。 */
   const [checked, setChecked] = useState<Set<string>>(new Set());
+  /** 上次记忆中本次已不存在而被剔除的组数（ISS-11-C）。 */
+  const [droppedRemembered, setDroppedRemembered] = useState(0);
   /** 手动重试计数：用于「重新检查」。 */
   const [reloadToken, setReloadToken] = useState(0);
 
   const accountId = account?.id;
   const variant = accountVariant(account);
+
+  /** 把当前勾选的可勾选项记到「目标账号 + 档位」名下；只存 groupId，不存预览凭据。 */
+  function persistChecked(next: Set<string>, groups: SessionLinkPreviewGroup[]): void {
+    if (!accountId) return;
+    const ids = groups
+      .filter((group) => isActionable(group) && next.has(group.groupId))
+      .map((group) => group.groupId);
+    writeRememberedSyncGroupIds(accountId, variant, ids);
+  }
 
   useLayoutEffect(() => {
     // 退出动画期间保留内容；重新打开或更换目标时在绘制前清除旧预览。
@@ -95,6 +111,7 @@ export function SessionSyncSection({
       setPreview(null);
       setError("");
       setChecked(new Set());
+      setDroppedRemembered(0);
       setLoading(false);
       onChange({ selections: [], groups: [] });
       return;
@@ -104,6 +121,7 @@ export function SessionSyncSection({
     setError("");
     setPreview(null);
     setChecked(new Set());
+    setDroppedRemembered(0);
     onChange({ selections: [], groups: [] });
     const request = fetchPreview
       ? fetchPreview(accountId)
@@ -119,13 +137,25 @@ export function SessionSyncSection({
             .filter((group) => shouldDefaultSelect(group, autoArchive))
             .map((g) => g.groupId),
         );
-        setChecked(defaults);
-        onChange({ selections: buildSelections(res.groups, defaults), groups: res.groups });
+        // 上次勾选记忆：有记录时恢复仍存在且可勾选的组；没有记录时回落到后端默认勾选。
+        // 只恢复 groupId，凭据由当前预览重新组装（旧 previewToken 不复用）。
+        const saved = readRememberedSyncGroupIds(accountId, variant);
+        const currentIds = res.groups.map((g) => g.groupId);
+        const { kept, dropped } = restoreRememberedGroupIds(saved, currentIds);
+        const actionableIds = new Set(res.groups.filter(isActionable).map((g) => g.groupId));
+        const initial = saved.length > 0
+          ? new Set(kept.filter((id) => actionableIds.has(id)))
+          : defaults;
+        setChecked(initial);
+        setDroppedRemembered(saved.length > 0 ? dropped : 0);
+        persistChecked(initial, res.groups);
+        onChange({ selections: buildSelections(res.groups, initial), groups: res.groups });
       })
       .catch((e) => {
         if (cancelled) return;
         setPreview(null);
         setError(api.asError(e));
+        setDroppedRemembered(0);
         onChange({ selections: [], groups: [] });
       })
       .finally(() => {
@@ -152,9 +182,10 @@ export function SessionSyncSection({
       error,
       storeStatus: preview?.storeStatus ?? null,
       storeError: preview?.storeError ?? "",
+      droppedRemembered,
     });
     // onMetaChange 只做状态回写，不进依赖。
-  }, [unsupported, groups.length, error, preview?.storeStatus, preview?.storeError]);
+  }, [unsupported, groups.length, error, preview?.storeStatus, preview?.storeError, droppedRemembered]);
 
   const syncable = groups.filter(isDirectlySyncable);
   const selectedCount = groups.filter((group) => isActionable(group) && checked.has(group.groupId)).length;
@@ -167,6 +198,7 @@ export function SessionSyncSection({
     if (allSyncableSelected) syncable.forEach((group) => updated.delete(group.groupId));
     else syncable.forEach((group) => updated.add(group.groupId));
     setChecked(updated);
+    persistChecked(updated, groups);
     onChange({ selections: buildSelections(groups, updated), groups });
   }
 
@@ -175,6 +207,7 @@ export function SessionSyncSection({
     if (next) updated.add(group.groupId);
     else updated.delete(group.groupId);
     setChecked(updated);
+    persistChecked(updated, groups);
     onChange({ selections: buildSelections(groups, updated), groups });
   }
 

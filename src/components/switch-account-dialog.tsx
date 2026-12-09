@@ -14,7 +14,15 @@ import {
 } from "@/components/ui/dialog";
 import { DialogAutoHeight } from "@/components/ui/dialog-auto-height";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { SessionSyncSection, type SessionLinksMeta } from "@/components/session-sync-section";
+import {
+  countLinkGroups,
+  isDirectlySyncable,
+  shouldPromptUnsynced,
+  type SessionLinksMeta,
+} from "@/components/session-link-shared";
+import { SessionSyncSection } from "@/components/session-sync-section";
+import { SwitchSyncSummary } from "@/components/switch-sync-summary";
+import { SwitchUnsyncedGuard } from "@/components/switch-unsynced-guard";
 import { CopyTab } from "@/components/switch-account-dialog/copy-tab";
 import { SwitchAccountPermissionAlert } from "@/components/switch-account-dialog/permission-alert";
 import { notifySwitchResult } from "@/components/switch-account-dialog/result-notice";
@@ -70,6 +78,9 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   const [tab, setTab] = useState<"links" | "copy" | "project">("links");
   /** 关联会话区块上报的状态：tab 徽标与常驻提示用。 */
   const [linksMeta, setLinksMeta] = useState<SessionLinksMeta | null>(null);
+  /** 防遗忘拦截：本次弹窗内是否已确认过「不同步也切换」；只拦一次（ISS-11-B）。 */
+  const [guardDismissed, setGuardDismissed] = useState(false);
+  const [guardOpen, setGuardOpen] = useState(false);
   /**
    * 结构化失败（**数据驱动接入**）：只有后端真的给出 `failureKind` 时才渲染动作行，
    * 没有就整块不出现（不留空 div / 空 gap）。切号是本地文件操作、不经过 `http_request`，
@@ -101,6 +112,19 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   const [projectSelectionKey, setProjectSelectionKey] = useState(0);
   const ordinarySessions = useMemo(() => sessions.filter((session) => !session.projectId), [sessions]);
   const linksToSync = syncSelections.filter((selection) => !projectPlan?.syncGroupIds.has(selection.groupId));
+  // 顶部摘要计数（ISS-11-A）：分档来自后端 verdict（由后端 versionStatus 判定得出），前端不另算状态。
+  const linkCounts = countLinkGroups(syncGroups);
+  const syncableCount = syncGroups.filter(isDirectlySyncable).length;
+  const needsGuard = shouldPromptUnsynced(syncableCount, linksToSync.length);
+
+  /** 确认入口：有可快进项却一项没勾时先拦一次；选择「仍然切换」后本次弹窗内不再打扰。 */
+  function requestConfirm() {
+    if (needsGuard && !guardDismissed) {
+      setGuardOpen(true);
+      return;
+    }
+    void doSwitch();
+  }
 
   // 常驻错误提示里的权限引导：自检、跳系统设置与「无权限」自动轮询都在 hook 内。
   const { permCheck, setPermCheck, runPermissionCheck, openPermissionSettings } = useAuthPermissionGuard({
@@ -128,6 +152,8 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     setSyncSelections([]);
     setSyncGroups([]);
     setLinksMeta(null);
+    setGuardDismissed(false);
+    setGuardOpen(false);
     setTab("links");
     // 预勾选只看偏好；真正生效仍然取决于用户这一次有没有保留勾选。
     setArchiveClaimed(isDefaultArchiveSyncEnabled());
@@ -368,6 +394,11 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
             </Alert>
           )}
 
+          {/* 顶部常驻摘要（ISS-11-A）：落后 / 分歧计数直接取预览结果，不新增接口。 */}
+          {linksAvailable && linksMeta && !linksMeta.error && linksMeta.storeStatus !== "unavailable" && (
+            <SwitchSyncSummary counts={linkCounts} droppedRemembered={linksMeta.droppedRemembered} />
+          )}
+
           <Tabs
             value={tab}
             onValueChange={(value) => setTab(value as "links" | "copy" | "project")}
@@ -440,11 +471,23 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
             <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
               取消
             </Button>
-            <Button onClick={doSwitch} disabled={busy || (projectSelected && !projectPlan)}>
+            <Button onClick={requestConfirm} disabled={busy || (projectSelected && !projectPlan)}>
               {busy ? "切换中…" : "确认切换"}
             </Button>
           </div>
         </DialogFooter>
+
+        {/* 防遗忘拦截（ISS-11-B）：有可快进项却一项没勾时先确认一次；同一次弹窗内只拦一次。 */}
+        <SwitchUnsyncedGuard
+          open={guardOpen}
+          count={syncableCount}
+          onProceed={() => {
+            setGuardDismissed(true);
+            setGuardOpen(false);
+            void doSwitch();
+          }}
+          onBack={() => setGuardOpen(false)}
+        />
         </div>
         </DialogAutoHeight>
       </DialogContent>
