@@ -169,6 +169,31 @@ describe("renewalStatusRows", () => {
   });
 });
 
+describe("ISS-12 续期状态三行：状态优先，不上倒计时", () => {
+  it("已确认吊销：到期行写「凭据已吊销」，clock 仍保留原始到期时刻（诊断信息不清空）", () => {
+    const rows = renewalStatusRows(
+      account({
+        needsRelogin: true,
+        needsReloginConfirmed: true,
+        expiresAt: NOW + 27 * DAY,
+        refreshExpiresAt: NOW + 30 * DAY,
+      }),
+      NOW,
+      7,
+    );
+    expect(rows[1].relative).toBe("凭据已吊销");
+    expect(rows[2].relative).toBe("凭据已吊销");
+    expect(rows[1].relative).not.toMatch(/还剩 \d+/);
+    expect(rows[1].clock).toBe(formatStatusClock(NOW + 27 * DAY));
+  });
+
+  it("未确认（可能是网络 / 5xx）：写「凭据状态待确认」，不得出现「已吊销」", () => {
+    const rows = renewalStatusRows(account({ needsRelogin: true, expiresAt: NOW + 27 * DAY }), NOW, 7);
+    expect(rows[1].relative).toBe("凭据状态待确认");
+    expect(rows[1].relative).not.toContain("已吊销");
+  });
+});
+
 describe("accountHealthSummary（阈值 = keepalive_days，健康不显示）", () => {
   const ok = (overrides: Partial<AccountMeta> = {}) =>
     account({ expiresAt: NOW + 20 * DAY, refreshExpiresAt: NOW + 27 * DAY, ...overrides });

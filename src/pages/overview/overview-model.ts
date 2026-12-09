@@ -44,8 +44,10 @@ import {
   checkinSegment,
   creditDisplay,
   creditRetryText,
+  credentialExpiryState,
   expiryRatio,
   expiryText,
+  expiryTitle,
   identityText,
   lastUsedSegment,
   markText,
@@ -119,14 +121,16 @@ export interface OverviewRow {
   mark: string | null;
 
   /* 到期列 --------------------------------------------------------------- */
-  /** 「还剩 24 天」/「已过期 2 天」/「到期时间未知」。 */
+  /** 「还剩 24 天」/「已过期 2 天」/「凭据已吊销」/「凭据状态待确认」/「到期时间未知」。 */
   expiryText: string;
-  /** 绝对日期 `12/29`；未知时为 `null`（不画日期、不画条）。 */
+  /** 绝对日期 `12/29`；吊销 / 待确认或未知时为 `null`（原始时间只进 tooltip）。 */
   expiryDate: string | null;
   expiryTone: ExpiryTone;
-  /** 细条比例 0–1；`null` = 不画条（到期时间未知）。 */
+  /** 细条比例 0–1；`null` = 不画条（未知、吊销或待确认）。 */
   expiryRatio: number | null;
+  /** 本地记录的到期时刻；吊销 / 待确认也保留不清空（诊断信息）。 */
   expiryAt: number | null;
+  /** 悬停全文：本地记录的到期时间 + 状态说明 + 最近检查时刻。 */
   expiryTitle: string | null;
   expired: boolean;
   /** 未来 7 天内到期（不含已过期）：汇总 pill 与筛选口径。 */
@@ -188,9 +192,12 @@ export function buildOverviewRow(
   } = context;
 
   const variant = accountVariant(account);
+  // ISS-12 状态优先：吊销 / 待确认账号不再上倒计时，原始 `expiresAt` 保留在记录里不清空。
+  const credentialState = credentialExpiryState(account);
+  const stale = credentialState !== "normal";
   const expiresAt = isUsableTimestamp(account.expiresAt) ? account.expiresAt : null;
   const remainingMs = expiresAt === null ? null : expiresAt - now;
-  const expired = remainingMs !== null && remainingMs <= 0;
+  const expired = !stale && remainingMs !== null && remainingMs <= 0;
   const configuredKeepaliveDays = keepaliveDays ?? null;
   const effectiveKeepaliveDays = configuredKeepaliveDays ?? DEFAULT_KEEPALIVE_DAYS;
   // 保活关闭时不再按阈值报「临期」（关了还催就是自相矛盾，规格 #21）。
@@ -240,13 +247,18 @@ export function buildOverviewRow(
     creditNever: displayedCredit.never,
   };
   const status = evaluateStatus(facts);
-  const expiryTone: ExpiryTone = expired
-    ? "expired"
-    : expiringSoon
-      ? "soon"
-      : expiresAt === null
-        ? "unknown"
-        : "normal";
+  const expiryTone: ExpiryTone = stale
+    ? credentialState === "revoked"
+      ? "expired"
+      : "unknown"
+    : expired
+      ? "expired"
+      : expiringSoon
+        ? "soon"
+        : expiresAt === null
+          ? "unknown"
+          : "normal";
+  const relativeText = expiryText(expiresAt, now);
 
   return {
     id: account.id,
@@ -258,12 +270,12 @@ export function buildOverviewRow(
     enterpriseName: account.enterpriseName?.trim() ? account.enterpriseName.trim() : null,
     mark: markText(account, now),
 
-    expiryText: expiryText(expiresAt, now),
-    expiryDate: shortDate(expiresAt),
+    expiryText: stale ? (credentialState === "revoked" ? "凭据已吊销" : "凭据状态待确认") : relativeText,
+    expiryDate: stale ? null : shortDate(expiresAt),
     expiryTone,
-    expiryRatio: expiryRatio(expiresAt, now),
+    expiryRatio: stale ? null : expiryRatio(expiresAt, now),
     expiryAt: expiresAt,
-    expiryTitle: expiresAt === null ? null : `${expiryText(expiresAt, now)} · 到期时间`,
+    expiryTitle: expiryTitle(credentialState, expiresAt, stale ? null : relativeText, account.lastCheckedAt, now),
     expired,
     expiringWithin7Days,
 

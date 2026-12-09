@@ -9,12 +9,14 @@
  */
 
 import { formatLastUsedAgo, lastUsedClientLabel } from "@/components/account-card/formatters";
-import { formatStatusClock } from "@/components/account-info/renewal-status";
+import { formatElapsedSince, formatStatusClock } from "@/components/account-info/renewal-status";
 import { classifyCreditFailure, type CreditFailureKind } from "@/lib/api/credit-failure";
 import { EMPTY_TEXT, formatAmount, formatDateTime, isUsableTimestamp } from "@/lib/format";
 import type { AccountMeta, CreditExpiry, TravelStatus, WbVariant } from "@/lib/types";
 import { accountVariant } from "@/lib/variant";
 import type { CreditFailureState } from "@/stores/accounts";
+
+import { shortDate } from "./overview-activity";
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 3_600_000;
@@ -116,11 +118,20 @@ export function markText(account: AccountMeta, now: number): string | null {
  * 卡片那边 48 小时以下就用小时（「还剩 47 小时」），两页并排看时同一账号会一会儿按天
  * 一会儿按小时，读起来像两个不同的到期时间。
  *
- * # 取整到最近的天，不向下截断
+ * # 天数 = 本地日历日差（与 `shortDate` 同源，ISS-13）
  *
- * 到期列右侧紧邻绝对日期（`12/30`）。向下截断会写出「还剩 23 天 12/30」这种自相矛盾的行——
- * 12/30 明明是 24 天后；而上游签发的凭据 TTL 常常正好是整天数（7 / 30 天），
- * 刚续完就显示少一天。所以这里按**最近**整天取整，与日期列对上。
+ * 天数不算毫秒差：先把两个时刻归零到**本地日期分量**（年 / 月 / 日），再按日相减。这样
+ * 同一个 MM/DD 永远配同一个数字，不会出现「同一天两个时刻一个 27 天一个 28 天」，也不会
+ * 出现「相邻两天都挂 27 天」。跨 DST 当天一天是 23h / 25h，毫秒除法会偏 ±1 天；归零到
+ * 分量后按 UTC 零点做差，恒为整 24h，夏令时不会来回翻。
+ *
+ * 实算反例（基准 12/10 03:21）：
+ *
+ * | 到期时刻 | 旧四舍五入（毫秒 / 天） | 本地日历日差（正确） |
+ * | --- | --- | --- |
+ * | 01/05 20:00 | 还剩 27 天 | 还剩 26 天 |
+ * | 01/06 08:00 | 还剩 27 天 | 还剩 27 天 |
+ * | 01/06 20:00 | 还剩 28 天 | 还剩 27 天 |
  *
  * 过期侧同理：≥1 天「已过期 N 天」，不足一天才给小时（「已过期 12 小时」）。
  */
@@ -131,7 +142,8 @@ export function expiryText(expiresAt: number | null, now: number): string {
   if (remainingMs <= 0) {
     const expiredMs = -remainingMs;
     if (expiredMs < DAY_MS) return `已过期 ${Math.max(1, Math.floor(expiredMs / HOUR_MS))} 小时`;
-    return `已过期 ${Math.max(1, Math.round(expiredMs / DAY_MS))} 天`;
+    const expiredDays = Math.max(1, -localCalendarDayDiff(expiresAt, now));
+    return `已过期 ${expiredDays} 天`;
   }
   if (remainingMs < DAY_MS) {
     const hours = Math.floor(remainingMs / HOUR_MS);
@@ -139,7 +151,24 @@ export function expiryText(expiresAt: number | null, now: number): string {
     // 不足一小时：向下取整到分钟，但至少「还剩 1 分钟」（不能出现「还剩 0 分钟」）。
     return `还剩 ${Math.max(1, Math.floor(remainingMs / MINUTE_MS))} 分钟`;
   }
-  return `还剩 ${Math.max(1, Math.round(remainingMs / DAY_MS))} 天`;
+  const days = localCalendarDayDiff(expiresAt, now);
+  return `还剩 ${Math.max(1, days)} 天`;
+}
+
+/** 本地日期分量拼成的 UTC 零点毫秒：跨 DST / 闰日都按分量归零，不碰本地 23h / 25h 的一天。 */
+function localDayUtc(ts: number): number {
+  const date = new Date(ts);
+  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+}
+
+/**
+ * 本地日历日差：到期日 - 今天，单位「天」。
+ *
+ * 先归零到本地日期分量再做差；UTC 零点之间恒为整 24h，避免夏令时当天 23h / 25h 让
+ * 毫秒除法偏 ±1 天。与 `shortDate` 取的是同一套本地日期分量。
+ */
+function localCalendarDayDiff(expiresAt: number, now: number): number {
+  return Math.round((localDayUtc(expiresAt) - localDayUtc(now)) / DAY_MS);
 }
 
 /** 细条比例：剩余天数 / 30 天，夹在 [4%, 100%]；过期给 4%（看得见的一小截红）。 */
@@ -150,6 +179,57 @@ export function expiryRatio(expiresAt: number | null, now: number): number | nul
   if (remainingMs <= 0) return EXPIRY_BAR_MIN_RATIO;
   const ratio = remainingMs / (EXPIRY_BAR_WINDOW_DAYS * DAY_MS);
   return Math.min(1, Math.max(EXPIRY_BAR_MIN_RATIO, ratio));
+}
+
+/**
+ * 凭据状态优先的展示结论（ISS-12）。
+ *
+ * - `revoked`：`needsReloginConfirmed === true`，后端已按确定性判据（12153 / `invalid_grant`
+ *   吊销前缀、或缺 RT 且确无明文）确认吊销；
+ * - `pending`：`needsRelogin === true` 但未确认——可能只是网络 / 5xx，不能写死「已失效」；
+ * - `normal`：没有重登标记，按到期时间正常展示。
+ */
+export type CredentialExpiryState = "revoked" | "pending" | "normal";
+
+/** 由账号状态派生凭据展示态；`needsReloginConfirmed` 缺省（旧后端）按未确认处理。 */
+export function credentialExpiryState(account: AccountMeta): CredentialExpiryState {
+  if (account.needsRelogin === true) {
+    return account.needsReloginConfirmed === true ? "revoked" : "pending";
+  }
+  return "normal";
+}
+
+/**
+ * 到期列 tooltip（ISS-12 状态优先 + 语义澄清）。
+ *
+ * - 这是**本地记录**的凭据到期时间，不是实时有效性；原始 `expiresAt` 保留在记录里不清空；
+ * - 已确认吊销：「因凭据已吊销不再有效」；未确认：「凭据状态待确认，暂不按该时间判断」；
+ * - `lastCheckedAt` 有值才附「最近检查：…」；缺失等于「不知道」，不编造时间；
+ * - 「积分 401」是取数失败，与凭据失效是两件事，这里不合并判断。
+ *
+ * `relative` 是正常态下的倒计时文案（「还剩 24 天」）；吊销 / 待确认态不传，避免 tooltip
+ * 又把倒计时带回上屏。
+ */
+export function expiryTitle(
+  state: CredentialExpiryState,
+  expiresAt: number | null,
+  relative: string | null,
+  lastCheckedAt: number | null | undefined,
+  now: number,
+): string | null {
+  const dateText =
+    expiresAt === null ? "账号库里没有记录到期时间" : `上次记录的到期时间为 ${shortDate(expiresAt)}`;
+  const parts: string[] = [`本地记录的凭据到期时间：${dateText}`];
+  if (state === "revoked") {
+    parts.push("因凭据已吊销不再有效");
+  } else if (state === "pending") {
+    parts.push("凭据状态待确认，暂不按该时间判断（可能是网络或服务暂时异常）");
+  } else if (relative) {
+    parts.push(relative);
+  }
+  const checked = formatElapsedSince(lastCheckedAt, now);
+  if (checked !== null) parts.push(`最近检查：${checked}`);
+  return parts.join(" · ");
 }
 
 /** 积分失败的重试短语：`12/05 21:41 再试` / `不再自动重试`。 */

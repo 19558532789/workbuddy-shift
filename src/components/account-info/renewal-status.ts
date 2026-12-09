@@ -161,6 +161,30 @@ export interface RenewalStatusRow {
 }
 
 /**
+ * 凭据展示态（与总览 `credentialExpiryState` 同口径，ISS-12）：
+ * `revoked` 已确认吊销 / `pending` 未确认（可能是网络或 5xx，不写死「已失效」）/ `normal`。
+ */
+function credentialExpiryState(account: AccountMeta): "revoked" | "pending" | "normal" {
+  if (account.needsRelogin === true) {
+    return account.needsReloginConfirmed === true ? "revoked" : "pending";
+  }
+  return "normal";
+}
+
+/**
+ * 到期行的相对文案：吊销 / 待确认态给状态结论，不再上「还剩 N 天」倒计时；
+ * 正常态仍走 [`formatExpiryRemaining`]（<48h 用小时是刻意设计，这里不动）。
+ *
+ * 原始 `expiresAt` 仍保留在 `clock` 上（诊断信息不清空），只是不作为剩余时长展示。
+ */
+function expiryRelativeText(account: AccountMeta, expiresAt: number | null, now: number): string | null {
+  const state = credentialExpiryState(account);
+  if (state === "revoked") return "凭据已吊销";
+  if (state === "pending") return "凭据状态待确认";
+  return formatExpiryRemaining(expiresAt, now);
+}
+
+/**
  * 弹窗「续期状态」三行（Q10）。顺序固定，任何一行缺失都**保留行**（显示「未知」）：
  * 三行结构一抖，用户就会以为字段被删了。
  */
@@ -183,7 +207,7 @@ export function renewalStatusRows(
       key: "accessExpiry",
       label: "登录凭据到期",
       clock: formatStatusClock(account.expiresAt),
-      relative: formatExpiryRemaining(account.expiresAt, now),
+      relative: expiryRelativeText(account, account.expiresAt, now),
       tone: expiryTone(account.expiresAt, now, keepaliveDays),
       missingHint: "上游没有下发登录凭据到期时间",
     },
@@ -191,7 +215,7 @@ export function renewalStatusRows(
       key: "refreshExpiry",
       label: "刷新凭据到期",
       clock: formatStatusClock(account.refreshExpiresAt),
-      relative: formatExpiryRemaining(account.refreshExpiresAt, now),
+      relative: expiryRelativeText(account, account.refreshExpiresAt, now),
       tone: expiryTone(account.refreshExpiresAt, now, keepaliveDays),
       missingHint: "上游没有下发刷新凭据到期时间",
     },
