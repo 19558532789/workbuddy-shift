@@ -19,6 +19,7 @@ import { ErrorLogContent } from "./error-log-card";
 import { NotificationHistoryContent } from "./notification-history-card";
 import { PermissionCheckContent } from "./permission-check-card";
 import { RateLimitCard } from "./rate-limit-card";
+import { RenewalRoleCard } from "./renewal-role-card";
 import { RequestRhythmCard } from "./request-rhythm-card";
 import { SettingsResetAllCard } from "./restore-defaults";
 import { SettingsBundleContent } from "./settings-bundle-card";
@@ -125,6 +126,8 @@ export default function SettingsPage() {
           ]}
         />
       ),
+      // T08/T09/T10：本机是唯一续期主机还是只读副机（设备级角色，不是账号所有权）。
+      "settings-renewal-role": () => <RenewalRoleCard />,
       "settings-auto-checkin": () => <AutoCheckinCard />,
       // 保活与续期：Q2 从「自动签到」卡拆出的独立卡。两张卡**必须**共用同一个
       // `CheckinConfigScope` 提供的 autosave（整份配置写回，两个实例会互相覆盖）。

@@ -1,0 +1,102 @@
+/**
+ * 续期主机 / 只读副机（设备角色）与每账号凭据所有权。
+ *
+ * 契约：CONTRACT-V2-FROZEN.md 第 4 节。后端（core）是**唯一判定来源**：这里的
+ * `allowed` / `reason` / `recovery` 全部原样来自 `renewal_ownership_snapshot()`，
+ * 前端不得根据账号字段或本机进程猜测能不能续期 —— 「立即续期」「续期当前档位」等按钮的
+ * 禁用必须引用后端所有权状态（契约明令），前端只负责把后端结论翻译成可读状态。
+ */
+
+/** 设备角色：`primary` = 本机负责续期；`readonly` = 只读副机（所有 RT 入口零请求）。 */
+export type RenewalRole = "primary" | "readonly";
+
+/**
+ * 角色回包里的出厂默认值与**契约性边界**（后端下发，前端不写第二份）。
+ *
+ * 这四个布尔位就是报告里「不能承诺什么」的用户可见版本：
+ * - `readonlyBlocksRefresh`：只读设备阻断全部 RT 请求；
+ * - `readonlyBlocksCredentialWrites`：只读设备同时禁止切号/交接等凭据写回；
+ * - `unknownOwnerBlocksRefresh`：所有权未知时 fail closed（迁移期零 RT 的依据）；
+ * - `manualBypass`：手动续期**不能**绕过闸门（固定 false）。
+ */
+export interface RenewalRoleDefaults {
+  role: RenewalRole;
+  readonlyBlocksRefresh: boolean;
+  readonlyBlocksCredentialWrites: boolean;
+  unknownOwnerBlocksRefresh: boolean;
+  manualBypass: boolean;
+}
+
+/**
+ * `renewal-role.json` 的读取结果（core 的 `load_renewal_role_with_defaults`）。
+ *
+ * - 文件缺失 => `primary`（兼容既有单机安装；安全性由账号 owner 默认 `unknown` 兜住）；
+ * - `roleSource === "invalid-defaulted"` 表示磁盘上的值非法、已按 `primary` 读取，
+ *   界面必须显式提示「配置文件被改坏、已按默认值处理」；
+ * - `updatedAt` 为 epoch 毫秒。
+ */
+export interface RenewalPolicy {
+  schemaVersion: number;
+  role: RenewalRole;
+  updatedAt: number;
+  /** 角色来源（受控枚举，后端未来可能扩展；前端只在已知值上给提示）。 */
+  roleSource?: string;
+  defaults: RenewalRoleDefaults;
+}
+
+/** 每账号所有权状态（契约第 1.2 节；`revoked` 是粘性状态）。 */
+export type RenewalOwner =
+  | "shift"
+  | "official_client"
+  | "handoff_pending"
+  | "unknown"
+  | "response_unknown"
+  | "revoked";
+
+/** `renewal_ownership_snapshot()` 里的单个账号条目。 */
+export interface RenewalAccountOwnership {
+  accountId: string;
+  owner: RenewalOwner;
+  /** 凭据代次：从 1 起单调递增；`0` = 尚未确认的迁移账号。 */
+  generation: number;
+  /** 后端闸门结论：true = 下一次 RT 请求会被放行。前端只读它，不自行推导。 */
+  allowed: boolean;
+  /**
+   * 受控**原因机器码**（如 `owner_unknown` / `readonly_device`，空 = 放行）。
+   *
+   * 前端把它映射成短标题、未知码原样显示；可读恢复步骤由 `recovery` 下发
+   * （与 core 的 `gate_block_user_message` 同源），这里不猜文案。
+   */
+  reason: string | null;
+  /** 受控恢复步骤；可为空。需要 OAuth 重登时由后端给出。 */
+  recovery: string | null;
+  updatedAt: number | null;
+  updatedBy: string | null;
+  /** RT 指纹短前缀（8 位，仅诊断；永不输出完整指纹/令牌）。 */
+  rtJtiPrefix: string | null;
+}
+
+/** 设备角色 + 全部账号所有权的一次快照（core 的 `renewal_ownership_snapshot`）。 */
+export interface RenewalOwnershipSnapshot {
+  role: RenewalRole;
+  /** 角色来源，与 `RenewalPolicy.roleSource` 同口径（`file` / `missing-defaulted` / `invalid-defaulted`）。 */
+  roleSource?: string;
+  accounts: RenewalAccountOwnership[];
+  /** 残留 inflight 数：>0 说明上次刷新在「请求已发出、结果未知」时中断。 */
+  inflightCount: number;
+  defaults: RenewalRoleDefaults;
+}
+
+/**
+ * 安全交接（`claim_renewal_handoff`）的回包：成功时是该账号的新所有权条目 + `defaults`。
+ *
+ * 前端不依赖回包细节展示结论，成功后统一重读 `get_renewal_ownership()`（以后端为准）；
+ * 失败时宿主把后端的中文恢复步骤作为错误文案抛出（只读设备 / 官方客户端仍在运行 /
+ * 信封无法验证 => 提示 OAuth 重新授权）。
+ */
+export interface RenewalHandoffResult extends RenewalAccountOwnership {
+  defaults?: RenewalRoleDefaults;
+}
+
+/** 账号 id → 所有权条目；账号不在表内时视为 `unknown`（后端也会这样返回）。 */
+export type RenewalOwnershipMap = ReadonlyMap<string, RenewalAccountOwnership>;

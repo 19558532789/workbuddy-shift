@@ -23,6 +23,8 @@ import { accountVariant } from "@/lib/variant";
 import type { AccountMeta, CheckinConfig } from "@/lib/types";
 
 import type { AccountsPageController } from "../hooks/use-accounts-page";
+import type { RenewalOwnershipController } from "../hooks/use-renewal-ownership";
+import { refreshAllowed } from "../renewal-ownership";
 
 /**
  * 账号页的全部弹窗组合：新增/导入导出、切号（WorkBuddy / CodeBuddy IDE / VS Code / JetBrains）、
@@ -34,9 +36,12 @@ import type { AccountsPageController } from "../hooks/use-accounts-page";
 export function AccountDialogs({
   page,
   keepaliveConfig,
+  renewal,
 }: {
   page: AccountsPageController;
   keepaliveConfig: CheckinConfig | null;
+  /** 续期所有权快照：「账号信息」弹窗的「立即续期」快捷动作同一道闸门。 */
+  renewal: RenewalOwnershipController;
 }) {
   /**
    * 「账号信息」的目标账号：**每次渲染都从账号库里取最新那条**。
@@ -129,7 +134,13 @@ export function AccountDialogs({
           infoAccount && page.autoTravelEnabled ? page.travelMap[infoAccount.id] : undefined
         }
         // 快捷动作全部复用账号页 handler：结果提示与 `kept_plaintext` 分支不由弹窗另写一份。
-        onRefreshToken={page.onRefresh}
+        // 续期动作与卡片同一道闸门：后端 allowed=false 或本机只读时不传 handler
+        // （按钮置灰），原因见卡片上方的续期状态行。
+        onRefreshToken={
+          infoAccount && refreshAllowed(renewal.role, renewal.map.get(infoAccount.id))
+            ? page.onRefresh
+            : undefined
+        }
         onRefreshCredits={page.onRefreshAccountCredits}
         onRelogin={(account) => {
           // 「重新登录」会打开扫码弹窗：先关掉信息弹窗，避免两个弹窗叠在一起。

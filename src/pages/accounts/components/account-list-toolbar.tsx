@@ -38,6 +38,13 @@ interface Props {
   keepaliveBusy: boolean;
   keepaliveDisabled: boolean;
   /**
+   * 「续期」被续期闸门阻止时的原因（本机只读 / 本档位全部账号被阻止）。
+   *
+   * 由账号页按后端所有权快照算出来（`variantRenewalGate`）；缺省时沿用旧的
+   * 「当前档位没有可续期账号」文案，老调用方与单测行为不变。
+   */
+  keepaliveBlockedReason?: string | null;
+  /**
    * 本轮会续期的账号数（Q19）：按钮文案直接写出范围，「续期」与「只续这一档」不靠 tooltip 猜。
    */
   keepaliveCount: number;
@@ -124,6 +131,7 @@ export function AccountListToolbar({
   onRefresh,
   keepaliveBusy,
   keepaliveDisabled,
+  keepaliveBlockedReason = null,
   keepaliveCount,
   keepaliveExcludedCount = 0,
   onKeepaliveNow,
@@ -381,7 +389,11 @@ export function AccountListToolbar({
                     className="h-9 gap-1.5 rounded-lg px-2"
                     disabled={keepaliveButton.disabled}
                     onClick={onKeepaliveClick}
-                    aria-label={keepaliveButton.ariaLabel}
+                    aria-label={
+                      keepaliveBlockedReason
+                        ? `${keepaliveButton.ariaLabel}（${keepaliveBlockedReason}）`
+                        : keepaliveButton.ariaLabel
+                    }
                     aria-busy={keepaliveButton.phase === "running" || undefined}
                   >
                     {keepaliveButton.phase === "running" ? (
@@ -417,7 +429,7 @@ export function AccountListToolbar({
                 : keepaliveCoolingDown
                   ? `刚点过一次，${cooldownSeconds} 秒后可再次点击（后台轮次可能正在跑）`
                   : keepaliveDisabled
-                    ? "当前档位没有可续期账号"
+                    ? (keepaliveBlockedReason ?? "当前档位没有可续期账号")
                     : "立即续期本档位账号的登录凭据（后台会自动做，通常不用手动点）"}
             </TooltipContent>
           </Tooltip>

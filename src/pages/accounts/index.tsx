@@ -19,9 +19,12 @@ import { DailyActivityPanel } from "./components/daily-activity-panel";
 import { KeepaliveNowConfirm } from "./components/keepalive-now-confirm";
 import { KeepaliveNowPanel } from "./components/keepalive-now-panel";
 import { NoWorkbuddyVariant } from "./components/no-workbuddy-variant";
+import { RenewalStatusBanner } from "./components/renewal-status-banner";
 import { dailyActivityVisible } from "./daily-activity";
 import { useAccountsPage } from "./hooks/use-accounts-page";
 import { useKeepaliveNow } from "./hooks/use-keepalive-now";
+import { useRenewalOwnership } from "./hooks/use-renewal-ownership";
+import { variantRenewalGate } from "./renewal-ownership";
 import { useDailyActivity } from "./signals/use-daily-activity";
 
 /**
@@ -185,6 +188,27 @@ export default function AccountsPage() {
     page.refreshingCredits || page.checkinAllRunning,
     page.effectiveVariant,
   );
+  /**
+   * 续期所有权快照（只读）：设备角色 + 每账号 owner/allowed。
+   *
+   * 本页所有「立即续期 / 续期当前档位」按钮的禁用与原因**只**从这里取
+   * （后端 `allowed` + 设备角色），不根据账号字段或本机进程猜。快照读取失败时
+   * `variantRenewalGate` 会 fail closed 禁用工具栏入口，状态条给出重试。
+   */
+  const renewal = useRenewalOwnership();
+  const renewalGate = useMemo(
+    () =>
+      // 演示 / 截图模式没有后端，也没有真实续期可拦截：沿用工具栏既有行为，不因
+      // 「读不到所有权快照」把按钮置灰（真实环境仍然 fail closed）。
+      page.demoMode
+        ? { disabled: false, reason: null, blockedCount: 0, total: 0 }
+        : variantRenewalGate(
+            renewal.role,
+            renewal.snapshot,
+            page.visibleAccounts.map((account) => account.id),
+          ),
+    [page.demoMode, renewal.role, renewal.snapshot, page.visibleAccounts],
+  );
   const reconcileAccounts = useAccountsStore((state) => state.reconcileAccounts);
   // 桌面与 WebUI 都重读账号元数据，使已打开的页面跟进后台续期结果。
   // 60s 轮询在账号多/磁盘忙时可能超过一个间隔；上一轮没结束就跳过本轮，避免请求叠加。
@@ -293,6 +317,9 @@ export default function AccountsPage() {
         onEncryptedImported={() => void page.fetchAll()}
       />
 
+      {/* T08/T09/T10：顶部续期状态条（只读 / 迁移期 / 官方客户端持有 / 结果未知 / 已吊销）。 */}
+      <RenewalStatusBanner controller={renewal} />
+
       {/*
         两个 WorkBuddy 档位都没在设置里启用时，页面没有可展示的账号维度：
         给空态 + 设置入口，而不是留下一个永远为空的列表。
@@ -336,7 +363,10 @@ export default function AccountsPage() {
               refreshDisabled={page.visibleAccounts.length === 0}
               refreshLabel={page.refreshCreditsLabel}
               keepaliveBusy={keepaliveNow.state.running}
-              keepaliveDisabled={page.visibleAccounts.length === 0}
+              keepaliveDisabled={page.visibleAccounts.length === 0 || renewalGate.disabled}
+              keepaliveBlockedReason={
+                page.visibleAccounts.length === 0 ? null : renewalGate.reason
+              }
               keepaliveCount={page.visibleAccounts.length}
               keepaliveExcludedCount={keepaliveExcludedCount}
               onKeepaliveNow={keepaliveNow.request}
@@ -376,13 +406,14 @@ export default function AccountsPage() {
             <AccountsGrid
               page={page}
               keepaliveConfig={keepalive.config}
+              renewal={renewal}
               highlightAccountId={highlightAccountId}
             />
           </section>
         </>
       )}
 
-      <AccountDialogs page={page} keepaliveConfig={keepalive.config} />
+      <AccountDialogs page={page} keepaliveConfig={keepalive.config} renewal={renewal} />
     </div>
   );
 }

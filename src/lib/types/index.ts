@@ -22,4 +22,6 @@ export * from "./client-paths";
 export * from "./diagnostics";
 export * from "./credential";
 export * from "./failure";
+export * from "./shift-error";
 export * from "./legacy-import";
+export * from "./renewal";

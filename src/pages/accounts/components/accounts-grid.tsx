@@ -12,7 +12,10 @@ import { variantAppName, variantDownloadDomain } from "@/lib/variant";
 import { cn } from "@/lib/utils";
 
 import type { AccountsPageController } from "../hooks/use-accounts-page";
+import type { RenewalOwnershipController } from "../hooks/use-renewal-ownership";
+import { refreshAllowed } from "../renewal-ownership";
 import { CreditFailureNotice } from "./credit-failure-notice";
+import { RenewalOwnerStrip } from "./renewal-owner-strip";
 
 function isWorkbuddyCurrent(account: AccountMeta, current: AppStatus["current"] | undefined): boolean {
   if (!current) return false;
@@ -89,10 +92,13 @@ function useProgressiveAccounts(
 export function AccountsGrid({
   page,
   keepaliveConfig,
+  renewal,
   highlightAccountId = null,
 }: {
   page: AccountsPageController;
   keepaliveConfig: CheckinConfig | null;
+  /** 后端所有权快照控制器：账号卡的续期状态徽标与「立即续期」禁用都来自它。 */
+  renewal: RenewalOwnershipController;
   /**
    * 需要临时高亮的账号 id（Q29：从「账号总览」点行跳过来时的定位提示）。
    *
@@ -189,22 +195,36 @@ export function AccountsGrid({
       <div className={cn("grid min-w-0 gap-5", compact ? "grid-cols-[repeat(auto-fit,minmax(min(100%,300px),1fr))]" : "grid-cols-[repeat(auto-fit,minmax(min(100%,340px),1fr))]")}>
       {/* 不要给这个网格加 items-start：它会覆盖 Grid 默认的 stretch，让同排卡片因内容长度不同而
           高低参差。卡片内部 article 是 flex-col、内容区是 flex-1，会自动吸收差额、footer 自动贴底对齐。 */}
-      {renderedAccounts.map((account) => (
+      {renderedAccounts.map((account) => {
+        /* 该账号的续期闸门结论：**只**看后端 allowed + 设备角色（见 refreshAllowed）。
+           为 false 时把 onRefresh 摘掉，卡片菜单里的「立即续期」随之禁用；
+           原因与恢复动作由卡片上方的 RenewalOwnerStrip 说明（都来自后端 owner 状态）。 */
+        const renewalEntry = renewal.map.get(account.id);
+        const canRefresh = refreshAllowed(renewal.role, renewalEntry);
+        return (
         /* 锚点容器（Q29）：账号总览页点一行会跳到 `/?focus=<id>`，账号页按这个 id 滚动定位。
            包一层 div 而不是给 AccountCard 加 prop：卡片结构不动，`[&>article]:flex-1` 保证
            article 仍撑满整格（同排卡片高度一致，与改造前一致）。 */
         <div
           key={account.id}
           id={`account-${account.id}`}
-          style={{ contentVisibility: "auto", containIntrinsicSize: "auto 340px" }}
+          style={{ contentVisibility: "auto", containIntrinsicSize: "auto 372px" }}
           className={cn(
-            "flex min-w-0 scroll-mt-8 [&>article]:flex-1",
+            "flex min-w-0 flex-col scroll-mt-8 [&>article]:flex-1",
             // 定位高亮（Q29）：只在 `?focus=` 落地后的 2 秒内出现，`ring-offset-*` 让强调环
             // 与卡片自己的描边分开，不改变卡片本身的任何状态色。
             highlightAccountId === account.id &&
               "rounded-[14px] ring-2 ring-primary ring-offset-2 ring-offset-background",
           )}
         >
+        <RenewalOwnerStrip
+          account={account}
+          role={renewal.role}
+          entry={renewalEntry}
+          claiming={renewal.claimingId === account.id}
+          onClaim={renewal.claim}
+          onRelogin={page.setReloginTarget}
+        />
         <AccountCard
           account={account}
           compact={compact}
@@ -213,7 +233,7 @@ export function AccountsGrid({
           onShowInfo={page.setInfoTarget}
           onShowMark={page.setMarkTarget}
           onCheckin={checkinAvailable ? page.onCheckin : undefined}
-          onRefresh={page.onRefresh}
+          onRefresh={canRefresh ? page.onRefresh : undefined}
           onRelogin={page.setReloginTarget}
           todayCheckedIn={checkinMap[account.id]}
           autoCheckinAllowed={checkinAvailable && autoCheckinSettled ? !excludedCheckinIds.has(account.id) : undefined}
@@ -264,7 +284,8 @@ export function AccountsGrid({
           }
         />
         </div>
-      ))}
+        );
+      })}
       </div>
       {hasMore ? (
         <div ref={sentinelRef} aria-hidden="true" className="h-px w-full" data-accounts-sentinel />

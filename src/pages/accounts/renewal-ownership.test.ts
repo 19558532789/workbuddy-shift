@@ -1,0 +1,223 @@
+import { describe, expect, it } from "vitest";
+
+import type {
+  RenewalAccountOwnership,
+  RenewalOwner,
+  RenewalOwnershipSnapshot,
+  RenewalRole,
+} from "@/lib/types";
+
+import {
+  cardRenewalBadge,
+  GATE_REASON_LABELS,
+  gateReasonLabel,
+  needsOAuthRelogin,
+  ownerLabel,
+  ownerTone,
+  ownershipMap,
+  refreshAllowed,
+  refreshBlockedReason,
+  renewalBannerModel,
+  variantRenewalGate,
+} from "./renewal-ownership";
+
+const DEFAULTS: RenewalOwnershipSnapshot["defaults"] = {
+  role: "primary",
+  readonlyBlocksRefresh: true,
+  readonlyBlocksCredentialWrites: true,
+  unknownOwnerBlocksRefresh: true,
+  manualBypass: false,
+};
+
+function entry(
+  id: string,
+  owner: RenewalOwner,
+  allowed: boolean,
+  extra: Partial<RenewalAccountOwnership> = {},
+): RenewalAccountOwnership {
+  return {
+    accountId: id,
+    owner,
+    generation: 1,
+    allowed,
+    reason: allowed ? null : "owner_unknown",
+    recovery: allowed ? null : "请对账号完成一次 OAuth 重新登录。",
+    updatedAt: null,
+    updatedBy: null,
+    rtJtiPrefix: null,
+    ...extra,
+  };
+}
+
+function snapshot(
+  accounts: RenewalAccountOwnership[],
+  role: RenewalRole = "primary",
+  inflightCount = 0,
+): RenewalOwnershipSnapshot {
+  return { role, roleSource: "file", accounts, inflightCount, defaults: { ...DEFAULTS, role } };
+}
+
+describe("续期所有权：按钮可用性只看后端 allowed", () => {
+  it("只有 primary + allowed=true 才允许单账号续期", () => {
+    expect(refreshAllowed("primary", entry("a", "shift", true))).toBe(true);
+    expect(refreshAllowed("primary", entry("a", "shift", false))).toBe(false);
+    expect(refreshAllowed("primary", undefined)).toBe(false);
+    // 只读设备即使后端条目 allowed=true 也必须禁止。
+    expect(refreshAllowed("readonly", entry("a", "shift", true))).toBe(false);
+    expect(refreshAllowed(null, entry("a", "shift", true))).toBe(false);
+  });
+
+  it("禁用原因：只读 / 快照缺失 / 后端原因码三种文案互不混淆", () => {
+    expect(refreshBlockedReason("readonly", entry("a", "shift", true))).toContain("只读副机");
+    expect(refreshBlockedReason("primary", undefined)).toContain("所有权状态");
+    expect(refreshBlockedReason("primary", entry("a", "unknown", false))).toContain("所有权未确认");
+    expect(refreshBlockedReason("primary", entry("a", "shift", true))).toBeNull();
+  });
+
+  it("闸门原因机器码映射：已知码给中文，未知码原样显示（不静默）", () => {
+    expect(gateReasonLabel("readonly_device")).toBe(GATE_REASON_LABELS.readonly_device);
+    expect(gateReasonLabel("brand_new_code")).toBe("brand_new_code");
+    expect(gateReasonLabel(null)).toBeNull();
+  });
+
+  it("ownershipMap 以 accountId 对齐；快照外的账号按未知处理", () => {
+    const map = ownershipMap(snapshot([entry("a", "shift", true)]));
+    expect(map.get("a")?.owner).toBe("shift");
+    expect(map.get("b")).toBeUndefined();
+    expect(refreshAllowed("primary", map.get("b"))).toBe(false);
+  });
+});
+
+describe("续期所有权：账号卡徽标与恢复动作", () => {
+  it("主机 + shift + 放行不挂徽标（避免整页噪音）", () => {
+    expect(cardRenewalBadge("primary", entry("a", "shift", true))).toBeNull();
+  });
+
+  it("快照未加载（role=null）不在每张卡重复报错：顶部状态条统一说明", () => {
+    expect(cardRenewalBadge(null, undefined)).toBeNull();
+    expect(cardRenewalBadge(null, entry("a", "shift", true))).toBeNull();
+  });
+
+  it("只读设备每张卡都说明本机不会续期，且不给恢复动作", () => {
+    const badge = cardRenewalBadge("readonly", entry("a", "shift", true));
+    expect(badge?.label).toContain("只读");
+    expect(badge?.action).toBeNull();
+  });
+
+  it("官方客户端持有 / 交接中 / 未知 → 主机上提供安全交接动作", () => {
+    for (const owner of ["official_client", "handoff_pending", "unknown"] as const) {
+      const badge = cardRenewalBadge("primary", entry("a", owner, false));
+      expect(badge?.action, owner).toBe("claim");
+      expect(badge?.recovery).toBeTruthy();
+    }
+  });
+
+  it("已吊销 / 结果未知 → 必须 OAuth 重新登录（revoked 粘性）", () => {
+    for (const owner of ["revoked", "response_unknown"] as const) {
+      expect(needsOAuthRelogin(owner)).toBe(true);
+      const badge = cardRenewalBadge("primary", entry("a", owner, false));
+      expect(badge?.action).toBe("relogin");
+      expect(badge?.tone).toBe("danger");
+    }
+    expect(needsOAuthRelogin("shift")).toBe(false);
+  });
+
+  it("owner 文案与语气覆盖全部六个状态", () => {
+    const owners: RenewalOwner[] = [
+      "shift",
+      "official_client",
+      "handoff_pending",
+      "unknown",
+      "response_unknown",
+      "revoked",
+    ];
+    for (const owner of owners) {
+      expect(ownerLabel(owner)).toBeTruthy();
+      expect(ownerTone(owner)).toBeTruthy();
+    }
+  });
+});
+
+describe("续期所有权：账号页顶部状态条", () => {
+  it("快照未加载时返回 null（调用方显示加载态）", () => {
+    expect(renewalBannerModel(null)).toBeNull();
+  });
+
+  it("只读副机：标题写明零请求，条目含全部账号数", () => {
+    const model = renewalBannerModel(
+      snapshot([entry("a", "shift", false), entry("b", "unknown", false)], "readonly"),
+    );
+    expect(model?.title).toContain("只读副机");
+    expect(model?.title).toContain("不会发出任何续期请求");
+    expect(model?.items.some((item) => item.label.includes("本机只读"))).toBe(true);
+    expect(model?.items.find((item) => item.label.includes("所有权待确认"))?.count).toBe(1);
+  });
+
+  it("主机全放行：成功态，不出现迁移期警告", () => {
+    const model = renewalBannerModel(snapshot([entry("a", "shift", true), entry("b", "shift", true)]));
+    expect(model?.tone).toBe("success");
+    expect(model?.title).toContain("续期主机已就绪");
+    expect(model?.items).toEqual([]);
+  });
+
+  it("迁移期有 blocked 账号：warning 且标题写明数量，不把 revoked 混成迁移", () => {
+    const model = renewalBannerModel(
+      snapshot([entry("a", "unknown", false), entry("b", "shift", true)]),
+    );
+    expect(model?.tone).toBe("warning");
+    expect(model?.title).toContain("1 个账号");
+    expect(model?.items.find((item) => item.label.includes("所有权待确认"))?.count).toBe(1);
+  });
+
+  it("revoked / response_unknown / inflight 存在时升级为 danger", () => {
+    const model = renewalBannerModel(
+      snapshot([entry("a", "revoked", false), entry("b", "shift", true)]),
+    );
+    expect(model?.tone).toBe("danger");
+    expect(model?.items.find((item) => item.label.includes("已被吊销"))?.count).toBe(1);
+
+    const inflight = renewalBannerModel(snapshot([], "primary", 2));
+    expect(inflight?.tone).toBe("danger");
+    expect(inflight?.items[0].count).toBe(2);
+  });
+});
+
+describe("续期所有权：工具栏「续期当前档位」门控", () => {
+  const ids = ["a", "b"];
+
+  it("只读设备直接禁用并说明", () => {
+    const gate = variantRenewalGate("readonly", snapshot([], "readonly"), ids);
+    expect(gate.disabled).toBe(true);
+    expect(gate.reason).toContain("只读副机");
+  });
+
+  it("快照未加载时 fail closed（禁用）", () => {
+    expect(variantRenewalGate("primary", null, ids).disabled).toBe(true);
+  });
+
+  it("部分账号被阻止时仍可点（允许的会放行，阻止的由结果面板逐账号标注）", () => {
+    const gate = variantRenewalGate(
+      "primary",
+      snapshot([entry("a", "shift", true), entry("b", "revoked", false)]),
+      ids,
+    );
+    expect(gate.disabled).toBe(false);
+    expect(gate.blockedCount).toBe(1);
+    expect(gate.total).toBe(2);
+  });
+
+  it("本档位全部被阻止时禁用并给出数量", () => {
+    const gate = variantRenewalGate(
+      "primary",
+      snapshot([entry("a", "unknown", false), entry("b", "unknown", false)]),
+      ids,
+    );
+    expect(gate.disabled).toBe(true);
+    expect(gate.reason).toContain("2 个账号");
+  });
+
+  it("没有可见账号时不禁用（沿用「无账号」的既有禁用逻辑）", () => {
+    const gate = variantRenewalGate("primary", snapshot([]), []);
+    expect(gate.disabled).toBe(false);
+  });
+});
