@@ -14,6 +14,9 @@ use wb_shift_core::modules::{session, switch};
 /// `archiveClaimed` 是**可选**的（issue #61 方案 2）：缺省 / `null` / `false` 都保持原语义
 /// ——只认领、不补齐归档。前端只有在确认页勾选了那一个选项时才传 `true`。
 ///
+/// `confirmLargeSessions` 是大文件预检确认（ISS-04）：缺省 `false`；core 包装器透传见
+/// 第三步 B，当前命令先收下参数、core 槽位待接。
+///
 /// async + spawn_blocking：切换中关闭/启动 WorkBuddy 会阻塞数十秒，
 /// 若在同步 command（主线程）执行会卡死整个 UI（loading 遮罩无法渲染）。
 #[tauri::command(rename_all = "camelCase")]
@@ -25,6 +28,7 @@ pub async fn switch_account(
     copy_session_ids: Option<Vec<String>>,
     sync_selections: Option<Value>,
     archive_claimed: Option<bool>,
+    confirm_large_sessions: Option<bool>,
 ) -> Result<Value, String> {
     if account_id.trim().is_empty() {
         return Err("缺少 accountId".to_string());
@@ -32,36 +36,74 @@ pub async fn switch_account(
     let restart = restart.unwrap_or(true);
     let share_sessions = share_sessions.unwrap_or(false);
     let copy_ids = copy_session_ids.unwrap_or_default();
+    let raw_sync = sync_selections.clone();
     // 入参形状由 core 校验（缺 groupId / previewToken / mode 一律拒绝）；这里只做透传，
     // 不在命令层做业务判定。
     let sync_selections = session::parse_sync_selections(sync_selections.as_ref())?;
     // 缺省即关闭：本次只有一个布尔，宿主不替用户做决定（偏好只影响前端预勾选）。
     let archive_claimed = archive_claimed.unwrap_or(false);
+    // ISS-04 第三步 B：待 core `switch_account` 包装器透传到复制 / 同步路径；先收下、core 槽位待接。
+    let _confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
     // 切换流程会 move 走 app（进度回调），复位要用的句柄先留一份。
     #[cfg(desktop)]
     let rearm_app = app.clone();
     let progress: switch::ProgressFn = Box::new(move |message| {
         let _ = app.emit("switch-progress", json!({ "message": message }));
     });
+    let account_id_closure = account_id.clone();
+    let copy_ids_closure = copy_ids.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         switch::switch_account(
             Some(&progress),
-            &account_id,
+            &account_id_closure,
             restart,
             share_sessions,
-            &copy_ids,
+            &copy_ids_closure,
             &sync_selections,
             Some(archive_claimed),
         )
     })
     .await
-    .map_err(|e| e.to_string())?;
-    // 切换会关掉再重启 WorkBuddy，悬浮栏依赖的采集连接随之中断。成功之后复位一次：
-    // 用户开着悬浮窗就让它重新接上，关着就什么都不做（见 `companion::rearm`）。
-    #[cfg(desktop)]
-    {
-        let _ =
-            tauri::async_runtime::spawn_blocking(move || crate::companion::rearm(&rearm_app)).await;
+    .map_err(|e| e.to_string());
+
+    match result {
+        Ok(Ok(value)) => {
+            // 切换会关掉再重启 WorkBuddy，悬浮栏依赖的采集连接随之中断。成功之后复位一次：
+            // 用户开着悬浮窗就让它重新接上，关着就什么都不做（见 `companion::rearm`）。
+            #[cfg(desktop)]
+            {
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    crate::companion::rearm(&rearm_app)
+                })
+                .await;
+            }
+            Ok(value)
+        }
+        Ok(Err(error)) => {
+            // ISS-03：self_guard / CLI 身份核实拒绝 → 写待执行请求并交棒新实例续跑；
+            // 交棒失败会回滚请求文件，这里把**原拒绝文案**退回前端（不改文案语义）。
+            #[cfg(desktop)]
+            {
+                if is_self_guard_refusal(&error) {
+                    let _ = crate::pending_switch::persist_and_restart(
+                        &rearm_app,
+                        &account_id,
+                        restart,
+                        &copy_ids,
+                        &raw_sync.unwrap_or(Value::Null),
+                        archive_claimed,
+                    );
+                }
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
     }
-    result
+}
+
+/// 是否为需要自动脱离重启的拒绝：self_guard 三类文案，或 CLI 身份核实无法读取的拒绝。
+///
+/// 判据是稳定文案前缀 / code 前缀；core 拒绝点不动，宿主只在这一层接住。
+fn is_self_guard_refusal(error: &str) -> bool {
+    error.starts_with("已取消切换：") || error.contains("[SHIFT-CLI-PROCESS-UNKNOWN]")
 }

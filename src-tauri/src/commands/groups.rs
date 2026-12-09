@@ -105,10 +105,13 @@ pub async fn sync_session_group_pair(
     preview_token: String,
     mode: String,
     restart: Option<bool>,
+    confirm_large_sessions: Option<bool>,
 ) -> Result<Value, String> {
     let client = session_groups::SessionClient::parse(&client)?;
     let scope = session_groups::parse_variant_scope(variant_scope.as_deref())?;
     let restart = restart.unwrap_or(false);
+    // ISS-04 第三步 B：待 core `sync_pair` 包装器透传到 `plan_sync_selection`；先收下、槽位待接。
+    let _confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         session_groups::sync_pair(
             client,
@@ -157,10 +160,13 @@ pub async fn sync_session_group_safe_batch(
     variant_scope: Option<String>,
     group_id: String,
     restart: Option<bool>,
+    confirm_large_sessions: Option<bool>,
 ) -> Result<Value, String> {
     let client = session_groups::SessionClient::parse(&client)?;
     let scope = session_groups::parse_variant_scope(variant_scope.as_deref())?;
     let restart = restart.unwrap_or(false);
+    // ISS-04 第三步 B：待 core `sync_safe_batch` 包装器透传；先收下、槽位待接。
+    let _confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         session_groups::sync_safe_batch(client, scope, &group_id, restart)
     })
@@ -179,10 +185,13 @@ pub async fn sync_all_session_groups_safe(
     variant_scope: Option<String>,
     group_ids: Vec<String>,
     restart: Option<bool>,
+    confirm_large_sessions: Option<bool>,
 ) -> Result<Value, String> {
     let client = session_groups::SessionClient::parse(&client)?;
     let scope = session_groups::parse_variant_scope(variant_scope.as_deref())?;
     let restart = restart.unwrap_or(false);
+    // ISS-04 第三步 B：待 core `sync_all_safe` 包装器透传；先收下、槽位待接。
+    let _confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         session_groups::sync_all_safe(client, scope, &group_ids, restart)
     })

@@ -35,6 +35,13 @@ pub(crate) struct SwitchRequest {
     ///
     /// 与 Tauri command 的 `archiveClaimed` 同名同义（`check-api-contract` 逐字校验）。
     pub(crate) archive_claimed: Option<bool>,
+    /// 大文件预检确认（ISS-04）：≥1GB 未确认时后端回 `needsConfirm`，用户在确认框勾选后
+    /// 随重试请求传 `true`。缺省 `false` = 保持旧行为（未确认的大项照旧拒绝）。
+    ///
+    /// 与 Tauri command 的 `confirmLargeSessions` 同名同义；core 包装器透传见
+    /// ISS-04 第三步 B（当前宿主先收下参数，core 侧槽位待接）。
+    #[serde(default)]
+    pub(crate) confirm_large_sessions: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,6 +68,8 @@ impl Default for SwitchRequest {
             sync_selections: None,
             // 缺省即关闭：不替用户归档，也不会因此改动目标账号的会话状态。
             archive_claimed: None,
+            // 缺省不确认：大文件必须先在确认框勾选继续，不能作为默认行为。
+            confirm_large_sessions: false,
         }
     }
 }
@@ -241,6 +250,9 @@ pub(crate) struct CopySessionsRequest {
     ///
     /// 缺省为空 = 全部按复制处理（与改造前逐字一致）。
     pub(crate) migrate_session_ids: Vec<String>,
+    /// 大文件预检确认（ISS-04）：语义见 [`SwitchRequest::confirm_large_sessions`]。
+    #[serde(default)]
+    pub(crate) confirm_large_sessions: bool,
 }
 
 /// `POST /api/sessions/copy-cross`。
@@ -260,6 +272,9 @@ pub(crate) struct CopySessionsCrossRequest {
     ///
     /// 缺省为空 = 全部按复制处理（与改造前逐字一致）。
     pub(crate) migrate_session_ids: Vec<String>,
+    /// 大文件预检确认（ISS-04）：语义见 [`SwitchRequest::confirm_large_sessions`]。
+    #[serde(default)]
+    pub(crate) confirm_large_sessions: bool,
 }
 
 /// `POST /api/sessions/copy-preview`。
@@ -297,6 +312,9 @@ pub(crate) struct SessionSyncCrossRequest {
     pub(crate) target_account_id: String,
     /// 形状由 `session::parse_sync_selections` 校验（与桌面端同一份实现）。
     pub(crate) sync_selections: Option<Value>,
+    /// 大文件预检确认（ISS-04）：语义见 [`SwitchRequest::confirm_large_sessions`]。
+    #[serde(default)]
+    pub(crate) confirm_large_sessions: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -356,6 +374,9 @@ pub(crate) struct SessionGroupSyncSafeRequest {
     pub(crate) variant_scope: Option<String>,
     pub(crate) group_id: String,
     pub(crate) restart: bool,
+    /// 大文件预检确认（ISS-04）：语义见 [`SwitchRequest::confirm_large_sessions`]。
+    #[serde(default)]
+    pub(crate) confirm_large_sessions: bool,
 }
 
 /// `POST /api/session-groups/sync-safe-all`。
@@ -370,6 +391,9 @@ pub(crate) struct SessionGroupSyncAllSafeRequest {
     pub(crate) variant_scope: Option<String>,
     pub(crate) group_ids: Vec<String>,
     pub(crate) restart: bool,
+    /// 大文件预检确认（ISS-04）：语义见 [`SwitchRequest::confirm_large_sessions`]。
+    #[serde(default)]
+    pub(crate) confirm_large_sessions: bool,
 }
 
 /// `POST /api/session-groups/preview`。
@@ -398,6 +422,9 @@ pub(crate) struct SessionGroupPairSyncRequest {
     pub(crate) preview_token: String,
     pub(crate) mode: String,
     pub(crate) restart: bool,
+    /// 大文件预检确认（ISS-04）：语义见 [`SwitchRequest::confirm_large_sessions`]。
+    #[serde(default)]
+    pub(crate) confirm_large_sessions: bool,
 }
 
 /// `POST /api/session-groups/unify`。
@@ -753,4 +780,74 @@ pub(crate) struct SaveClientPathRequest {
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct ResetClientPathRequest {
     pub(crate) slot: String,
+}
+
+// ---------------------------------------------------------------------------
+// 续期主机 / 只读副机与凭据所有权（T08/T09/T10，CONTRACT-V2-FROZEN 第 4 节）
+// ---------------------------------------------------------------------------
+
+/// `POST /api/renewal-policy`（= Tauri `save_renewal_policy`）。
+///
+/// **只有** `role` 一个白名单键：契约 1.1 规定保存只接受 role，其它键一律不进边界。
+/// 与命令参数逐字一致（`scripts/check-api-contract.mjs` 会比对）。非法值由 core 拒绝。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SaveRenewalPolicyRequest {
+    pub(crate) role: String,
+}
+
+/// `POST /api/renewal-ownership/claim`（= Tauri `claim_renewal_handoff`）。
+///
+/// 只传账号 id：所有者/代次判定与可验证性检查全部在 core 内完成，宿主层不参与选择。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ClaimRenewalHandoffRequest {
+    pub(crate) account_id: String,
+}
+
+#[cfg(test)]
+mod confirm_large_sessions_tests {
+    use super::*;
+
+    fn deserialize<T: serde::de::DeserializeOwned>(json: &str) -> T {
+        serde_json::from_str(json).expect("DTO 反序列化失败")
+    }
+
+    /// 缺省 `confirmLargeSessions` 必须回落到 false（旧行为不变）。
+    #[test]
+    fn missing_field_defaults_to_false() {
+        let switch: SwitchRequest = deserialize("{}");
+        assert!(!switch.confirm_large_sessions);
+        let copy: CopySessionsRequest = deserialize("{}");
+        assert!(!copy.confirm_large_sessions);
+        let cross: CopySessionsCrossRequest = deserialize("{}");
+        assert!(!cross.confirm_large_sessions);
+        let sync: SessionSyncCrossRequest = deserialize("{}");
+        assert!(!sync.confirm_large_sessions);
+        let pair: SessionGroupPairSyncRequest = deserialize("{}");
+        assert!(!pair.confirm_large_sessions);
+        let safe: SessionGroupSyncSafeRequest = deserialize("{}");
+        assert!(!safe.confirm_large_sessions);
+        let all: SessionGroupSyncAllSafeRequest = deserialize("{}");
+        assert!(!all.confirm_large_sessions);
+    }
+
+    /// 显式 `confirmLargeSessions: true` 必须原样解析为 true。
+    #[test]
+    fn explicit_true_round_trips() {
+        let switch: SwitchRequest = deserialize(r#"{"confirmLargeSessions": true}"#);
+        assert!(switch.confirm_large_sessions);
+        let copy: CopySessionsRequest = deserialize(r#"{"confirmLargeSessions": true}"#);
+        assert!(copy.confirm_large_sessions);
+        let cross: CopySessionsCrossRequest = deserialize(r#"{"confirmLargeSessions": true}"#);
+        assert!(cross.confirm_large_sessions);
+        let sync: SessionSyncCrossRequest = deserialize(r#"{"confirmLargeSessions": true}"#);
+        assert!(sync.confirm_large_sessions);
+        let pair: SessionGroupPairSyncRequest = deserialize(r#"{"confirmLargeSessions": true}"#);
+        assert!(pair.confirm_large_sessions);
+        let safe: SessionGroupSyncSafeRequest = deserialize(r#"{"confirmLargeSessions": true}"#);
+        assert!(safe.confirm_large_sessions);
+        let all: SessionGroupSyncAllSafeRequest = deserialize(r#"{"confirmLargeSessions": true}"#);
+        assert!(all.confirm_large_sessions);
+    }
 }

@@ -3,6 +3,8 @@ import { Link2, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { DemoAction } from "@/components/demo-action";
+import { LargeSessionConfirmDialog } from "@/components/switch-account-dialog/large-session-confirm-dialog";
+import { needsConfirmOf } from "@/components/switch-account-dialog/large-session-confirm";
 import { SessionTreeList } from "@/components/session-tree";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -18,6 +20,7 @@ import {
 } from "@/lib/session-usage-copy";
 import type {
   AccountMeta,
+  NeedsConfirmItem,
   Session,
   SessionCopyPlan,
   SessionCopyPreview,
@@ -140,6 +143,13 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
    * `retry` 是「同一次复制 + dropDamagedLines」的闭包，取消时直接丢弃、不发任何请求。
    */
   const [dropConfirm, setDropConfirm] = useState<{ hint: DamagedLineHint; retry: () => void } | null>(null);
+  /**
+   * 大文件预检二次确认（ISS-04）：`null` = 没有待确认项。
+   *
+   * 回执有待确认项时拦下，`retry` 是「同一次复制 + confirmLargeSessions=true」的闭包；
+   * 取消时直接丢弃、不发第二次请求。
+   */
+  const [largeConfirm, setLargeConfirm] = useState<{ items: NeedsConfirmItem[]; retry: () => void } | null>(null);
   const requestId = useRef(0);
   /** 复制请求代号。关窗换代后，晚到的结果不得再关闭或改写当前这次弹窗。 */
   const copyRequestId = useRef(0);
@@ -428,7 +438,7 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
    */
   async function runWorkbuddyTargets(
     targetIds: string[],
-    opts: { ignoreAux?: boolean; dropDamagedLines?: boolean },
+    opts: { ignoreAux?: boolean; dropDamagedLines?: boolean; confirmLarge?: boolean },
   ) {
     if (!sourceAccount || targetIds.length === 0 || selected.size === 0 || busy) return;
     const copyId = ++copyRequestId.current;
@@ -452,7 +462,18 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
           copyMemory,
           opts.dropDamagedLines,
           [...migrateIds],
+          opts.confirmLarge,
         );
+        // 大文件预检待确认项：拦下并备好「带 confirm=true 重试」的闭包，等用户在确认框决定。
+        const largeItems = needsConfirmOf(report);
+        if (largeItems.length > 0) {
+          blockedByConfirm = true;
+          setLargeConfirm({
+            items: largeItems,
+            retry: () => void runWorkbuddyTargets([targetId], { ...opts, confirmLarge: true }),
+          });
+          continue;
+        }
         const outcome = classifyWorkbuddyReport(report);
         const { copied, alreadyLinked, migrated, recovered, errors } = outcome;
 
@@ -759,6 +780,16 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
       onConfirm={() => {
         const pending = dropConfirm;
         setDropConfirm(null);
+        pending?.retry();
+      }}
+    />
+    <LargeSessionConfirmDialog
+      items={largeConfirm?.items ?? null}
+      busy={busy}
+      onCancel={() => setLargeConfirm(null)}
+      onConfirm={() => {
+        const pending = largeConfirm;
+        setLargeConfirm(null);
         pending?.retry();
       }}
     />

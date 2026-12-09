@@ -64,6 +64,7 @@ export function copySessionsCross(
   copyMemory?: boolean,
   dropDamagedLines?: boolean,
   migrateSessionIds?: string[],
+  confirmLargeSessions?: boolean,
 ): Promise<SessionCopyReport & { variant?: WbVariant }> {
   return call("copy_sessions_cross", {
     sourceAccountId,
@@ -79,6 +80,8 @@ export function copySessionsCross(
     ...(migrateSessionIds && migrateSessionIds.length > 0
       ? { migrateSessionIds }
       : {}),
+    // 大文件预检确认：确认框勾选后随重试请求传 true（ISS-04）。
+    ...(confirmLargeSessions ? { confirmLargeSessions: true } : {}),
   });
 }
 
@@ -158,6 +161,8 @@ export function syncSessionGroupPair(args: {
   variantScope?: WbVariant;
   /** 已获用户授权（确认框）时传 `true`：插件侧运行中允许关闭并重开 VS Code。 */
   restart?: boolean;
+  /** 大文件预检确认（ISS-04）：确认框勾选后随重试请求传 true。 */
+  confirmLargeSessions?: boolean;
 }): Promise<SessionGroupActionReport> {
   if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
   return call("sync_session_group_pair", args as unknown as Record<string, unknown>);
@@ -175,9 +180,21 @@ export function syncSessionGroupUnify(args: {
   return call("sync_session_group_unify", args as unknown as Record<string, unknown>);
 }
 
-export function syncSessionGroupSafeBatch(client: SessionGroupClient, groupId: string, variantScope?: WbVariant, restart?: boolean): Promise<SessionGroupActionReport> {
+export function syncSessionGroupSafeBatch(
+  client: SessionGroupClient,
+  groupId: string,
+  variantScope?: WbVariant,
+  restart?: boolean,
+  confirmLargeSessions?: boolean,
+): Promise<SessionGroupActionReport> {
   if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
-  return call("sync_session_group_safe_batch", { client, groupId, ...(variantScope ? { variantScope } : {}), ...(restart ? { restart: true } : {}) });
+  return call("sync_session_group_safe_batch", {
+    client,
+    groupId,
+    ...(variantScope ? { variantScope } : {}),
+    ...(restart ? { restart: true } : {}),
+    ...(confirmLargeSessions ? { confirmLargeSessions: true } : {}),
+  });
 }
 
 /**
@@ -192,6 +209,7 @@ export function syncAllSessionGroupsSafe(
   groupIds: string[],
   variantScope?: WbVariant,
   restart?: boolean,
+  confirmLargeSessions?: boolean,
 ): Promise<SessionGroupAllSafeReport> {
   if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
   return call("sync_all_session_groups_safe", {
@@ -199,6 +217,7 @@ export function syncAllSessionGroupsSafe(
     groupIds,
     ...(variantScope ? { variantScope } : {}),
     restart: restart === true,
+    ...(confirmLargeSessions ? { confirmLargeSessions: true } : {}),
   });
 }
 

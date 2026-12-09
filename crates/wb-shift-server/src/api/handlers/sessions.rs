@@ -61,7 +61,9 @@ pub(crate) async fn api_copy_sessions(
         &target,
         &request.session_ids,
         session::CopyOptions::new(request.ignore_aux_data, request.copy_memory)
-            .with_drop_damaged_lines(request.drop_damaged_lines),
+            .with_drop_damaged_lines(request.drop_damaged_lines)
+            // 大文件预检确认：用户确认后随重试请求传 true（ISS-04）。
+            .with_confirm_large_sessions(request.confirm_large_sessions),
         // 缺省为空：未勾选迁移时全部按复制处理（旧前端逐字兼容）。
         &request.migrate_session_ids,
     ) {
@@ -98,7 +100,9 @@ pub(crate) async fn api_copy_sessions_cross(
         &target,
         &request.session_ids,
         session::CopyOptions::new(request.ignore_aux_data, request.copy_memory)
-            .with_drop_damaged_lines(request.drop_damaged_lines),
+            .with_drop_damaged_lines(request.drop_damaged_lines)
+            // 大文件预检确认：用户确认后随重试请求传 true（ISS-04）。
+            .with_confirm_large_sessions(request.confirm_large_sessions),
         // 缺省为空：未勾选迁移时全部按复制处理（旧前端逐字兼容）。
         &request.migrate_session_ids,
     ) {
@@ -227,6 +231,9 @@ pub(crate) async fn api_session_sync_cross(
         Ok(selections) => selections,
         Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
     };
+    // ISS-04 第三步 B：`confirm_large_sessions` 待 core 的 `sync_sessions_cross` 包装器
+    // 透传到 `plan_sync_selection`；当前宿主先收下参数（请求结构已带该字段），core 槽位待接。
+    let _confirm_large_sessions = request.confirm_large_sessions;
     match session::sync_sessions_cross(&source, &target, &selections) {
         Ok(report) => json_ok(report),
         Err(error) => json_err(error, StatusCode::BAD_REQUEST),

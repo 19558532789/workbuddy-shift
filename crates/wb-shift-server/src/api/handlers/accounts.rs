@@ -324,6 +324,9 @@ pub(crate) async fn api_switch(
         Ok(selections) => selections,
         Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
     };
+    // ISS-04 第三步 B：`confirm_large_sessions` 待 core 的 `switch_account` 包装器透传到
+    // 复制 / 同步路径；当前宿主先收下参数（请求结构已带该字段），core 槽位待接。
+    let _confirm_large_sessions = request.confirm_large_sessions;
 
     if !state.switch.try_begin() {
         return json_err("已有切换任务进行中".to_string(), StatusCode::CONFLICT);

@@ -113,6 +113,9 @@ pub(crate) async fn api_sync_session_group_pair(
         Ok(value) => value,
         Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
     };
+    // ISS-04 第三步 B：`confirm_large_sessions` 待 core 的 `sync_pair` 包装器透传到
+    // `plan_sync_selection`；当前宿主先收下参数（请求结构已带该字段），core 槽位待接。
+    let _confirm_large_sessions = request.confirm_large_sessions;
     match session_groups::sync_pair(
         client,
         scope,
@@ -175,6 +178,9 @@ pub(crate) async fn api_sync_session_group_safe_batch(
         Ok(value) => value,
         Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
     };
+    // ISS-04 第三步 B：`confirm_large_sessions` 待 core 的 `sync_safe_batch` 包装器透传；
+    // 当前宿主先收下参数（请求结构已带该字段），core 槽位待接。
+    let _confirm_large_sessions = request.confirm_large_sessions;
     match session_groups::sync_safe_batch(client, scope, &request.group_id, request.restart) {
         Ok(value) => json_ok(value),
         Err(error) => json_err(error, StatusCode::BAD_REQUEST),
@@ -195,6 +201,9 @@ pub(crate) async fn api_sync_all_session_groups_safe(
         Ok(value) => value,
         Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
     };
+    // ISS-04 第三步 B：`confirm_large_sessions` 待 core 的 `sync_all_safe` 包装器透传；
+    // 当前宿主先收下参数（请求结构已带该字段），core 槽位待接。
+    let _confirm_large_sessions = request.confirm_large_sessions;
     match session_groups::sync_all_safe(client, scope, &request.group_ids, request.restart) {
         Ok(value) => json_ok(value),
         Err(error) => json_err(error, StatusCode::BAD_REQUEST),

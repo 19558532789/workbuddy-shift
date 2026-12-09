@@ -25,6 +25,30 @@ export interface TemporaryFileInfo {
   reason: string;
 }
 
+/**
+ * 大文件预检「需确认」项（ISS-04）：≥1GB 未确认时后端回 `NeedsConfirm`，用户在确认框
+ * 勾选后随重试请求带 `confirmLargeSessions: true` 重新进入复制 / 同步路径。五要素由后端
+ * 预检给出，前端只展示、不另算。
+ */
+export interface NeedsConfirmItem {
+  /** 复制项：源会话 id。 */
+  id?: string;
+  /** 同步项：关联会话组 id。 */
+  groupId?: string;
+  /** 来源正文大小（字节）。 */
+  sizeBytes: number;
+  /** 预计耗时（后端已格式化文案）。 */
+  estTime: string;
+  /** 预计内存峰值（字节）。 */
+  estMemPeakBytes: number;
+  /** 需要的磁盘空间（字节）。 */
+  diskNeededBytes: number;
+  /** 中断后果说明。 */
+  interruptRisk: string;
+  /** 额外警示（后端预检生成，如「分钟级耗时」「临时文件」）。 */
+  warnings: string[];
+}
+
 /** 本次新建的副本（目标 UUID 由后端预分配）。 */
 export interface CopyResult {
   id: string;
@@ -172,6 +196,8 @@ export interface SessionCopyReport {
   temporaryFiles?: TemporaryFileInfo[];
   /** 工作记忆同步结果：只在勾选「同时复制工作记忆」时出现。 */
   memory?: SessionMemoryReport;
+  /** ≥1GB 待确认项：仅在存在时下发，前端据此弹确认框（ISS-04）。 */
+  needsConfirm?: NeedsConfirmItem[];
   error?: string;
 }
 
@@ -342,6 +368,8 @@ export interface SessionSyncReport {
   retryableRecovery?: number;
   /** 临时备份残留（待清理/待恢复）；无异常时为空数组。 */
   temporaryFiles?: TemporaryFileInfo[];
+  /** ≥1GB 待确认项：仅在存在时下发，前端据此弹确认框（ISS-04）。 */
+  needsConfirm?: NeedsConfirmItem[];
 }
 
 /** 一条未完成的会话写入（设置页「未完成的写入」）。 */

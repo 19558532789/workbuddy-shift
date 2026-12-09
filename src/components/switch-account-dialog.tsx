@@ -24,6 +24,9 @@ import { SessionSyncSection } from "@/components/session-sync-section";
 import { SwitchSyncSummary } from "@/components/switch-sync-summary";
 import { SwitchUnsyncedGuard } from "@/components/switch-unsynced-guard";
 import { CopyTab } from "@/components/switch-account-dialog/copy-tab";
+import { LargeSessionConfirmDialog } from "@/components/switch-account-dialog/large-session-confirm-dialog";
+import { needsConfirmOf } from "@/components/switch-account-dialog/large-session-confirm";
+import { useLargeSessionConfirm } from "@/components/switch-account-dialog/use-large-session-confirm";
 import { SwitchAccountPermissionAlert } from "@/components/switch-account-dialog/permission-alert";
 import { notifySwitchResult } from "@/components/switch-account-dialog/result-notice";
 import { SwitchProjectTab } from "@/components/switch-account-dialog/project-tab";
@@ -96,6 +99,8 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
    * 后端只对「获授权 + 确为本次新认领」的会话对生效，原本已关联的组不受影响。
    */
   const [archiveClaimed, setArchiveClaimed] = useState(false);
+  // 大文件预检确认（ISS-04）：回执有待确认项时拦下，确认后带 confirm=true 重试。
+  const large = useLargeSessionConfirm();
 
   const variant = accountVariant(account);
   const accountId = account?.id;
@@ -204,16 +209,35 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     setExpanded((prev) => toggleSetKey(prev, key));
   }
 
+  async function runSwitch(confirmLarge: boolean) {
+    const requestedCopy = selected.size > 0;
+    const requestedSync = linksToSync.length > 0;
+    const requestedArchive = requestedCopy && archiveClaimed;
+    const res = await api.switchAccount({
+      accountId: account!.id,
+      copySessionIds: requestedCopy ? [...selected] : undefined,
+      // 勾选绑定预览凭据；执行前后端会重新校验，版本变化则跳过该项。
+      syncSelections: requestedSync ? linksToSync : undefined,
+      // 缺省不传 = 与改造前逐字等价（只认领、不归档）。
+      archiveClaimed: requestedArchive ? true : undefined,
+      // 大文件预检确认：确认框勾选后随重试请求传 true（ISS-04）。
+      confirmLargeSessions: confirmLarge,
+    });
+    const items = [...needsConfirmOf(res.sessionCopy), ...needsConfirmOf(res.sessionSync)];
+    // 有待确认项：拦下并备好「带 confirm=true 重试」的闭包，等用户在确认框决定。
+    if (large.inspect(items, () => void runSwitch(true))) return;
+    // 结果提示按复制 / 同步 / 恢复 / 临时备份的顺序逐项提示（与原实现一致）。
+    notifySwitchResult({ result: res, account: account!, sessions, syncGroups, requestedCopy, requestedSync });
+    onOpenChange(false);
+    onDone?.();
+  }
+
   async function doSwitch() {
     if (!account || (projectSelected && !projectPlan)) return;
     setBusy(true);
     setProgress("正在切换账号…");
     setError("");
     setFailure(null);
-    const requestedCopy = selected.size > 0;
-    const requestedSync = linksToSync.length > 0;
-    // 归档补齐只可能发生在「本次真的复制了」的情况下：没有复制就没有新认领的会话对。
-    const requestedArchive = requestedCopy && archiveClaimed;
     /** 项目同步已成功时，后续切号失败要把「项目已落地」说清楚，避免用户以为整次操作都没生效。 */
     let projectApplied = false;
     try {
@@ -226,18 +250,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         setProjectPlan(null);
         setProjectSelectionKey((key) => key + 1);
       }
-      const res = await api.switchAccount({
-        accountId: account.id,
-        copySessionIds: requestedCopy ? [...selected] : undefined,
-        // 勾选绑定预览凭据；执行前后端会重新校验，版本变化则跳过该项。
-        syncSelections: requestedSync ? linksToSync : undefined,
-        // 缺省不传 = 与改造前逐字等价（只认领、不归档）。
-        archiveClaimed: requestedArchive ? true : undefined,
-      });
-        // 结果提示按复制 / 同步 / 恢复 / 临时备份的顺序逐项提示（与原实现一致）。
-        notifySwitchResult({ result: res, account, sessions, syncGroups, requestedCopy, requestedSync });
-      onOpenChange(false);
-      onDone?.();
+      await runSwitch(false);
     } catch (e) {
       setProjectPlan(null);
       // 文案口径逐字不变（`asError` 读 `message`），额外留一份结构给动作行。
@@ -491,6 +504,13 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         </div>
         </DialogAutoHeight>
       </DialogContent>
+
+      <LargeSessionConfirmDialog
+        items={large.blocked?.items ?? null}
+        busy={busy}
+        onCancel={large.cancel}
+        onConfirm={large.confirm}
+      />
     </Dialog>
   );
 }

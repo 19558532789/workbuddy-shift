@@ -61,6 +61,7 @@ pub async fn copy_sessions(
     copy_memory: Option<bool>,
     drop_damaged_lines: Option<bool>,
     migrate_session_ids: Option<Vec<String>>,
+    confirm_large_sessions: Option<bool>,
 ) -> Result<Value, String> {
     if target_account_id.trim().is_empty() {
         return Err("缺少 targetAccountId".to_string());
@@ -80,7 +81,9 @@ pub async fn copy_sessions(
                 copy_memory.unwrap_or(false),
             )
             // 缺省 false：中间坏行照旧 fail-closed，只有「跳过并继续」的确认路径传 true。
-            .with_drop_damaged_lines(drop_damaged_lines.unwrap_or(false)),
+            .with_drop_damaged_lines(drop_damaged_lines.unwrap_or(false))
+            // 大文件预检确认：用户确认后随重试请求传 true（ISS-04）。
+            .with_confirm_large_sessions(confirm_large_sessions.unwrap_or(false)),
             // 缺省为空：未勾选迁移时全部按复制处理。
             &migrate_session_ids.unwrap_or_default(),
         )
@@ -102,6 +105,7 @@ pub async fn copy_sessions_cross(
     copy_memory: Option<bool>,
     drop_damaged_lines: Option<bool>,
     migrate_session_ids: Option<Vec<String>>,
+    confirm_large_sessions: Option<bool>,
 ) -> Result<Value, String> {
     if source_account_id.trim().is_empty() {
         return Err("缺少 sourceAccountId".to_string());
@@ -124,7 +128,9 @@ pub async fn copy_sessions_cross(
                 copy_memory.unwrap_or(false),
             )
             // 与同档命令同口径：默认拒绝，只有确认后才丢坏行。
-            .with_drop_damaged_lines(drop_damaged_lines.unwrap_or(false)),
+            .with_drop_damaged_lines(drop_damaged_lines.unwrap_or(false))
+            // 大文件预检确认：用户确认后随重试请求传 true（ISS-04）。
+            .with_confirm_large_sessions(confirm_large_sessions.unwrap_or(false)),
             &migrate_session_ids.unwrap_or_default(),
         )
     })
@@ -225,6 +231,7 @@ pub async fn session_sync_cross(
     source_account_id: String,
     target_account_id: String,
     sync_selections: Value,
+    confirm_large_sessions: Option<bool>,
 ) -> Result<Value, String> {
     if source_account_id.trim().is_empty() {
         return Err("缺少 sourceAccountId".to_string());
@@ -234,6 +241,8 @@ pub async fn session_sync_cross(
     }
     // 入参形状由 core 校验：缺字段/未知模式一律拒绝，这里只做透传。
     let selections = session::parse_sync_selections(Some(&sync_selections))?;
+    // ISS-04 第三步 B：待 core `sync_sessions_cross` 包装器透传到 `plan_sync_selection`；先收下、槽位待接。
+    let _confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let source = account::find_account(&source_account_id).ok_or("源账号不存在")?;
         let target = account::find_account(&target_account_id).ok_or("目标账号不存在")?;

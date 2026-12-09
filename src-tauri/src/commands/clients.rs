@@ -120,6 +120,7 @@ pub async fn switch_codebuddy_cn_ide_account(
     restart: Option<bool>,
     copy_sessions: Option<Vec<vscode_session::CopyItem>>,
     sync_selections: Option<Value>,
+    confirm_large_sessions: Option<bool>,
 ) -> Result<Value, String> {
     if account_id.trim().is_empty() {
         return Err("缺少 accountId".to_string());
@@ -128,6 +129,8 @@ pub async fn switch_codebuddy_cn_ide_account(
     let items = copy_sessions.unwrap_or_default();
     // 入参形状由 core 校验（缺 groupId / previewToken / mode 一律拒绝）；这里只做透传。
     let sync_selections = session::parse_sync_selections(sync_selections.as_ref())?;
+    // ISS-04：IDE 内核当前没有大文件预检，`confirm_large_sessions` 先收下、不向下游硬塞。
+    let _confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         if items.is_empty() && sync_selections.is_empty() {
             codebuddy_cn_ide::switch_account(&account_id, restart)
@@ -224,6 +227,7 @@ pub async fn switch_vscode_ext_account(
     restart: Option<bool>,
     copy_sessions: Option<Vec<vscode_session::CopyItem>>,
     sync_selections: Option<Value>,
+    confirm_large_sessions: Option<bool>,
 ) -> Result<Value, String> {
     if account_id.trim().is_empty() {
         return Err("缺少 accountId".to_string());
@@ -232,6 +236,8 @@ pub async fn switch_vscode_ext_account(
     let items = copy_sessions.unwrap_or_default();
     // 入参形状由 core 校验（缺 groupId / previewToken / mode 一律拒绝）；这里只做透传。
     let sync_selections = session::parse_sync_selections(sync_selections.as_ref())?;
+    // ISS-04：IDE 内核当前没有大文件预检，`confirm_large_sessions` 先收下、不向下游硬塞。
+    let _confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         // 复制与同步都没勾选时才退回纯切换路径（不再由 `copySessions` 单独决定）。
         if items.is_empty() && sync_selections.is_empty() {
@@ -334,6 +340,7 @@ pub async fn switch_codebuddy_ide_account(
     restart: Option<bool>,
     copy_sessions: Option<Vec<vscode_session::CopyItem>>,
     sync_selections: Option<Value>,
+    confirm_large_sessions: Option<bool>,
 ) -> Result<Value, String> {
     if account_id.trim().is_empty() {
         return Err("缺少 accountId".to_string());
@@ -342,6 +349,8 @@ pub async fn switch_codebuddy_ide_account(
     let items = copy_sessions.unwrap_or_default();
     // 入参形状由 core 校验（缺 groupId / previewToken / mode 一律拒绝）；这里只做透传。
     let sync_selections = session::parse_sync_selections(sync_selections.as_ref())?;
+    // ISS-04：IDE 内核当前没有大文件预检，`confirm_large_sessions` 先收下、不向下游硬塞。
+    let _confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         if items.is_empty() && sync_selections.is_empty() {
             codebuddy_ide::switch_account(&account_id, restart)

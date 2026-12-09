@@ -87,8 +87,15 @@ export function switchCodebuddyCnIdeAccount(
   restart = true,
   copySessions?: VscodeSessionRef[],
   syncSelections?: SessionSyncSelection[],
+  confirmLargeSessions?: boolean,
 ): Promise<CodeBuddyCnIdeSwitchResult> {
-  return call("switch_codebuddy_cn_ide_account", { accountId, restart, copySessions, syncSelections });
+  return call("switch_codebuddy_cn_ide_account", {
+    accountId,
+    restart,
+    copySessions,
+    syncSelections,
+    ...(confirmLargeSessions ? { confirmLargeSessions: true } : {}),
+  });
 }
 
 /** 列出当前 CodeBuddy IDE 账号可复制的会话（未登录/未安装时返回空列表）。 */
@@ -147,8 +154,15 @@ export function switchVscodeExtAccount(
   restart = true,
   copySessions?: VscodeSessionRef[],
   syncSelections?: SessionSyncSelection[],
+  confirmLargeSessions?: boolean,
 ): Promise<VscodeExtSwitchResult> {
-  return call("switch_vscode_ext_account", { accountId, restart, copySessions, syncSelections });
+  return call("switch_vscode_ext_account", {
+    accountId,
+    restart,
+    copySessions,
+    syncSelections,
+    ...(confirmLargeSessions ? { confirmLargeSessions: true } : {}),
+  });
 }
 
 export function detectVscodeExtAccount(): Promise<{
@@ -207,8 +221,15 @@ export function switchCodebuddyIdeAccount(
   restart = true,
   copySessions?: VscodeSessionRef[],
   syncSelections?: SessionSyncSelection[],
+  confirmLargeSessions?: boolean,
 ): Promise<CodeBuddyCnIdeSwitchResult> {
-  return call("switch_codebuddy_ide_account", { accountId, restart, copySessions, syncSelections });
+  return call("switch_codebuddy_ide_account", {
+    accountId,
+    restart,
+    copySessions,
+    syncSelections,
+    ...(confirmLargeSessions ? { confirmLargeSessions: true } : {}),
+  });
 }
 
 /** 列出当前国际版 CodeBuddy IDE 账号可复制的会话（未登录/未安装时返回空列表）。 */

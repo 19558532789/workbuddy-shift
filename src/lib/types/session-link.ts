@@ -10,6 +10,7 @@
 
 import type { AccountMeta, WbVariant } from "./account";
 import type {
+  NeedsConfirmItem,
   SessionSyncMode,
   SessionSyncNotAttemptedItem,
   SessionSyncResultItem,
@@ -444,4 +445,6 @@ export interface SessionGroupActionReport {
   restartedEditor?: boolean;
   /** 插件侧：写入已完成但 VS Code 未能自动重新打开（无 `errors` 数组的入口用它兜底）。 */
   editorError?: string;
+  /** ≥1GB 待确认项：仅在存在时下发，前端据此弹确认框（ISS-04）。 */
+  needsConfirm?: NeedsConfirmItem[];
 }

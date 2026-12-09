@@ -180,6 +180,8 @@ export function switchAccount(args: {
    * 后端也只对「获授权 + 确为本次新认领」的会话对生效。
    */
   archiveClaimed?: boolean;
+  /** 大文件预检确认（ISS-04）：确认框勾选后随重试请求传 true。 */
+  confirmLargeSessions?: boolean;
 }): Promise<SwitchResult> {
   return call("switch_account", args as unknown as Record<string, unknown>);
 }

@@ -316,6 +316,18 @@ pub fn router(state: SharedState) -> Router {
             "/api/credential-config",
             get(api_credential_config).post(api_save_credential_config),
         )
+        // T08/T09/T10：续期主机 / 只读副机与每账号凭据所有权（CONTRACT-V2-FROZEN 第 4 节）。
+        // 四个路径与桌面端命令名逐字对应；POST 的请求体是明确 DTO（role / accountId）。
+        // 角色与所有权都来自 credential_owner 的读模型；claim 失败 409 + 可展示恢复步骤。
+        .route(
+            "/api/renewal-policy",
+            get(api_renewal_policy).post(api_save_renewal_policy),
+        )
+        .route("/api/renewal-ownership", get(api_renewal_ownership))
+        .route(
+            "/api/renewal-ownership/claim",
+            post(api_claim_renewal_handoff),
+        )
         .route("/api/update/check", get(api_update_check))
         .route(
             "/api/update/config",
