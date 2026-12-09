@@ -57,6 +57,7 @@ mod copy;
 mod discard;
 mod exec;
 mod paths;
+mod preflight;
 mod query;
 mod recovery;
 mod run;
@@ -85,6 +86,9 @@ pub(crate) use query::{
 pub use discard::{
     discard_unfinished_sync, pending_session_operations, pending_session_operations_with,
     DiscardedOperation, PendingWrite,
+};
+pub use preflight::{
+    preflight_large_transfer, PreflightConfirm, PreflightOutcome, PreflightSystem, TransferMode,
 };
 pub(crate) use query::LiveSessionRows;
 pub(crate) use recovery::recover_pending_session_operations;
