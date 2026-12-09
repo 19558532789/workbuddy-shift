@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Link2, Loader2 } from "lucide-react";
 import { toast } from "sonner";
+import { Badge } from "@/components/ui/badge";
 import { DemoAction } from "@/components/demo-action";
 import { SessionTreeList } from "@/components/session-tree";
 import { Button } from "@/components/ui/button";
@@ -45,6 +46,19 @@ import {
   linkedSessionTargetHint,
   linkedSessionTargetOptions,
 } from "./linked-session";
+import {
+  TARGET_RESULT_STATUS_LABEL,
+  classifyWorkbuddyReport,
+  clearTargets,
+  failedTargetResult,
+  invertTargets,
+  mergeTargetResults,
+  migrateDisabledReason,
+  selectAllTargets,
+  targetResultSummary,
+  toggleTarget,
+  type TargetCopyResult,
+} from "./add-linked-targets";
 
 /**
  * 右上角「新增关联会话」弹窗（与切号弹窗同构）：来源账号 → 会话树勾选 → 目标账号，
@@ -79,7 +93,8 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
   const accounts = useAccountsStore((state) => state.accounts);
   const [open, setOpen] = useState(false);
   const [sourceAccountId, setSourceAccountId] = useState("");
-  const [targetAccountId, setTargetAccountId] = useState("");
+  /** 目标账号勾选集合（ISS-08）：WorkBuddy 可多选，按勾选顺序逐目标复制；其余客户端单选。 */
+  const [targetAccountIds, setTargetAccountIds] = useState<string[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(false);
   const [sessionsError, setSessionsError] = useState("");
@@ -93,7 +108,9 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
    * 账本写入失败（可显式忽略）：`count` 是可忽略的会话数。
    * 忽略是**不可逆**选择——副本永久不含用量与中断记录，不做后台补写，所以必须点一次确认。
    */
-  const [auxBlocked, setAuxBlocked] = useState<{ count: number } | null>(null);
+  const [auxBlocked, setAuxBlocked] = useState<{ count: number; retryTargetId?: string } | null>(null);
+  /** 逐目标回执（ISS-08）：每个目标一份独立结果，失败项可单独重试。 */
+  const [targetResults, setTargetResults] = useState<TargetCopyResult[]>([]);
   /**
    * 「同时复制工作记忆（MEMORY.md）」（issue #209）：**按操作勾选、默认不勾**。
    * 不勾时后端连源文件都不读，报告里也不会出现 `memory` 字段。
@@ -129,7 +146,14 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
   // 账号库就是本机 WorkBuddy 账号，国内版 / 国际版都可以作为来源或目标。
   const workbuddyAccounts = accounts;
   const sourceAccount = workbuddyAccounts.find((account) => account.id === sourceAccountId) ?? null;
+  // 单选/旧流程沿用「第一个勾选目标」作为预览与插件接口的入参；多选时它只是展示用途。
+  const targetAccountId = targetAccountIds[0] ?? "";
   const targetAccount = workbuddyAccounts.find((account) => account.id === targetAccountId) ?? null;
+  const kind = linkedSessionCopyKind(client);
+  /** 只有 WorkBuddy 的 `copySessionsCross` 走前端多目标循环；插件 / IDE 接口仍是单目标。 */
+  const multiTargetCapable = kind === "workbuddy";
+  /** 多选目标时迁移禁用：迁移会把会话从来源移除，多目标语义不成立。 */
+  const migrateLockedReason = migrateDisabledReason(targetAccountIds.length);
   // 目标候选：排除来源账号；CodeBuddy IDE 下再按当前档位收窄（跨档登记会建到另一个档位的组里，
   // 用户在刚刷新的列表里将看不到这个组）。其余客户端不按档位过滤——跨档复制是有意支持的能力。
   const targetOptions = linkedSessionTargetOptions(workbuddyAccounts, {
@@ -172,7 +196,8 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
   // 换来源账号：作废在途请求，勾选 / 展开 / 目标账号全部重来，源会话按新账号重新加载。
   function changeSource(id: string) {
     setSourceAccountId(id);
-    setTargetAccountId("");
+    setTargetAccountIds([]);
+    setTargetResults([]);
     setSessions([]);
     setSessionsError("");
     setSelected(new Set());
@@ -206,8 +231,9 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
     setCopyMemory(false);
     setCopyPreview(null);
     setMigrateIds(new Set());
+    setTargetResults([]);
     setSourceAccountId(prefill.sourceAccountId);
-    setTargetAccountId(prefill.targetAccountId);
+    setTargetAccountIds(prefill.targetAccountId ? [prefill.targetAccountId] : []);
     setOpen(true);
     const account = accountsRef.current.find((item) => item.id === prefill.sourceAccountId);
     if (account) void loadSessionsRef.current(account);
@@ -237,7 +263,8 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
     setSessionsLoading(false);
     setBusy(false);
     setSourceAccountId("");
-    setTargetAccountId("");
+    setTargetAccountIds([]);
+    setTargetResults([]);
     setSessions([]);
     setSessionsError("");
     setSelected(new Set());
@@ -249,15 +276,24 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
     setOpen(true);
   }
   function toggleSession(id: string) {
+    // 执行期间锁定已勾选会话：中途变更会让各目标复制到的内容不一致。
+    if (busy) return;
     setSelected((prev) => toggleSessionSelection(prev, id));
   }
   function toggleMigrate(id: string) {
+    if (busy || migrateLockedReason) return;
     setMigrateIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
+  }
+  function toggleTargetSelection(accountId: string) {
+    if (busy) return;
+    setTargetAccountIds((prev) =>
+      multiTargetCapable ? toggleTarget(prev, accountId) : [accountId],
+    );
   }
   /**
    * 拉一次复制预览（只读）。
@@ -289,7 +325,12 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
         setMigrateIds(new Set());
       });
   }, [open, client, sourceAccountId, targetAccountId, selected]);
+  // 多选目标时迁移在语义上不成立：已有迁移勾选全部作废，避免被带进下一轮请求。
+  useEffect(() => {
+    if (targetAccountIds.length > 1) setMigrateIds(new Set());
+  }, [targetAccountIds]);
   function toggleGroup(ids: string[]) {
+    if (busy) return;
     setSelected((prev) => toggleGroupSelection(prev, ids));
   }
   function toggleExpanded(key: string) {
@@ -307,8 +348,7 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
     }
   }
   async function copyAndLink() {
-    if (!sourceAccount || !targetAccountId || sourceAccount.id === targetAccountId || selected.size === 0 || busy) return;
-    const kind = linkedSessionCopyKind(client);
+    if (!sourceAccount || targetAccountIds.length === 0 || sourceAccount.id === targetAccountId || selected.size === 0 || busy) return;
     if (kind === "workbuddy") {
       await copyAndLinkWorkbuddy();
       return;
@@ -376,105 +416,152 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
     }
   }
   async function copyAndLinkWorkbuddy(ignoreAux = false, dropDamagedLines = false) {
-    if (!sourceAccount || !targetAccountId || sourceAccount.id === targetAccountId || selected.size === 0 || busy) return;
+    await runWorkbuddyTargets(targetAccountIds, { ignoreAux, dropDamagedLines });
+  }
+
+  /**
+   * 按所选目标顺序逐目标调用 `copySessionsCross`（ISS-08，前端循环，零契约改动）。
+   *
+   * 每个目标独立回执：成功 / 跳过 / 失败分开记；某个目标抛错或整次失败都不阻断其余目标。
+   * 坏行确认、账本忽略兜底、失败项单独重试都通过 `[targetId]` 闭包回到本函数，只重试
+   * 那一个目标。
+   */
+  async function runWorkbuddyTargets(
+    targetIds: string[],
+    opts: { ignoreAux?: boolean; dropDamagedLines?: boolean },
+  ) {
+    if (!sourceAccount || targetIds.length === 0 || selected.size === 0 || busy) return;
     const copyId = ++copyRequestId.current;
     setBusy(true);
     setAuxBlocked(null);
-    try {
-      const report = await api.copySessionsCross(sourceAccount.id, targetAccountId, [...selected], ignoreAux, copyMemory, dropDamagedLines, [...migrateIds]);
-      const copied = report.copied?.length ?? 0;
-      const alreadyLinked = report.alreadyLinked?.length ?? 0;
-      // 迁移项单独计数：用户勾了迁移就必须看到"已搬走、原账号不再显示"，否则会以为没生效。
-      const migrated = report.migrated?.length ?? 0;
-      const errors = report.errors ?? [];
+    // 从既有回执继续：失败项单独重试时，其余目标的报告保留不动。
+    let results = targetResults;
+    let blockedByConfirm = false;
+    let blockedByAux = false;
+
+    for (const targetId of targetIds) {
+      if (copyRequestId.current !== copyId) return;
+      const targetAccount = workbuddyAccounts.find((item) => item.id === targetId) ?? null;
       const targetName = targetAccount ? displayName(targetAccount) : "目标账号";
-      // 拦路的坏行：只有本次**没有**带跳过开关时才问一次。带过开关还失败说明问题不在
-      // 这一行（例如跳过之后记录数仍对不上），继续问只会变成死循环。
-      const dropHit = shouldAskToDrop(errors.map((item) => item.error), dropDamagedLines);
-      if (dropHit) {
-        setDropConfirm({
-          hint: dropHit,
-          retry: () => void copyAndLinkWorkbuddy(ignoreAux, true),
-        });
-      }
-      // 同一份报告可能同时含已复制、已迁移、已存在与失败项：各分支各自提示，互不隐藏。
-      if (copied > 0) toast.success(`已复制 ${copied} 个会话到「${targetName}」并建立关联`);
-      if (migrated > 0) {
-        toast.success(`已迁移 ${migrated} 个会话到「${targetName}」`, {
-          description: "迁移后原账号不再显示这些会话（内容是同一份，没有复制出第二份）。",
-        });
-      }
-      if (alreadyLinked > 0) toast.info(`「${targetName}」已存在 ${alreadyLinked} 个会话的副本，未重复复制`);
-      if (errors.length > 0 && !dropHit) {
-        const allFailed = copied === 0 && alreadyLinked === 0 && migrated === 0;
-        toast.error(allFailed ? "复制失败" : "部分会话复制失败", {
-          description: errors.map((item) => `${sessions.find((session) => session.id === item.id)?.title || item.id}：${item.error}`).join("；"),
-        });
-      }
-      // 有损跳过的记账：复制成功也要说清「已跳过第 N 行（M 字节）」，否则等于把损失藏起来。
-      const skippedLines = skippedLineNotes(report);
-      if (skippedLines.length > 0) {
-        toast.warning("已跳过无法解析的行", { description: skippedLines.join("；") });
-      }
-      // 恢复重放补完的会话不会出现在 copied 里：不说明的话用户会以为「仍然复制」没生效。
-      const recovered = report.recovered?.length ?? 0;
-      if (recovered > 0) toast.success(`已补完 ${recovered} 个会话的复制`);
-      if (ignoreAux && copied + recovered > 0) {
-        toast.info("本次复制未带用量与中断记录", { description: SESSION_USAGE_ATTRIBUTION_TOAST });
-      }
-      // 账本写入失败是唯一带「显式忽略」出口的失败：不在报告层吞掉，摆在弹窗里让用户选。
-      if (report.canIgnoreAux) setAuxBlocked({ count: report.auxFailed?.length ?? errors.length });
-      if (report.needsRecovery) toast.error("会话操作待恢复", { description: "已保留恢复所需材料。" });
-      // 工作记忆是增强数据：只在勾选时才出现在报告里，失败也只提示，不影响复制结果。
-      if (report.memory) {
-        if (report.memory.skippedReason) {
-          toast.warning("工作记忆没有同步", { description: report.memory.skippedReason });
-        } else if (report.memory.appendedLines > 0) {
-          toast.info(`已向「${targetName}」追加 ${report.memory.appendedLines} 行工作记忆`);
+      try {
+        const report = await api.copySessionsCross(
+          sourceAccount.id,
+          targetId,
+          [...selected],
+          opts.ignoreAux,
+          copyMemory,
+          opts.dropDamagedLines,
+          [...migrateIds],
+        );
+        const outcome = classifyWorkbuddyReport(report);
+        const { copied, alreadyLinked, migrated, recovered, errors } = outcome;
+
+        // 拦路的坏行：只有本次**没有**带跳过开关时才问一次。带过开关还失败说明问题不在
+        // 这一行（例如跳过之后记录数仍对不上），继续问只会变成死循环。
+        const dropHit = shouldAskToDrop(errors.map((item) => item.error), opts.dropDamagedLines ?? false);
+        if (dropHit) {
+          blockedByConfirm = true;
+          setDropConfirm({
+            hint: dropHit,
+            retry: () =>
+              void runWorkbuddyTargets([targetId], { ignoreAux: opts.ignoreAux, dropDamagedLines: true }),
+          });
         }
+        // 同一份报告可能同时含已复制、已迁移、已存在与失败项：各分支各自提示，互不隐藏。
+        if (copied > 0) toast.success(`已复制 ${copied} 个会话到「${targetName}」并建立关联`);
+        if (migrated > 0) {
+          toast.success(`已迁移 ${migrated} 个会话到「${targetName}」`, {
+            description: "迁移后原账号不再显示这些会话（内容是同一份，没有复制出第二份）。",
+          });
+        }
+        if (alreadyLinked > 0) toast.info(`「${targetName}」已存在 ${alreadyLinked} 个会话的副本，未重复复制`);
+        if (errors.length > 0 && !dropHit) {
+          const allFailed = copied === 0 && alreadyLinked === 0 && migrated === 0;
+          toast.error(allFailed ? "复制失败" : "部分会话复制失败", {
+            description: errors
+              .map((item) => `${sessions.find((session) => session.id === item.id)?.title || item.id}：${item.error}`)
+              .join("；"),
+          });
+        }
+        // 有损跳过的记账：复制成功也要说清「已跳过第 N 行（M 字节）」，否则等于把损失藏起来。
+        const skippedLines = skippedLineNotes(report);
+        if (skippedLines.length > 0) {
+          toast.warning("已跳过无法解析的行", { description: skippedLines.join("；") });
+        }
+        // 恢复重放补完的会话不会出现在 copied 里：不说明的话用户会以为「仍然复制」没生效。
+        if (recovered > 0) toast.success(`已补完 ${recovered} 个会话的复制`);
+        if (opts.ignoreAux && copied + recovered > 0) {
+          toast.info("本次复制未带用量与中断记录", { description: SESSION_USAGE_ATTRIBUTION_TOAST });
+        }
+        // 账本写入失败是唯一带「显式忽略」出口的失败：不在报告层吞掉，摆在弹窗里让用户选。
+        if (report.canIgnoreAux) {
+          blockedByAux = true;
+          setAuxBlocked({ count: report.auxFailed?.length ?? errors.length, retryTargetId: targetId });
+        }
+        if (report.needsRecovery) toast.error("会话操作待恢复", { description: "已保留恢复所需材料。" });
+        // 工作记忆是增强数据：只在勾选时才出现在报告里，失败也只提示，不影响复制结果。
+        if (report.memory) {
+          if (report.memory.skippedReason) {
+            toast.warning("工作记忆没有同步", { description: report.memory.skippedReason });
+          } else if (report.memory.appendedLines > 0) {
+            toast.info(`已向「${targetName}」追加 ${report.memory.appendedLines} 行工作记忆`);
+          }
+        }
+        if (copied === 0 && alreadyLinked === 0 && migrated === 0 && recovered === 0 && errors.length === 0 && !report.needsRecovery) {
+          toast.error("复制并关联失败", report.error ? { description: report.error } : undefined);
+        }
+        results = mergeTargetResults(results, [{ targetAccountId: targetId, ...outcome }]);
+      } catch (error) {
+        const message = api.asError(error);
+        const hint = shouldAskToDrop([message], opts.dropDamagedLines ?? false);
+        if (hint) {
+          blockedByConfirm = true;
+          setDropConfirm({
+            hint,
+            retry: () =>
+              void runWorkbuddyTargets([targetId], { ignoreAux: opts.ignoreAux, dropDamagedLines: true }),
+          });
+        } else {
+          // 换代后也要报失败：请求已经发出，静默会让用户以为没执行。
+          toast.error(`复制到「${targetName}」失败`, { description: message });
+        }
+        results = mergeTargetResults(results, [failedTargetResult(targetId, message)]);
       }
-      if (copied === 0 && alreadyLinked === 0 && migrated === 0 && recovered === 0 && errors.length === 0 && !report.needsRecovery) {
-        toast.error("复制并关联失败", report.error ? { description: report.error } : undefined);
-      }
-      // 关窗换代后，结果已经提示过；不要把新打开的弹窗关掉，也不要清掉新一次执行的 busy。
-      if (copyRequestId.current !== copyId) {
-        if (copied > 0 || alreadyLinked > 0 || migrated > 0) onDone();
-        return;
-      }
-      // 有成功复制，或没有 errors 的已存在副本：关闭并刷新。纯失败留在弹窗。
-      // 有待确认的「跳过坏行」时先不关：确认框要压在同一个上下文上——关掉再弹，
-      // 用户会搞不清这一行是哪次复制的，取消后也没有可回退的位置。
-      if (!dropHit && (copied > 0 || migrated > 0 || recovered > 0 || (alreadyLinked > 0 && errors.length === 0 && !report.canIgnoreAux))) {
-        closeAndConsume();
-        onDone();
-      }
-    } catch (error) {
-      const message = api.asError(error);
-      const hint = shouldAskToDrop([message], dropDamagedLines);
-      if (hint) {
-        // 抛出的错误同样可能只是「中间一行读不出来」：给一次显式跳过的机会，
-        // 不再叠加一条「复制并关联失败」的 toast（否则同一次失败会被说两遍）。
-        setDropConfirm({ hint, retry: () => void copyAndLinkWorkbuddy(ignoreAux, true) });
-      } else {
-        // 换代后也要报失败：请求已经发出，静默会让用户以为没执行。
-        toast.error("复制并关联失败", { description: message });
-      }
-    } finally {
-      if (copyRequestId.current === copyId) setBusy(false);
+      if (copyRequestId.current === copyId) setTargetResults(results);
     }
+
+    if (copyRequestId.current !== copyId) return;
+    setBusy(false);
+    const anyFailed = results.some((result) => result.status === "failed");
+    // 有待确认的「跳过坏行」或账本忽略兜底时先不关：确认框 / 兜底面板要压在同一个上下文上。
+    if (!anyFailed && !blockedByConfirm && !blockedByAux) {
+      closeAndConsume();
+      onDone();
+    }
+  }
+
+  /** 单独重试某个失败目标（其余目标的回执保留不动）。 */
+  function retryTarget(targetId: string) {
+    void runWorkbuddyTargets([targetId], {});
   }
   // 页脚摘要固定带目标账号名：摘要随勾选数与目标变化，执行前就能确认去向。
   // 勾了迁移就是**破坏性语义**（源账号不再显示），摘要与主按钮都改称「迁移」——
   // 否则勾选框的唯一可见差异就是陷阱（文案见 ./add-linked-copy-labels）。
   const migrateCount = migrateIds.size;
   const migrateHint = linkedCopyMigrateHint(migrateCount);
+  const targetLabel =
+    multiTargetCapable && targetAccountIds.length > 1
+      ? `${targetAccountIds.length} 个目标账号`
+      : targetAccount
+        ? displayName(targetAccount)
+        : "";
   const summarySub = !sourceAccount
     ? "先选择来源账号"
-    : !targetAccount
+    : targetAccountIds.length === 0
       ? "再选择目标账号"
       : selected.size > 0
-        ? linkedCopySubmitSummary(displayName(targetAccount), migrateCount)
-        : `勾选要复制到「${displayName(targetAccount)}」的会话`;
+        ? linkedCopySubmitSummary(targetLabel, migrateCount)
+        : `勾选要复制到「${targetLabel}」的会话`;
   return <>
     <Dialog open={open} onOpenChange={openChange}>
     <span className="inline-flex">
@@ -522,15 +609,73 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
         {auxBlocked && <div role="alert" className="rounded-md border border-danger/40 bg-danger/5 p-2.5 text-xs">
           <p className="font-medium text-danger">有 {auxBlocked.count} 个会话的用量记录没能写入</p>
           <p className="mt-1 text-muted-foreground">可以仍然复制，但副本不带用量与中断记录：{SESSION_USAGE_ATTRIBUTION}，<span className="font-medium text-foreground">之后不会自动补上</span>。</p>
-          <Button variant="outline" size="sm" className="mt-2" onClick={() => void copyAndLinkWorkbuddy(true)} disabled={busy}>仍然复制（不带用量与中断记录）</Button>
+          <Button variant="outline" size="sm" className="mt-2" onClick={() => void runWorkbuddyTargets(auxBlocked.retryTargetId ? [auxBlocked.retryTargetId] : targetAccountIds, { ignoreAux: true })} disabled={busy}>仍然复制（不带用量与中断记录）</Button>
         </div>}
-        <div className="min-w-0 space-y-1.5"><p className="text-xs font-medium">目标账号</p>
-          <Select value={targetAccountId} onValueChange={setTargetAccountId} disabled={busy || !sourceAccountId || targetOptions.length === 0}>
-            <SelectTrigger size="sm" className="w-full min-w-0 bg-background text-xs" aria-label="选择目标账号"><SelectValue placeholder={sourceAccountId ? "选择目标账号" : "先选择来源账号"} /></SelectTrigger>
-            <SelectContent>{targetOptions.map((account) => <SelectItem key={account.id} value={account.id} className="text-xs">{displayName(account)} · {variantLabel(accountVariant(account))}</SelectItem>)}</SelectContent>
-          </Select>
-          {/* 没有可用目标账号时选择器是禁用的，必须在这里说清原因（否则用户只看到灰掉的控件）。 */}
-          {targetHint && <p className="text-xs text-muted-foreground">{targetHint}</p>}
+        {targetResults.length > 0 && (
+          <div className="min-w-0 space-y-1.5">
+            <p className="text-xs font-medium">逐目标回执</p>
+            <ul className="max-h-[min(10rem,28vh)] space-y-1.5 overflow-y-auto pr-1">
+              {targetResults.map((result) => {
+                const account = workbuddyAccounts.find((item) => item.id === result.targetAccountId);
+                return (
+                  <li key={result.targetAccountId} className="flex items-start gap-2 rounded-md border border-border/50 p-2 text-xs">
+                    <Badge variant="secondary">{TARGET_RESULT_STATUS_LABEL[result.status]}</Badge>
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-medium">{account ? displayName(account) : result.targetAccountId}</div>
+                      <div className="text-muted-foreground">{targetResultSummary(result)}</div>
+                      {result.errors.length > 0 ? (
+                        <div className="text-danger">
+                          {result.errors.map((item) => `${sessions.find((session) => session.id === item.id)?.title || item.id}：${item.error}`).join("；")}
+                        </div>
+                      ) : null}
+                    </div>
+                    {result.status === "failed" && (
+                      <Button size="sm" variant="outline" disabled={busy} onClick={() => retryTarget(result.targetAccountId)}>重试</Button>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
+        <div className="min-w-0 space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium">目标账号</p>
+            {multiTargetCapable && targetOptions.length > 0 && (
+              <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                <button type="button" className="hover:text-foreground" disabled={busy || !sourceAccountId} onClick={() => setTargetAccountIds(selectAllTargets(targetOptions))}>全选</button>
+                <button type="button" className="hover:text-foreground" disabled={busy || !sourceAccountId} onClick={() => setTargetAccountIds(invertTargets(targetOptions, targetAccountIds))}>反选</button>
+                <button type="button" className="hover:text-foreground" disabled={busy || !sourceAccountId} onClick={() => setTargetAccountIds(clearTargets())}>清空</button>
+                <span className="tabular-nums">已选 {targetAccountIds.length} 个</span>
+              </div>
+            )}
+          </div>
+          {targetOptions.length === 0 ? (
+            /* 没有可用目标账号时选择器是禁用的，必须在这里说清原因（否则用户只看到灰掉的控件）。 */
+            <p className="text-xs text-muted-foreground">{targetHint}</p>
+          ) : (
+            <ul className="max-h-[min(10rem,28vh)] space-y-1 overflow-y-auto pr-1">
+              {targetOptions.map((account) => {
+                const checked = targetAccountIds.includes(account.id);
+                return (
+                  <li key={account.id}>
+                    <label className={`flex items-center gap-2 rounded-md py-1 text-xs ${busy || !sourceAccountId ? "opacity-60" : ""}`}>
+                      <Checkbox
+                        checked={checked}
+                        disabled={busy || !sourceAccountId}
+                        onCheckedChange={() => toggleTargetSelection(account.id)}
+                        aria-label={`复制到 ${displayName(account)}`}
+                      />
+                      <span className="min-w-0 flex-1 truncate">{displayName(account)} · {variantLabel(accountVariant(account))}</span>
+                    </label>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          {!multiTargetCapable && sourceAccountId && targetOptions.length > 0 && (
+            <p className="text-xs text-muted-foreground">该客户端每次只能复制到一个目标账号。</p>
+          )}
         </div>
         {/* 复制 / 迁移预览（issue #59）：把"这次会复用还是新增""能不能迁移"摊在提交按钮之前。 */}
         {copyPreview && copyPreview.supported && copyPreview.items.length > 0 && (
@@ -549,7 +694,7 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
                     <label className="flex shrink-0 items-center gap-1 text-xs">
                       <Checkbox
                         checked={migrateIds.has(item.id)}
-                        disabled={busy}
+                        disabled={busy || migrateLockedReason !== null}
                         onCheckedChange={() => toggleMigrate(item.id)}
                         aria-label={`迁移「${item.title}」到目标账号`}
                       />
@@ -559,12 +704,14 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
                 </li>
               ))}
             </ul>
-            {copyPreview.summary.migratable > 0 && (
+            {migrateLockedReason ? (
+              <p className="text-xs text-warning">{migrateLockedReason}</p>
+            ) : copyPreview.summary.migratable > 0 ? (
               <p className="text-xs text-warning">
                 勾选「迁移」的会话会搬到目标账号：<span className="font-medium">迁移后原账号不再显示它</span>
                 （不勾则照旧复制，两边各留一份）。
               </p>
-            )}
+            ) : null}
           </div>
         )}
         <div className="min-w-0 space-y-1.5"><p className="text-xs font-medium">附加内容</p>
@@ -572,7 +719,7 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
             <Checkbox
               className="mt-0.5"
               checked={copyMemory}
-              disabled={busy || client !== "workbuddy" || !sourceAccountId || !targetAccountId}
+              disabled={busy || client !== "workbuddy" || !sourceAccountId || targetAccountIds.length === 0}
               onCheckedChange={(state) => setCopyMemory(state === true)}
               aria-label="同时复制工作记忆（MEMORY.md）"
             />
@@ -598,7 +745,7 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
         </div>
         <div className="flex shrink-0 gap-2">
           <Button variant="outline" onClick={() => openChange(false)} disabled={busy}>取消</Button>
-          <DemoAction><Button onClick={() => void copyAndLink()} disabled={busy || !sourceAccount || !targetAccountId || sourceAccount.id === targetAccountId || selected.size === 0}>{busy ? <Loader2 className="animate-spin" /> : <Link2 />}{busy ? "处理中…" : linkedCopyPrimaryLabel(migrateCount)}</Button></DemoAction>
+          <DemoAction><Button onClick={() => void copyAndLink()} disabled={busy || !sourceAccount || targetAccountIds.length === 0 || sourceAccount.id === targetAccountId || selected.size === 0}>{busy ? <Loader2 className="animate-spin" /> : <Link2 />}{busy ? "处理中…" : linkedCopyPrimaryLabel(migrateCount)}</Button></DemoAction>
         </div>
       </DialogFooter>
     </DialogContent>
