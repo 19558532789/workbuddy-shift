@@ -289,46 +289,30 @@ fn is_existing_ide_exe(path: &Path) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_ide_cim_process_script() -> &'static str {
-    "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | \
-         Where-Object { $_.Name -eq 'CodeBuddy.exe' -or $_.Name -eq 'CodeBuddy.exe' } | \
-         ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, $_.Name, $_.ExecutablePath }"
-}
-
-#[cfg(target_os = "windows")]
 fn windows_ide_process_rows() -> Vec<process::WindowsProcessRow> {
     let self_pid = std::process::id();
-    if let Some(stdout) = process::ps_output(windows_ide_cim_process_script(), 5) {
-        let rows: Vec<_> = process::parse_windows_process_rows(&stdout)
-            .into_iter()
-            .filter(|row| row.pid != self_pid && keep_windows_ide_row(row))
-            .collect();
-        if !rows.is_empty() {
-            return rows;
-        }
+    // 无 WMI 首选：Toolhelp32 快照 + 映像名精确匹配（旧的 `Get-CimInstance Win32_Process`
+    // 在 WMI 不可用 / 权限受限时整段返回空，容易误判「未运行」）。
+    let snapshot = process::snapshot_rows_for_images(&["CodeBuddy.exe".to_string()]);
+    let kept: Vec<_> = snapshot
+        .into_iter()
+        .filter(|row| row.pid != self_pid && keep_windows_ide_row(row))
+        .collect();
+    if !kept.is_empty() {
+        return kept;
     }
-    let mut rows = Vec::new();
-    rows.extend(process::windows_tasklist_image_rows("CodeBuddy.exe"));
-    rows.extend(process::windows_tasklist_image_rows("CodeBuddy.exe"));
-    rows.into_iter()
+    // 兜底：tasklist 映像名（快照不可用 / 句柄耗尽的环境）。
+    process::windows_tasklist_image_rows("CodeBuddy.exe")
+        .into_iter()
         .filter(|row| row.pid != self_pid && keep_windows_ide_row(row))
         .collect()
 }
 
 #[cfg(target_os = "windows")]
 fn windows_ide_running_exe() -> Option<PathBuf> {
-    let stdout = process::ps_output(windows_ide_cim_process_script(), 5)?;
-    for row in process::parse_windows_process_rows(&stdout) {
-        if !keep_windows_ide_row(&row) {
-            continue;
-        }
-        if let Some(p) = row.exe_path {
-            if is_existing_ide_exe(&p) {
-                return Some(p);
-            }
-        }
-    }
-    None
+    windows_ide_process_rows()
+        .into_iter()
+        .find_map(|row| row.exe_path.filter(|p| is_existing_ide_exe(p)))
 }
 
 #[cfg(target_os = "windows")]

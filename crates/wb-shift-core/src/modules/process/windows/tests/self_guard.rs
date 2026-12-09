@@ -436,6 +436,8 @@
             },
             ancestors: None,
             in_job: false,
+            // 纯函数判定用例不覆盖 KillOnClose 路径；该字段只在 inspect_self 采集时落值。
+            job_kill_on_close: false,
         };
         assert!(!unknown_guard.allow_tree_kill());
         assert_eq!(unknown_guard.ancestors_or_empty(), &[] as &[u32]);
@@ -444,6 +446,7 @@
             risk: SelfTreeRisk::Clear,
             ancestors: Some(vec![4242, 1000, 4]),
             in_job: true,
+            job_kill_on_close: false,
         };
         assert!(!in_job_guard.allow_tree_kill(), "在 Job 内不许 /T");
         // 第二道闸门（tree_kill_hits_self）必须拿到祖先链而不是空集。
@@ -463,6 +466,7 @@
             risk,
             ancestors: Some(ancestors.to_vec()),
             in_job: false,
+            job_kill_on_close: false,
         };
         assert!(guard.allow_tree_kill(), "普通场景必须保留原 /T 策略");
         // 第二道闸门对每个目标都放行（不误伤正常用户）。
@@ -550,5 +554,50 @@
         assert_eq!(
             ancestor_chain(1234, &[(1234, 1235), (1235, 1236), (1236, 1235)]),
             vec![1235, 1236]
+        );
+    }
+
+    /// ISS-03：Job 不带 `KILL_ON_JOB_CLOSE` 时，成员里即使有宿主家族进程也**不**判
+    /// `InHostTree`——普通 Job（Windows Terminal / IDE / 任务计划）关闭不会连带收走成员。
+    #[test]
+    fn job_without_kill_on_close_host_member_is_not_host_tree() {
+        let members = vec![7777u32];
+        let names = vec![(7777u32, "WorkBuddy.exe".to_string())];
+        assert!(job_member_host_risk(&members, &names, false).is_none());
+    }
+
+    /// ISS-03：带 `KILL_ON_JOB_CLOSE` 的 Job 成员命中宿主家族 → 判 `InHostTree`。
+    #[test]
+    fn job_with_kill_on_close_host_member_is_host_tree() {
+        let members = vec![7777u32];
+        let names = vec![(7777u32, "WorkBuddy.exe".to_string())];
+        assert_eq!(
+            job_member_host_risk(&members, &names, true),
+            Some((7777, "WorkBuddy.exe".to_string()))
+        );
+    }
+
+    /// ISS-03：PID 复用——父 PID 指向创建时间比本进程更晚的进程，链必须在该项截断。
+    #[test]
+    fn truncate_reused_ancestors_drops_newer_parent() {
+        // 本进程创建时间 1000；链上 4000 创建于 1200（更新 → PID 复用），其后整段截断。
+        let chain = vec![4000u32, 400u32];
+        let times = vec![Some(1200u64), Some(800u64)];
+        assert!(truncate_reused_ancestors(&chain, &times, Some(1000)).is_empty());
+    }
+
+    /// ISS-03：创建时间单调的合法祖先链原样保留；取不到时间的项保守保留。
+    #[test]
+    fn truncate_reused_ancestors_keeps_valid_chain_and_unknown_times() {
+        let chain = vec![4000u32, 400u32];
+        let times = vec![Some(800u64), Some(600u64)];
+        assert_eq!(
+            truncate_reused_ancestors(&chain, &times, Some(1000)),
+            vec![4000, 400]
+        );
+        let unknown = vec![None, Some(600u64)];
+        assert_eq!(
+            truncate_reused_ancestors(&chain, &unknown, Some(1000)),
+            vec![4000, 400]
         );
     }

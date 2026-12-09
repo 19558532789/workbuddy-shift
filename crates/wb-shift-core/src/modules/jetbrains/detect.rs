@@ -408,29 +408,21 @@ pub(super) fn running_ide_from_row(row: &process::WindowsProcessRow) -> RunningI
 #[cfg(target_os = "windows")]
 pub(super) fn windows_ide_process_rows() -> Vec<process::WindowsProcessRow> {
     let self_pid = std::process::id();
-    // 映像名清单由 `PRODUCTS` 派生（16 个产品 × 64/32 位），PowerShell 的 `-in`、
-    // tasklist 兜底与结果过滤三处共用同一份，杜绝「补了产品但漏了某一处」。
-    let images = windows_image_names();
-    let image_filter: String = images
-        .iter()
-        .map(|image| format!("'{image}'"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let script = format!(
-        "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | \
-         Where-Object {{ $_.Name -in {image_filter} }} | \
-         ForEach-Object {{ '{{0}}|{{1}}|{{2}}' -f $_.ProcessId, $_.Name, $_.ExecutablePath }}"
-    );
-    let mut rows: Vec<_> = process::ps_output(&script, 8)
-        .map(|stdout| {
-            process::parse_windows_process_rows(&stdout)
-                .into_iter()
-                .filter(|row| row.pid != self_pid)
-                .collect()
-        })
-        .unwrap_or_default();
+    // 映像名清单由 `PRODUCTS` 派生（16 个产品 × 64/32 位），快照、tasklist 兜底与结果过滤
+    // 三处共用同一份，杜绝「补了产品但漏了某一处」。
+    let images: Vec<String> = windows_image_names()
+        .into_iter()
+        .map(|name| name.to_string())
+        .collect();
+    // 无 WMI 首选：Toolhelp32 快照 + 映像名精确匹配（旧的 `Get-CimInstance Win32_Process`
+    // 在 WMI 不可用 / 权限受限时整段返回空，容易误判「未运行」）。
+    let snapshot = process::snapshot_rows_for_images(&images);
+    let mut rows: Vec<_> = snapshot
+        .into_iter()
+        .filter(|row| row.pid != self_pid)
+        .collect();
     if rows.is_empty() {
-        // CIM 不可用时退回 tasklist（拿到 PID 关闭，但丢失 exe 路径 → 无法重开）。
+        // 兜底：tasklist 映像名（快照不可用 / 句柄耗尽的环境；拿到 PID 关闭，但丢失 exe 路径）。
         for image in &images {
             rows.extend(process::windows_tasklist_image_rows(image));
         }

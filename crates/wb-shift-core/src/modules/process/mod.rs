@@ -76,6 +76,8 @@ pub(crate) use self::win_close::{
 #[cfg(target_os = "windows")]
 pub(crate) use self::windows::existing_windows_drives;
 pub(crate) use self::windows::parse_windows_display_icon;
+// 仅各探测器的合成行解析单测使用；生产路径已改走 Toolhelp 快照，非 test 构建不再引用。
+#[cfg(test)]
 pub(crate) use self::windows::parse_windows_process_rows;
 #[cfg(target_os = "windows")]
 pub(crate) use self::windows::ps_output;
@@ -97,13 +99,15 @@ pub use self::windows::{
 };
 // 行结构在非 Windows 上也参与解析单测，必须无条件导出。
 pub(crate) use self::windows::WindowsProcessRow;
+// 环境自检（ISS-09）：非 Windows 上空数组，两宿主无条件调用。
+pub use self::windows::env_self_check;
 // 关进程前的自我保护（fail-closed）：三条 CodeBuddy 关闭路径与 WorkBuddy 共用同一份判定。
 // 判定本身是纯函数（在 `windows` 模块内跨平台单测），但这里的「执行侧」只有 Windows
 // 关闭路径会用到；非 Windows 上无条件重导出会被判 `unused_imports`，在 `-D warnings` 下直接失败。
 #[cfg(target_os = "windows")]
 pub(crate) use self::windows::{
-    in_host_tree_message, in_target_tree_message, inspect_self, unknown_ancestors_message,
-    SelfTreeRisk,
+    in_host_tree_message, in_target_tree_message, inspect_self, process_command_line,
+    snapshot_rows_for_images, unknown_ancestors_message, SelfTreeRisk,
 };
 
 /// 创建子进程命令。Windows 上加 CREATE_NO_WINDOW，避免每次执行 tasklist/powershell

@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 /// 客户端安装位置的手动指定与解析链（issue #74 / T12）。
 mod client_paths;
+/// 环境自检（ISS-09）：探测路径可用性 / 数据目录可写性 / WebView2 子进程 / WMI 可用性。
+mod env_check;
 mod parsing;
 /// 自动探测的失败负缓存（issue #73 / T14）：探测失败记 `failedAt`，60 秒内不重复探测。
 /// 平台无关（纯函数 + 一份 JSON），因此不加 Windows cfg——单测在三平台都要能跑。
@@ -26,7 +28,10 @@ mod shortcuts;
 /// Toolhelp32 进程枚举（issue #73 / T15）：不起子进程判运行、取完整路径。
 mod toolhelp;
 
-pub(crate) use parsing::{parse_windows_display_icon, parse_windows_process_rows};
+pub(crate) use parsing::parse_windows_display_icon;
+// 仅各探测器的合成行解析单测使用；生产路径已改走 Toolhelp 快照。
+#[cfg(test)]
+pub(crate) use parsing::parse_windows_process_rows;
 // 关进程前的自我保护（判定 + 拒绝文案 + 日志）：判定是纯函数与平台无关，
 // 只有真正起 PowerShell / 问 Win32 的部分带 Windows cfg。
 pub(crate) use self_guard::{
@@ -38,12 +43,14 @@ pub(crate) use self_guard::{
     inspect_self, record_in_job_degrade, record_refusal_in_host_tree,
     record_refusal_in_target_tree, record_refusal_unknown,
 };
+#[cfg(target_os = "windows")]
+pub(crate) use toolhelp::process_command_line;
 // 跨平台部分（映像名、行结构）在非 Windows 上也要参与单测；
 // 真正调用系统能力的函数只在 Windows 编译，避免 Linux/macOS 出现 unresolved import。
 #[cfg(target_os = "windows")]
 pub(crate) use processes::{
-    close_workbuddy_windows, existing_windows_drives, ps_output, wait_windows_pids_gone,
-    windows_tasklist_image_rows, windows_workbuddy_running,
+    close_workbuddy_windows, existing_windows_drives, ps_output, snapshot_rows_for_images,
+    wait_windows_pids_gone, windows_tasklist_image_rows, windows_workbuddy_running,
 };
 pub(crate) use processes::{windows_exe_names, WindowsProcessRow};
 #[cfg(target_os = "windows")]
@@ -60,6 +67,8 @@ pub use client_paths::{
     MANUAL_UNUSABLE_MESSAGE,
 };
 pub use registry::ClientPathSource;
+
+pub use env_check::env_self_check;
 
 #[cfg(test)]
 mod tests {

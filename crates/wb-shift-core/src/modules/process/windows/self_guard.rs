@@ -190,6 +190,71 @@ pub(crate) fn self_in_job_object() -> bool {
     in_job_from_probe(call_ok, value != 0)
 }
 
+/// `JobObjectExtendedLimitInformation`（`JOBOBJECTINFOCLASS` 枚举值 9）。
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+/// `JOBOBJECT_BASIC_LIMIT_INFORMATION.LimitFlags` 的字节偏移（x86 / x64 均为 16）。
+const LIMIT_FLAGS_OFFSET: usize = 16;
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`：最后一个 Job 句柄关闭时连带结束成员进程。
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+/// 本进程所在 Job 是否带 `KILL_ON_JOB_CLOSE`；不在 Job 内 / 读不到限制标志返回 `None`。
+///
+/// 不带该标志的 Job（Windows Terminal / IDE / 任务计划等通用隔离 Job）关闭不会连带收走
+/// 成员进程，只降级禁用 `/T`，不能据此拒绝切号（见 [`inspect_self`] 的第 3 条判定）。
+#[cfg(target_os = "windows")]
+pub(crate) fn self_job_kill_on_close() -> Option<bool> {
+    let mut buf = [0u8; 64];
+    let mut returned: u32 = 0;
+    // SAFETY: `buf` 是栈上 64 字节连续内存；句柄传 0 = 查本进程所属 Job；`returned` 有效。
+    let ok = unsafe {
+        QueryInformationJobObject(
+            0,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            buf.as_mut_ptr().cast(),
+            u32::try_from(buf.len()).ok()?,
+            &mut returned,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let limit_flags = u32::from_ne_bytes(
+        buf.get(LIMIT_FLAGS_OFFSET..LIMIT_FLAGS_OFFSET + 4)?
+            .try_into()
+            .ok()?,
+    );
+    Some(limit_flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0)
+}
+
+/// 按创建时间截断 PID 复用造成的假祖先链（纯函数，便于单测注入合成时间戳）。
+///
+/// `self_created` 为本进程创建时间（FILETIME `u64`）；`times` 与 `chain` 等长，
+/// `None` 表示该 PID 取不到创建时间——保守保留该项，不据此截断（真失败由快照口径兜住）。
+/// 规则：祖先的创建时间不得晚于其后代；一旦某项比后代还新（PID 被复用），丢弃该项及其上方链。
+pub(crate) fn truncate_reused_ancestors(
+    chain: &[u32],
+    times: &[Option<u64>],
+    self_created: Option<u64>,
+) -> Vec<u32> {
+    let mut out = Vec::with_capacity(chain.len());
+    let mut descendant_created = self_created;
+    for (index, pid) in chain.iter().enumerate() {
+        let Some(created) = times.get(index).copied().flatten() else {
+            out.push(*pid);
+            continue;
+        };
+        if let Some(descendant) = descendant_created {
+            if created > descendant {
+                // 该项比后代还新：PID 复用，链在此截断（含该项及上方）。
+                break;
+            }
+        }
+        out.push(*pid);
+        descendant_created = Some(created);
+    }
+    out
+}
+
 // `PROCESSENTRY32W` 与 Toolhelp32 的 Win32 声明**不在这里重复**：祖先链只消费
 // `super::toolhelp::snapshot_process_rows` 给出的 `(pid, ppid)`，结构体布局、句柄关闭、
 // 表尾判定都由那一处实现（同名符号重复声明会让 `-D warnings` 门禁失败，也容易出现两份
@@ -240,13 +305,23 @@ pub(crate) fn ancestor_chain(start: u32, snapshot: &[(u32, u32)]) -> Vec<u32> {
 ///
 /// 名字与 PID 一起返回（而不是只回 PID 再查一遍快照）：宿主家族判定要用名字，多抓一次
 /// 快照不仅多 9 ms，两份快照之间进程还可能变化，导致「链上命中的 PID 在新快照里没有名字」。
+///
+/// 祖先链上每个候选 PID 都用 `OpenProcess` + `GetProcessTimes` 复核创建时间：父进程必须
+/// 早于本进程，相邻项创建时间单调（见 [`truncate_reused_ancestors`]），过滤 PID 复用造成的
+/// 假祖先。取不到创建时间的项保守保留，不据此截断。
 #[cfg(target_os = "windows")]
 pub(crate) fn own_ancestor_rows() -> Option<Vec<(u32, String)>> {
     let rows = super::toolhelp::snapshot_process_rows().ok()?;
     let pairs: Vec<(u32, u32)> = rows.iter().map(|row| (row.pid, row.ppid)).collect();
     let chain = ancestor_chain(std::process::id(), &pairs);
+    let self_created = super::toolhelp::process_creation_time(std::process::id());
+    let times: Vec<Option<u64>> = chain
+        .iter()
+        .map(|pid| super::toolhelp::process_creation_time(*pid))
+        .collect();
+    let verified = truncate_reused_ancestors(&chain, &times, self_created);
     Some(
-        chain
+        verified
             .into_iter()
             .map(|pid| {
                 let name = rows
@@ -423,6 +498,9 @@ pub(crate) struct SelfGuard {
     pub(crate) ancestors: Option<Vec<u32>>,
     /// 本进程是否在 Job 对象内。
     pub(crate) in_job: bool,
+    /// 本进程所在 Job 是否带 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`；
+    /// 不在 Job 内 / 读不到限制标志时为 `false`（保守只降级 `/T`，不据此拒绝）。
+    pub(crate) job_kill_on_close: bool,
 }
 
 impl SelfGuard {
@@ -437,6 +515,21 @@ impl SelfGuard {
     }
 }
 
+/// Job 成员里是否命中宿主家族；不带 `KILL_ON_JOB_CLOSE` 的 Job 一律不判命中（纯函数，便于单测）。
+///
+/// 不带该标志的 Job 关闭不会连带收走成员进程，只降级禁用 `/T`，不能据此拒绝切号。
+pub(crate) fn job_member_host_risk(
+    members: &[u32],
+    names: &[(u32, String)],
+    kill_on_close: bool,
+) -> Option<(u32, String)> {
+    if kill_on_close {
+        host_hit(members, names)
+    } else {
+        None
+    }
+}
+
 /// 采集一次自检（唯一会抓进程快照 / 问 Job 的入口）。
 ///
 /// 判定顺序（**先能点名目标的，再点名宿主的，最后才认「安全」**）：
@@ -444,9 +537,12 @@ impl SelfGuard {
 /// 1. 目标本身在祖先链上 → [`SelfTreeRisk::InTargetTree`]（既有语义，不变）；
 /// 2. 祖先链上有宿主家族进程 → [`SelfTreeRisk::InHostTree`]。典型现场：从 WorkBuddy 的
 ///    终端 / agent 进程里把本工具拉起来；关客户端时宿主的 Job 一关，本工具跟着消失。
-/// 3. 本进程所在 Job 的**成员**里有宿主家族进程 → [`SelfTreeRisk::InHostTree`]。这一条
+/// 3. 本进程所在 Job 的**成员**里有宿主家族进程，**且该 Job 带
+///    `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`** → [`SelfTreeRisk::InHostTree`]。这一条
 ///    补的是「祖先链断了但 Job 没断」：2026-12-06 的现场里祖先链只剩 1 个已经退出的
 ///    shell，宿主名字已不在链上，但 Job 里仍有客户端进程——只靠名字查祖先链会漏掉。
+///    不带 KillOnJobClose 的 Job（Windows Terminal / IDE / 任务计划等通用 Job）关闭不会
+///    连带收走成员，只降级禁用 `/T`，**不**据此拒绝切号。
 /// 4. 都不命中 → 维持原判定（`Clear` / `Unknown`）。
 #[cfg(target_os = "windows")]
 pub(crate) fn inspect_self(pids: &[u32]) -> SelfGuard {
@@ -456,6 +552,7 @@ pub(crate) fn inspect_self(pids: &[u32]) -> SelfGuard {
         .map(|rows| rows.iter().map(|(pid, _)| *pid).collect::<Vec<u32>>());
     let mut risk = self_tree_risk(pids, ancestors.as_deref());
     let in_job = self_in_job_object();
+    let job_kill_on_close = self_job_kill_on_close().unwrap_or(false);
     if matches!(risk, SelfTreeRisk::Clear) {
         if let Some(rows) = ancestor_rows.as_ref() {
             let chain: Vec<u32> = rows.iter().map(|(pid, _)| *pid).collect();
@@ -467,10 +564,10 @@ pub(crate) fn inspect_self(pids: &[u32]) -> SelfGuard {
             }
         }
     }
-    if matches!(risk, SelfTreeRisk::Clear) && in_job {
+    if matches!(risk, SelfTreeRisk::Clear) && in_job && job_kill_on_close {
         if let Some(members) = self_job_process_ids() {
             // 名字要第二次快照才拿得到（`own_ancestor_rows` 只带祖先那几个）。这条分支只在
-            // 「已在 Job 内且祖先链干净」时走，切换账号一次，9 ms 的代价可以接受。
+            // 「已在 KillOnClose Job 内且祖先链干净」时走，切换账号一次，9 ms 的代价可以接受。
             let names: Vec<(u32, String)> = super::toolhelp::snapshot_image_rows()
                 .map(|images| {
                     images
@@ -479,7 +576,9 @@ pub(crate) fn inspect_self(pids: &[u32]) -> SelfGuard {
                         .collect()
                 })
                 .unwrap_or_default();
-            if let Some((host_pid, host_name)) = host_hit(&members, &names) {
+            if let Some((host_pid, host_name)) =
+                job_member_host_risk(&members, &names, job_kill_on_close)
+            {
                 risk = SelfTreeRisk::InHostTree {
                     host_pid,
                     host_name,
@@ -491,6 +590,7 @@ pub(crate) fn inspect_self(pids: &[u32]) -> SelfGuard {
         risk,
         ancestors,
         in_job,
+        job_kill_on_close,
     }
 }
 

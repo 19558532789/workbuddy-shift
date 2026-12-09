@@ -74,7 +74,10 @@ pub(super) fn workbuddy_running_decision(
 }
 
 #[cfg(target_os = "windows")]
-pub(super) use imp::{full_process_image_path, snapshot_image_rows, snapshot_process_rows};
+pub(crate) use imp::{
+    full_process_image_path, process_command_line, process_creation_time, snapshot_image_rows,
+    snapshot_process_rows,
+};
 
 #[cfg(target_os = "windows")]
 mod imp {
@@ -103,11 +106,43 @@ mod imp {
     /// 取路径只需要这一档权限：比 `PROCESS_QUERY_INFORMATION` 宽松，普通用户对
     /// 同会话进程基本都能拿到（客户端以管理员身份运行时会失败，这种情况交给兜底）。
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    /// `PROCESS_QUERY_INFORMATION`：读进程基本信息 / 创建时间。
+    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+    /// `PROCESS_VM_READ`：读目标进程内存（PEB 命令行读取需要）。
+    const PROCESS_VM_READ: u32 = 0x0010;
     /// `PROCESSENTRY32W.szExeFile` 的长度（含结尾 NUL）。
     const MAX_PATH: usize = 260;
     /// `QueryFullProcessImageNameW` 的输出缓冲按**字符**计：取 Windows 长路径上限附近的值，
     /// 避免 `MAX_PATH` 装不下 `\\?\` 前缀或深层 `versions\<ver>\` 目录。
     const PATH_BUF_CHARS: usize = 32_768;
+    /// 命令行读取的最大字节数（超长命令行截断，防止坏数据撑爆缓冲）。
+    const CMDLINE_MAX_BYTES: usize = 32_768;
+
+    /// `FILETIME`：两个 `DWORD` 拼成一个 64 位时间戳。
+    #[repr(C)]
+    struct FileTime {
+        dw_low: u32,
+        dw_high: u32,
+    }
+
+    /// `PROCESS_BASIC_INFORMATION`（x64 布局）：`PebBaseAddress` 在偏移 8。
+    #[repr(C)]
+    struct ProcessBasicInformation {
+        reserved1: usize,
+        peb_base_address: usize,
+        reserved2_0: usize,
+        reserved2_1: usize,
+        unique_process_id: usize,
+        reserved3: usize,
+    }
+
+    /// `UNICODE_STRING`（x64 布局）：长度（字节）/ 最大长度 / 宽字符缓冲指针。
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: usize,
+    }
 
     /// `PROCESSENTRY32W`（`winnt.h` 同名结构，只保留实际读的字段，顺序与布局必须一致）。
     ///
@@ -183,8 +218,34 @@ mod imp {
             lp_exe_name: *mut u16,
             lpdw_size: *mut u32,
         ) -> i32;
+        fn GetProcessTimes(
+            h_process: isize,
+            creation_time: *mut FileTime,
+            exit_time: *mut FileTime,
+            kernel_time: *mut FileTime,
+            user_time: *mut FileTime,
+        ) -> i32;
+        fn ReadProcessMemory(
+            h_process: isize,
+            base_address: *const std::ffi::c_void,
+            buffer: *mut std::ffi::c_void,
+            size: usize,
+            number_of_bytes_read: *mut usize,
+        ) -> i32;
         /// 取上一次 Win32 调用的错误码（线程局部，紧邻调用才有效）。
         fn GetLastError() -> u32;
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        /// `ProcessBasicInformation`（class 0）：取目标进程的 `PEB` 基址。
+        fn NtQueryInformationProcess(
+            process_handle: isize,
+            process_information_class: u32,
+            process_information: *mut std::ffi::c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
     }
 
     /// 一次快照取全部进程行（`pid` / `ppid` / 映像名）。
@@ -261,6 +322,141 @@ mod imp {
         let chars = (size as usize).min(buf.len());
         let text = String::from_utf16_lossy(&buf[..chars]);
         (!text.trim().is_empty()).then(|| PathBuf::from(text))
+    }
+
+    /// 读目标进程内存；失败返回 `false`（不部分成功）。
+    ///
+    /// SAFETY: `buffer` 长度与 `size` 一致；句柄由调用方持有。
+    unsafe fn read_memory(handle: isize, address: usize, buffer: &mut [u8]) -> bool {
+        let mut read: usize = 0;
+        ReadProcessMemory(
+            handle,
+            address as *const std::ffi::c_void,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut read,
+        ) != 0
+    }
+
+    /// 某 PID 的创建时间（FILETIME `u64`，1601-01-01 起的 100ns 计数）；读不到返回 `None`。
+    ///
+    /// 祖先链复核用：父进程创建时间必须早于本进程，配合
+    /// [`super::super::self_guard::truncate_reused_ancestors`] 过滤 PID 复用。
+    pub(crate) fn process_creation_time(pid: u32) -> Option<u64> {
+        // SAFETY: 只查询基本信息；句柄非 0 时下面必然关闭。
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid) };
+        if handle == 0 || handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut creation = FileTime {
+            dw_low: 0,
+            dw_high: 0,
+        };
+        let mut exit_time = FileTime {
+            dw_low: 0,
+            dw_high: 0,
+        };
+        let mut kernel = FileTime {
+            dw_low: 0,
+            dw_high: 0,
+        };
+        let mut user = FileTime {
+            dw_low: 0,
+            dw_high: 0,
+        };
+        // SAFETY: 四个出参都是栈上有效 `FileTime`。
+        let ok = unsafe {
+            GetProcessTimes(
+                handle,
+                &mut creation,
+                &mut exit_time,
+                &mut kernel,
+                &mut user,
+            )
+        } != 0;
+        // SAFETY: 同一个句柄只关闭一次。
+        unsafe { CloseHandle(handle) };
+        if !ok {
+            return None;
+        }
+        Some(((creation.dw_high as u64) << 32) | (creation.dw_low as u64))
+    }
+
+    /// 读目标进程命令行（PEB → `RTL_USER_PROCESS_PARAMETERS.CommandLine`）；读不到返回 `None`。
+    ///
+    /// 布局按 **x64** PEB / 参数块解析：`ProcessParameters` 在 PEB 偏移 `0x20`，
+    /// `CommandLine` 在参数块偏移 `0x58`（`UNICODE_STRING`）。目标是 32 位进程、权限不足、
+    /// 或内存被回收时读取失败 → `None`，调用方必须按「身份无法核实」保守处理，**不得**
+    /// 退回按映像名关进程。
+    pub(crate) fn process_command_line(pid: u32) -> Option<String> {
+        // SAFETY: 需要 VM_READ 读 PEB；句柄非 0 时下面必然关闭。
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
+        if handle == 0 || handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let outcome = (|| -> Option<String> {
+            let mut pbi = ProcessBasicInformation {
+                reserved1: 0,
+                peb_base_address: 0,
+                reserved2_0: 0,
+                reserved2_1: 0,
+                unique_process_id: 0,
+                reserved3: 0,
+            };
+            let mut returned: u32 = 0;
+            // SAFETY: `pbi` 是栈上有效结构，长度按其大小传入。
+            let ok = unsafe {
+                NtQueryInformationProcess(
+                    handle,
+                    0,
+                    &mut pbi as *mut _ as *mut std::ffi::c_void,
+                    std::mem::size_of::<ProcessBasicInformation>() as u32,
+                    &mut returned,
+                )
+            };
+            if ok != 0 || pbi.peb_base_address == 0 {
+                return None;
+            }
+            let mut peb = [0u8; 0x28];
+            // SAFETY: `peb` 长度与读取长度一致。
+            if !unsafe { read_memory(handle, pbi.peb_base_address, &mut peb) } {
+                return None;
+            }
+            let parameters = usize::from_ne_bytes(peb.get(0x20..0x28)?.try_into().ok()?);
+            if parameters == 0 {
+                return None;
+            }
+            let mut params = [0u8; 0x68];
+            // SAFETY: `params` 长度与读取长度一致。
+            if !unsafe { read_memory(handle, parameters, &mut params) } {
+                return None;
+            }
+            let cmdline = UnicodeString {
+                length: u16::from_ne_bytes(params.get(0x58..0x5A)?.try_into().ok()?),
+                maximum_length: u16::from_ne_bytes(params.get(0x5A..0x5C)?.try_into().ok()?),
+                buffer: usize::from_ne_bytes(params.get(0x5C..0x64)?.try_into().ok()?),
+            };
+            if cmdline.buffer == 0 || cmdline.length == 0 {
+                return None;
+            }
+            let byte_len = (cmdline.length as usize).min(CMDLINE_MAX_BYTES);
+            let mut buffer = vec![0u8; byte_len];
+            // SAFETY: `buffer` 长度与读取长度一致。
+            if !unsafe { read_memory(handle, cmdline.buffer, &mut buffer) } {
+                return None;
+            }
+            let units: Vec<u16> = buffer
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect();
+            let text = String::from_utf16_lossy(&units);
+            Some(text.trim_end_matches('\0').trim().to_string())
+        })();
+        // SAFETY: 同一个句柄只关闭一次。
+        unsafe { CloseHandle(handle) };
+        outcome
     }
 }
 

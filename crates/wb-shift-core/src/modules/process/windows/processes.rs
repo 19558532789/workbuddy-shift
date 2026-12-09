@@ -89,6 +89,43 @@ pub(crate) fn windows_tasklist_image_rows(image: &str) -> Vec<WindowsProcessRow>
     parse_tasklist_csv(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// 无 WMI 首选：Toolhelp32 快照 + 按映像名精确匹配，逐行补全完整路径。
+///
+/// 供 CodeBuddy CLI / IDE / JetBrains 等探测器替代旧的 `Get-CimInstance Win32_Process`。
+/// 快照失败（权限不足 / 句柄耗尽）返回空集合，调用方自行回退
+/// [`windows_tasklist_image_rows`] 的 `tasklist` 兜底；映像名按 stem 比较，口径与
+/// [`windows_tasklist_image_rows`] 一致。
+#[cfg(target_os = "windows")]
+pub(crate) fn snapshot_rows_for_images(images: &[String]) -> Vec<WindowsProcessRow> {
+    let rows = match toolhelp::snapshot_process_rows() {
+        Ok(rows) => rows,
+        Err(_) => return Vec::new(),
+    };
+    rows.into_iter()
+        .filter(|row| {
+            let stem = row
+                .name
+                .rsplit('.')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            images.iter().any(|image| {
+                let want_stem = image
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                stem == want_stem || row.name.eq_ignore_ascii_case(image)
+            })
+        })
+        .map(|row| WindowsProcessRow {
+            pid: row.pid,
+            name: row.name,
+            exe_path: toolhelp::full_process_image_path(row.pid),
+        })
+        .collect()
+}
+
 /// 精确映像名收集本档位 WorkBuddy PID，排除本工具、自身 PID 与 crashpad。
 ///
 /// 用**运行名**（含 `-app`）过滤：国内版真正运行的是 `versions\<ver>\WorkBuddy-app.exe`，

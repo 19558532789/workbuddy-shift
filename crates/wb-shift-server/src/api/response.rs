@@ -12,8 +12,53 @@ pub(crate) fn json_ok(v: Value) -> Response {
     Json(v).into_response()
 }
 
-pub(crate) fn json_err(e: String, code: StatusCode) -> Response {
-    (code, Json(json!({ "ok": false, "error": e }))).into_response()
+pub(crate) fn json_err(e: String, status: StatusCode) -> Response {
+    let (code, hint) = classify_error(&e, status);
+    // 信封增量：`error` 内容与语义逐字不变，只附稳定 `code` 与可执行 `hint`；
+    // 模块/动作级细映射后续由 failure 模块接入（本轮先按状态码兜底 + 已知拒绝码解析）。
+    (
+        status,
+        Json(json!({ "ok": false, "error": e, "code": code, "hint": hint })),
+    )
+        .into_response()
+}
+
+/// 从错误文案前缀解析稳定 code 令牌：`[SHIFT-<模块>-<原因>] ...`。
+fn extract_code_token(error: &str) -> Option<String> {
+    let rest = error.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let token = rest[..end].trim();
+    token
+        .strip_prefix("SHIFT-")
+        .filter(|rest| !rest.is_empty())
+        .map(|_| token.to_string())
+}
+
+/// 已知拒绝码对应的可执行提示；未知码返回 `None`（信封 `hint` 为 null）。
+fn hint_for(code: &str) -> Option<String> {
+    match code {
+        "SHIFT-CLI-PROCESS-UNKNOWN" => {
+            Some("请在启动 CodeBuddy CLI 的终端里手动退出该进程后重试。".to_string())
+        }
+        _ => None,
+    }
+}
+
+/// 错误码兜底：文案带 code 令牌时直接采用；否则按 HTTP 状态码给稳定大类码。
+fn classify_error(error: &str, status: StatusCode) -> (String, Option<String>) {
+    if let Some(code) = extract_code_token(error) {
+        let hint = hint_for(&code);
+        return (code, hint);
+    }
+    let code = match status {
+        StatusCode::BAD_REQUEST => "SHIFT-BAD-REQUEST",
+        StatusCode::CONFLICT => "SHIFT-CONFLICT",
+        StatusCode::FORBIDDEN => "SHIFT-FORBIDDEN",
+        StatusCode::NOT_FOUND => "SHIFT-NOT-FOUND",
+        StatusCode::INTERNAL_SERVER_ERROR => "SHIFT-INTERNAL",
+        _ => "SHIFT-ERROR",
+    };
+    (code.to_string(), None)
 }
 
 /// 解析 `Json<Dto>` 请求体；失败时把 axum 的 rejection 交给 [`invalid_body`]。

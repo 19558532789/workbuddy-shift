@@ -293,6 +293,14 @@
     }
 
     #[test]
+    fn unknown_identity_refusal_carries_stable_code_and_hint() {
+        let message = unknown_identity_refusal();
+        assert!(message.starts_with("[SHIFT-CLI-PROCESS-UNKNOWN]"));
+        assert!(message.contains("手动退出"));
+        assert!(message.contains("未关闭进程、未改动认证文件"));
+    }
+
+    #[test]
     fn settings_env_file_update_roundtrips_and_preserves_existing_fields() {
         let test_dir = helper_test_dir();
         let settings = test_dir.join(".codebuddy").join("settings.json");

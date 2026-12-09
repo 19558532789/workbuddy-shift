@@ -61,9 +61,9 @@ pub(super) fn current_cli_variant(accounts: &[Value], state: &Value) -> Option<W
 /// 本函数在 Linux 非测试构建下不被引用，按平台收窄放行 dead_code。
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub(super) fn list_codebuddy_cli_pids() -> Vec<u32> {
-    let self_pid = std::process::id();
     #[cfg(target_os = "macos")]
     {
+        let self_pid = std::process::id();
         let patterns = [
             "@tencent-ai/codebuddy-code".to_string(),
             "cbc-prewarm".to_string(),
@@ -77,27 +77,15 @@ pub(super) fn list_codebuddy_cli_pids() -> Vec<u32> {
     }
     #[cfg(target_os = "windows")]
     {
-        let script = "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | \
-             Where-Object { \
-               $_.CommandLine -and ( \
-                 $_.CommandLine -like '*@tencent-ai/codebuddy-code*' -or \
-                 $_.CommandLine -like '*codebuddy-code*dist-server*' -or \
-                 $_.CommandLine -like '*\\bin\\codebuddy*' -or \
-                 $_.CommandLine -like '*cbc-prewarm*' -or \
-                 $_.CommandLine -like '*codebuddy.cmd*' \
-               ) \
-             } | ForEach-Object { $_.ProcessId }";
-        let Some(stdout) = process::ps_output(script, 5) else {
-            return Vec::new();
-        };
-        stdout
-            .lines()
-            .filter_map(|line| line.trim().parse::<u32>().ok())
-            .filter(|pid| *pid != self_pid)
-            .collect()
+        match probe_codebuddy_cli() {
+            CliProbe::Pids(pids) => pids,
+            // 快照拿不到 / 身份无法核实时，列表侧返回空（拒绝由关闭路径给出文案）。
+            CliProbe::UnknownIdentity => Vec::new(),
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
+        let self_pid = std::process::id();
         let Some(ancestors) = process::proc_ancestor_pids() else {
             return Vec::new();
         };
@@ -114,6 +102,55 @@ pub(super) fn list_codebuddy_cli_pids() -> Vec<u32> {
             .map(|target| target.pid)
             .collect()
     }
+}
+
+/// 疑似 CodeBuddy CLI 家族的映像名（node 启动器 / codebuddy 命名 / prewarm 进程）。
+///
+/// 命令行匹配才是最终判据；这里只圈定「哪些 PID 需要读 PEB」，避免对全表进程做 VM_READ。
+const CLI_FAMILY_IMAGES: [&str; 4] = [
+    "node.exe",
+    "codebuddy.exe",
+    "codebuddy-cli.exe",
+    "cbc-prewarm.exe",
+];
+
+/// CLI 进程身份探测结果。
+pub(super) enum CliProbe {
+    /// 命令行可核实的候选 PID。
+    Pids(Vec<u32>),
+    /// 映像名属于 CLI 家族但命令行读不到：身份无法核实，必须拒绝，不得按映像名关进程。
+    UnknownIdentity,
+}
+
+/// 身份无法核实时的拒绝结论；`code` 前缀（`SHIFT-CLI-PROCESS-UNKNOWN`）稳定，
+/// 供宿主错误信封按前缀解析（前端过渡口径见 ISS-05 宿主侧说明）。
+pub(super) fn unknown_identity_refusal() -> String {
+    "[SHIFT-CLI-PROCESS-UNKNOWN] 已取消切换：无法核实正在运行的 CodeBuddy CLI 进程身份（命令行读取失败）。本次未关闭进程、未改动认证文件。请在启动 CodeBuddy CLI 的终端里手动退出该进程后重试。".to_string()
+}
+
+/// Windows：Toolhelp32 快照 + PEB 命令行核实（无 WMI）。
+#[cfg(target_os = "windows")]
+fn probe_codebuddy_cli() -> CliProbe {
+    let self_pid = std::process::id();
+    let images: Vec<String> = CLI_FAMILY_IMAGES
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+    let rows = process::snapshot_rows_for_images(&images);
+    let mut pids = Vec::new();
+    for row in rows {
+        if row.pid == self_pid {
+            continue;
+        }
+        // 命令行读不到（32/64 位不匹配、权限不足、内存已回收）→ 身份无法核实，直接拒绝。
+        let Some(cmdline) = process::process_command_line(row.pid) else {
+            return CliProbe::UnknownIdentity;
+        };
+        if is_codebuddy_cli_process_args(&cmdline) {
+            pids.push(row.pid);
+        }
+    }
+    CliProbe::Pids(pids)
 }
 
 /// 关闭已列出的 CLI 进程，返回最终残留（复核通过、仍在运行）的 PID。
@@ -228,7 +265,7 @@ pub(super) fn close_running_codebuddy_cli() -> CloseOutcome {
     {
         super::linux_close::close_cli()
     }
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         let pids = list_codebuddy_cli_pids();
         if pids.is_empty() {
@@ -240,6 +277,24 @@ pub(super) fn close_running_codebuddy_cli() -> CloseOutcome {
             CloseOutcome::None
         } else {
             CloseOutcome::Closed(closed)
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        match probe_codebuddy_cli() {
+            CliProbe::UnknownIdentity => CloseOutcome::Refused(unknown_identity_refusal()),
+            CliProbe::Pids(pids) => {
+                if pids.is_empty() {
+                    return CloseOutcome::None;
+                }
+                let leftover = terminate_codebuddy_cli_pids(&pids);
+                let closed = pids.len().saturating_sub(leftover.len());
+                if closed == 0 {
+                    CloseOutcome::None
+                } else {
+                    CloseOutcome::Closed(closed)
+                }
+            }
         }
     }
 }

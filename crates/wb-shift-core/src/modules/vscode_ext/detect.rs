@@ -41,24 +41,19 @@ pub(super) fn keep_windows_code_row(row: &process::WindowsProcessRow) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-pub(super) fn windows_code_cim_process_script() -> &'static str {
-    "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | \
-         Where-Object { $_.Name -eq 'Code.exe' } | \
-         ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, $_.Name, $_.ExecutablePath }"
-}
-
-#[cfg(target_os = "windows")]
 pub(super) fn windows_code_process_rows() -> Vec<process::WindowsProcessRow> {
     let self_pid = std::process::id();
-    if let Some(stdout) = process::ps_output(windows_code_cim_process_script(), 5) {
-        let rows: Vec<_> = process::parse_windows_process_rows(&stdout)
-            .into_iter()
-            .filter(|row| row.pid != self_pid && keep_windows_code_row(row))
-            .collect();
-        if !rows.is_empty() {
-            return rows;
-        }
+    // 无 WMI 首选：Toolhelp32 快照 + 映像名精确匹配（旧的 `Get-CimInstance Win32_Process`
+    // 在 WMI 不可用 / 权限受限时整段返回空，容易误判「未运行」）。
+    let snapshot = process::snapshot_rows_for_images(&["Code.exe".to_string()]);
+    let kept: Vec<_> = snapshot
+        .into_iter()
+        .filter(|row| row.pid != self_pid && keep_windows_code_row(row))
+        .collect();
+    if !kept.is_empty() {
+        return kept;
     }
+    // 兜底：tasklist 映像名（快照不可用 / 句柄耗尽的环境）。
     process::windows_tasklist_image_rows("Code.exe")
         .into_iter()
         .filter(|row| row.pid != self_pid && keep_windows_code_row(row))

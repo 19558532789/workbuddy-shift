@@ -19,7 +19,7 @@ use serde_json::Value;
 use crate::api::*;
 use wb_shift_core::modules::{
     account, codebuddy_cli, codebuddy_cn_ide, codebuddy_ide, config, diagnostics, jetbrains,
-    rate_limit_hook, vscode_ext,
+    process, rate_limit_hook, vscode_ext,
 };
 
 /// 30s 探测缓存（与桌面端同口径）。
@@ -174,6 +174,7 @@ fn build_payload(locale: String, force: bool) -> Value {
         "elapsedMs": started.elapsed().as_millis() as u64,
         "walSizeBytes": wal_size,
         "walOverThreshold": diagnostics::wal_over_threshold(wal_size),
+        "envCheck": process::env_self_check(),
     })
 }
 
