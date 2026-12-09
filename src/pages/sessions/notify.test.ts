@@ -112,6 +112,26 @@ describe("buildSyncToasts（宿主重开与待恢复）", () => {
     expect(toasts[0].description).toBe("组一：存在分歧；组二：没有可用来源；另有 1 个组跳过");
   });
 
+  it("单组跳过：逐条带后端原因与组名，不只说已跳过（ISS-07-A）", () => {
+    const toasts = buildSyncToasts({
+      skipped: [
+        { groupId: "g-1", message: "存在分歧，无法安全快进" },
+        { groupId: "g-2", message: "基线记录缺失" },
+      ],
+      groups: [group("g-1", "组一"), group("g-2", "组二")],
+    });
+
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0].tone).toBe("warning");
+    expect(toasts[0].title).toBe("有 2 项跳过");
+    expect(toasts[0].description).toBe("组一：存在分歧，无法安全快进；组二：基线记录缺失");
+  });
+
+  it("跳过项没有原因时回退兜底文案，不出现空组名", () => {
+    const toasts = buildSyncToasts({ skipped: [{}] });
+    expect(toasts[0].description).toBe("预览过期或复核后不再符合安全条件的项不会计为成功。");
+  });
+
   it("失败与待恢复各产生一条 error，待恢复优先用临时文件原因、没有原因时给兜底", () => {
     const withReasons = buildSyncToasts({
       errors: [{ error: "目标账号会话写入失败" }],
