@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { CheckCircle2, ChevronDown, History, Loader2, TriangleAlert } from "lucide-react";
 import { toast } from "sonner";
 
@@ -22,6 +22,7 @@ import {
   LEGACY_EXISTS_HINT,
   canApply,
   classCount,
+  conflictSkipLabel,
   defaultExpandedClasses,
   groupPreviewByClass,
   groupsToImport,
@@ -37,6 +38,11 @@ function progressSuffix(group: LegacyGroupPreview): string {
   return ` · 进度 ${group.recoverableBaselines}/${group.pairBases}`;
 }
 
+/** 分组列表对外暴露的定位能力：展开指定分类并滚动到它的小节。 */
+export interface LegacyPreviewGroupsHandle {
+  locateClass: (groupClass: LegacyGroupClass) => void;
+}
+
 /**
  * 按分类分组的分组列表（Q14）。
  *
@@ -46,11 +52,29 @@ function progressSuffix(group: LegacyGroupPreview): string {
  *
  * 折叠状态由本组件自己持有：父级每次重新预览都会换 `key`，让它整体重挂载，
  * 于是折叠与「显示全部」都回到默认（否则用户看到旧折叠状态会以为结果没更新）。
+ *
+ * 「查看」按钮（汇总行）通过 ref 调 [`locateClass`]：先把目标分类展开，下一帧再滚动定位——
+ * 折叠内容是动画展开的，同帧取元素高度定位会偏到小节标题之外。
  */
-export function LegacyPreviewGroups({ groups }: { groups: LegacyGroupPreview[] }) {
+export const LegacyPreviewGroups = forwardRef<
+  LegacyPreviewGroupsHandle,
+  { groups: LegacyGroupPreview[] }
+>(function LegacyPreviewGroups({ groups }, ref) {
   const buckets = useMemo(() => groupPreviewByClass(groups), [groups]);
   const [expanded, setExpanded] = useState<LegacyGroupClass[]>(() => defaultExpandedClasses(buckets));
   const [showAll, setShowAll] = useState<LegacyGroupClass[]>([]);
+  const bucketEls = useRef(new Map<LegacyGroupClass, HTMLDivElement | null>());
+
+  useImperativeHandle(ref, () => ({
+    locateClass(groupClass) {
+      setExpanded((previous) =>
+        previous.includes(groupClass) ? previous : [...previous, groupClass],
+      );
+      requestAnimationFrame(() => {
+        bucketEls.current.get(groupClass)?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    },
+  }));
 
   function setClassExpanded(groupClass: LegacyGroupClass, next: boolean) {
     setExpanded((previous) => {
@@ -69,11 +93,16 @@ export function LegacyPreviewGroups({ groups }: { groups: LegacyGroupPreview[] }
         const open = expanded.includes(bucket.class);
         const { visible, hidden } = paginateGroups(bucket.groups, showAll.includes(bucket.class));
         return (
-          <Collapsible
+          <div
             key={bucket.class}
+            ref={(el) => {
+              bucketEls.current.set(bucket.class, el);
+            }}
+            className="border-b border-border/50 last:border-b-0"
+          >
+          <Collapsible
             open={open}
             onOpenChange={(next) => setClassExpanded(bucket.class, next)}
-            className="border-b border-border/50 last:border-b-0"
           >
             <CollapsibleTrigger
               type="button"
@@ -141,11 +170,12 @@ export function LegacyPreviewGroups({ groups }: { groups: LegacyGroupPreview[] }
               ) : null}
             </CollapsibleContent>
           </Collapsible>
+          </div>
         );
       })}
     </div>
   );
-}
+});
 
 /**
  * 预览结果里"要用户做决定"的那一段：四类计数、本次会写入多少、确认/重新预览按钮、
@@ -179,6 +209,8 @@ export function LegacyImportPreviewSection({
 }: LegacyImportPreviewSectionProps) {
   const summary = preview.summary;
   const canRun = canApply(summary, importUnrecoverable);
+  const groupsRef = useRef<LegacyPreviewGroupsHandle | null>(null);
+  const conflictLabel = conflictSkipLabel(summary);
 
   return (
     <>
@@ -199,14 +231,28 @@ export function LegacyImportPreviewSection({
       </ul>
 
       <div className="space-y-2 border-t border-border/50 px-4 py-3 sm:px-5">
-        <div className="text-[11px] leading-5 text-muted-foreground">
-          本次会写入 {groupsToImport(summary, importUnrecoverable)} 组
-          {summary.recoverableBaselines > 0
-            ? ` · 恢复 ${summary.recoverableBaselines} 处同步进度`
-            : ""}
-          {summary.unrecoverableBaselines > 0
-            ? ` · ${summary.unrecoverableBaselines} 处进度无法恢复`
-            : ""}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="text-[11px] leading-5 text-muted-foreground">
+            本次会写入 {groupsToImport(summary, importUnrecoverable)} 组
+            {summary.recoverableBaselines > 0
+              ? ` · 恢复 ${summary.recoverableBaselines} 处同步进度`
+              : ""}
+            {summary.unrecoverableBaselines > 0
+              ? ` · ${summary.unrecoverableBaselines} 处进度无法恢复`
+              : ""}
+            {conflictLabel ? ` · ${conflictLabel}` : ""}
+          </div>
+          {conflictLabel ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-6 px-2 text-[11px]"
+              onClick={() => groupsRef.current?.locateClass("conflict")}
+              aria-label="展开并定位到冲突分组"
+            >
+              查看
+            </Button>
+          ) : null}
         </div>
         {summary.baselineUnrecoverable > 0 ? (
           <label className="flex items-start gap-2 text-[11px] leading-5 text-muted-foreground">
@@ -233,7 +279,7 @@ export function LegacyImportPreviewSection({
       </div>
 
       {preview.groups.length > 0 ? (
-        <LegacyPreviewGroups key={previewKey} groups={preview.groups} />
+        <LegacyPreviewGroups key={previewKey} ref={groupsRef} groups={preview.groups} />
       ) : null}
     </>
   );

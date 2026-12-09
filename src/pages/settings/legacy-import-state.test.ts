@@ -6,6 +6,7 @@ import {
   LEGACY_GROUP_PAGE_SIZE,
   canApply,
   classCount,
+  conflictSkipLabel,
   defaultExpandedClasses,
   groupPreviewByClass,
   groupsToImport,
@@ -66,6 +67,11 @@ describe("旧版关联导入的展示逻辑", () => {
     const data = summary({ importable: 2, baselineUnrecoverable: 3 });
     expect(groupsToImport(data, false)).toBe(2);
     expect(groupsToImport(data, true)).toBe(5);
+  });
+
+  it("汇总行只在冲突非零时给出「N 组因冲突整组跳过」", () => {
+    expect(conflictSkipLabel(summary({ conflict: 19 }))).toBe("19 组因冲突整组跳过");
+    expect(conflictSkipLabel(summary({ conflict: 0 }))).toBeNull();
   });
 
   it("只有已存在/冲突时不允许执行（点下去必然是空操作）", () => {
@@ -149,18 +155,18 @@ describe("旧版关联预览的分组展示（Q14）", () => {
     expect(groupPreviewByClass([])).toEqual([]);
   });
 
-  it("默认展开带决策信息的三类，只折叠「已存在」", () => {
+  it("默认折叠「已存在」与「冲突」，只展开可导入与不可恢复两类", () => {
     const buckets = groupPreviewByClass([
       group("g-i1", "importable"),
       group("g-e1", "exists"),
       group("g-c1", "conflict"),
       group("g-b1", "baselineUnrecoverable"),
     ]);
-    expect(defaultExpandedClasses(buckets)).toEqual([
-      "importable",
-      "conflict",
-      "baselineUnrecoverable",
-    ]);
+    const expanded = defaultExpandedClasses(buckets);
+    expect(expanded).toEqual(["importable", "baselineUnrecoverable"]);
+    // 冲突组整组跳过、永不写入：默认折叠，但汇总行计数 + 「查看」按钮仍能定位到它。
+    expect(expanded).not.toContain("conflict");
+    expect(expanded).not.toContain("exists");
   });
 
   it("组内默认只渲染前 20 条，其余折到「显示全部」", () => {

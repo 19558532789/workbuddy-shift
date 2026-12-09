@@ -70,6 +70,17 @@ export function groupsToImport(
 }
 
 /**
+ * 汇总行里「冲突整组跳过」的文案；`conflict = 0` 时返回 `null`（不渲染该段）。
+ *
+ * 计数取自后端汇总 `summary.conflict`，前端不另数一遍。冲突组在预览阶段已整组跳过，
+ * 永远不会进入提交载荷（载荷只有 `{ importUnrecoverable }`），所以默认折叠冲突组
+ * 不会造成误写。
+ */
+export function conflictSkipLabel(summary: LegacyImportSummary): string | null {
+  return summary.conflict > 0 ? `${summary.conflict} 组因冲突整组跳过` : null;
+}
+
+/**
  * 确认按钮是否可用：没有任何可写入的组时禁用（点下去必然只得到「0 组」）。
  *
  * 注意 `conflict` / `exists` **不**让按钮可用：它们本来就不写盘，全是这两类时
@@ -107,12 +118,20 @@ export function reportSummaryLine(report: {
 export const LEGACY_GROUP_PAGE_SIZE = 20;
 
 /**
- * 默认折叠的分类：`exists` 是「本次不写盘」的噪音，占 88% 的行却不携带任何决策信息。
+ * 默认折叠的分类：`exists`（已存在，幂等跳过）与 `conflict`（冲突，整组跳过）都属于
+ * 「本次不写盘」的噪音——19 组冲突曾经把整屏撑满，把真正要看的「本次写入几组」埋掉。
  *
- * 其余三类**默认展开**：冲突与「历史进度不可恢复」是有损/会保留现状的那一类，
- * 用户必须在动手前看见，折叠起来等于把它们藏了。
+ * 折叠不等于藏起来：两类的计数仍出现在上方汇总行（冲突段文案见 [`conflictSkipLabel`]），
+ * 汇总行的「查看」按钮会展开冲突分组并滚动定位到它；用户也可以随时手动展开整段。
+ *
+ * 折叠安全依据：导入提交载荷只有 `{ importUnrecoverable }`，`exists` / `conflict` 组
+ * 在预览阶段就被整组跳过、永远不写入，因此默认折叠不会让任何一组被误写。
+ *
+ * `importable` / `baselineUnrecoverable` 仍默认展开——它们是真的会写盘（或保留成员
+ * 关系）的类别，用户必须在动手前看见。不要凭早期「冲突必须默认展开」的旧注释把
+ * `conflict` 从这个列表里改回去。
  */
-export const LEGACY_CLASS_DEFAULT_COLLAPSED: readonly LegacyGroupClass[] = ["exists"];
+export const LEGACY_CLASS_DEFAULT_COLLAPSED: readonly LegacyGroupClass[] = ["exists", "conflict"];
 
 /**
  * `exists` 类的固定说明。
