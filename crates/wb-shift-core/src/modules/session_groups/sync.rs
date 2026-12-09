@@ -47,6 +47,7 @@ pub fn sync_pair(
     preview_token: &str,
     mode: &str,
     restart: bool,
+    confirm_large_sessions: bool,
 ) -> Result<Value, String> {
     let context = resolve_pair(client, scope, group_id, source_member_id, target_member_id)?;
     if preview_token.trim().is_empty() {
@@ -55,7 +56,14 @@ pub fn sync_pair(
     let selection = parse_selection(group_id, preview_token, mode)?;
     // 校验（resolve / 凭据 / 模式）全部通过后再关编辑器：为注定失败的请求打断用户是无谓的。
     let guard = prepare_editor_window(client, restart, false, &[context.target.uid.as_str()])?;
-    let result = run_pair_sync(client, scope, &context, &[selection], guard.is_some());
+    let result = run_pair_sync(
+        client,
+        scope,
+        &context,
+        &[selection],
+        guard.is_some(),
+        confirm_large_sessions,
+    );
     settle_editor_window(guard, result)
 }
 
@@ -561,9 +569,17 @@ pub(super) fn run_pair_sync(
     pair: &PairContext,
     selections: &[SyncSelection],
     editor_prepared: bool,
+    confirm_large_sessions: bool,
 ) -> Result<Value, String> {
-    run_pair_sync_scoped(client, scope, pair, selections, editor_prepared)
-        .map_err(|failure| failure.message)
+    run_pair_sync_scoped(
+        client,
+        scope,
+        pair,
+        selections,
+        editor_prepared,
+        confirm_large_sessions,
+    )
+    .map_err(|failure| failure.message)
 }
 
 /// 单对同步（跨组批量用）：额外把失败的作用域带给编排层，便于「换下一个」还是「整批停下」。
@@ -575,13 +591,17 @@ pub(super) fn run_pair_sync_scoped(
     pair: &PairContext,
     selections: &[SyncSelection],
     editor_prepared: bool,
+    confirm_large_sessions: bool,
 ) -> Result<Value, PairSyncFailure> {
     let paths = client.store_paths();
     let report = match client {
-        SessionClient::Workbuddy => {
-            session::sync_sessions_cross(&pair.source_account, &pair.target_account, selections)
-                .map_err(classify_kernel_failure)?
-        }
+        SessionClient::Workbuddy => session::sync_sessions_cross(
+            &pair.source_account,
+            &pair.target_account,
+            selections,
+            confirm_large_sessions,
+        )
+        .map_err(classify_kernel_failure)?,
         SessionClient::CodebuddyIde => {
             let variant = scope.ok_or_else(|| PairSyncFailure::batch("CodeBuddy IDE 缺少档位"))?;
             // 客户端操作锁是**共享**资源：抢不到就代表此刻有别的会话操作在跑。

@@ -407,7 +407,7 @@ fn merge_sync_report_replaces_null_key_with_merged_array() {
 /// 只断言「空入参」这一条：非空入参会去解析真实客户端存储，用例不得读写用户数据。
 #[test]
 fn sync_all_safe_rejects_empty_group_list() {
-    let err = sync_all_safe(SessionClient::Workbuddy, None, &[], false).unwrap_err();
+    let err = sync_all_safe(SessionClient::Workbuddy, None, &[], false, false).unwrap_err();
     assert_eq!(err, "没有需要同步的会话组");
 }
 

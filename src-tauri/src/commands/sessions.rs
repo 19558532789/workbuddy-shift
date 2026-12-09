@@ -241,12 +241,11 @@ pub async fn session_sync_cross(
     }
     // 入参形状由 core 校验：缺字段/未知模式一律拒绝，这里只做透传。
     let selections = session::parse_sync_selections(Some(&sync_selections))?;
-    // ISS-04 第三步 B：待 core `sync_sessions_cross` 包装器透传到 `plan_sync_selection`；先收下、槽位待接。
-    let _confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
+    let confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let source = account::find_account(&source_account_id).ok_or("源账号不存在")?;
         let target = account::find_account(&target_account_id).ok_or("目标账号不存在")?;
-        session::sync_sessions_cross(&source, &target, &selections)
+        session::sync_sessions_cross(&source, &target, &selections, confirm_large_sessions)
     })
     .await
     .map_err(|e| e.to_string())?

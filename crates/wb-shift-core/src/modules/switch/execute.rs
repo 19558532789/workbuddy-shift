@@ -139,6 +139,7 @@ pub fn switch_account(
     copy_session_ids: &[String],
     sync_selections: &[SyncSelection],
     archive_claimed: Option<bool>,
+    confirm_large_sessions: bool,
 ) -> Result<Value, String> {
     // 切号会关/开客户端并改账号库：离开作用域时清掉会话列表短缓存（A5）。
     let _invalidate = crate::modules::session::ListCacheInvalidator::new();
@@ -230,8 +231,10 @@ pub fn switch_account(
             progress("正在复制会话到目标账号…");
             // 复制失败本身只记进报告、不阻断切换；但若本次留下了未完成的写入，
             // 会在复制与同步都跑完后统一暂停切换与启动（见下方 pending 差集检查）。
+            let copy_options = session::CopyOptions::new(false, false)
+                .with_confirm_large_sessions(confirm_large_sessions);
             copy_report = Some(
-                match session::copy_sessions_for_switch(&acc, copy_session_ids, false) {
+                match session::copy_sessions_for_switch_opts(&acc, copy_session_ids, copy_options) {
                     Ok(report) => report,
                     // 档位锁被占用或无法建立互斥：此时可能另有会话写入正在进行，
                     // 不能当成普通复制失败后继续写认证并启动 App。锁失败文案前缀
@@ -253,7 +256,11 @@ pub fn switch_account(
             // 同步与复制顺序执行（同一把档位锁），不重复写入。
             progress("正在同步会话到目标账号…");
             sync_report = Some(
-                match session::sync_sessions_for_switch(&acc, sync_selections) {
+                match session::sync_sessions_for_switch(
+                    &acc,
+                    sync_selections,
+                    confirm_large_sessions,
+                ) {
                     Ok(report) => report,
                     Err(error)
                         if error.starts_with(LOCK_BUSY_MESSAGE_PREFIX)

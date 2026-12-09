@@ -33,6 +33,7 @@ fn sync(env: &Env, target_uid: &str, selections: &[SyncSelection]) -> Value {
         WbVariant::Cn,
         &env.target(target_uid),
         selections,
+        false,
         |_| false,
     )
     .unwrap()
@@ -1172,6 +1173,7 @@ fn sync_requires_app_stopped_and_valid_target() {
         WbVariant::Cn,
         &env.target("uid-b"),
         &one,
+        false,
         |_| true,
     )
     .unwrap();
@@ -1185,6 +1187,7 @@ fn sync_requires_app_stopped_and_valid_target() {
         WbVariant::Cn,
         &env.target("uid-b"),
         &[],
+        false,
         |_| true,
     )
     .unwrap();
@@ -1198,6 +1201,7 @@ fn sync_requires_app_stopped_and_valid_target() {
         WbVariant::Cn,
         &json!({"uid": "  "}),
         &one,
+        false,
         |_| false,
     )
     .unwrap_err();
@@ -1207,6 +1211,7 @@ fn sync_requires_app_stopped_and_valid_target() {
         WbVariant::Cn,
         &env.target("uid-a"),
         &one,
+        false,
         |_| false,
     )
     .unwrap_err();

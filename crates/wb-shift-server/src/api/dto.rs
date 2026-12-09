@@ -38,8 +38,7 @@ pub(crate) struct SwitchRequest {
     /// 大文件预检确认（ISS-04）：≥1GB 未确认时后端回 `needsConfirm`，用户在确认框勾选后
     /// 随重试请求传 `true`。缺省 `false` = 保持旧行为（未确认的大项照旧拒绝）。
     ///
-    /// 与 Tauri command 的 `confirmLargeSessions` 同名同义；core 包装器透传见
-    /// ISS-04 第三步 B（当前宿主先收下参数，core 侧槽位待接）。
+    /// 与 Tauri command 的 `confirmLargeSessions` 同名同义；core 入口与 `CopyOptions` 透传同一口径。
     #[serde(default)]
     pub(crate) confirm_large_sessions: bool,
 }
@@ -438,6 +437,9 @@ pub(crate) struct SessionGroupUnifyRequest {
     /// 形状由 `session_groups::sync_unify_batch` 校验（错误文案在 core）。
     pub(crate) targets: Vec<Value>,
     pub(crate) restart: bool,
+    /// 大文件预检确认（ISS-04）：语义见 [`SwitchRequest::confirm_large_sessions`]。
+    #[serde(default)]
+    pub(crate) confirm_large_sessions: bool,
 }
 
 /// `POST /api/session-groups/add`。
@@ -830,6 +832,10 @@ mod confirm_large_sessions_tests {
         assert!(!safe.confirm_large_sessions);
         let all: SessionGroupSyncAllSafeRequest = deserialize("{}");
         assert!(!all.confirm_large_sessions);
+        let unify: SessionGroupUnifyRequest = deserialize(
+            r#"{"client":"workbuddy","groupId":"g","sourceMemberId":"s","targets":[],"restart":false}"#,
+        );
+        assert!(!unify.confirm_large_sessions);
     }
 
     /// 显式 `confirmLargeSessions: true` 必须原样解析为 true。
@@ -849,5 +855,9 @@ mod confirm_large_sessions_tests {
         assert!(safe.confirm_large_sessions);
         let all: SessionGroupSyncAllSafeRequest = deserialize(r#"{"confirmLargeSessions": true}"#);
         assert!(all.confirm_large_sessions);
+        let unify: SessionGroupUnifyRequest = deserialize(
+            r#"{"client":"workbuddy","groupId":"g","sourceMemberId":"s","targets":[],"restart":false,"confirmLargeSessions":true}"#,
+        );
+        assert!(unify.confirm_large_sessions);
     }
 }

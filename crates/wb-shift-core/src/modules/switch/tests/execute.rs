@@ -184,6 +184,27 @@ fn newly_unfinished_writes_only_counts_this_switch() {
     assert!(!pending_operation_ids(&paths, WbVariant::Cn).contains("op-ai"));
 }
 
+/// ISS-04：切号复制步的 `CopyOptions` 装配把 `confirm_large_sessions` 透传下去。
+///
+/// 注：`switch_account` 全流程要关/开真机进程、读真实账号库，单测环境无法端到端拉起
+/// （现有切号测试均为恢复/拒绝/运行标记的纯函数与内部 helper）。这里只钉死装配口径：
+/// 缺省 `false`，确认路径 `with_confirm_large_sessions(true)` 把标志置位，再置回 false
+/// 与缺省一致。≥1GiB 预检「NeedsConfirm → 确认后放行」的往返语义由
+/// `session/preflight.rs`、`session/sync/plan.rs`、`session/copy/plan_prepare.rs` 的
+/// 纯函数用例覆盖。
+#[test]
+fn switch_copy_options_thread_confirm_large_sessions() {
+    let default = session::CopyOptions::new(false, false);
+    assert!(!default.confirm_large_sessions);
+
+    let confirmed = session::CopyOptions::new(false, false)
+        .with_confirm_large_sessions(true);
+    assert!(confirmed.confirm_large_sessions);
+
+    let back = confirmed.with_confirm_large_sessions(false);
+    assert!(!back.confirm_large_sessions);
+}
+
 /// 阻断回滚：每次阻断分支只触发一次启动；提示文案指向「设置 → 未完成的写入」。
 #[test]
 fn blocking_relaunch_starts_client_once_and_hints_pending_writes() {

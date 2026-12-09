@@ -144,16 +144,16 @@
         let ids = vec!["g-1".to_string()];
 
         assert_eq!(
-            sync_all_safe(SessionClient::Workbuddy, Some(WbVariant::Cn), &ids, false).unwrap_err(),
+            sync_all_safe(SessionClient::Workbuddy, Some(WbVariant::Cn), &ids, false, false).unwrap_err(),
             "只有 CodeBuddy IDE 支持档位筛选"
         );
         assert_eq!(
-            sync_all_safe(SessionClient::CodebuddyIde, None, &ids, false).unwrap_err(),
+            sync_all_safe(SessionClient::CodebuddyIde, None, &ids, false, false).unwrap_err(),
             "CodeBuddy IDE 请求必须指定 cn 或 ai 档位"
         );
         // 空列表 + 错档位：报档位错误，说明校验发生在「入参非空」检查之前、也在读存储之前。
         assert_eq!(
-            sync_all_safe(SessionClient::Jetbrains, Some(WbVariant::Ai), &[], false).unwrap_err(),
+            sync_all_safe(SessionClient::Jetbrains, Some(WbVariant::Ai), &[], false, false).unwrap_err(),
             "只有 CodeBuddy IDE 支持档位筛选"
         );
     }
@@ -172,10 +172,32 @@
             // CodeBuddy IDE 必须先过档位校验，单独给它一个合法档位。
             let scope = (client == SessionClient::CodebuddyIde).then_some(WbVariant::Cn);
             assert_eq!(
-                sync_all_safe(client, scope, &[], false).unwrap_err(),
+                sync_all_safe(client, scope, &[], false, false).unwrap_err(),
                 "没有需要同步的会话组",
                 "{client:?} 的空入参应被拒绝"
             );
+        }
+    }
+
+    /// ISS-04 线程化回归：`confirm_large_sessions` 不改变落盘前的入参校验。
+    /// 空组列表在 confirm=false / true 两次调用下都按同一句文案拒绝——确认标志只在
+    /// 预检门禁之后才生效，不参与档位/非空等前置校验。组同步内核再经
+    /// `sync_sessions_cross` 落到计划层，该段贯通由 `session::tests::run` 的跨档同步
+    /// 线程化用例覆盖。
+    #[test]
+    fn sync_all_safe_confirm_flag_does_not_change_pre_store_validation() {
+        for client in [
+            SessionClient::Workbuddy,
+            SessionClient::CodebuddyIde,
+            SessionClient::VscodeExt,
+            SessionClient::Jetbrains,
+        ] {
+            // CodeBuddy IDE 必须先过档位校验，单独给它一个合法档位。
+            let scope = (client == SessionClient::CodebuddyIde).then_some(WbVariant::Cn);
+            let rejected_false = sync_all_safe(client, scope, &[], false, false).unwrap_err();
+            let rejected_true = sync_all_safe(client, scope, &[], false, true).unwrap_err();
+            assert_eq!(rejected_false, rejected_true, "{client:?} 确认标志不得改变校验文案");
+            assert_eq!(rejected_false, "没有需要同步的会话组");
         }
     }
 

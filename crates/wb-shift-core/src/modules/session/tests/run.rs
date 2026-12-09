@@ -749,6 +749,7 @@ fn cross_sync_fast_forward_catches_target_up() {
         &cross_side(&cn_paths, WbVariant::Cn, "uid-a"),
         &cross_side(&ai_paths, WbVariant::Ai, "uid-b"),
         &[selection],
+        false,
         |_| false,
         |variant| env.paths(variant),
     )
@@ -773,6 +774,101 @@ fn cross_sync_fast_forward_catches_target_up() {
     )
     .unwrap();
     assert_eq!(after["groups"][0]["verdict"], "identical");
+}
+
+/// ISS-04 线程化回归：`confirm_large_sessions` 从 `sync_sessions_cross_at` 入口一路传到
+/// `plan_sync_selection`。小夹具正文远低于预检阈值，确认参数不改变判定：未确认先调成功且
+/// `needsConfirm` 为空；带 confirm=true 重试再次成功。
+///
+/// ≥1GiB 预检「NeedsConfirm → 确认后放行」的往返语义由纯函数用例覆盖
+/// （`session/preflight.rs`、`session/sync/plan.rs`）；本用例只验证参数贯通到计划层。
+#[test]
+fn cross_sync_confirm_flag_threads_from_entry_to_plan() {
+    let (env, cn_paths, ai_paths, _new_id) = cross_sync_env("sync-confirm-thread");
+    let source_acc = json!({"id": "acc-uid-a", "uid": "uid-a", "variant": "cn"});
+    let target_acc = json!({"id": "acc-uid-b", "uid": "uid-b", "variant": "ai"});
+
+    // 第一轮：源追加 → 预览 fastForward，未确认（confirm=false）同步成功。
+    append_records(&env.body_path(WbVariant::Cn, "sess-1"), "sess-1", 2, 3);
+    let selection = {
+        let before = session_links_preview_cross_at(
+            &cn_paths,
+            WbVariant::Cn,
+            &source_acc,
+            &ai_paths,
+            WbVariant::Ai,
+            &target_acc,
+            |variant| env.paths(variant),
+        )
+        .unwrap();
+        let item = &before["groups"][0];
+        assert_eq!(item["verdict"], "fastForward");
+        SyncSelection {
+            group_id: item["groupId"].as_str().unwrap().to_string(),
+            preview_token: item["previewToken"].as_str().unwrap().to_string(),
+            mode: SyncMode::FastForward,
+        }
+    };
+
+    let first = sync_sessions_cross_at(
+        &cross_side(&cn_paths, WbVariant::Cn, "uid-a"),
+        &cross_side(&ai_paths, WbVariant::Ai, "uid-b"),
+        &[selection],
+        false,
+        |_| false,
+        |variant| env.paths(variant),
+    )
+    .unwrap();
+    assert!(first["errors"].as_array().unwrap().is_empty(), "{first}");
+    assert!(
+        first
+            .get("needsConfirm")
+            .map(|v| v.as_array().unwrap().is_empty())
+            .unwrap_or(true),
+        "{first}"
+    );
+    assert_eq!(first["synced"][0]["status"], "synced");
+
+    // 第二轮：源再追加 → 带 confirm=true 重试，确认后路径同样走通。
+    append_records(&env.body_path(WbVariant::Cn, "sess-1"), "sess-1", 5, 3);
+    let second_selection = {
+        let before = session_links_preview_cross_at(
+            &cn_paths,
+            WbVariant::Cn,
+            &source_acc,
+            &ai_paths,
+            WbVariant::Ai,
+            &target_acc,
+            |variant| env.paths(variant),
+        )
+        .unwrap();
+        let item = &before["groups"][0];
+        assert_eq!(item["verdict"], "fastForward");
+        SyncSelection {
+            group_id: item["groupId"].as_str().unwrap().to_string(),
+            preview_token: item["previewToken"].as_str().unwrap().to_string(),
+            mode: SyncMode::FastForward,
+        }
+    };
+
+    let second = sync_sessions_cross_at(
+        &cross_side(&cn_paths, WbVariant::Cn, "uid-a"),
+        &cross_side(&ai_paths, WbVariant::Ai, "uid-b"),
+        &[second_selection],
+        true,
+        |_| false,
+        |variant| env.paths(variant),
+    )
+    .unwrap();
+    assert!(second["errors"].as_array().unwrap().is_empty(), "{second}");
+    assert!(
+        second
+            .get("needsConfirm")
+            .map(|v| v.as_array().unwrap().is_empty())
+            .unwrap_or(true),
+        "{second}"
+    );
+    assert_eq!(second["synced"][0]["status"], "synced");
 }
 
 /// 跨档同步（overwrite）：冲突经显式覆盖后目标 = 源（目标独有内容被替换）。
@@ -808,6 +904,7 @@ fn cross_sync_overwrite_resolves_diverge() {
         &cross_side(&cn_paths, WbVariant::Cn, "uid-a"),
         &cross_side(&ai_paths, WbVariant::Ai, "uid-b"),
         &[selection],
+        false,
         |_| false,
         |variant| env.paths(variant),
     )
@@ -856,6 +953,7 @@ fn cross_sync_recomputes_when_only_source_changed_after_preview() {
         &cross_side(&cn_paths, WbVariant::Cn, "uid-a"),
         &cross_side(&ai_paths, WbVariant::Ai, "uid-b"),
         &[selection],
+        false,
         |_| false,
         |variant| env.paths(variant),
     )
@@ -913,6 +1011,7 @@ fn cross_sync_skips_stale_preview_when_target_also_changed() {
         &cross_side(&cn_paths, WbVariant::Cn, "uid-a"),
         &cross_side(&ai_paths, WbVariant::Ai, "uid-b"),
         &[selection],
+        false,
         |_| false,
         |variant| env.paths(variant),
     )

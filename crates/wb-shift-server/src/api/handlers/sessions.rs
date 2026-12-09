@@ -231,10 +231,12 @@ pub(crate) async fn api_session_sync_cross(
         Ok(selections) => selections,
         Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
     };
-    // ISS-04 第三步 B：`confirm_large_sessions` 待 core 的 `sync_sessions_cross` 包装器
-    // 透传到 `plan_sync_selection`；当前宿主先收下参数（请求结构已带该字段），core 槽位待接。
-    let _confirm_large_sessions = request.confirm_large_sessions;
-    match session::sync_sessions_cross(&source, &target, &selections) {
+    match session::sync_sessions_cross(
+        &source,
+        &target,
+        &selections,
+        request.confirm_large_sessions,
+    ) {
         Ok(report) => json_ok(report),
         Err(error) => json_err(error, StatusCode::BAD_REQUEST),
     }

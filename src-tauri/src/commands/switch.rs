@@ -14,8 +14,7 @@ use wb_shift_core::modules::{session, switch};
 /// `archiveClaimed` 是**可选**的（issue #61 方案 2）：缺省 / `null` / `false` 都保持原语义
 /// ——只认领、不补齐归档。前端只有在确认页勾选了那一个选项时才传 `true`。
 ///
-/// `confirmLargeSessions` 是大文件预检确认（ISS-04）：缺省 `false`；core 包装器透传见
-/// 第三步 B，当前命令先收下参数、core 槽位待接。
+/// `confirmLargeSessions` 是大文件预检确认（ISS-04）：缺省 `false`，确认后随重试请求传 `true`。
 ///
 /// async + spawn_blocking：切换中关闭/启动 WorkBuddy 会阻塞数十秒，
 /// 若在同步 command（主线程）执行会卡死整个 UI（loading 遮罩无法渲染）。
@@ -42,8 +41,7 @@ pub async fn switch_account(
     let sync_selections = session::parse_sync_selections(sync_selections.as_ref())?;
     // 缺省即关闭：本次只有一个布尔，宿主不替用户做决定（偏好只影响前端预勾选）。
     let archive_claimed = archive_claimed.unwrap_or(false);
-    // ISS-04 第三步 B：待 core `switch_account` 包装器透传到复制 / 同步路径；先收下、core 槽位待接。
-    let _confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
+    let confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
     // 切换流程会 move 走 app（进度回调），复位要用的句柄先留一份。
     #[cfg(desktop)]
     let rearm_app = app.clone();
@@ -61,6 +59,7 @@ pub async fn switch_account(
             &copy_ids_closure,
             &sync_selections,
             Some(archive_claimed),
+            confirm_large_sessions,
         )
     })
     .await

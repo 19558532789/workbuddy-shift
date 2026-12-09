@@ -24,6 +24,7 @@ use super::*;
 pub fn sync_sessions_for_switch(
     target_acc: &Value,
     selections: &[SyncSelection],
+    confirm_large_sessions: bool,
 ) -> Result<Value, String> {
     let variant = account::variant_of(target_acc);
     let paths = SessionPaths::for_variant(variant);
@@ -32,6 +33,7 @@ pub fn sync_sessions_for_switch(
         variant,
         target_acc,
         selections,
+        confirm_large_sessions,
         process::is_workbuddy_running,
     )
 }
@@ -43,6 +45,7 @@ pub(super) fn sync_sessions_for_switch_at(
     variant: WbVariant,
     target_acc: &Value,
     selections: &[SyncSelection],
+    confirm_large_sessions: bool,
     is_app_running: impl Fn(WbVariant) -> bool,
 ) -> Result<Value, String> {
     let mut synced: Vec<Value> = Vec::new();
@@ -126,7 +129,12 @@ pub(super) fn sync_sessions_for_switch_at(
         }
         None => {
             for selection in selections {
-                match plan_sync_selection(&context, store.as_ref(), selection, false) {
+                match plan_sync_selection(
+                    &context,
+                    store.as_ref(),
+                    selection,
+                    confirm_large_sessions,
+                ) {
                     SyncItemOutcome::Validated {
                         mode,
                         verdict,
@@ -212,6 +220,7 @@ pub fn sync_sessions_cross(
     source_acc: &Value,
     target_acc: &Value,
     selections: &[SyncSelection],
+    confirm_large_sessions: bool,
 ) -> Result<Value, String> {
     let source_variant = account::variant_of(source_acc);
     let target_variant = account::variant_of(target_acc);
@@ -251,6 +260,7 @@ pub fn sync_sessions_cross(
         &source,
         &target,
         selections,
+        confirm_large_sessions,
         process::is_workbuddy_running,
         SessionPaths::for_variant,
     )
@@ -261,6 +271,7 @@ pub(super) fn sync_sessions_cross_at(
     source: &CopySide<'_>,
     target: &CopySide<'_>,
     selections: &[SyncSelection],
+    confirm_large_sessions: bool,
     is_app_running: impl Fn(WbVariant) -> bool,
     resolve_source_paths: impl Fn(WbVariant) -> SessionPaths,
 ) -> Result<Value, String> {
@@ -359,7 +370,12 @@ pub(super) fn sync_sessions_cross_at(
         }
         None => {
             for selection in selections {
-                match plan_sync_selection(&context, store.as_ref(), selection, false) {
+                match plan_sync_selection(
+                    &context,
+                    store.as_ref(),
+                    selection,
+                    confirm_large_sessions,
+                ) {
                     SyncItemOutcome::Validated {
                         mode,
                         verdict,

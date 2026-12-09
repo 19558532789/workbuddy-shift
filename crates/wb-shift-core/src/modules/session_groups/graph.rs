@@ -215,17 +215,34 @@ pub fn sync_unify_batch(
     source_member_id: &str,
     targets: &[GroupUnifyTarget],
     restart: bool,
+    confirm_large_sessions: bool,
 ) -> Result<Value, String> {
     match client {
-        SessionClient::Workbuddy => {
-            sync_unify_batch_workbuddy(scope, group_id, source_member_id, targets)
-        }
-        SessionClient::VscodeExt => {
-            sync_unify_batch_editor(client, scope, group_id, source_member_id, targets, restart)
-        }
-        SessionClient::Jetbrains => {
-            sync_unify_batch_editor(client, scope, group_id, source_member_id, targets, restart)
-        }
+        SessionClient::Workbuddy => sync_unify_batch_workbuddy(
+            scope,
+            group_id,
+            source_member_id,
+            targets,
+            confirm_large_sessions,
+        ),
+        SessionClient::VscodeExt => sync_unify_batch_editor(
+            client,
+            scope,
+            group_id,
+            source_member_id,
+            targets,
+            restart,
+            confirm_large_sessions,
+        ),
+        SessionClient::Jetbrains => sync_unify_batch_editor(
+            client,
+            scope,
+            group_id,
+            source_member_id,
+            targets,
+            restart,
+            confirm_large_sessions,
+        ),
         SessionClient::CodebuddyIde => {
             Err("仅 WorkBuddy 与插件类会话（VS Code / JetBrains）支持整组统一".to_string())
         }
@@ -268,6 +285,7 @@ pub(super) fn sync_unify_batch_workbuddy(
     group_id: &str,
     source_member_id: &str,
     targets: &[GroupUnifyTarget],
+    confirm_large_sessions: bool,
 ) -> Result<Value, String> {
     let client = SessionClient::Workbuddy;
     let prepared = prepare_unify_targets(client, scope, group_id, source_member_id, targets)?;
@@ -303,7 +321,14 @@ pub(super) fn sync_unify_batch_workbuddy(
 
     let mut combined = json!({ "client": client.as_str(), "groupId": group_id, "synced": [], "skipped": [], "errors": [], "needsRecovery": false, "temporaryFiles": [], "restartedVariants": [] });
     for (pair, selection) in prepared {
-        match run_pair_sync(client, scope, &pair, &[selection], false) {
+        match run_pair_sync(
+            client,
+            scope,
+            &pair,
+            &[selection],
+            false,
+            confirm_large_sessions,
+        ) {
             Ok(report) => {
                 merge_sync_report(&mut combined, report);
                 if combined["needsRecovery"] == true {
@@ -371,6 +396,7 @@ pub(super) fn sync_unify_batch_editor(
     source_member_id: &str,
     targets: &[GroupUnifyTarget],
     restart: bool,
+    confirm_large_sessions: bool,
 ) -> Result<Value, String> {
     let prepared = prepare_unify_targets(client, scope, group_id, source_member_id, targets)?;
     let target_uids: Vec<&str> = prepared
@@ -381,7 +407,14 @@ pub(super) fn sync_unify_batch_editor(
     let editor_prepared = guard.is_some();
     let mut combined = json!({ "client": client.as_str(), "groupId": group_id, "synced": [], "skipped": [], "errors": [], "needsRecovery": false, "temporaryFiles": [] });
     for (pair, selection) in prepared {
-        match run_pair_sync(client, scope, &pair, &[selection], editor_prepared) {
+        match run_pair_sync(
+            client,
+            scope,
+            &pair,
+            &[selection],
+            editor_prepared,
+            confirm_large_sessions,
+        ) {
             Ok(report) => merge_sync_report(&mut combined, report),
             Err(error) => {
                 combined["errors"].as_array_mut().unwrap().push(json!({
@@ -400,6 +433,7 @@ pub fn sync_safe_batch(
     scope: Option<WbVariant>,
     group_id: &str,
     restart: bool,
+    confirm_large_sessions: bool,
 ) -> Result<Value, String> {
     let detail = detail(client, scope, group_id)?;
     let source_member_id = detail
@@ -460,7 +494,14 @@ pub fn sync_safe_batch(
     let editor_prepared = guard.is_some();
     let result = (|| -> Result<Value, String> {
         for (pair, selection) in prepared {
-            let report = run_pair_sync(client, scope, &pair, &[selection], editor_prepared)?;
+            let report = run_pair_sync(
+                client,
+                scope,
+                &pair,
+                &[selection],
+                editor_prepared,
+                confirm_large_sessions,
+            )?;
             merge_sync_report(&mut combined, report);
         }
         Ok(combined)

@@ -221,6 +221,7 @@ pub(super) fn apply(
             token,
             "fastForward",
             false,
+            false,
         )?;
         if report["synced"].as_array().is_none_or(Vec::is_empty) {
             return Err(format!("会话「{}」未同步完成，请刷新预览", row.title));

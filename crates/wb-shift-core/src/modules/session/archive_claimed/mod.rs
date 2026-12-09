@@ -209,8 +209,14 @@ pub(super) fn archive_claimed_sessions_at(
     // 复用既有同步链路：档位锁 → 恢复 → 写前复核（重新读目标状态）→ 条件更新 → 备份。
     // 钩子只插在「凭据已生成、还没进写入链路」之间，让单测能复现执行中状态变化的时序。
     between_plan_and_write();
-    let sync_report =
-        sync_sessions_for_switch_at(paths, variant, target_acc, &selections, is_app_running)?;
+    let sync_report = sync_sessions_for_switch_at(
+        paths,
+        variant,
+        target_acc,
+        &selections,
+        false,
+        is_app_running,
+    )?;
     // 回执归并按「取走即消耗」：同一组最多对应一条选择项，若真出现两条也各自只认领一次
     // 报告项，绝不把两条结果都记到同一对上（那样另一对就从回执里消失了）。
     let mut pending_pairs: Vec<Option<ClaimedSessionPair>> =

@@ -193,6 +193,7 @@ pub(crate) fn resume_if_pending(app: &tauri::AppHandle) {
         &record.copy_session_ids,
         &sync_selections,
         Some(record.archive_claimed),
+        false,
     ) {
         Ok(_) => {
             let _ = clear_pending();

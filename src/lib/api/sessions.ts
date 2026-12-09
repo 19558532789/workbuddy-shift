@@ -175,6 +175,8 @@ export function syncSessionGroupUnify(args: {
   targets: { targetMemberId: string; previewToken: string; mode: SessionSyncMode }[];
   /** 已获用户授权（确认框）时传 `true`：插件侧运行中允许关闭并重开宿主（VS Code / JetBrains IDE）。 */
   restart?: boolean;
+  /** 大文件预检确认（ISS-04）：确认框勾选后随重试请求传 true。 */
+  confirmLargeSessions?: boolean;
 }): Promise<SessionGroupActionReport> {
   if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
   return call("sync_session_group_unify", args as unknown as Record<string, unknown>);

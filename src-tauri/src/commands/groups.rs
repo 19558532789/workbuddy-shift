@@ -110,8 +110,7 @@ pub async fn sync_session_group_pair(
     let client = session_groups::SessionClient::parse(&client)?;
     let scope = session_groups::parse_variant_scope(variant_scope.as_deref())?;
     let restart = restart.unwrap_or(false);
-    // ISS-04 第三步 B：待 core `sync_pair` 包装器透传到 `plan_sync_selection`；先收下、槽位待接。
-    let _confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
+    let confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         session_groups::sync_pair(
             client,
@@ -122,6 +121,7 @@ pub async fn sync_session_group_pair(
             &preview_token,
             &mode,
             restart,
+            confirm_large_sessions,
         )
     })
     .await
@@ -136,10 +136,12 @@ pub async fn sync_session_group_unify(
     source_member_id: String,
     targets: Vec<session_groups::GroupUnifyTarget>,
     restart: Option<bool>,
+    confirm_large_sessions: Option<bool>,
 ) -> Result<Value, String> {
     let client = session_groups::SessionClient::parse(&client)?;
     let scope = session_groups::parse_variant_scope(variant_scope.as_deref())?;
     let restart = restart.unwrap_or(false);
+    let confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         session_groups::sync_unify_batch(
             client,
@@ -148,6 +150,7 @@ pub async fn sync_session_group_unify(
             &source_member_id,
             &targets,
             restart,
+            confirm_large_sessions,
         )
     })
     .await
@@ -165,10 +168,9 @@ pub async fn sync_session_group_safe_batch(
     let client = session_groups::SessionClient::parse(&client)?;
     let scope = session_groups::parse_variant_scope(variant_scope.as_deref())?;
     let restart = restart.unwrap_or(false);
-    // ISS-04 第三步 B：待 core `sync_safe_batch` 包装器透传；先收下、槽位待接。
-    let _confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
+    let confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        session_groups::sync_safe_batch(client, scope, &group_id, restart)
+        session_groups::sync_safe_batch(client, scope, &group_id, restart, confirm_large_sessions)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -190,10 +192,9 @@ pub async fn sync_all_session_groups_safe(
     let client = session_groups::SessionClient::parse(&client)?;
     let scope = session_groups::parse_variant_scope(variant_scope.as_deref())?;
     let restart = restart.unwrap_or(false);
-    // ISS-04 第三步 B：待 core `sync_all_safe` 包装器透传；先收下、槽位待接。
-    let _confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
+    let confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        session_groups::sync_all_safe(client, scope, &group_ids, restart)
+        session_groups::sync_all_safe(client, scope, &group_ids, restart, confirm_large_sessions)
     })
     .await
     .map_err(|error| error.to_string())?

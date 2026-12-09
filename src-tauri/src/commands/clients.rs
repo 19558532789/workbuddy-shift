@@ -129,7 +129,7 @@ pub async fn switch_codebuddy_cn_ide_account(
     let items = copy_sessions.unwrap_or_default();
     // 入参形状由 core 校验（缺 groupId / previewToken / mode 一律拒绝）；这里只做透传。
     let sync_selections = session::parse_sync_selections(sync_selections.as_ref())?;
-    // ISS-04：IDE 内核当前没有大文件预检，`confirm_large_sessions` 先收下、不向下游硬塞。
+    // ISS-04：IDE 内核没有大文件预检，暂不支持大文件确认；`confirm_large_sessions` 收下但不透传下游。
     let _confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         if items.is_empty() && sync_selections.is_empty() {
@@ -236,7 +236,7 @@ pub async fn switch_vscode_ext_account(
     let items = copy_sessions.unwrap_or_default();
     // 入参形状由 core 校验（缺 groupId / previewToken / mode 一律拒绝）；这里只做透传。
     let sync_selections = session::parse_sync_selections(sync_selections.as_ref())?;
-    // ISS-04：IDE 内核当前没有大文件预检，`confirm_large_sessions` 先收下、不向下游硬塞。
+    // ISS-04：IDE 内核没有大文件预检，暂不支持大文件确认；`confirm_large_sessions` 收下但不透传下游。
     let _confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         // 复制与同步都没勾选时才退回纯切换路径（不再由 `copySessions` 单独决定）。
@@ -349,7 +349,7 @@ pub async fn switch_codebuddy_ide_account(
     let items = copy_sessions.unwrap_or_default();
     // 入参形状由 core 校验（缺 groupId / previewToken / mode 一律拒绝）；这里只做透传。
     let sync_selections = session::parse_sync_selections(sync_selections.as_ref())?;
-    // ISS-04：IDE 内核当前没有大文件预检，`confirm_large_sessions` 先收下、不向下游硬塞。
+    // ISS-04：IDE 内核没有大文件预检，暂不支持大文件确认；`confirm_large_sessions` 收下但不透传下游。
     let _confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         if items.is_empty() && sync_selections.is_empty() {

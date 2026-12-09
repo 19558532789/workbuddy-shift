@@ -63,6 +63,7 @@ pub fn sync_all_safe(
     scope: Option<WbVariant>,
     group_ids: &[String],
     restart: bool,
+    confirm_large_sessions: bool,
 ) -> Result<Value, String> {
     client.validate_scope(scope)?;
     let mut seen = HashSet::new();
@@ -185,7 +186,14 @@ pub fn sync_all_safe(
     // 保证「关了的宿主一定重开」，也不会出现「写入失败但编辑器还关着」的状态。
     settle_editor_window(
         guard,
-        run_prepared(client, scope, report, prepared, editor_prepared),
+        run_prepared(
+            client,
+            scope,
+            report,
+            prepared,
+            editor_prepared,
+            confirm_large_sessions,
+        ),
     )
 }
 
@@ -215,11 +223,19 @@ fn run_prepared(
     report: Value,
     prepared: Vec<PreparedTarget>,
     editor_prepared: bool,
+    confirm_large_sessions: bool,
 ) -> Result<Value, String> {
     Ok(run_prepared_with(report, prepared, |pair, selection| {
         // `from_ref`：每个目标只带自己那一条选择项，不为测试/拷贝多分配一次。
         let selections = std::slice::from_ref(selection);
-        match run_pair_sync_scoped(client, scope, pair, selections, editor_prepared) {
+        match run_pair_sync_scoped(
+            client,
+            scope,
+            pair,
+            selections,
+            editor_prepared,
+            confirm_large_sessions,
+        ) {
             Ok(item) => TargetOutcome::Reported(item),
             Err(failure) => match failure.scope {
                 SyncFailureScope::Target => TargetOutcome::Failed(failure.message),
