@@ -281,8 +281,8 @@ pub fn ensure_snapshot_is_current(
 /// - 为什么仍然必须持锁：刷新侧在同一把锁内完成「打接口 + 写回账号库」，因此本函数
 ///   「重读 → 写入」之间不可能夹进一次刷新，校验结论在写入时仍然成立。
 pub fn write_back_credentials(acc: &Value, variant: WbVariant) -> Result<(), String> {
-    let auth_path = variant.auth_file_path();
-    write_back_credentials_at(acc, &auth_path, &store_dir(), || {
+    let targets = variant.auth_file_write_targets();
+    write_back_credentials_to_paths_at(acc, &targets, &store_dir(), || {
         account_identity(acc).and_then(|identity| crate::modules::account::find_account(&identity))
     })
 }
@@ -292,13 +292,34 @@ fn account_identity(acc: &Value) -> Option<String> {
     get_str(acc, "id").or_else(|| get_str(acc, "uid"))
 }
 
-/// [`write_back_credentials`] 的可测实现：锁目录、认证文件路径与「锁内重读」都可注入。
+/// [`write_back_credentials`] 的可测实现（单目标）：锁目录、认证文件路径与「锁内重读」都可注入。
+///
+/// 只给单测用（生产只有一个写入目标时也走多目标实现），因此标 `#[cfg(test)]`：
+/// 否则生产构建里它没有任何调用方，会被判成死代码。
 ///
 /// `fresh_record` 是 `FnOnce`（而不是先算好的值）：它必须在**抢到锁之后**才执行，
 /// 单测用「抢锁失败时闭包 panic」来固定这个顺序。
+#[cfg(test)]
 pub(super) fn write_back_credentials_at<F>(
     acc: &Value,
     auth_path: &Path,
+    store_root: &Path,
+    fresh_record: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Option<Value>,
+{
+    write_back_credentials_to_paths_at(acc, &[auth_path.to_path_buf()], store_root, fresh_record)
+}
+
+/// [`write_back_credentials`] 的可测实现（多目标）：一次持锁写完所有目标。
+///
+/// 目标集合由 `WbVariant::auth_file_write_targets` 给出（国内版 5.13 迁移后通常只有
+/// 新位置一份；「两份都不存在」时是两份）。**锁只抢一次**：多目标之间不允许夹进刷新，
+/// 否则会出现「第一份写成功、第二份因快照过时被放弃」的半写状态。
+pub(super) fn write_back_credentials_to_paths_at<F>(
+    acc: &Value,
+    auth_paths: &[PathBuf],
     store_root: &Path,
     fresh_record: F,
 ) -> Result<(), String>
@@ -309,11 +330,14 @@ where
     let _lock = try_acquire_credential_write_lock_at(store_root)?;
     // ② 锁内重读磁盘真身：此后直到写入之间不会再有本工具的刷新插进来。
     let fresh = fresh_record();
-    let current = read_auth_file_at(auth_path);
-    // ③ 校验手上的快照没有被磁盘超越；被超越就放弃写回（不覆盖、不返回成功）。
-    ensure_snapshot_is_current(acc, fresh.as_ref(), current.as_ref())?;
-    // ④ 原子写 + 写后校验 + 清理退出标记（与改造前同一实现）。
-    write_account_to_auth_file_at(acc, auth_path)
+    for auth_path in auth_paths {
+        let current = read_auth_file_at(auth_path);
+        // ③ 校验手上的快照没有被磁盘超越；被超越就放弃写回（不覆盖、不返回成功）。
+        ensure_snapshot_is_current(acc, fresh.as_ref(), current.as_ref())?;
+        // ④ 原子写 + 写后校验 + 清理退出标记（与改造前同一实现）。
+        write_account_to_auth_file_at(acc, auth_path)?;
+    }
+    Ok(())
 }
 
 /// 把账号写入官方认证文件（原子写 + 写后校验）。对照 server.py `write_account_to_auth_file`。
@@ -346,7 +370,13 @@ pub(super) fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<
         .or_else(|| existing.get("accounts").cloned())
         .filter(|v| v.is_array())
         .unwrap_or_else(|| json!([]));
-    let account_obj = build_account_obj(acc);
+    let mut account_obj = build_account_obj(acc);
+    // 目标账号就是本次要登录的那一个，`lastLogin` 必须为 true。`build_account_obj` 只做
+    // setdefault：账号库里 `profile_raw` 带着 `lastLogin: false`（导入时它不是当前账号）
+    // 时不会被纠正，客户端在 accounts[] 里就找不到当前账号。
+    if let Some(map) = account_obj.as_object_mut() {
+        map.insert("lastLogin".to_string(), json!(true));
+    }
     let auth_obj = build_auth_obj(acc);
 
     // 把目标账号并入 allAccounts（去重：按 uid 或 id）
@@ -365,6 +395,13 @@ pub(super) fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<
             .unwrap_or("");
         primary != target_uid
     });
+    // 其余条目一律置 false：客户端按 accounts[] 里 `lastLogin=true` 的条目选当前账号，
+    // 旧账号留着 true 会出现「写回成功、客户端仍是旧账号」（2026-12-10 本机实证）。
+    for entry in all.iter_mut() {
+        if let Some(map) = entry.as_object_mut() {
+            map.insert("lastLogin".to_string(), json!(false));
+        }
+    }
     all.push(account_obj.clone());
     eprintln!("[auth] write_account: merged allAccounts len={}", all.len());
 
