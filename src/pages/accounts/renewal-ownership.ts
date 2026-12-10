@@ -178,6 +178,19 @@ export function cardRenewalBadge(
   }
   if (entry.owner === "shift" && entry.allowed) return null;
 
+  // 客户端正在用这个账号：这是切号之后的正常状态，只是本机不续期。显示成故障、或给
+  // 「重新登录」按钮，都会让用户以为掉登录了（实机 2026-12-10 反馈）。
+  if (entry.owner === "official_client" && entry.live === true) {
+    return {
+      label: "官方客户端正在使用",
+      tone: "muted",
+      reason: null,
+      recovery: entry.recovery || "本机不会为它续期；需要切走时直接切号即可。",
+      action: null,
+      actionLabel: null,
+    };
+  }
+
   // 已保存登录态快照：切号即可拿回这一代，不需要 OAuth，也不该再让用户点「安全交接」
   // （那个动作只接受 live 明文，信封账号点了必失败——正是「交接成功却弹失败」的来源）。
   const canSwitchBack = entry.owner === "official_client" && entry.handoffAvailable === true;

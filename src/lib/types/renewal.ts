@@ -77,6 +77,13 @@ export interface RenewalAccountOwnership {
    * 也只在该状态下才隐藏「尝试安全交接」按钮——信封账号点它必然失败。
    */
   handoffAvailable?: boolean;
+  /**
+   * 客户端当前 live 的就是这个账号（0.10.5）。
+   *
+   * 用于区分「客户端正在使用」与「切走后待恢复」：前者一切正常，只是本机不续期，
+   * 不该显示成故障、更不该给「重新登录」按钮。
+   */
+  live?: boolean;
   updatedAt: number | null;
   updatedBy: string | null;
   /** RT 指纹短前缀（8 位，仅诊断；永不输出完整指纹/令牌）。 */

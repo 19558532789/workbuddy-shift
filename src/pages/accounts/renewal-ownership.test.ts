@@ -150,6 +150,21 @@ describe("续期所有权：账号卡徽标与恢复动作", () => {
     expect(badge?.recovery).toContain("无法执行安全交接");
   });
 
+  it("客户端正在使用的账号：中性提示，不给任何恢复动作", () => {
+    const badge = cardRenewalBadge(
+      "primary",
+      entry("a", "official_client", false, {
+        live: true,
+        reason: "official_client_owned",
+      }),
+      "envelope",
+    );
+    expect(badge?.label).toContain("正在使用");
+    expect(badge?.tone).toBe("muted");
+    expect(badge?.action).toBeNull();
+    expect(badge?.reason).toBeNull();
+  });
+
   it("原因标题与徽标重复时不再重复显示（官方客户端持有 / 交接中）", () => {
     for (const [owner, reason] of [
       ["official_client", "official_client_owned"],

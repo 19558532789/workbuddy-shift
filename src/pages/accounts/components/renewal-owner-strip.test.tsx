@@ -79,6 +79,13 @@ describe("RenewalOwnerStrip：文案去重与动作选择", () => {
     expect(html).not.toContain("尝试安全交接");
   });
 
+  it("客户端正在使用的账号：中性提示，不给 OAuth 按钮", () => {
+    const html = render(entry({ live: true }));
+    expect(html).toContain("官方客户端正在使用");
+    expect(html).not.toContain("重新登录（OAuth）");
+    expect(html).not.toContain("尝试安全交接");
+  });
+
   it("明文账号没有快照：保留安全交接动作", () => {
     const html = render(entry(), account({ credentialKind: "plain" }));
     expect(html).toContain("尝试安全交接");

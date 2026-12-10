@@ -1130,9 +1130,23 @@ pub fn renewal_ownership_snapshot() -> Value {
     let role = store::read_renewal_role();
     let owner_file = store::read_owner_file();
     let accounts = crate::modules::account::load_accounts();
+    // 每个档位只读一次客户端 live：逐账号读会把同一个文件读 N 遍，也会让「A 看到的 live
+    // 与 B 看到的 live」不是同一时刻。live 只用于界面区分「客户端正在用的账号」与
+    // 「切走后需要恢复的账号」，不参与闸门判定。
+    let mut live_by_variant: std::collections::HashMap<&'static str, Option<Value>> =
+        std::collections::HashMap::new();
     let entries: Vec<Value> = accounts
         .iter()
-        .map(|account| snapshot_entry(account, &role, &owner_file))
+        .map(|account| {
+            let variant = crate::modules::account::variant_of(account);
+            let live_root = live_by_variant
+                .entry(variant.as_str())
+                .or_insert_with(|| crate::modules::auth_file::read_auth_file(variant));
+            let live = live_root
+                .as_ref()
+                .is_some_and(|root| crate::modules::auth_file::same_account(account, root));
+            snapshot_entry(account, &role, &owner_file, live)
+        })
         .collect();
     json!({
         "role": role.role.as_str(),
@@ -1143,7 +1157,12 @@ pub fn renewal_ownership_snapshot() -> Value {
     })
 }
 
-fn snapshot_entry(account: &Value, role: &RoleSnapshot, owner_file: &OwnerFileState) -> Value {
+fn snapshot_entry(
+    account: &Value,
+    role: &RoleSnapshot,
+    owner_file: &OwnerFileState,
+    live: bool,
+) -> Value {
     let identity = store::account_key(account).unwrap_or_default();
     let record = match owner_file {
         OwnerFileState::Loaded(accounts) => accounts.get(&identity),
@@ -1169,8 +1188,13 @@ fn snapshot_entry(account: &Value, role: &RoleSnapshot, owner_file: &OwnerFileSt
     // 有登录态快照的 official_client 可以直接切回：不要再让用户去「安全交接 / OAuth」。
     // 只改恢复文案，不改闸门结论（allowed 仍为 false：Shift 依然不会发 RT）。
     let handoff_available = super::handoff::is_available(account);
-    if handoff_available && owner == "official_client" {
+    if handoff_available && owner == "official_client" && !live {
         recovery = "已保存客户端登录态快照：切回时按快照恢复，无需重新授权。".to_string();
+    }
+    // 客户端正在用的就是这个账号：一切正常，只是本机不续期。别让它看起来像故障，
+    // 更不要给「重新登录」——用户点它等于把正在用的账号重登一遍。
+    if live && owner == "official_client" {
+        recovery = "本机不会为它续期；需要切走时直接切号即可。".to_string();
     }
     json!({
         "accountId": identity,
@@ -1180,6 +1204,8 @@ fn snapshot_entry(account: &Value, role: &RoleSnapshot, owner_file: &OwnerFileSt
         "reason": reason,
         "recovery": recovery,
         "handoffAvailable": handoff_available,
+        // 客户端当前 live 的就是这个账号（界面据此区分「正在使用」与「切走后待恢复」）。
+        "live": live,
         "updatedAt": updated_at,
         "updatedBy": updated_by,
         "rtJtiPrefix": rt_jti_prefix,
