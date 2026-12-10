@@ -107,6 +107,11 @@ pub(super) fn list_codebuddy_cli_pids() -> Vec<u32> {
 /// 疑似 CodeBuddy CLI 家族的映像名（node 启动器 / codebuddy 命名 / prewarm 进程）。
 ///
 /// 命令行匹配才是最终判据；这里只圈定「哪些 PID 需要读 PEB」，避免对全表进程做 VM_READ。
+///
+/// 只有 Windows 走「快照 + PEB」这条路径（macOS 用 `ps` 匹配、Linux 用 `/proc` token
+/// 判定），所以本常量按平台收窄：非 Windows 构建里它没有任何调用点，CI 带 `-D warnings`
+/// 会把「未使用常量」当错误（2026-12-10 ubuntu/macos job 实测）。
+#[cfg(target_os = "windows")]
 const CLI_FAMILY_IMAGES: [&str; 4] = [
     "node.exe",
     "codebuddy.exe",
@@ -115,6 +120,9 @@ const CLI_FAMILY_IMAGES: [&str; 4] = [
 ];
 
 /// CLI 进程身份探测结果。
+///
+/// 仅 Windows 的 `probe_codebuddy_cli` 产出它；macOS/Linux 走各自的匹配口径，不经过本类型。
+#[cfg(target_os = "windows")]
 pub(super) enum CliProbe {
     /// 命令行可核实的候选 PID。
     Pids(Vec<u32>),
@@ -124,6 +132,10 @@ pub(super) enum CliProbe {
 
 /// 身份无法核实时的拒绝结论；`code` 前缀（`SHIFT-CLI-PROCESS-UNKNOWN`）稳定，
 /// 供宿主错误信封按前缀解析（前端过渡口径见 ISS-05 宿主侧说明）。
+///
+/// 运行路径只有 Windows 用到；单测（`codebuddy_cli::tests::fixtures`）在全部平台校验
+/// 前缀与文案，所以按 `windows | test` 收窄（非 Windows 非测试构建会报 unused）。
+#[cfg(any(target_os = "windows", test))]
 pub(super) fn unknown_identity_refusal() -> String {
     "[SHIFT-CLI-PROCESS-UNKNOWN] 已取消切换：无法核实正在运行的 CodeBuddy CLI 进程身份（命令行读取失败）。本次未关闭进程、未改动认证文件。请在启动 CodeBuddy CLI 的终端里手动退出该进程后重试。".to_string()
 }
