@@ -3016,7 +3016,8 @@ async fn refresh_account_token_inner(
             // owner 仍是 shift，闸门按旧指纹判「代次一致」放行，下一次续期就发一条死 RT
             // （12153 → revoked 粘性）。因此这里把所有权改判给客户端 —— 改判要写 owner
             // 文件，必须在 `drop(lock)` 之后做（持 credentials.lock 期间不得再取其它锁）。
-            let rotated = live_rotated_since(&account, crate::modules::account::variant_of(&account));
+            let rotated =
+                live_rotated_since(&account, crate::modules::account::variant_of(&account));
             drop(lock);
             credential_owner::finish_inflight_attempt(&account, &attempt_id);
             if rotated {
@@ -3033,7 +3034,8 @@ async fn refresh_account_token_inner(
             // R6-01：live 是信封且不该刷新（来源非 oauth / 库内已是信封）。
             // 与 KeepPlaintext 同一处置：不发请求、不改库、不写标记。
             // 同上：live 更新时把所有权改判给客户端，避免后续续期拿死票去撞。
-            let rotated = live_rotated_since(&account, crate::modules::account::variant_of(&account));
+            let rotated =
+                live_rotated_since(&account, crate::modules::account::variant_of(&account));
             drop(lock);
             credential_owner::finish_inflight_attempt(&account, &attempt_id);
             if rotated {
@@ -9093,12 +9095,13 @@ mod tests {
         assert_eq!(account_row["outcome"], "live_adopted", "{summary}");
 
         // 「客户端写入之后及时接上」的验收点：账号库里必须是 live 新一代的令牌。
-        let after: Value =
-            serde_json::from_str(&std::fs::read_to_string(crate::modules::config::accounts_file())
-                .expect("读取账号库"))
-            .expect("账号库是 JSON");
+        let after: Value = serde_json::from_str(
+            &std::fs::read_to_string(crate::modules::config::accounts_file()).expect("读取账号库"),
+        )
+        .expect("账号库是 JSON");
         assert_eq!(
-            after[0]["refresh_token"], json!("rt-live"),
+            after[0]["refresh_token"],
+            json!("rt-live"),
             "必须回填客户端新一代的 refresh token：{after}"
         );
         assert_eq!(after[0]["access_token"], json!("at-live"), "{after}");
