@@ -10,6 +10,81 @@ use super::*;
 // 回收
 // ---------------------------------------------------------------------------
 
+/// 孤儿流式临时文件的最小年龄：小于它的文件可能属于正在进行的复制，不得删除。
+const ORPHAN_STREAM_TMP_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// `projects/` 的扫描深度上限（`projects/<项目>/<…>/<正文>`）。
+const ORPHAN_STREAM_TMP_MAX_DEPTH: usize = 4;
+
+/// 清理流式复制中断后留下的孤儿临时文件（`<sessionId>.tmp-<32 位十六进制>`）。
+///
+/// 只删除同时满足以下条件的普通文件，其余一律不碰：
+/// - 文件名以 `.tmp-` 结尾且后缀恰好是 32 位十六进制（`uuid::Uuid::simple` 的形状）；
+/// - 修改时间早于 [`ORPHAN_STREAM_TMP_MIN_AGE`]（避免误删正在写入的临时文件）；
+/// - 不是符号链接、不是目录。
+///
+/// 进程被强杀时没有任何错误返回可以收尾，这是唯一的兜底入口；正常失败路径由
+/// `session::copy::stream` 与 `plan_execute` 当场删除，不依赖本函数。
+fn sweep_orphan_stream_temps(projects_root: &std::path::Path) -> usize {
+    // 空路径（VS Code 命名空间不使用 `data_root`）绝不能拼成相对路径去扫当前工作目录。
+    if projects_root.as_os_str().is_empty() {
+        return 0;
+    }
+    let mut removed = 0usize;
+    let mut stack = vec![(projects_root.to_path_buf(), 0usize)];
+    let now = std::time::SystemTime::now();
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > ORPHAN_STREAM_TMP_MAX_DEPTH {
+            continue;
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                stack.push((entry.path(), depth + 1));
+                continue;
+            }
+            if !file_type.is_file() || !is_orphan_stream_tmp_name(&entry.file_name()) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let old_enough = meta
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= ORPHAN_STREAM_TMP_MIN_AGE);
+            if !old_enough {
+                continue;
+            }
+            if std::fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// 文件名是否为流式复制的临时文件形状：`<任意>.tmp-<32 位十六进制>`。
+fn is_orphan_stream_tmp_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let Some((stem, suffix)) = name.rsplit_once(".tmp-") else {
+        return false;
+    };
+    !stem.is_empty() && suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// 回收一次操作的临时目录与维护记录（幂等；调用方必须已持有档位操作锁）。
 ///
 /// 顺序：目录 → 业务日志（backup=null / cleaned）→ 维护记录；任一步失败都保留
@@ -155,6 +230,9 @@ pub(super) fn decide_by_operation(operation: Option<&Operation>) -> Decision {
 /// 本轮不做任何删除——无法限定影响范围时宁可保留。
 pub fn maintain(paths: &SessionPaths, variant: WbVariant) -> Vec<TemporaryFileIssue> {
     let mut issues: Vec<TemporaryFileIssue> = Vec::new();
+    // 进程被强杀时流式复制没有机会收尾：这里按「严格文件名 + 24 小时」兜底清理。
+    // 失败只影响本次清理，不改变维护结论。
+    let _ = sweep_orphan_stream_temps(&paths.data_root.join("projects"));
     let operation_scan = session_link::scan_operations(paths);
     let lifecycle_scan = scan_lifecycle(paths);
 
@@ -294,5 +372,89 @@ pub fn reclaim_unwritten(
         Err(error) => CleanupOutcome::Pending {
             reason: format!("安全终止标记写入失败（{error}），已保留准备残留待下次维护"),
         },
+    }
+}
+
+#[cfg(test)]
+mod orphan_tmp_tests {
+    use super::*;
+
+    fn sandbox(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("wb-shift-orphan-tmp-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    fn write_file(path: &std::path::Path, age_hours: u64) {
+        std::fs::write(path, b"x").expect("写文件");
+        let modified =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(age_hours * 3600);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("打开文件");
+        file.set_times(std::fs::FileTimes::new().set_modified(modified))
+            .expect("设置 mtime");
+    }
+
+    /// 只认 `<stem>.tmp-<32 位十六进制>`，其它名字一律不算。
+    #[test]
+    fn name_matching_is_strict() {
+        let hex = "0123456789abcdef0123456789abcdef";
+        assert!(is_orphan_stream_tmp_name(std::ffi::OsStr::new(&format!(
+            "sess-1.tmp-{hex}"
+        ))));
+        assert!(!is_orphan_stream_tmp_name(std::ffi::OsStr::new(&format!(
+            "sess-1.tmp-{hex}0"
+        ))));
+        assert!(!is_orphan_stream_tmp_name(std::ffi::OsStr::new(
+            "sess-1.tmp-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        )));
+        assert!(!is_orphan_stream_tmp_name(std::ffi::OsStr::new(
+            "sess-1.jsonl"
+        )));
+        assert!(!is_orphan_stream_tmp_name(std::ffi::OsStr::new(
+            ".tmp-0123456789abcdef0123456789abcdef"
+        )));
+    }
+
+    /// 只删「严格名字 + 超过 24 小时」的普通文件；新文件、异名文件、深层目录都要正确处理。
+    #[test]
+    fn sweep_removes_only_old_matching_files() {
+        // 空路径（VS Code 命名空间）不得拼成相对路径去扫当前工作目录。
+        assert_eq!(
+            sweep_orphan_stream_temps(std::path::Path::new("")),
+            0,
+            "空 projects 根必须直接返回"
+        );
+        let root = sandbox("sweep");
+        let nested = root.join("proj").join("workspace");
+        std::fs::create_dir_all(&nested).expect("建嵌套目录");
+        let hex = "0123456789abcdef0123456789abcdef";
+
+        let old_orphan = nested.join(format!("sess-old.tmp-{hex}"));
+        write_file(&old_orphan, 25);
+        let fresh_orphan = nested.join(format!("sess-new.tmp-{hex}"));
+        write_file(&fresh_orphan, 1);
+        let wrong_name = nested.join("sess-other.tmp-not-a-uuid");
+        write_file(&wrong_name, 25);
+        let deep = nested.join("deeper");
+        std::fs::create_dir_all(&deep).expect("建更深目录");
+        let deep_orphan = deep.join(format!("sess-deep.tmp-{hex}"));
+        write_file(&deep_orphan, 30);
+
+        let removed = sweep_orphan_stream_temps(&root);
+        assert_eq!(removed, 2, "应删除两处过期孤儿临时文件");
+        assert!(!old_orphan.exists());
+        assert!(!deep_orphan.exists());
+        assert!(
+            fresh_orphan.exists(),
+            "24 小时内可能是正在进行的复制，不得删除"
+        );
+        assert!(wrong_name.exists(), "名字不匹配的文件一律不碰");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -684,3 +684,54 @@ fn an_unreadable_member_blocks_any_safe_source_so_the_group_is_never_latest() {
     );
     assert_eq!(summary, "unknown", "没有分歧也没有缺失时落到「无法确认」");
 }
+
+/// 流式事实必须与「整份读取后逆序扫描」给出同样的摘要与预览。
+///
+/// 这条用例钉住 ISS-01 分层的语义等价：大文件走流式只是为了省内存，展示结果不得变。
+#[test]
+fn streamed_list_facts_match_full_read_semantics() {
+    let dir = std::env::temp_dir().join(format!(
+        "wb-shift-stream-facts-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("建临时目录");
+    let path = dir.join("sess.jsonl");
+    let body = [
+        r#"{"role":"user","content":"第一问"}"#,
+        r#"{"role":"assistant","content":"第一答"}"#,
+        r#"{"role":"user","content":"<tool_result>raw</tool_result>"}"#,
+        r#"{"role":"user","content":"<system-reminder>x</system-reminder>最后一问"}"#,
+        r#"{"role":"assistant","content":"最后一答"}"#,
+        "",
+    ]
+    .join("\n");
+    std::fs::write(&path, body).expect("写夹具");
+
+    let full = match session_link::read_content_snapshot(&path, "sess") {
+        ContentState::Ready(snapshot) => ContentState::Ready(snapshot),
+        other => panic!("夹具必须可读，实际 {other:?}"),
+    };
+    let facts = graph::stream_list_facts(&path).expect("流式事实必须算得出来");
+
+    assert_eq!(facts.excerpt, excerpt_of(&full));
+    assert_eq!(facts.preview, content_preview(&full));
+    assert_eq!(
+        facts.excerpt.as_deref(),
+        Some("最后一问"),
+        "摘要必须取最近一条干净的用户消息（剥注入块、跳过工具载荷）"
+    );
+    let texts = facts
+        .preview
+        .iter()
+        .filter_map(|item| item.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>();
+    // 预览口径与整份读取逐字一致：`<tool_result>` 这类正文在既有口径里仍会展示，
+    // 本用例只保证「流式与整份读取相同」，不改变既有展示规则。
+    assert_eq!(
+        texts,
+        vec!["第一问", "第一答", "raw", "最后一问", "最后一答"]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1120,11 +1120,19 @@ pub(crate) fn stream_line_facts(
     own_session_id: &str,
     sibling_ids: &[String],
 ) -> Result<Vec<StreamLineFacts>, String> {
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    // 流式复制逐行调用（`lines.len() == 1`）：先走快路径，避免每行都去查一次 CPU 并行度
+    // （50 万行的正文会白付 50 万次系统查询）。
+    if lines.len() < STREAM_PARALLEL_MIN_LINES {
+        return line_facts_chunk(lines, own_session_id, sibling_ids);
+    }
     let workers = std::thread::available_parallelism()
         .map(|value| value.get())
         .unwrap_or(1)
         .min(STREAM_MAX_WORKERS);
-    if workers <= 1 || lines.len() < STREAM_PARALLEL_MIN_LINES {
+    if workers <= 1 {
         return line_facts_chunk(lines, own_session_id, sibling_ids);
     }
     let chunk = lines.len().div_ceil(workers).max(1);
@@ -1321,6 +1329,17 @@ pub(crate) fn stream_digests_masking(
     ))
 }
 
+/// 该正文是否走「≥64 MiB 的流式读取」路径。
+///
+/// 与 [`read_content_digests`] / [`read_content_summary_masking`] 同一阈值与开关口径：
+/// 列表、预览等「只要摘要」的调用方据此选择流式入口，避免把 GB 级正文读进内存。
+pub fn is_streamed_large(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.len() >= STREAM_VERIFY_THRESHOLD_BYTES && stream_verify_enabled(),
+        Err(_) => false,
+    }
+}
+
 /// 大文件「只要摘要」的读取入口：≥ [`STREAM_VERIFY_THRESHOLD_BYTES`] 且开关开启时逐行
 /// 流式读取，返回的快照 `text` 为空；小文件仍走整份读取，行为与 0.9.0 一致。
 ///
@@ -1370,7 +1389,14 @@ pub(crate) fn inspect_stream_source(path: &Path) -> Result<StreamSourceMeta, Str
     let mut last_assistant_line: Option<usize> = None;
     let mut record_count = 0usize;
     for (index, line) in reader.lines().enumerate() {
-        let raw = line.map_err(|error| format!("内容读取失败：{error}"))?;
+        // 非法 UTF-8 是 `lines()` 的 `InvalidData`：必须报出行号，否则用户只知道「读失败」。
+        let raw = match line {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == ErrorKind::InvalidData => {
+                return Err(format!("第 {} 行不是合法 UTF-8，内容可能不完整", index + 1));
+            }
+            Err(error) => return Err(format!("内容读取失败：{error}")),
+        };
         let line = raw.strip_suffix('\r').unwrap_or(&raw);
         if line.trim().is_empty() {
             return Err(format!("第 {} 行为空，内容可能不完整", index + 1));
@@ -2323,8 +2349,12 @@ fn fingerprint_of(
         _ => 0,
     };
     ContentFingerprint {
-        // `ContentSnapshot::text` 是本次实读的全部字节，长度即文件字节数。
-        len: snapshot.text.len() as u64,
+        // 流式读取的快照不带正文，`text.len()` 恒为 0；字节数必须优先取内容戳上记录的
+        // 真实文件长度，否则大文件的指纹会退化成「长度 0」，判定与缓存键都会失真。
+        len: match stamp {
+            ContentStamp::Stamped { len, .. } => *len,
+            _ => snapshot.text.len() as u64,
+        },
         mtime_ns,
         session_id: own_session_id.trim().to_string(),
         full_digest: snapshot.full_digest.clone(),

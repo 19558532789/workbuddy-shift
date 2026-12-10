@@ -10,8 +10,9 @@
 //! 3. 调用方把期望摘要先落盘（`save_operation`），再由 [`finalize_stream_tmp`] 把 tmp
 //!    改名成最终正文，并用 [`read_content_digests`] 做写后校验（不整份读回）。
 //!
-//! 中途失败的 `*.tmp-<uuid>` 路径登记在生命周期记录的 `tempBodyFile` 上，由
-//! [`session_backup::maintain`] 回收，不得留在用户 `projects/` 里。
+//! 中途失败的 `*.tmp-<uuid>` **在本函数返回错误前删除**；调用方在 `save_operation` /
+//! 改名失败时也必须删除（见 `plan_execute::copy_body`）。进程被强杀这类没有错误返回的
+//! 场景无法在此收尾，残留文件由维护入口按「严格文件名 + 24 小时」条件清理。
 
 use super::*;
 use crate::modules::rewrite::rewrite_ids_in_line;
@@ -19,12 +20,32 @@ use std::io::{BufRead, Write};
 
 /// 源正文是否走流式大文件路径（与 [`session_link::read_content_digests`] 同一阈值与开关口径）。
 pub(in crate::modules::session) fn is_large_source(path: &Path) -> bool {
-    match std::fs::metadata(path) {
-        Ok(meta) => {
-            meta.len() >= session_link::STREAM_VERIFY_THRESHOLD_BYTES
-                && session_link::stream_verify_enabled()
+    session_link::is_streamed_large(path)
+}
+
+/// 临时文件的「失败即删」守卫：任何提前返回（`?` / 显式 `Err`）都会删掉半成品。
+///
+/// 成功路径必须调用 [`TmpFileGuard::disarm`]，把文件交给后续的 `rename`。
+struct TmpFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TmpFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TmpFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
         }
-        Err(_) => false,
     }
 }
 
@@ -57,6 +78,8 @@ pub(in crate::modules::session) fn prepare_stream_tmp(
         .write(true)
         .open(&tmp_path)
         .map_err(|error| format!("临时文件创建失败：{error}"))?;
+    // 从这里开始，任何提前返回都会删掉半成品（成功路径在返回前 disarm）。
+    let mut guard = TmpFileGuard::new(tmp_path.clone());
 
     let mut accumulator = session_link::StreamAccumulator::new();
     let mut buf: Vec<u8> = Vec::new();
@@ -77,7 +100,7 @@ pub(in crate::modules::session) fn prepare_stream_tmp(
             line_bytes = &line_bytes[..line_bytes.len() - 1];
         }
         let line = std::str::from_utf8(line_bytes)
-            .map_err(|_| "第 {} 行不是合法 UTF-8，内容可能不完整".to_string())?;
+            .map_err(|_| format!("第 {} 行不是合法 UTF-8，内容可能不完整", index + 1))?;
 
         let mut written = rewrite_ids_in_line(line, old_id, new_id);
         if Some(index) == meta.last_assistant_line {
@@ -114,6 +137,7 @@ pub(in crate::modules::session) fn prepare_stream_tmp(
     if normalized.record_count != meta.record_count {
         return Err("复制后的内容行数与源正文不一致，未复制".to_string());
     }
+    guard.disarm();
     Ok((
         tmp_path,
         CopyBody {
@@ -151,5 +175,34 @@ pub(in crate::modules::session) fn finalize_stream_tmp(
         ContentState::Ready(_) => Err("复制后的内容保存后校验不一致，未按成功处理".to_string()),
         ContentState::Missing => Err("复制后的内容保存后不存在，未按成功处理".to_string()),
         ContentState::Unavailable(reason) => Err(format!("复制后的内容保存后无法确认：{reason}")),
+    }
+}
+
+#[cfg(test)]
+mod tmp_guard_tests {
+    use super::*;
+
+    /// 失败路径（未 disarm）必须删文件；成功路径（disarm）必须保留，交给 rename。
+    #[test]
+    fn guard_removes_file_unless_disarmed() {
+        let dir = std::env::temp_dir().join(format!("wb-shift-tmp-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let removed = dir.join("a.tmp-0123456789abcdef0123456789abcdef");
+        let kept = dir.join("b.tmp-0123456789abcdef0123456789abcdef");
+        std::fs::write(&removed, b"x").expect("写夹具");
+        std::fs::write(&kept, b"x").expect("写夹具");
+
+        {
+            let _guard = TmpFileGuard::new(removed.clone());
+        }
+        {
+            let mut guard = TmpFileGuard::new(kept.clone());
+            guard.disarm();
+        }
+
+        assert!(!removed.exists(), "提前返回必须删掉半成品");
+        assert!(kept.exists(), "成功路径必须保留临时文件供 rename");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

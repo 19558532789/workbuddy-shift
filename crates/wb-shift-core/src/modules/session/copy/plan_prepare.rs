@@ -105,11 +105,14 @@ pub(in crate::modules::session) fn finish_backup_cleanup(
     session_backup::cleanup_after_success(paths, variant, lifecycle)
 }
 
-/// 复制预检：源正文大小口径（磁盘 = 源 × 1.2，内存峰值按复制口径估算）。
+/// 复制预检：源正文大小口径（磁盘 = 源 × 1.2，内存峰值按**实际要走的写入路径**估算）。
 ///
 /// `confirmed` 来自请求参数（缺省 `false` 保持旧行为），core 不读环境变量决定用户行为：
 /// 物理约束不足 → `Rejected(差额)`；≥1GB 未确认 → `NeedsConfirm(五要素)`；容量探测结果
 /// 由调用方通过 [`PreflightSystem`] 注入。
+///
+/// 流式开关关闭时复制会退回整份读入内存，此时必须按 3× 源大小估算——两条路径的峰值差
+/// 一个数量级，共用一个估算会把大文件复制误拒（ISS-04 与 ISS-01 的口径必须同源）。
 pub(in crate::modules::session) fn preflight_copy_source(
     source_path: &Path,
     confirmed: bool,
@@ -118,12 +121,13 @@ pub(in crate::modules::session) fn preflight_copy_source(
     let source_len = std::fs::metadata(source_path)
         .map_err(|error| format!("内容信息读取失败：{error}"))?
         .len();
+    let mode = if session_link::stream_verify_enabled() {
+        TransferMode::Copy
+    } else {
+        TransferMode::CopyBuffered
+    };
     Ok(preflight_large_transfer(
-        source_len,
-        0,
-        TransferMode::Copy,
-        confirmed,
-        system,
+        source_len, 0, mode, confirmed, system,
     ))
 }
 
@@ -173,7 +177,7 @@ pub(in crate::modules::session) fn report_cleanup(
     }
 }
 
-/// 复制预检接线用例：磁盘 = 源 × 1.2、内存峰值 3×，不足给差额。
+/// 复制预检接线用例：磁盘 = 源 × 1.2；内存峰值按写入路径分档（流式脱钩 / 整份读入 3×），不足给差额。
 #[cfg(test)]
 mod preflight_copy_tests {
     use super::*;
@@ -215,9 +219,9 @@ mod preflight_copy_tests {
         assert!(outcome.is_err());
     }
 
-    /// 复制磁盘口径 = 源 × 1.2；内存峰值 = 3× 源。
+    /// 复制磁盘口径 = 源 × 1.2；内存峰值随写入路径分档：流式不按线性估算，整份读入才是 3×。
     #[test]
-    fn copy_disk_is_1_2_times_source_and_mem_three_times() {
+    fn copy_disk_is_1_2_times_source_and_mem_follows_write_path() {
         let source = 1_200 * MIB;
         let outcome =
             preflight_large_transfer(source, 0, TransferMode::Copy, false, &ample_system());
@@ -225,7 +229,23 @@ mod preflight_copy_tests {
             panic!("应需确认，实际 {outcome:?}");
         };
         assert_eq!(confirm.disk_needed_bytes, source * 12 / 10);
-        assert_eq!(confirm.est_mem_peak_bytes, source * 3);
+        assert!(
+            confirm.est_mem_peak_bytes < source / 8,
+            "流式复制的内存估算必须与文件大小脱钩，实际 {}",
+            confirm.est_mem_peak_bytes
+        );
+
+        let buffered = preflight_large_transfer(
+            source,
+            0,
+            TransferMode::CopyBuffered,
+            false,
+            &ample_system(),
+        );
+        let PreflightOutcome::NeedsConfirm(buffered) = buffered else {
+            panic!("应需确认，实际 {buffered:?}");
+        };
+        assert_eq!(buffered.est_mem_peak_bytes, source * 3);
     }
 
     /// 1.2 GiB 未确认 → 需确认；确认后放行。
@@ -241,6 +261,8 @@ mod preflight_copy_tests {
     }
 
     /// 内存 / 磁盘不足：拒绝文案带「还差」差额。
+    ///
+    /// 内存拒绝只对**整份读入**路径成立；流式复制在同样条件下必须能进入确认框。
     #[test]
     fn copy_shortfall_rejects_with_delta() {
         let source = 2 * GIB;
@@ -248,12 +270,19 @@ mod preflight_copy_tests {
             available_mem_bytes: GIB,
             free_disk_bytes: 64 * GIB,
         };
-        let rejected = preflight_large_transfer(source, 0, TransferMode::Copy, false, &tight_mem);
+        let rejected =
+            preflight_large_transfer(source, 0, TransferMode::CopyBuffered, false, &tight_mem);
         let PreflightOutcome::Rejected(reason) = rejected else {
             panic!("内存不足应拒绝，实际 {rejected:?}");
         };
         assert!(reason.contains("可用物理内存不足"), "{reason}");
         assert!(reason.contains("还差"), "{reason}");
+
+        let streaming = preflight_large_transfer(source, 0, TransferMode::Copy, false, &tight_mem);
+        assert!(
+            matches!(streaming, PreflightOutcome::NeedsConfirm(_)),
+            "同样内存下流式复制不应被拒绝，实际 {streaming:?}"
+        );
 
         let tight_disk = PreflightSystem {
             available_mem_bytes: 16 * GIB,

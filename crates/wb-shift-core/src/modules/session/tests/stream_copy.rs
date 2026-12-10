@@ -137,3 +137,42 @@ fn stream_writer_matches_in_memory_digest_parity() {
     assert_eq!(back.normalized.record_count, expected.record_count);
     assert_eq!(back.normalized.total_digest, expected.total_digest);
 }
+
+/// 流式复制中途失败（非法 UTF-8）必须当场删掉临时文件，不得留在用户 projects/ 里。
+#[test]
+fn stream_copy_failure_removes_temp_file() {
+    let env = ready_env("stream-tmp-cleanup");
+    let paths = env.paths();
+    let source_path = env.body_path("sess-1");
+    let mut bytes = std::fs::read(&source_path).unwrap();
+    bytes.extend_from_slice(&[0xff, 0xfe, b'\n']);
+    std::fs::write(&source_path, bytes).unwrap();
+
+    let error = match prepare_stream_tmp(
+        &source_path,
+        &paths,
+        &paths,
+        "sess-1",
+        "sess-tmp-fail",
+        "20261210-000000",
+    ) {
+        Ok(_) => panic!("非法 UTF-8 必须失败"),
+        Err(error) => error,
+    };
+    assert!(
+        error.contains("不是合法 UTF-8"),
+        "错误必须指出具体行号，实际：{error}"
+    );
+    assert!(
+        !error.contains("{}"),
+        "错误文案不得残留未替换的占位符，实际：{error}"
+    );
+
+    let dir = source_path.parent().expect("正文父目录");
+    let leftovers = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+        .count();
+    assert_eq!(leftovers, 0, "失败必须在返回前删除临时文件");
+}

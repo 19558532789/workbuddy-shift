@@ -421,12 +421,23 @@ fn state_and_diagnostic_of_stamp(
     match stamp {
         ContentStamp::Stamped {
             path, session_id, ..
-        } => session_link::read_content_snapshot_masking_diag(
-            path,
-            session_id,
-            sibling_ids,
-            ReadPolicy::Strict,
-        ),
+        } => {
+            // 预览只需要摘要与指纹：≥64 MiB 走流式，不把正文读进内存（ISS-01 分层读取）。
+            // 流式入口不带「坏在哪一行」的诊断，因此大文件路径的 diagnostic 为 None；
+            // 判定口径仍是 Strict（`read_content_summary_masking` 内部走严格流式校验）。
+            if session_link::is_streamed_large(path) {
+                let state =
+                    session_link::read_content_summary_masking(path, session_id, sibling_ids);
+                (state, None)
+            } else {
+                session_link::read_content_snapshot_masking_diag(
+                    path,
+                    session_id,
+                    sibling_ids,
+                    ReadPolicy::Strict,
+                )
+            }
+        }
         // 没有正文文件：与 `member_content_state` 同口径按 Missing 处理（不当作空正文）。
         ContentStamp::Missing => (ContentState::Missing, None),
         // 元数据不可信时没有失效依据：调用方在 `probe_member` 里已经实读过，

@@ -17,9 +17,15 @@ pub const PREFLIGHT_CONFIRM_BYTES: u64 = 1024 * 1024 * 1024;
 /// > 2 GiB 额外警示（分钟级耗时 + 中断临时文件）。
 pub const PREFLIGHT_WARN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// 同步路径的内存峰值估算：O(一行) + 摘要向量，2 GB 正文约 90 MB（固定估算）。
-const SYNC_MEM_PEAK_BYTES: u64 = 90 * 1024 * 1024;
-/// 复制内存峰值上限：按文件大小 3 倍估算（口径 2–3× 的上界）。
+/// 流式路径内存峰值的下限：BufReader + 单行缓冲 + 固定结构。
+const STREAM_MEM_FLOOR_BYTES: u64 = 32 * 1024 * 1024;
+/// 流式路径内存峰值的规模系数：按源大小 1/16 估算摘要/指纹向量（2 GiB ≈ 128 MiB）。
+///
+/// 该系数只用于「是否还装得下」的判断，不参与任何正确性判定；流式路径的真实峰值与
+/// 文件大小无线性关系，因此绝不能再按 3× 源大小估算（那会把 3 GiB 复制在 8 GiB 空闲
+/// 内存的机器上误判为「还差 1 GiB」直接拒绝）。
+const STREAM_MEM_DIVISOR: u64 = 16;
+/// 整份读入内存的复制峰值上限：按文件大小 3 倍估算（口径 2–3× 的上界）。
 const COPY_MEM_PEAK_FACTOR: u64 = 3;
 /// 磁盘缓冲系数：复制 = 源 × 1.2（目标副本 + 临时文件）。
 const COPY_DISK_BUFFER: u64 = 12;
@@ -30,8 +36,13 @@ const ESTIMATED_MIB_PER_SECOND: f64 = 100.0;
 /// 传输模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferMode {
-    /// 复制：源整体搬到目标账号。
+    /// 复制：源整体搬到目标账号（≥64 MB 走流式两遍写入，内存与文件大小不呈线性）。
     Copy,
+    /// 复制但**整份读入内存**：仅当 `WB_SHIFT_STREAM_VERIFY=0` 关闭流式时的回退路径。
+    ///
+    /// 单独建模而不是「在 Copy 里再判一次环境变量」：预检必须是纯函数，内存口径由调用方
+    /// 按实际要走的路径选择；两条路径的峰值差一个数量级，混用会误拒（ISS-04 回归）。
+    CopyBuffered,
     /// 同步整写：目标正文被新内容整体覆盖。
     SyncFull,
     /// 同步追加：只把来源尾段追加到目标。
@@ -142,18 +153,27 @@ pub fn preflight_large_transfer(
 /// 磁盘需求：复制 = 源 × 1.2；同步整写 = 目标 + 临时 + 备份；追加 = 目标 + 尾段 + 备份。
 fn disk_needed_bytes(mode: TransferMode, source_len: u64, target_len: u64) -> u64 {
     match mode {
-        TransferMode::Copy => source_len * COPY_DISK_BUFFER / COPY_DISK_DENOM,
+        TransferMode::Copy | TransferMode::CopyBuffered => {
+            source_len * COPY_DISK_BUFFER / COPY_DISK_DENOM
+        }
         TransferMode::SyncFull => source_len + target_len + source_len,
         TransferMode::SyncAppend => target_len + source_len + source_len,
     }
 }
 
-/// 内存峰值：复制按 3× 文件大小；同步按 O(一行) + 摘要向量的固定估算。
+/// 内存峰值：流式路径按「固定下限 + 源大小 1/16」；仅整份读入的复制按 3× 文件大小。
 fn mem_peak_bytes(mode: TransferMode, source_len: u64) -> u64 {
     match mode {
-        TransferMode::Copy => source_len * COPY_MEM_PEAK_FACTOR,
-        TransferMode::SyncFull | TransferMode::SyncAppend => SYNC_MEM_PEAK_BYTES,
+        TransferMode::CopyBuffered => source_len.saturating_mul(COPY_MEM_PEAK_FACTOR),
+        TransferMode::Copy | TransferMode::SyncFull | TransferMode::SyncAppend => {
+            stream_mem_peak_bytes(source_len)
+        }
     }
+}
+
+/// 流式路径的内存峰值估算（与文件大小不呈线性）。
+fn stream_mem_peak_bytes(source_len: u64) -> u64 {
+    (source_len / STREAM_MEM_DIVISOR).max(STREAM_MEM_FLOOR_BYTES)
 }
 
 fn estimated_time(source_len: u64) -> String {
@@ -168,7 +188,7 @@ fn estimated_time(source_len: u64) -> String {
 
 fn interrupt_risk(mode: TransferMode) -> String {
     match mode {
-        TransferMode::Copy => "中断会在目标目录留下未完成的临时文件；下次切号会自动恢复，或可在「设置 → 未完成的写入」里结束".to_string(),
+        TransferMode::Copy | TransferMode::CopyBuffered => "中断会在目标目录留下未完成的临时文件；下次切号会自动恢复，或可在「设置 → 未完成的写入」里结束".to_string(),
         TransferMode::SyncFull | TransferMode::SyncAppend => "中断会在目标目录留下临时文件；下次切号会自动恢复，已留下的记录可在「设置 → 未完成的写入」里处理".to_string(),
     }
 }
@@ -248,12 +268,13 @@ mod tests {
     #[test]
     fn preflight_rejects_with_shortfall() {
         let size = 2 * GIB;
-        // 内存不够：复制 3×2GB = 6GB，只给 1GB。
+        // 内存不够：只有**整份读入**的复制才按 3× 源大小算，2GB × 3 = 6GB，只给 1GB。
         let tight_mem = PreflightSystem {
             available_mem_bytes: GIB,
             free_disk_bytes: 64 * GIB,
         };
-        let rejected = preflight_large_transfer(size, 0, TransferMode::Copy, false, &tight_mem);
+        let rejected =
+            preflight_large_transfer(size, 0, TransferMode::CopyBuffered, false, &tight_mem);
         let PreflightOutcome::Rejected(reason) = rejected else {
             panic!("内存不足应拒绝，实际 {rejected:?}");
         };
@@ -273,6 +294,30 @@ mod tests {
         assert!(reason.contains("还差"), "{reason}");
     }
 
+    /// 回归（ISS-04 × ISS-01）：流式复制的内存口径不得再按 3× 源大小，
+    /// 否则 3 GiB 复制在 8 GiB 空闲内存的机器上会被误拒，用户连确认框都看不到。
+    #[test]
+    fn streaming_copy_is_not_rejected_by_linear_memory_estimate() {
+        let size = 3 * GIB;
+        let eight_gib = PreflightSystem {
+            available_mem_bytes: 8 * GIB,
+            free_disk_bytes: 64 * GIB,
+        };
+        let outcome = preflight_large_transfer(size, 0, TransferMode::Copy, false, &eight_gib);
+        assert!(
+            matches!(outcome, PreflightOutcome::NeedsConfirm(_)),
+            "3 GiB 流式复制在 8 GiB 空闲内存下应进入确认而不是拒绝，实际 {outcome:?}"
+        );
+
+        // 同尺寸走整份读入路径时才允许按 3× 拒绝，证明两条口径确实是分开的。
+        let buffered =
+            preflight_large_transfer(size, 0, TransferMode::CopyBuffered, false, &eight_gib);
+        assert!(
+            matches!(buffered, PreflightOutcome::Rejected(_)),
+            "整份读入路径 3 GiB 需要 9 GiB，应拒绝，实际 {buffered:?}"
+        );
+    }
+
     /// 同步路径内存估算走 O(一行) 口径：2GB 也只占固定估算内存。
     #[test]
     fn preflight_sync_memory_estimate_is_bounded() {
@@ -282,6 +327,11 @@ mod tests {
         let PreflightOutcome::NeedsConfirm(confirm) = outcome else {
             panic!("应需确认，实际 {outcome:?}");
         };
-        assert_eq!(confirm.est_mem_peak_bytes, SYNC_MEM_PEAK_BYTES);
+        assert_eq!(confirm.est_mem_peak_bytes, stream_mem_peak_bytes(size));
+        assert!(
+            confirm.est_mem_peak_bytes < size / 8,
+            "流式内存估算必须远小于文件大小，实际 {}",
+            confirm.est_mem_peak_bytes
+        );
     }
 }

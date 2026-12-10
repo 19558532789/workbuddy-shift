@@ -27,6 +27,17 @@ pub(in crate::modules::session) fn repair_source_snapshot(
     drop_bad_lines: bool,
 ) -> Result<(ContentSnapshot, Option<String>), String> {
     let unrepaired = format!("会话内容无法验证（{reason}），未复制");
+    // ≥64 MB 的坏文件不在内存里修：`std::fs::read` + 修复会带来 2–3 倍文件大小的峰值，
+    // 与 ISS-01「大文件不整份进内存」直接冲突。宁可给一条可执行的拒绝，也不冒进程被
+    // 内存分配打死的风险（那连错误都看不到）。
+    let too_large = std::fs::metadata(path)
+        .map(|meta| meta.len() >= session_link::STREAM_VERIFY_THRESHOLD_BYTES)
+        .unwrap_or(false);
+    if too_large {
+        return Err(format!(
+            "{unrepaired}；文件大于 64 MB，已停止在内存中修复。请先打开该会话确认内容，或把会话归档/拆分后再复制"
+        ));
+    }
     // 兜底读取必须自带「读取期间是否变化」的判定（与 `read_content_snapshot` 同口径的
     // len + modified 前后比对）：少了这一步，坏行路径就成了整条复制链上唯一没有 TOCTOU
     // 保护的读点，可能把客户端正在写、只写了一半的文件当成完整副本复制走。
@@ -175,4 +186,32 @@ fn describe_repair(
         ));
     }
     (!notes.is_empty()).then(|| notes.join("；"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ≥64 MB 的坏文件必须拒绝在内存里修复：返回可执行文案，且不做整份读取。
+    #[test]
+    fn large_damaged_file_is_refused_instead_of_read_into_memory() {
+        let dir =
+            std::env::temp_dir().join(format!("wb-shift-repair-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("big.jsonl");
+        let file = std::fs::File::create(&path).expect("建文件");
+        // 稀疏文件：只改长度，不真的写 64 MB。
+        file.set_len(session_link::STREAM_VERIFY_THRESHOLD_BYTES)
+            .expect("扩展文件长度");
+        drop(file);
+
+        let error = repair_source_snapshot(&path, "sess", "第 2 行不是合法 JSON", false)
+            .expect_err("大文件不得在内存里修复");
+        assert!(error.contains("大于 64 MB"), "{error}");
+        assert!(error.contains("归档") || error.contains("拆分"), "{error}");
+        assert!(!error.contains("{}"), "文案不得残留占位符：{error}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

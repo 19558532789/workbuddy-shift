@@ -60,8 +60,9 @@ pub(crate) use content::{
 // Q1：大文件流式归一与「只要摘要」的读取入口（同步计划 / spool 逐行改写共用）。
 pub(crate) use content::stream_verify_enabled;
 pub(crate) use content::{
-    hash_file_prefix, hash_file_stream, is_strict_ordered_extension, read_content_summary_masking,
-    stream_line_facts, StreamAccumulator, STREAM_VERIFY_THRESHOLD_BYTES,
+    hash_file_prefix, hash_file_stream, is_streamed_large, is_strict_ordered_extension,
+    read_content_summary_masking, stream_line_facts, StreamAccumulator,
+    STREAM_VERIFY_THRESHOLD_BYTES,
 };
 pub(crate) use content::{inspect_stream_source, normalize_line_incomplete};
 // 单测专用：按策略读取的诊断入口（生产只用 `read_content_snapshot_masking_diag`）。

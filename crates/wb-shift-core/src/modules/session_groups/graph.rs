@@ -2,6 +2,7 @@
 
 use super::*;
 
+use crate::modules::session_link::ListFacts;
 use std::sync::OnceLock;
 
 /// 列表装配用的正文快照缓存：**不含正文原文**，只存摘要/预览/指纹。
@@ -107,6 +108,39 @@ pub(super) fn read_list_snapshot(
     }
     // 判定口径带上同组 id 集合（issue #46 / #49）：比较口径要遮蔽「副本 `_meta` 里的源 id」，
     // 否则复制一次就永久判分歧。写路径不走这里，仍读全文且只遮蔽自己。
+    // 大文件走流式摘要：列表/详情只消费摘要与条数，不得为了摘要把 GB 级正文读进内存
+    // （ISS-01 分层读取的列表侧；此前这里调用「要正文」的入口，2GB 会话会整份驻留）。
+    if session_link::is_streamed_large(path) {
+        let state = session_link::read_content_summary_masking(path, own_session_id, mask.ids());
+        let ContentState::Ready(summary) = &state else {
+            // Missing / Unavailable 不缓存（文件可能马上出现或修复）。
+            return ListSnapshot {
+                state,
+                diagnostic: None,
+                display: None,
+            };
+        };
+        let facts = stream_list_facts(path).map(|mut facts| {
+            // 条数以流式摘要为准（与判定同源），事实计算只负责摘要与预览。
+            facts.record_count = Some(summary.normalized.record_count);
+            facts
+        });
+        let cached = ContentState::Ready(ContentSnapshot {
+            text: String::new(),
+            full_digest: summary.full_digest.clone(),
+            normalized: summary.normalized.clone(),
+            latest_at: summary.latest_at,
+            list_facts: facts.map(Arc::new),
+            repairs: summary.repairs.clone(),
+        });
+        list_snapshot_cache().insert(stamp, cached.clone());
+        return ListSnapshot {
+            state: cached,
+            diagnostic: None,
+            display: None,
+        };
+    }
+
     let (state, diagnostic) = session_link::read_content_snapshot_masking_diag(
         path,
         own_session_id,
@@ -160,6 +194,12 @@ fn lossless_display(
 ) -> Option<session_link::ContentSnapshot> {
     use crate::modules::session_link::{ContentSnapshot, ContentState, ListFacts, ReadPolicy};
     use std::sync::Arc;
+
+    // 大文件的展示兜底同样不得整份读：宁可这一格不显示「已合并 N 处」，也不把 GB 级
+    // 正文读进内存（严格口径失败本身就说明内容可疑，再整份读一次风险更高）。
+    if session_link::is_streamed_large(path) {
+        return None;
+    }
 
     let (state, _) = session_link::read_content_snapshot_masking_diag(
         path,
@@ -796,6 +836,65 @@ fn speaker_label(record: &Value) -> &'static str {
 /// 必被切断，前端只能把半张表渲染成纯文本；详情是用户主动展开的入口，给到 480 才看得全
 /// 一张小表。列表摘要走的是另一套 [`EXCERPT_CHARS`]（120），不受这里影响，载荷不会变大。
 const PREVIEW_CHARS: usize = 480;
+
+/// ≥64 MiB 正文的列表摘要计算：逐行流式，内存只保留摘要与最近几条预览。
+///
+/// 语义必须与 [`excerpt_of`] / [`content_preview`] 的逆序扫描一致：
+/// - 摘要取「最近一条干净的用户消息」，没有用户消息才退回最近一条助手消息；
+/// - 预览取最近 [`PREVIEW_ITEMS`] 条可读记录，输出顺序为时间正序。
+///
+/// 任何 IO / 解码失败都返回 `None`：调用方宁可少显示摘要，也不回退成整份读取。
+pub(super) fn stream_list_facts(path: &std::path::Path) -> Option<ListFacts> {
+    use std::collections::VecDeque;
+    use std::io::{BufRead, BufReader};
+
+    const PREVIEW_ITEMS: usize = 6;
+
+    let file = std::fs::File::open(path).ok()?;
+    let reader = BufReader::with_capacity(1024 * 1024, file);
+    let mut last_user: Option<String> = None;
+    let mut latest_assistant: Option<String> = None;
+    let mut previews: VecDeque<Value> = VecDeque::with_capacity(PREVIEW_ITEMS);
+
+    for line in reader.lines() {
+        let raw = line.ok()?;
+        let line = raw.strip_suffix('\r').unwrap_or(&raw);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(raw_text) = record_text(&record) else {
+            continue;
+        };
+        // 与列表路径同一套清理链，顺序也一致：剥注入块 → 判空 → 判载荷 → 截断。
+        let text = excerpt_body(&raw_text);
+        if text.is_empty() || is_tool_payload(&text) {
+            continue;
+        }
+        let excerpt = excerpt_text(&text);
+        match speaker_label(&record) {
+            "用户" => last_user = Some(excerpt),
+            "助手" => latest_assistant = Some(excerpt),
+            _ => {}
+        }
+        if previews.len() == PREVIEW_ITEMS {
+            previews.pop_front();
+        }
+        previews.push_back(json!({
+            "speaker": speaker_label(&record),
+            "text": text.chars().take(PREVIEW_CHARS).collect::<String>(),
+        }));
+    }
+
+    Some(ListFacts {
+        excerpt: last_user.or(latest_assistant),
+        preview: previews.into_iter().collect(),
+        // 条数由调用方用流式摘要回填；这里只保证字段存在。
+        record_count: None,
+    })
+}
 
 pub(super) fn content_preview(content: &ContentState) -> Vec<Value> {
     let ContentState::Ready(snapshot) = content else {

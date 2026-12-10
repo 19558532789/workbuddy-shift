@@ -355,10 +355,22 @@ pub(in crate::modules::session) fn finish_copy_from_body(
     // 核验归一后的正文，把它误判成「被其它程序改动」而永久阻塞（不可重试的错误）。
     operation.expected_content_digest = body.normalized.total_digest.clone();
     operation.expected_record_count = body.normalized.record_count;
-    session_link::save_operation(paths, operation)?;
+    // 期望摘要落盘失败：正文还没改名，临时文件必须当场删掉，不能留在用户 projects/ 里。
+    if let Err(reason) = session_link::save_operation(paths, operation) {
+        if let Some(tmp) = stream_tmp.as_deref() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        return Err(reason);
+    }
     match stream_tmp {
         Some(tmp) => {
-            finalize_stream_tmp(&tmp, &body, source_path, source_paths, paths, &new_id)?;
+            if let Err(reason) =
+                finalize_stream_tmp(&tmp, &body, source_path, source_paths, paths, &new_id)
+            {
+                // 改名失败 / 改名后校验不一致：临时文件可能还在（已改名的由 finalize 自行处理）。
+                let _ = std::fs::remove_file(&tmp);
+                return Err(reason);
+            }
         }
         None => {
             write_copy_body(&body, source_path, source_paths, paths, &new_id)?;
