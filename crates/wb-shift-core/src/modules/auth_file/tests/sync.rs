@@ -389,6 +389,74 @@
         );
     }
 
+    /// 切换写回必须把其余条目的 `lastLogin` 置 false。
+    ///
+    /// 回归现场（2026-12-10 本机）：切换前 `allAccounts` 只有旧账号且 `lastLogin=true`，
+    /// 写回后旧账号条目被原样保留、目标账号追加在末尾，两条都是 `true`；客户端按
+    /// `accounts[]` 里 `lastLogin=true` 的第一条选当前账号，于是「工具显示已切换、
+    /// 客户端仍是旧账号」。
+    #[test]
+    fn write_back_clears_last_login_on_every_other_account() {
+        let dir = TempCredentialDir::new();
+        let auth = dir.auth_path();
+        let existing = json!({
+            "account": {"uid": "uid-old"},
+            "auth": {"accessToken": "old-at"},
+            "allAccounts": [
+                {"uid": "uid-old", "lastLogin": true},
+                {"uid": "uid-other", "lastLogin": true},
+            ],
+        });
+        let existing_text = serde_json::to_string_pretty(&existing).expect("序列化");
+        std::fs::write(&auth, existing_text).expect("写入磁盘认证文件");
+
+        let target = json!({
+            "id": "acc-target",
+            "uid": "uid-target",
+            "access_token": "target-at",
+            "refresh_token": "target-rt",
+        });
+        write_account_to_auth_file_at(&target, &auth).expect("写回必须成功");
+
+        let written = read_auth_file_at(&auth).expect("认证文件可读");
+        for key in ["accounts", "allAccounts"] {
+            let entries = written[key].as_array().expect("必须是数组");
+            assert_eq!(entries.len(), 3, "{key} 应保留其它账号并追加目标账号");
+            for entry in entries {
+                let is_target = entry["uid"] == json!("uid-target");
+                let expected = json!(is_target);
+                assert_eq!(entry["lastLogin"], expected, "{key}: {entry}");
+            }
+        }
+    }
+
+    /// 目标账号的 `profile_raw` 带着 `lastLogin: false` 时必须被强制成 true。
+    ///
+    /// `build_account_obj` 对该字段只做 setdefault、不覆盖既有值；账号库记录来自
+    /// 「导入时它不是当前账号」的登录态时就会带着 false，写回后客户端找不到当前账号。
+    #[test]
+    fn write_back_forces_target_last_login_true_over_profile_raw() {
+        let dir = TempCredentialDir::new();
+        let auth = dir.auth_path();
+        let target = json!({
+            "id": "acc-target",
+            "uid": "uid-target",
+            "access_token": "target-at",
+            "refresh_token": "target-rt",
+            "profile_raw": {"uid": "uid-target", "lastLogin": false},
+        });
+
+        write_account_to_auth_file_at(&target, &auth).expect("写回必须成功");
+
+        let written = read_auth_file_at(&auth).expect("认证文件可读");
+        assert_eq!(written["account"]["lastLogin"], json!(true));
+        for key in ["accounts", "allAccounts"] {
+            let entries = written[key].as_array().expect("必须是数组");
+            assert_eq!(entries.len(), 1, "{key} 只有目标账号一条");
+            assert_eq!(entries[0]["lastLogin"], json!(true), "{key}: {entries:?}");
+        }
+    }
+
     /// 多目标写回（两份都不存在时的分支）：每个目标都要写成功。
     #[test]
     fn write_back_writes_every_target() {

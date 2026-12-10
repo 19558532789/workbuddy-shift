@@ -370,7 +370,13 @@ pub(super) fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<
         .or_else(|| existing.get("accounts").cloned())
         .filter(|v| v.is_array())
         .unwrap_or_else(|| json!([]));
-    let account_obj = build_account_obj(acc);
+    let mut account_obj = build_account_obj(acc);
+    // 目标账号就是本次要登录的那一个，`lastLogin` 必须为 true。`build_account_obj` 只做
+    // setdefault：账号库里 `profile_raw` 带着 `lastLogin: false`（导入时它不是当前账号）
+    // 时不会被纠正，客户端在 accounts[] 里就找不到当前账号。
+    if let Some(map) = account_obj.as_object_mut() {
+        map.insert("lastLogin".to_string(), json!(true));
+    }
     let auth_obj = build_auth_obj(acc);
 
     // 把目标账号并入 allAccounts（去重：按 uid 或 id）
@@ -389,6 +395,13 @@ pub(super) fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<
             .unwrap_or("");
         primary != target_uid
     });
+    // 其余条目一律置 false：客户端按 accounts[] 里 `lastLogin=true` 的条目选当前账号，
+    // 旧账号留着 true 会出现「写回成功、客户端仍是旧账号」（2026-12-10 本机实证）。
+    for entry in all.iter_mut() {
+        if let Some(map) = entry.as_object_mut() {
+            map.insert("lastLogin".to_string(), json!(false));
+        }
+    }
     all.push(account_obj.clone());
     eprintln!("[auth] write_account: merged allAccounts len={}", all.len());
 
