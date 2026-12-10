@@ -43,6 +43,17 @@ impl Envelope {
     }
 }
 
+/// 只读信封声明的 `keyId`（**不解密**）。
+///
+/// 用于「切回时判断客户端密钥有没有换过」：同一台机器、同一套客户端存储下，新旧信封的
+/// keyId 必然一致；重装 / 换机 / 重建 keyblob 后会变。keyId 本身不是秘密（它就在
+/// 密文旁），但拿不到它就无法在写回前发现「这封信已经解不开了」。
+///
+/// 非信封 / 格式不认识 / 缺 keyId 一律 `None`：调用方据此跳过校验，而不是判定失败。
+pub(crate) fn key_id_of(value: &Value) -> Option<String> {
+    parse(value).ok().map(|envelope| envelope.key_id)
+}
+
 /// 解析 `{$wbEncrypted:1, envelope:"<base64>"}`。
 ///
 /// 失败类别刻意收得很细（`Malformed`）：base64 损坏、缺字段、`suite != 1`、nonce/tag

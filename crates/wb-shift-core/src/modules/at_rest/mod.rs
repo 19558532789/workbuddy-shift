@@ -54,6 +54,9 @@ use crate::modules::locks;
 use crate::modules::process;
 use crate::modules::variant::WbVariant;
 
+// 「切回时客户端密钥有没有换过」的只读判据：只看信封声明的 keyId，不解密、不碰令牌。
+pub(crate) use envelope::key_id_of;
+
 /// 解密通道的用途：只读（积分 / 官方用量）与写（签到 / 旅行 / 每日活跃 / 自动轮换）。
 ///
 /// 两个开关是**单向包含**关系：只读关闭时写一并失效（见

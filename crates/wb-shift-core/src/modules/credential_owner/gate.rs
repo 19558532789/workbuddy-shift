@@ -553,6 +553,8 @@ pub fn note_oauth_relogin(saved: &Value) -> io::Result<()> {
         record.rt_jti_prefix = jti.clone();
     })?;
     clear_inflight(&identity);
+    // 重登产生的是新一代：旧快照里的令牌已被服务端取代，留着只会在下次切回时被误用。
+    super::handoff::forget(saved);
     Ok(())
 }
 
@@ -630,6 +632,39 @@ pub fn note_switch_outcome(
         clear_inflight(&identity);
     }
     Ok(())
+}
+
+/// 切走时已保存客户端登录态快照：把 `handoff_pending` 改判 `official_client`。
+///
+/// # 为什么允许
+///
+/// 快照是客户端自己写下的那一代（逐字节，含信封），切回时原样写回，既不需要 Shift 持有
+/// 明文 RT，也不存在「拿旧副本去刷新」的风险。这里只放宽「能不能切回」，**不放宽刷新**：
+/// 闸门仍按 `official_client` 禁止 Shift 发 RT。
+///
+/// 只从 `handoff_pending`（或已是 `official_client`）迁移；`revoked` 保持粘性，只有 OAuth
+/// 能清。快照在恢复成功后即被消费，这条记录也就自然失效。
+pub fn note_handoff_snapshot(account: &Value) -> Result<(), String> {
+    let Some(identity) = store::account_key(account) else {
+        return Ok(());
+    };
+    let updated_at = now_ms();
+    store::update_owner_file(|accounts| {
+        let Some(record) = accounts.get_mut(&identity) else {
+            return;
+        };
+        if !matches!(
+            record.owner,
+            OwnerState::HandoffPending | OwnerState::OfficialClient
+        ) {
+            return;
+        }
+        record.owner = OwnerState::OfficialClient;
+        record.updated_at = updated_at;
+        record.updated_by = "switch_handoff".to_string();
+        record.reason = "handoff_snapshot".to_string();
+    })
+    .map_err(|error| format!("凭据所有者状态写入失败：{error}"))
 }
 
 /// 导入 export / 备份 / 旧 .info：owner=unknown、generation=0；revoked 保持粘性。
@@ -729,6 +764,8 @@ pub fn adopt_from_client(saved: &Value) -> Result<(), String> {
     })
     .map_err(|e| format!("凭据所有者状态写入失败：{e}"))?;
     clear_inflight(&identity);
+    // 客户端当前就在用这个账号：live 才是最新一代，旧快照已无意义。
+    super::handoff::forget(saved);
     Ok(())
 }
 
@@ -773,6 +810,12 @@ pub fn claim_back_ownership(account: &Value) -> Result<(), String> {
     let Some(identity) = store::account_key(account) else {
         return Ok(());
     };
+    // 有可用登录态快照的账号不能收回：账号库里这条明文 RT 大概率是「交接那一代」之前
+    // 的旧副本，一旦 owner=shift，下一次续期就会拿它去刷，正是 #88 的 12153 现场。
+    // 切回时走 `handoff::restore_for_switch`（原样写回客户端自己的那一代），不放宽刷新。
+    if super::handoff::is_available(account) {
+        return Err("已保存客户端登录态快照：切回时按快照恢复，不能收回所有权".to_string());
+    }
     let fingerprint = store::fingerprint_of(account);
     if fingerprint.is_empty() {
         return Err("本机没有明文 refresh token，不能收回所有权（请走交接或 OAuth）".to_string());
@@ -838,6 +881,20 @@ pub fn forget_account(account_id: &str) {
 /// - 其它状态（revoked / response_unknown / handoff_pending / unknown / 文件缺失）一律
 ///   拒绝并给 OAuth / 交接恢复文案。
 pub fn switch_precondition(account: &Value, target_is_current_live: bool) -> Result<(), String> {
+    switch_precondition_with_handoff(account, target_is_current_live, false)
+}
+
+/// 同 [`switch_precondition`]，额外放行「有可用登录态快照」的 `official_client` /
+/// `handoff_pending`。
+///
+/// `handoff_ready` 必须由 [`super::handoff::is_available`] 判定（uid / 有效期 / 退出标记 /
+/// 信封 keyId 全部通过）。放行后调用方**只能**走快照原样写回，不得回退到账号库里的明文
+/// 副本——那一代很可能已被客户端轮换，写回去就是 12153。
+pub fn switch_precondition_with_handoff(
+    account: &Value,
+    target_is_current_live: bool,
+    handoff_ready: bool,
+) -> Result<(), String> {
     let role = store::read_renewal_role();
     if role.role == RenewalRole::ReadOnly {
         return Err(block_message(RtBlock::ReadOnlyDevice));
@@ -853,7 +910,13 @@ pub fn switch_precondition(account: &Value, target_is_current_live: bool) -> Res
                 Err(block_message(RtBlock::GenerationMismatch))
             }
         }
-        OwnerLookup::State(OwnerState::OfficialClient) if target_is_current_live => Ok(()),
+        OwnerLookup::State(OwnerState::OfficialClient)
+            if target_is_current_live || handoff_ready =>
+        {
+            Ok(())
+        }
+        // 交接中但已有可用快照：快照就是这一代的证明，允许按快照切回（不走明文写回）。
+        OwnerLookup::State(OwnerState::HandoffPending) if handoff_ready => Ok(()),
         OwnerLookup::State(OwnerState::OfficialClient) => {
             Err(block_message(RtBlock::OfficialClientOwned))
         }
@@ -1097,13 +1160,18 @@ fn snapshot_entry(account: &Value, role: &RoleSnapshot, owner_file: &OwnerFileSt
         None => ("unknown", 0, 0, "unknown", ""),
     };
     let blocked = snapshot_block(account, role, owner_file, record);
-    let (reason, recovery) = match blocked {
-        Some(block) => {
-            let (code, message) = gate_block_user_message(block);
-            (code, message)
-        }
+    // 这里只下发恢复**步骤**，不再拼 `标题：步骤`：账号卡已经把标题（徽标）与原因
+    // （机器码映射）分开渲染，拼在一起会出现同一句话重复三遍（实机 2026-12-10 截图）。
+    let (reason, mut recovery) = match blocked {
+        Some(block) => (block.code().to_string(), block.recovery().to_string()),
         None => ("allowed".to_string(), String::new()),
     };
+    // 有登录态快照的 official_client 可以直接切回：不要再让用户去「安全交接 / OAuth」。
+    // 只改恢复文案，不改闸门结论（allowed 仍为 false：Shift 依然不会发 RT）。
+    let handoff_available = super::handoff::is_available(account);
+    if handoff_available && owner == "official_client" {
+        recovery = "已保存客户端登录态快照：切回时按快照恢复，无需重新授权。".to_string();
+    }
     json!({
         "accountId": identity,
         "owner": owner,
@@ -1111,6 +1179,7 @@ fn snapshot_entry(account: &Value, role: &RoleSnapshot, owner_file: &OwnerFileSt
         "allowed": blocked.is_none(),
         "reason": reason,
         "recovery": recovery,
+        "handoffAvailable": handoff_available,
         "updatedAt": updated_at,
         "updatedBy": updated_by,
         "rtJtiPrefix": rt_jti_prefix,

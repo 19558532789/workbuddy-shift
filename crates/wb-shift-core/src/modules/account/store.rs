@@ -171,6 +171,8 @@ pub fn delete_account(account_id: &str) -> Result<(), String> {
                 .and_then(Value::as_str)
                 .unwrap_or(account_id),
         );
+        // 登录态快照也一起清：账号已不存在，留着只会在同 uid 新账号上被误恢复。
+        crate::modules::credential_owner::handoff::forget(&removed);
     }
     Ok(())
 }

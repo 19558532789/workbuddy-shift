@@ -184,14 +184,23 @@ pub fn switch_account(
         .is_some_and(|root| auth_file::same_account(&acc, root));
     // 0.10.3：切回「交接时的那一代」时先尝试收回所有权。
     //
+    // 0.10.4 起，信封账号改走「登录态快照」：切走时把客户端的 account+auth 原样存一份，
+    // 切回时原样写回。有可用快照时**不收回所有权**（账号库里的明文 RT 可能是交接前的
+    // 旧代，一旦 owner=shift 就会被拿去刷新 → 12153），改由下面的快照恢复放行。
+    //
     // 只对交接已验证的 official_client 生效：`claim_back_for_switch` 要求账号库 RT 指纹
     // 等于 owner 记录里登记的交接待次，也就是这一代自交接后没有被轮换过；收回后下面的
     // `switch_precondition` 按 owner=Shift 放行。handoff_pending（信封 / 未验证交接）
     // 不在此列：拿不到客户端那一代，仍走安全交接或 OAuth。
-    if !target_is_current_live {
+    let handoff_ready = !target_is_current_live && credential_owner::handoff::is_available(&acc);
+    if !target_is_current_live && !handoff_ready {
         let _ = credential_owner::claim_back_for_switch(&acc);
     }
-    credential_owner::switch_precondition(&acc, target_is_current_live)?;
+    credential_owner::switch_precondition_with_handoff(
+        &acc,
+        target_is_current_live,
+        handoff_ready,
+    )?;
     let backup = auth_file::backup_auth_file(variant);
 
     let mut copy_report: Option<Value> = None;
@@ -401,6 +410,25 @@ pub fn switch_account(
     let previous_live_id = previous_live
         .as_ref()
         .and_then(|live| account::get_str(live, "id"));
+    // 0.10.4：切走前把客户端当前的 `account` + `auth` 原样存一份（信封不解密）。
+    // 信封 live 下 adopt 拿不到 refresh token，但快照就是客户端自己写下的那一代；
+    // 切回时原样写回即可，不需要 OAuth，也不会把库里的旧代交给客户端。
+    // 失败只降级为 `handoff_pending`（和 0.10.3 一样），不阻断切号。
+    let handoff_captured = previous_live
+        .as_ref()
+        .filter(|previous| account::get_str(previous, "id") != target_id)
+        .is_some_and(
+            |previous| match credential_owner::handoff::capture(variant, previous) {
+                Ok(()) => {
+                    eprintln!("[switch] 已保存登录态快照（切回可直接恢复）");
+                    true
+                }
+                Err(error) => {
+                    eprintln!("[switch] 保存登录态快照失败（降级为交接中）：{error}");
+                    false
+                }
+            },
+        );
     let mut previous_live_verified = false;
     if let Some(previous) = previous_live
         .as_ref()
@@ -435,10 +463,48 @@ pub fn switch_account(
             ));
         }
     };
+    // 快照已落盘：把「交接中」改判为「官方客户端持有 + 快照可恢复」，否则前置闸仍会
+    // 以 handoff_pending 拒绝下一次切回。只在确实保存成功时改判。
+    if handoff_captured {
+        if let Some(previous) = previous_live.as_ref() {
+            if let Err(error) = credential_owner::note_handoff_snapshot(previous) {
+                eprintln!("[switch] 记录登录态快照所有权失败（切回仍会走 OAuth）：{error}");
+            }
+        }
+    }
+    let mut restored_from_snapshot = false;
     if !already_logged_in {
         // 写回是唯一会改动官方登录态的一步：抢凭据写入锁 → 锁内重读 → 校验快照未过时 → 原子写。
         // 抢不到锁或快照已被刷新超越都返回 Err（不写入、不返回成功），见 issue #202。
-        auth_file::write_back_credentials(&acc, variant)?;
+        //
+        // 有登录态快照时改走「原样写回客户端那一代」：信封账号的 refresh token 只在客户端
+        // 手里，用库里的明文副本覆盖等于把旧代交给客户端（12153）。恢复失败必须中止，
+        // **不得**回退到明文写回。
+        let restored = if handoff_ready {
+            match credential_owner::handoff::restore_for_switch(&acc, variant) {
+                Ok(true) => true,
+                Ok(false) => {
+                    relaunch_on_block(variant);
+                    return Err(format!(
+                        "登录态快照在处理过程中失效，已暂停切换；已按原账号重新拉起 WorkBuddy。\
+                         请对该账号重新登录（OAuth）后重试。{PENDING_WRITES_HINT}"
+                    ));
+                }
+                Err(error) => {
+                    relaunch_on_block(variant);
+                    return Err(format!(
+                        "无法按登录态快照恢复（{error}），已暂停切换；已按原账号重新拉起 WorkBuddy。\
+                         请对该账号重新登录（OAuth）后重试。{PENDING_WRITES_HINT}"
+                    ));
+                }
+            }
+        } else {
+            false
+        };
+        restored_from_snapshot = restored;
+        if !restored {
+            auth_file::write_back_credentials(&acc, variant)?;
+        }
     }
     if restart {
         progress("正在启动 WorkBuddy…");
@@ -459,6 +525,8 @@ pub fn switch_account(
         // 需要 Shift 重新接管时，按 OPERATING-GUIDE 的“安全交接 / 重新授权”步骤操作。
         "renewalOwner": "official_client",
         "renewalOwnerRecorded": ownership_recorded,
+        // 本次切回是否用了「客户端登录态快照」：true = 没有 OAuth、也没有写库里的明文副本。
+        "renewalRestoredFromSnapshot": restored_from_snapshot,
     });
     if let Some(c) = copy_report {
         result["sessionCopy"] = c;

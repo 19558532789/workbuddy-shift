@@ -47,6 +47,9 @@ pub use sync::{
 // 「这是不是当前登录账号」的口径与令牌刷新侧共用（T01），因此只放到 crate 可见，
 // 不进公开 API：对外暴露账号身份判定没有调用方，也会把内部口径锁死。
 pub(crate) use sync::same_account;
+// 登录态快照恢复也要清退出标记：口径与写回共用一处，避免两套「标记路径」漂移。
+pub(crate) use sync::clear_logout_marker;
+pub(crate) use sync::logout_marker_path;
 
 #[cfg(test)]
 mod tests {

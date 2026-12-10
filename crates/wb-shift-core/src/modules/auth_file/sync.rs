@@ -446,22 +446,28 @@ pub(super) fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<
 
     // WorkBuddy 优先读取退出标记：即使认证文件已有凭据，标记仍存在时也视为未登录。
     // 必须在写入及校验成功后清理；失败时保留退出状态，并阻止调用方报告切换成功。
-    let marker = logout_marker_path(path);
-    match std::fs::remove_file(&marker) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!(
-                "清理 WorkBuddy 退出标记失败（{}）：{error}",
-                marker.display()
-            ));
-        }
-    }
+    clear_logout_marker(path)?;
     Ok(())
 }
 
+/// 清理官方退出标记；标记不存在视为成功。
+///
+/// 「换账号写回」与「按登录态快照恢复」共用这一处：客户端先看标记再看凭据，标记留着就
+/// 等于没登录，写完不清理会让用户看到「切成功但仍未登录」。
+pub(crate) fn clear_logout_marker(path: &Path) -> Result<(), String> {
+    let marker = logout_marker_path(path);
+    match std::fs::remove_file(&marker) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "清理 WorkBuddy 退出标记失败（{}）：{error}",
+            marker.display()
+        )),
+    }
+}
+
 /// 官方退出标记是在完整认证文件名后追加后缀，不能替换 `.info` 扩展名。
-pub(super) fn logout_marker_path(auth_path: &Path) -> PathBuf {
+pub(crate) fn logout_marker_path(auth_path: &Path) -> PathBuf {
     let mut marker = auth_path.as_os_str().to_os_string();
     marker.push(".logged-out");
     PathBuf::from(marker)

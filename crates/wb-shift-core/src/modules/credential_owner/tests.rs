@@ -517,3 +517,42 @@ async fn handoff_pending_is_not_claimed_for_switch() {
         "仍未验证交接时必须阻断，走安全交接 / OAuth"
     );
 }
+
+/// 有登录态快照时：`handoff_pending` 改判 `official_client`，前置闸放行；`revoked` 不受影响。
+#[tokio::test]
+async fn handoff_snapshot_allows_switch_back_without_clearing_revoked() {
+    let _env = lock_env().await;
+    let _sandbox = Sandbox::new("handoff-snapshot");
+    let account = shift_account("acc-handoff", "rt-handoff");
+    _sandbox.account(&account);
+    seed(&account, OwnerState::HandoffPending, 1, "");
+
+    assert!(
+        switch_precondition_with_handoff(&account, false, true).is_ok(),
+        "已有可用快照时，交接中的账号也允许按快照切回"
+    );
+    note_handoff_snapshot(&account).expect("记录快照");
+    assert_eq!(
+        owner_state_lookup(&account),
+        OwnerLookup::State(OwnerState::OfficialClient)
+    );
+    assert!(
+        switch_precondition_with_handoff(&account, false, true).is_ok(),
+        "有可用快照时必须允许切回（走快照写回，不走 OAuth）"
+    );
+    assert!(
+        switch_precondition_with_handoff(&account, false, false).is_err(),
+        "没有快照时仍必须阻断，避免把库里的旧 RT 写回"
+    );
+
+    // 吊销粘性：有快照也不能把 revoked 洗成 official_client。
+    let revoked = shift_account("acc-revoked", "rt-revoked");
+    _sandbox.account(&revoked);
+    seed(&revoked, OwnerState::Revoked, 1, "");
+    let _ = note_handoff_snapshot(&revoked);
+    assert_eq!(
+        owner_state_lookup(&revoked),
+        OwnerLookup::State(OwnerState::Revoked),
+        "revoked 只能由 OAuth 清除"
+    );
+}

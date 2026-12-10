@@ -19,6 +19,7 @@
 //! 上游管理员撤销。本模块承诺的是「本构建在可观察路径上 fail closed 并给出 OAuth 恢复步骤」。
 
 mod gate;
+pub(crate) mod handoff;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -27,11 +28,11 @@ pub use gate::{
     adopt_from_client, adopt_live_credentials, begin_inflight_attempt, check_rt_request_readonly,
     claim_back_for_switch, claim_back_ownership, claim_shift_handoff, clear_inflight_attempt,
     commit_refresh_success, credential_fingerprint_of, finish_inflight_attempt, forget_account,
-    gate_block_user_message, gate_rt_request, load_renewal_role_with_defaults, note_import,
-    note_import_local, note_live_rotated, note_oauth_relogin, note_switch_intent,
-    note_switch_outcome, owner_state_lookup, record_refresh_response_unknown,
+    gate_block_user_message, gate_rt_request, load_renewal_role_with_defaults,
+    note_handoff_snapshot, note_import, note_import_local, note_live_rotated, note_oauth_relogin,
+    note_switch_intent, note_switch_outcome, owner_state_lookup, record_refresh_response_unknown,
     record_refresh_revoked, renewal_ownership_snapshot, save_renewal_role, switch_precondition,
-    OwnerLookup, RtBlock, RtGateDecision,
+    switch_precondition_with_handoff, OwnerLookup, RtBlock, RtGateDecision,
 };
 pub use store::{
     account_key, account_row, inflight_marker_count, read_inflight_marker, read_owner_file,
