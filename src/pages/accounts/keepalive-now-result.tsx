@@ -110,7 +110,10 @@ function describeRow(reason: string | null, outcome: string | null): {
   badgeLabel: string;
 } {
   if (outcome !== null) {
-    return outcome === "adopted"
+    // 两种「没有发请求、只是接上客户端那一代」的结论：`adopted`（既有路径）与
+    // `live_adopted`（每轮保活前的零请求 live 对账）。都不得显示成「已续期」，
+    // 否则用户会以为本工具又轮换了一次令牌。
+    return outcome === "adopted" || outcome === "live_adopted"
       ? {
           detail: "已采用官方客户端刚写入的凭据（未发请求）",
           badge: "success",
