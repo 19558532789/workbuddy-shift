@@ -538,6 +538,21 @@ pub(super) async fn run_keepalive_cycle_at(
 
     for (index, account) in accounts {
         let number = index + 1;
+        // P0：与「该不该续期」解耦的零请求 live 对账，必须排在 `keepalive_skip_reason` 之前。
+        // 客户端随时可能在自己的进程里轮换 refresh token，而 `keepalive_is_due` 只看
+        // 闲置 / 到期（默认 12h），这段时间账号库这一代一直是死的（实测：live 已到 16:23
+        // 那一代，库内停在 16:00，随后账号被刷成 revoked）。
+        // 对账 0 HTTP，比续期轻得多；`not_due` 的账号同样要跑。
+        if !is_at_rest_temp(&account) {
+            if let Some(adopted) = super::try_adopt_live_only(&account).await {
+                // 已回填客户端新一代：不再走本轮续期判据，也不留在重试表里。
+                if track_state {
+                    next_retries.remove(&adopted);
+                }
+                report.record(&adopted, number, Conclusion::Processed("live_adopted"));
+                continue;
+            }
+        }
         // 重试表里的账号**到点才**绕过「到期 / 分片」判据；`retryAt` 未到时不重试，
         // 但账号若本来就到期了，仍按正常判据进本轮（不会被重试表锁住）。
         let retry_ready = track_state && next_retries.ready(&account, now);

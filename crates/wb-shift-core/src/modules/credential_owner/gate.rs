@@ -564,9 +564,13 @@ pub fn note_switch_outcome(
     previous_live_credentials_verified: bool,
 ) -> io::Result<()> {
     let updated_at = now_ms();
-    let mut updates: Vec<(String, OwnerState, bool)> = Vec::new();
+    // 每条更新自带「种子账号」：`or_insert_with` 新建记录时必须按**自己那条**算指纹与 jti。
+    // 旧实现统一拿 target 当种子，previous_live 的新记录会带上 target 的 RT 指纹
+    // （实测现场：两个不同账号的 fingerprint / rtJtiPrefix 完全相同），该账号此后一律判
+    // `generation_mismatch` 永久无法续期，诊断包里的 jti 也指向错误账号。
+    let mut updates: Vec<(String, OwnerState, bool, &Value)> = Vec::new();
     if let Some(identity) = store::account_key(target) {
-        updates.push((identity, OwnerState::OfficialClient, true));
+        updates.push((identity, OwnerState::OfficialClient, true, target));
     }
     if let Some(previous) = previous_live {
         if let Some(identity) = resolve_identity(previous) {
@@ -575,17 +579,17 @@ pub fn note_switch_outcome(
             } else {
                 OwnerState::HandoffPending
             };
-            updates.push((identity, owner, false));
+            updates.push((identity, owner, false, previous));
         }
     }
     if updates.is_empty() {
         return Ok(());
     }
     store::update_owner_file(|accounts| {
-        for (identity, owner, keep_fingerprint) in &updates {
+        for (identity, owner, keep_fingerprint, seed) in &updates {
             let record = accounts
                 .entry(identity.clone())
-                .or_insert_with(|| default_record(target, updated_at));
+                .or_insert_with(|| default_record(seed, updated_at));
             // 吊销粘性：切换不得把 revoked 洗成 official_client / handoff_pending
             // （只有 OAuth 重登能清除 revoked）。
             if record.owner == OwnerState::Revoked {
@@ -597,11 +601,11 @@ pub fn note_switch_outcome(
             record.reason = "switch".to_string();
             if *keep_fingerprint && record.fingerprint.is_empty() {
                 // 保留已知代次：客户端接管的可能正是这一代。
-                record.fingerprint = store::fingerprint_of(target);
+                record.fingerprint = store::fingerprint_of(seed);
             }
         }
     })?;
-    for (identity, _, _) in updates {
+    for (identity, _, _, _) in updates {
         clear_inflight(&identity);
     }
     Ok(())
@@ -703,6 +707,82 @@ pub fn adopt_from_client(saved: &Value) -> Result<(), String> {
         record.rt_jti_prefix = jti.clone();
     })
     .map_err(|e| format!("凭据所有者状态写入失败：{e}"))?;
+    clear_inflight(&identity);
+    Ok(())
+}
+
+/// `live 已被官方客户端轮换，但本工具拿不到这一代明文` 的证据迁移。
+///
+/// # 为什么必须做
+///
+/// 信封 live（WorkBuddy 5.6+）下 adopt 拿不到 refresh token，账号库里那一代大概率已被
+/// 服务端消费。若 owner 仍是 `shift`，闸门按旧指纹判「代次一致」放行，下一次续期就发一条
+/// 死 RT，得到 12153 → `revoked`（粘性，只有 OAuth 能清）。实测现场：账号 12-08 21:49
+/// 续期成功、12-09 00:46 变 1153 revoked，中间本工具没有任何写回。
+///
+/// 这里只把 owner 改判成 `official_client` 并保留 generation / fingerprint（它们代表
+/// 「本工具最后已知的一代」）：不发请求、不改账号库、不动 revoked / handoff_pending。
+pub fn note_live_rotated(account: &Value) -> Result<(), String> {
+    let Some(identity) = store::account_key(account) else {
+        return Ok(());
+    };
+    let updated_at = now_ms();
+    store::update_owner_file(|accounts| {
+        let Some(record) = accounts.get_mut(&identity) else {
+            return;
+        };
+        // 只在「本机是所有者」时改判：revoked 只有 OAuth 能清，交接中要用户确认。
+        if record.owner != OwnerState::Shift {
+            return;
+        }
+        record.owner = OwnerState::OfficialClient;
+        record.updated_at = updated_at;
+        record.updated_by = "live_rotated".to_string();
+        record.reason = "live_rotated".to_string();
+    })
+    .map_err(|error| format!("凭据所有者状态写入失败：{error}"))
+}
+
+/// 客户端已不再使用该账号（live 缺失或指向别的 uid）时，把所有权收回本工具。
+///
+/// 只接 `official_client` / `handoff_pending`，且要求记录里的指纹与账号库当前 RT 一致
+/// （证明手上这条就是最后登记的那一代）。`revoked` 不在此列：那是服务端已拒绝，本地
+/// 收回只会再撞一次 12153。
+pub fn claim_back_ownership(account: &Value) -> Result<(), String> {
+    let Some(identity) = store::account_key(account) else {
+        return Ok(());
+    };
+    let fingerprint = store::fingerprint_of(account);
+    if fingerprint.is_empty() {
+        return Err("本机没有明文 refresh token，不能收回所有权（请走交接或 OAuth）".to_string());
+    }
+    // 注意不能复用 `shift_fingerprint_matches`：它要求 `owner == Shift`，而这里正要
+    // 从 official_client / handoff_pending 收回，按那个口径会永远返回 false。
+    let registered = match store::read_owner_file() {
+        OwnerFileState::Loaded(accounts) => accounts.get(&identity).map(|r| r.fingerprint.clone()),
+        _ => None,
+    };
+    if registered.as_deref() != Some(fingerprint.as_str()) {
+        return Err("本机手上这一代未登记，不能收回所有权（请走交接或 OAuth）".to_string());
+    }
+    let updated_at = now_ms();
+    store::update_owner_file(|accounts| {
+        let Some(record) = accounts.get_mut(&identity) else {
+            return;
+        };
+        if !matches!(
+            record.owner,
+            OwnerState::OfficialClient | OwnerState::HandoffPending
+        ) {
+            return;
+        }
+        record.generation = record.generation.saturating_add(1).max(1);
+        record.owner = OwnerState::Shift;
+        record.updated_at = updated_at;
+        record.updated_by = "claim_back".to_string();
+        record.reason = "client_released".to_string();
+    })
+    .map_err(|error| format!("凭据所有者状态写入失败：{error}"))?;
     clear_inflight(&identity);
     Ok(())
 }
