@@ -182,6 +182,15 @@ pub fn switch_account(
     let target_is_current_live = auth_file::read_auth_file(variant)
         .as_ref()
         .is_some_and(|root| auth_file::same_account(&acc, root));
+    // 0.10.3：切回「交接时的那一代」时先尝试收回所有权。
+    //
+    // 只对交接已验证的 official_client 生效：`claim_back_for_switch` 要求账号库 RT 指纹
+    // 等于 owner 记录里登记的交接待次，也就是这一代自交接后没有被轮换过；收回后下面的
+    // `switch_precondition` 按 owner=Shift 放行。handoff_pending（信封 / 未验证交接）
+    // 不在此列：拿不到客户端那一代，仍走安全交接或 OAuth。
+    if !target_is_current_live {
+        let _ = credential_owner::claim_back_for_switch(&acc);
+    }
     credential_owner::switch_precondition(&acc, target_is_current_live)?;
     let backup = auth_file::backup_auth_file(variant);
 

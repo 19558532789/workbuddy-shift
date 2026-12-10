@@ -446,3 +446,74 @@ async fn switch_outcome_seeds_previous_record_with_its_own_fingerprint() {
         "target 记录带自己的指纹"
     );
 }
+
+/// 已验证交接：把 adopt 到的那一代登记为 previous 记录指纹，切回时能收回并放行。
+///
+/// 这是「切走就切不回」的修复点：旧的 `note_switch_outcome` 对 previous 不更新指纹，
+/// 记录里停在 adopt 之前的旧代；切回时 `claim_back_ownership` 永远判不一致，只能 OAuth。
+#[tokio::test]
+async fn verified_switch_records_handoff_generation_and_allows_switch_back() {
+    let _env = lock_env().await;
+    let _sandbox = Sandbox::new("switch-back");
+    let target = shift_account("acc-back-target", "rt-target");
+    let mut previous = shift_account("acc-back-previous", "rt-old");
+    crate::modules::account::save_accounts(&[target.clone(), previous.clone()]).expect("写账号库");
+
+    // 交接前 adopt 到了客户端的新一代：账号库换成 rt-adopted，owner 记录还停在旧代。
+    let old_fingerprint = fingerprint(&previous);
+    previous["refresh_token"] = json!("rt-adopted");
+    crate::modules::account::upsert_account(&previous).expect("回填 adopt");
+    seed(&previous, OwnerState::Shift, 2, &old_fingerprint);
+
+    note_switch_outcome(&target, Some(&previous), true).expect("记录切号结果");
+
+    let store::OwnerFileState::Loaded(owner) = store::read_owner_file() else {
+        panic!("owner 文件必须可读");
+    };
+    let key = store::account_key(&previous).expect("previous 键");
+    let record = owner.get(&key).expect("previous 必须有记录");
+    assert_eq!(record.owner, OwnerState::OfficialClient);
+    assert_eq!(
+        record.fingerprint,
+        fingerprint(&previous),
+        "必须登记「交接时那一代」，而不是 adopt 之前的旧指纹"
+    );
+
+    assert!(claim_back_for_switch(&previous), "指纹一致应收回所有权");
+    assert!(
+        switch_precondition(&previous, false).is_ok(),
+        "收回后必须允许切回"
+    );
+
+    // 账号库被换成另一代（比如被别的程序改过）时不得收回。
+    let mut tampered = previous.clone();
+    tampered["refresh_token"] = json!("rt-other");
+    assert!(
+        !claim_back_for_switch(&tampered),
+        "指纹不一致不得收回（会把未登记的代次写进客户端）"
+    );
+}
+
+/// 未验证交接（信封 live / 读不出）即使指纹一致，也不在切号前置里收回。
+#[tokio::test]
+async fn handoff_pending_is_not_claimed_for_switch() {
+    let _env = lock_env().await;
+    let sandbox = Sandbox::new("handoff-no-claim");
+    let account = shift_account("acc-hp", "rt-hp");
+    sandbox.account(&account);
+    seed(
+        &account,
+        OwnerState::HandoffPending,
+        1,
+        &fingerprint(&account),
+    );
+
+    assert!(
+        !claim_back_for_switch(&account),
+        "未验证交接拿不到客户端那一代，不得在切号时收回"
+    );
+    assert!(
+        switch_precondition(&account, false).is_err(),
+        "仍未验证交接时必须阻断，走安全交接 / OAuth"
+    );
+}

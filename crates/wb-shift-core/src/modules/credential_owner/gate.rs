@@ -568,9 +568,15 @@ pub fn note_switch_outcome(
     // 旧实现统一拿 target 当种子，previous_live 的新记录会带上 target 的 RT 指纹
     // （实测现场：两个不同账号的 fingerprint / rtJtiPrefix 完全相同），该账号此后一律判
     // `generation_mismatch` 永久无法续期，诊断包里的 jti 也指向错误账号。
-    let mut updates: Vec<(String, OwnerState, bool, &Value)> = Vec::new();
+    let mut updates: Vec<(String, OwnerState, bool, &Value, String)> = Vec::new();
     if let Some(identity) = store::account_key(target) {
-        updates.push((identity, OwnerState::OfficialClient, true, target));
+        updates.push((
+            identity,
+            OwnerState::OfficialClient,
+            true,
+            target,
+            String::new(),
+        ));
     }
     if let Some(previous) = previous_live {
         if let Some(identity) = resolve_identity(previous) {
@@ -579,14 +585,26 @@ pub fn note_switch_outcome(
             } else {
                 OwnerState::HandoffPending
             };
-            updates.push((identity, owner, false, previous));
+            // 已验证交接：账号库里这一条就是 adopt 到的「交接时那一代」。把指纹登记下来，
+            // 切回时 `claim_back_ownership` 才能证明「这一代自交接后没被轮换过」而放行；
+            // 不登记的话记录里仍是 adopt 之前的旧指纹，切回永远判不一致、只能 OAuth。
+            //
+            // 未验证交接（信封 / 读不出）不登记：我们拿不到客户端那一代，不能假装知道。
+            let handoff_fingerprint = if previous_live_credentials_verified {
+                crate::modules::account::find_account(&identity)
+                    .map(|record| store::fingerprint_of(&record))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            updates.push((identity, owner, false, previous, handoff_fingerprint));
         }
     }
     if updates.is_empty() {
         return Ok(());
     }
     store::update_owner_file(|accounts| {
-        for (identity, owner, keep_fingerprint, seed) in &updates {
+        for (identity, owner, keep_fingerprint, seed, handoff_fingerprint) in &updates {
             let record = accounts
                 .entry(identity.clone())
                 .or_insert_with(|| default_record(seed, updated_at));
@@ -599,13 +617,16 @@ pub fn note_switch_outcome(
             record.updated_at = updated_at;
             record.updated_by = "switch".to_string();
             record.reason = "switch".to_string();
-            if *keep_fingerprint && record.fingerprint.is_empty() {
+            if !handoff_fingerprint.is_empty() {
+                // 交接登记：覆盖为「交出去的那一代」，切回时按它做指纹校验。
+                record.fingerprint = handoff_fingerprint.clone();
+            } else if *keep_fingerprint && record.fingerprint.is_empty() {
                 // 保留已知代次：客户端接管的可能正是这一代。
                 record.fingerprint = store::fingerprint_of(seed);
             }
         }
     })?;
-    for (identity, _, _, _) in updates {
+    for (identity, _, _, _, _) in updates {
         clear_inflight(&identity);
     }
     Ok(())
@@ -785,6 +806,18 @@ pub fn claim_back_ownership(account: &Value) -> Result<(), String> {
     .map_err(|error| format!("凭据所有者状态写入失败：{error}"))?;
     clear_inflight(&identity);
     Ok(())
+}
+
+/// 切号前置：只对「交接已验证」的 `official_client` 尝试收回所有权。
+///
+/// 返回是否真的收回。`handoff_pending`（信封 live / 交接未验证）**不收回**：我们拿不到
+/// 客户端交接出去的那一代，写回账号库里的旧 RT 可能已被轮换，切回会直接把整族撞吊销；
+/// 这类账号仍然只能走安全交接或 OAuth。
+pub fn claim_back_for_switch(account: &Value) -> bool {
+    if owner_state_lookup(account) != OwnerLookup::State(OwnerState::OfficialClient) {
+        return false;
+    }
+    claim_back_ownership(account).is_ok()
 }
 
 /// 删除账号：移除所有权记录与 inflight（账号已不存在，留着只会误导）。
