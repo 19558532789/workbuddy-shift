@@ -314,12 +314,38 @@ impl WbVariant {
         if !matches!(self, Self::Cn) {
             return legacy;
         }
-        let migrated = self.migrated_auth_file_path_at(home);
-        if migrated.exists() {
-            migrated
+        if self.is_migrated_auth_layout_at(home, os) {
+            self.migrated_auth_file_path_at(home)
         } else {
             legacy
         }
+    }
+
+    /// 国内版是否已经处在 5.13 的「登录态迁到 `<data_root>/auth/`」布局。
+    ///
+    /// 两条判据任一成立即可，**都只依赖客户端留下的痕迹**：
+    /// - 新位置文件存在：客户端已在新位置落过凭据（最直接）；
+    /// - 任一侧的 `<name>.migrated` 标记存在：迁移时由客户端写下。退出登录会清掉
+    ///   认证文件，但标记不会，所以它比「文件存在」更耐久。
+    ///
+    /// 为什么**不**把「新目录存在」也算进来：`<data_root>`（`~/.workbuddy`）同时被
+    /// 其它组件使用，一个同名 `auth/` 目录不足以证明客户端已迁移；而误判的代价是
+    /// 老版本客户端从此被写到它不读的位置，切号静默失效。宁可漏判时不写新位置，
+    /// 也不要错判时写坏老用户的切号。
+    fn is_migrated_auth_layout_at(self, home: &Path, os: HostOs) -> bool {
+        let migrated = self.migrated_auth_file_path_at(home);
+        if migrated.exists() {
+            return true;
+        }
+        for base in [&migrated, &self.legacy_auth_file_path_at(home, os)] {
+            // 迁移标记是「完整文件名 + .migrated」，不能替换 `.info` 扩展名。
+            let mut marker = base.as_os_str().to_os_string();
+            marker.push(".migrated");
+            if Path::new(&marker).exists() {
+                return true;
+            }
+        }
+        false
     }
 
     /// 旧位置：扩展数据根下的 `Public/auth/<name>`（5.13 之前；国际版至今仍用）。
@@ -341,10 +367,12 @@ impl WbVariant {
 
     /// 切号写回的目标集合。
     ///
-    /// - 新位置已存在 → 只写新位置（客户端只读它）；
-    /// - 只有旧位置存在 → 只写旧位置（老客户端，行为与改造前逐字一致）；
-    /// - 两者都不存在（从未登录过）→ 两份都写：客户端版本未知时两边都覆盖到，
-    ///   客户端只读它认的那一份。
+    /// - 已迁移 → 只写新位置（客户端只读它；旧位置保持逐字节不变，仍是用户的现场）；
+    /// - 未迁移 → 只写旧位置，**绝不创建 `<data_root>/auth/`**。
+    ///
+    /// 最后一条是「老版本必须照常可用」的硬约束：旧版客户端只读旧位置，如果在它机器上
+    /// 顺手建出新目录，下一次切号就会被误判成「已迁移」而只写新位置，于是从第二次切号
+    /// 起静默失效。因此不存在「两份都写」的分支。
     ///
     /// 国际版未适配，恒为旧位置这一份。
     pub fn auth_file_write_targets(self) -> Vec<PathBuf> {
@@ -353,17 +381,10 @@ impl WbVariant {
 
     fn auth_file_write_targets_at(self, home: &Path, os: HostOs) -> Vec<PathBuf> {
         let legacy = self.legacy_auth_file_path_at(home, os);
-        if !matches!(self, Self::Cn) {
+        if !matches!(self, Self::Cn) || !self.is_migrated_auth_layout_at(home, os) {
             return vec![legacy];
         }
-        let migrated = self.migrated_auth_file_path_at(home);
-        if migrated.exists() {
-            vec![migrated]
-        } else if legacy.exists() {
-            vec![legacy]
-        } else {
-            vec![migrated, legacy]
-        }
+        vec![self.migrated_auth_file_path_at(home)]
     }
 
     /// 登录态文件名。
@@ -779,18 +800,73 @@ mod tests {
         assert_eq!(targets, vec![legacy]);
     }
 
-    /// 两份都不存在（从未登录过）：写回两份，客户端版本未知时两边都覆盖到。
+    /// 两份都不存在（从未登录过）：只写旧位置，**不得**顺手建出新目录。
+    ///
+    /// 这是老版本可用性的关键：若在这里创建 `<data_root>/auth/`，下一次切号会被
+    /// 目录判据误判成「已迁移」而只写新位置，旧版客户端从第二次切号起就再也切不动。
     #[test]
-    fn cn_write_targets_cover_both_locations_when_nothing_exists() {
+    fn cn_write_targets_fall_back_to_legacy_and_never_create_new_dir() {
         let home = TempHome::new();
         let migrated = WbVariant::Cn.migrated_auth_file_path_at(home.path());
         let legacy = WbVariant::Cn.legacy_auth_file_path_at(home.path(), HostOs::Windows);
 
         let targets = WbVariant::Cn.auth_file_write_targets_at(home.path(), HostOs::Windows);
-        assert_eq!(targets, vec![migrated, legacy.clone()]);
-        // 读侧在两份都不存在时回落旧位置（与改造前逐字一致）。
+        assert_eq!(targets, vec![legacy.clone()], "只能写旧位置");
         let read = WbVariant::Cn.auth_file_path_at(home.path(), HostOs::Windows);
-        assert_eq!(read, legacy);
+        assert_eq!(read, legacy, "读写必须同源");
+        assert!(
+            !migrated.parent().expect("有父目录").exists(),
+            "不得创建客户端的新目录（否则下次会被误判为已迁移）"
+        );
+    }
+
+    /// 迁移标记单独存在就足以判定「已迁移」：客户端退出登录会清掉认证文件，
+    /// 但标记留在盘上；这时写旧位置等于没写。
+    #[test]
+    fn cn_migration_marker_alone_counts_as_migrated() {
+        let home = TempHome::new();
+        let legacy =
+            home.touch("AppData/Local/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info");
+        // 标记是「完整文件名 + .migrated」，与 .logged-out 同一命名规则。
+        let mut marker = legacy.as_os_str().to_os_string();
+        marker.push(".migrated");
+        std::fs::write(PathBuf::from(&marker), "1").expect("写入迁移标记");
+
+        let migrated = WbVariant::Cn.migrated_auth_file_path_at(home.path());
+        let targets = WbVariant::Cn.auth_file_write_targets_at(home.path(), HostOs::Windows);
+        assert_eq!(targets, vec![migrated.clone()], "有标记就只写新位置");
+        assert_eq!(
+            WbVariant::Cn.auth_file_path_at(home.path(), HostOs::Windows),
+            migrated
+        );
+    }
+
+    /// 仅有一个同名的 `auth/` 目录**不算**迁移。
+    ///
+    /// `<data_root>`（`~/.workbuddy`）同时被其它组件使用，一个同名目录不足以证明
+    /// 客户端已经迁移；误判会让老版本客户端从此被写到它不读的位置。
+    #[test]
+    fn cn_auth_dir_alone_does_not_count_as_migrated() {
+        let home = TempHome::new();
+        std::fs::create_dir_all(home.path().join(".workbuddy/auth")).expect("创建新目录");
+        let legacy = WbVariant::Cn.legacy_auth_file_path_at(home.path(), HostOs::Windows);
+
+        assert_eq!(
+            WbVariant::Cn.auth_file_path_at(home.path(), HostOs::Windows),
+            legacy,
+            "只有目录时必须回落旧位置"
+        );
+        assert_eq!(
+            WbVariant::Cn.auth_file_write_targets_at(home.path(), HostOs::Windows),
+            vec![legacy.clone()]
+        );
+        assert!(
+            !home
+                .path()
+                .join(".workbuddy/auth/workbuddy-desktop.info")
+                .exists(),
+            "不得往新目录里写东西"
+        );
     }
 
     /// 国际版**未适配**：即使数据根下存在同构的新位置，也仍然用旧位置。

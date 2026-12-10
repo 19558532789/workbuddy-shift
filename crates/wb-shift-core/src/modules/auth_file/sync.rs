@@ -282,6 +282,13 @@ pub fn ensure_snapshot_is_current(
 ///   「重读 → 写入」之间不可能夹进一次刷新，校验结论在写入时仍然成立。
 pub fn write_back_credentials(acc: &Value, variant: WbVariant) -> Result<(), String> {
     let targets = variant.auth_file_write_targets();
+    // 诊断：用户报「切号成功但客户端还是旧账号」时，这一行能直接回答写到了哪个位置。
+    // 5.13 迁移后的机器应当只有 `<data_root>/auth/<name>` 一份。
+    eprintln!(
+        "[auth] write_back: variant={} targets={:?}",
+        variant.as_str(),
+        targets
+    );
     write_back_credentials_to_paths_at(acc, &targets, &store_dir(), || {
         account_identity(acc).and_then(|identity| crate::modules::account::find_account(&identity))
     })
@@ -314,8 +321,8 @@ where
 
 /// [`write_back_credentials`] 的可测实现（多目标）：一次持锁写完所有目标。
 ///
-/// 目标集合由 `WbVariant::auth_file_write_targets` 给出（国内版 5.13 迁移后通常只有
-/// 新位置一份；「两份都不存在」时是两份）。**锁只抢一次**：多目标之间不允许夹进刷新，
+/// 目标集合由 `WbVariant::auth_file_write_targets` 给出（国内版 5.13 迁移后只有新位置
+/// 一份，未迁移时只有旧位置一份）。**锁只抢一次**：多目标之间不允许夹进刷新，
 /// 否则会出现「第一份写成功、第二份因快照过时被放弃」的半写状态。
 pub(super) fn write_back_credentials_to_paths_at<F>(
     acc: &Value,

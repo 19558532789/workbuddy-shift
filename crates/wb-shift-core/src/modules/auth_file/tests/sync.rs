@@ -457,7 +457,7 @@
         }
     }
 
-    /// 多目标写回（两份都不存在时的分支）：每个目标都要写成功。
+    /// 多目标写回的底层原语：显式给两个目标时，每个目标都要写成功。
     #[test]
     fn write_back_writes_every_target() {
         let dir = TempCredentialDir::new();
