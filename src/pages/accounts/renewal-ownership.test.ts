@@ -11,6 +11,7 @@ import {
   cardRenewalBadge,
   GATE_REASON_LABELS,
   gateReasonLabel,
+  handoffOutcome,
   needsOAuthRelogin,
   ownerLabel,
   ownerTone,
@@ -120,6 +121,54 @@ describe("续期所有权：账号卡徽标与恢复动作", () => {
       expect(badge?.tone).toBe("danger");
     }
     expect(needsOAuthRelogin("shift")).toBe(false);
+  });
+
+  it("有登录态快照的 official_client：显示可切回，不再给安全交接按钮", () => {
+    const badge = cardRenewalBadge(
+      "primary",
+      entry("a", "official_client", false, {
+        handoffAvailable: true,
+        reason: "official_client_owned",
+        recovery: "已保存客户端登录态快照：切回时按快照恢复，无需重新授权。",
+      }),
+      "envelope",
+    );
+    expect(badge?.label).toContain("可切回");
+    expect(badge?.action).toBeNull();
+    expect(badge?.reason).toBeNull();
+    expect(badge?.recovery).toContain("无需重新授权");
+  });
+
+  it("信封账号没有快照：安全交接必然失败，改为 OAuth 且不重复原因", () => {
+    const badge = cardRenewalBadge(
+      "primary",
+      entry("a", "official_client", false, { reason: "official_client_owned" }),
+      "envelope",
+    );
+    expect(badge?.action).toBe("relogin");
+    expect(badge?.reason).toBeNull();
+    expect(badge?.recovery).toContain("无法执行安全交接");
+  });
+
+  it("原因标题与徽标重复时不再重复显示（官方客户端持有 / 交接中）", () => {
+    for (const [owner, reason] of [
+      ["official_client", "official_client_owned"],
+      ["handoff_pending", "handoff_pending"],
+    ] as const) {
+      const badge = cardRenewalBadge("primary", entry("a", owner, false, { reason }), "plain");
+      expect(badge?.reason, owner).toBeNull();
+    }
+  });
+
+  it("交接结果以后端状态为准：已变 shift 时即使 RPC 报错也判成功", () => {
+    expect(handoffOutcome(entry("a", "shift", true), "写盘后返回失败")).toEqual({
+      kind: "success",
+    });
+    expect(handoffOutcome(entry("a", "official_client", false), "官方客户端仍在运行")).toEqual({
+      kind: "failure",
+      message: "官方客户端仍在运行",
+    });
+    expect(handoffOutcome(entry("a", "official_client", false), null)).toEqual({ kind: "pending" });
   });
 
   it("owner 文案与语气覆盖全部六个状态", () => {

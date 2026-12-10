@@ -70,6 +70,13 @@ export interface RenewalAccountOwnership {
   reason: string | null;
   /** 受控恢复步骤；可为空。需要 OAuth 重登时由后端给出。 */
   recovery: string | null;
+  /**
+   * 本机是否保存了该账号的客户端登录态快照（0.10.4）。
+   *
+   * `true` 时 `official_client` 可以直接切回（原样写回客户端那一代），不需要 OAuth；
+   * 也只在该状态下才隐藏「尝试安全交接」按钮——信封账号点它必然失败。
+   */
+  handoffAvailable?: boolean;
   updatedAt: number | null;
   updatedBy: string | null;
   /** RT 指纹短前缀（8 位，仅诊断；永不输出完整指纹/令牌）。 */

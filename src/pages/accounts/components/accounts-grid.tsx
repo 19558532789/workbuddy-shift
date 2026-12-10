@@ -192,9 +192,10 @@ export function AccountsGrid({
     <>
       {/* 多账号同时失败时只出一条聚合提示（Q17）：避免整页红色，卡片只留轻量角标。 */}
       <CreditFailureNotice />
-      <div className={cn("grid min-w-0 gap-5", compact ? "grid-cols-[repeat(auto-fit,minmax(min(100%,300px),1fr))]" : "grid-cols-[repeat(auto-fit,minmax(min(100%,340px),1fr))]")}>
-      {/* 不要给这个网格加 items-start：它会覆盖 Grid 默认的 stretch，让同排卡片因内容长度不同而
-          高低参差。卡片内部 article 是 flex-col、内容区是 flex-1，会自动吸收差额、footer 自动贴底对齐。 */}
+      <div className={cn("grid min-w-0 items-start gap-5", compact ? "grid-cols-[repeat(auto-fit,minmax(min(100%,300px),1fr))]" : "grid-cols-[repeat(auto-fit,minmax(min(100%,340px),1fr))]")}>
+      {/* 不再让同排卡片等高：compact 卡片没有底部操作栏，等高时内容短的那张会在卡片
+          内部留出一大片空白（2026-12-10 实机截图：完成安全交接后徽标消失，卡片变成空壳）。
+          自然高度带来的轻微参差比「空壳卡片」更可接受。 */}
       {renderedAccounts.map((account) => {
         /* 该账号的续期闸门结论：**只**看后端 allowed + 设备角色（见 refreshAllowed）。
            为 false 时把 onRefresh 摘掉，卡片菜单里的「立即续期」随之禁用；
@@ -210,7 +211,7 @@ export function AccountsGrid({
           id={`account-${account.id}`}
           style={{ contentVisibility: "auto", containIntrinsicSize: "auto 372px" }}
           className={cn(
-            "flex min-w-0 flex-col scroll-mt-8 [&>article]:flex-1",
+            "flex min-w-0 flex-col scroll-mt-8",
             // 定位高亮（Q29）：只在 `?focus=` 落地后的 2 秒内出现，`ring-offset-*` 让强调环
             // 与卡片自己的描边分开，不改变卡片本身的任何状态色。
             highlightAccountId === account.id &&

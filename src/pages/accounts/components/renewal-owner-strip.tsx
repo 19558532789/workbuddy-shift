@@ -47,7 +47,7 @@ export function RenewalOwnerStrip({
   /** 打开该账号的 OAuth 重新登录弹窗（与「添加账号」同一流程，成功后写回这条记录）。 */
   onRelogin: (account: AccountMeta) => void;
 }) {
-  const badge = cardRenewalBadge(role, entry);
+  const badge = cardRenewalBadge(role, entry, account.credentialKind);
   if (!badge) return null;
   return (
     <div

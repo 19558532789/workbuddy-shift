@@ -21,7 +21,7 @@ import type {
   RenewalRole,
 } from "@/lib/types";
 
-import { ownershipMap } from "../renewal-ownership";
+import { handoffOutcome, ownershipMap } from "../renewal-ownership";
 
 export interface RenewalOwnershipController {
   snapshot: RenewalOwnershipSnapshot | null;
@@ -48,26 +48,41 @@ export function useRenewalOwnership(intervalMs = 60_000): RenewalOwnershipContro
   const [claimingId, setClaimingId] = useState<string | null>(null);
   const [claimError, setClaimError] = useState<string | null>(null);
   const inFlight = useRef(false);
+  // 交接的防重入必须用 ref：`claimingId` 是异步状态，同一 tick 的两次点击都会读到 null。
+  const claimingRef = useRef(false);
+  // 读取序号：轮询与交接后的重读可能并发，只允许「最后发出」的那次覆盖界面状态，
+  // 否则一个更早发出的轮询后返回，会把刚刚交接成功的结果又盖回「官方客户端持有」。
+  const readSeq = useRef(0);
 
-  const load = useCallback(async (): Promise<void> => {
+  const readSnapshot = useCallback(async (): Promise<RenewalOwnershipSnapshot> => {
+    const ticket = readSeq.current + 1;
+    readSeq.current = ticket;
+    const next = await getRenewalOwnership();
+    if (ticket === readSeq.current) {
+      setSnapshot(next);
+      setError(null);
+    }
+    return next;
+  }, []);
+
+  const load = useCallback(async (): Promise<RenewalOwnershipSnapshot | null> => {
     // 演示 / 截图模式没有后端：不发起请求，也不把「读不到」显示成错误。
     if (api.isDemoMode()) {
       setLoading(false);
-      return;
+      return null;
     }
-    if (inFlight.current) return;
+    if (inFlight.current) return null;
     inFlight.current = true;
     try {
-      const next = await getRenewalOwnership();
-      setSnapshot(next);
-      setError(null);
+      return await readSnapshot();
     } catch (caught) {
       setError(asError(caught));
+      return null;
     } finally {
       inFlight.current = false;
       setLoading(false);
     }
-  }, []);
+  }, [readSnapshot]);
 
   const refresh = useCallback(() => {
     void load();
@@ -78,29 +93,48 @@ export function useRenewalOwnership(intervalMs = 60_000): RenewalOwnershipContro
 
   const claim = useCallback(
     (accountId: string): void => {
-      if (claimingId !== null) return;
+      if (claimingRef.current) return;
+      claimingRef.current = true;
       setClaimingId(accountId);
       setClaimError(null);
       void (async () => {
+        let failure: string | null = null;
         try {
           await claimRenewalHandoff(accountId);
+        } catch (caught) {
+          failure = asError(caught);
+        }
+        // 以后端状态为准：RPC 抛错也可能已经写入了所有权（写盘成功后返回途中失败），
+        // 只有「读回来的状态仍是官方客户端持有」才算没交接成功。这样不会再出现
+        // 「卡片已经变成本机负责续期、右下角却弹安全交接未完成」（实机 2026-12-10）。
+        let next: RenewalOwnershipSnapshot | null = null;
+        try {
+          next = await readSnapshot();
+        } catch (caught) {
+          if (failure === null) failure = asError(caught);
+        }
+        const entry = next?.accounts.find((item) => item.accountId === accountId);
+        const outcome = handoffOutcome(entry, failure);
+        if (outcome.kind === "success") {
+          setClaimError(null);
           toast.success("已完成安全交接", {
             description:
-              "该账号的凭据所有权已交给本机（只 adopt 新一代凭据，不发网络请求）；卡片状态即将刷新。",
+              "该账号的凭据所有权已交给本机（只 adopt 新一代凭据，不发网络请求）；卡片状态已刷新。",
           });
-        } catch (caught) {
-          const message = asError(caught);
-          setClaimError(message);
-          toast.error("安全交接未完成", { description: message });
-        } finally {
-          setClaimingId(null);
-          // 成功与失败都重读：失败时后端可能已写入一条 owner 迁移（如 handoff_pending），
-          // 界面必须以后端状态为准，不能停在点击前的旧快照。
-          await load();
+        } else if (outcome.kind === "failure") {
+          setClaimError(outcome.message);
+          toast.error("安全交接未完成", { description: outcome.message });
+        } else {
+          setClaimError("安全交接已提交，但状态尚未更新；请稍后刷新账号页。");
+          toast.message("安全交接已提交", {
+            description: "所有权状态尚未更新，请稍后刷新账号页。",
+          });
         }
+        setClaimingId(null);
+        claimingRef.current = false;
       })();
     },
-    [claimingId, load],
+    [readSnapshot],
   );
 
   const map = useMemo(() => ownershipMap(snapshot) as RenewalOwnershipMap, [snapshot]);

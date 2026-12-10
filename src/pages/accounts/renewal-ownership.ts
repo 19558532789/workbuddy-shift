@@ -7,6 +7,7 @@
  */
 
 import type {
+  CredentialKind,
   RenewalAccountOwnership,
   RenewalOwner,
   RenewalOwnershipSnapshot,
@@ -132,15 +133,25 @@ export function needsOAuthRelogin(owner: RenewalOwner): boolean {
 }
 
 /**
+ * 原因标题与徽标标题重复的机器码：账号卡上方已经用徽标说了「官方客户端持有」，
+ * 再把 `official_client_owned` 映射成「官方客户端持有该账号」就是同一句话说两遍。
+ */
+const REDUNDANT_REASON_CODES = new Set(["official_client_owned", "handoff_pending"]);
+
+/**
  * 账号卡的续期状态徽标。
  *
  * - 主机 + shift + 放行：返回 null（正常账号不挂徽标，避免整页噪音）；
  * - 只读设备：每张卡都说明「本机不会续期」，否则卡片看起来仍像能点；
  * - 其余非 shift owner 一律显示原因 + 恢复动作。
+ *
+ * `credentialKind` 只用于一件判断：信封账号的「尝试安全交接」**必然失败**（后端要求
+ * live 明文可验证），所以不给这个按钮，直接给 OAuth 或「切号恢复」的正确指引。
  */
 export function cardRenewalBadge(
   role: RenewalRole | null,
   entry: RenewalAccountOwnership | undefined,
+  credentialKind?: CredentialKind,
 ): RenewalCardBadge | null {
   // 快照还没读到 / 读取失败：不在每张卡上重复报「待确认」（顶部状态条统一说明），
   // 但按钮仍然按 refreshAllowed(null, ..) = false 禁用，保持 fail closed。
@@ -166,17 +177,45 @@ export function cardRenewalBadge(
     };
   }
   if (entry.owner === "shift" && entry.allowed) return null;
+
+  // 已保存登录态快照：切号即可拿回这一代，不需要 OAuth，也不该再让用户点「安全交接」
+  // （那个动作只接受 live 明文，信封账号点了必失败——正是「交接成功却弹失败」的来源）。
+  const canSwitchBack = entry.owner === "official_client" && entry.handoffAvailable === true;
+  const reasonText = gateReasonLabel(entry.reason);
+  const reason =
+    entry.reason === null ||
+    REDUNDANT_REASON_CODES.has(entry.reason) ||
+    (reasonText !== null &&
+      (reasonText === ownerLabel(entry.owner) ||
+        reasonText.startsWith(ownerLabel(entry.owner))))
+      ? null
+      : reasonText;
+
   const badge: RenewalCardBadge = {
-    label: ownerLabel(entry.owner),
+    label: canSwitchBack ? "官方客户端持有（可切回）" : ownerLabel(entry.owner),
     tone: ownerTone(entry.owner),
-    reason: gateReasonLabel(entry.reason),
-    recovery: entry.recovery,
+    reason,
+    recovery: canSwitchBack
+      ? entry.recovery || "已保存客户端登录态快照：切号即可恢复，无需重新授权。"
+      : entry.recovery,
     action: null,
     actionLabel: null,
   };
   if (role !== "primary") return badge;
   if (needsOAuthRelogin(entry.owner)) {
     return { ...badge, action: "relogin", actionLabel: "重新登录（OAuth）" };
+  }
+  if (canSwitchBack) return badge;
+  if (entry.owner === "official_client" && credentialKind === "envelope") {
+    // 信封账号：安全交接读不到明文，点了只会失败。给可执行的两条路。
+    return {
+      ...badge,
+      reason: null,
+      recovery:
+        "客户端凭据是加密信封，本机读不到明文，无法执行安全交接；直接切号即可（本机已保存该账号登录态时），否则请重新登录（OAuth）一次。",
+      action: "relogin",
+      actionLabel: "重新登录（OAuth）",
+    };
   }
   if (
     entry.owner === "official_client" ||
@@ -187,6 +226,27 @@ export function cardRenewalBadge(
   }
   // shift 但被代次/官方活跃等挡住：不能交接（凭据归 Shift），恢复动作以后端 recovery 为准。
   return { ...badge, action: needsOAuthRelogin(entry.owner) ? "relogin" : null };
+}
+
+/** 安全交接的最终判定：以「读回来的后端状态」为准，而不是以 RPC 是否抛错为准。 */
+export type HandoffOutcome =
+  | { kind: "success" }
+  | { kind: "failure"; message: string }
+  | { kind: "pending" };
+
+/**
+ * 安全交接结果判定（实机 2026-12-10：交接成功却弹「未完成」）。
+ *
+ * RPC 可能「已写盘、返回途中失败」；因此只要读回来的 owner 是 `shift` 且放行，就必须
+ * 判成功并清掉旧错误。反之读回来仍是 `official_client` 时，才把 RPC 的错误展示出来。
+ */
+export function handoffOutcome(
+  entry: RenewalAccountOwnership | undefined,
+  failure: string | null,
+): HandoffOutcome {
+  if (entry?.owner === "shift" && entry.allowed) return { kind: "success" };
+  if (failure !== null) return { kind: "failure", message: failure };
+  return { kind: "pending" };
 }
 
 /** 账号页顶部状态条模型。 */
