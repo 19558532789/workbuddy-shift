@@ -405,3 +405,44 @@ fn read_gate_events(sandbox: &Sandbox) -> Vec<Value> {
         Err(_) => Vec::new(),
     }
 }
+
+/// 切号把 live 交给 target 时，**被切走的**那条记录必须用自己的账号当种子。
+///
+/// 旧实现在 `or_insert_with` 里统一用 target 算指纹与 jti，于是 previous 的新记录带着
+/// target 的 RT 指纹（实测现场：两个不同账号的 fingerprint / rtJtiPrefix 完全相同）。
+/// 该账号此后一律判 `generation_mismatch`、永久无法续期，诊断包里的 jti 也指向别人。
+#[tokio::test]
+async fn switch_outcome_seeds_previous_record_with_its_own_fingerprint() {
+    let _env = lock_env().await;
+    let _sandbox = Sandbox::new("switch-seed");
+    let target = shift_account("acc-target", "rt-target");
+    let previous = shift_account("acc-previous", "rt-previous");
+    crate::modules::account::save_accounts(&[target.clone(), previous.clone()]).expect("写账号库");
+
+    note_switch_outcome(&target, Some(&previous), false).expect("记录切号结果");
+
+    let store::OwnerFileState::Loaded(owner) = store::read_owner_file() else {
+        panic!("owner 文件必须可读");
+    };
+    let previous_id = store::account_key(&previous).expect("previous 键");
+    let target_id = store::account_key(&target).expect("target 键");
+    let previous_record = owner.get(&previous_id).expect("previous 必须有记录");
+    let target_record = owner.get(&target_id).expect("target 必须有记录");
+
+    assert_eq!(previous_record.owner, OwnerState::HandoffPending);
+    assert_eq!(
+        previous_record.fingerprint,
+        fingerprint(&previous),
+        "previous 记录必须带自己的 RT 指纹"
+    );
+    assert_ne!(
+        previous_record.fingerprint,
+        fingerprint(&target),
+        "previous 记录不得带 target 的指纹（跨账号串号）"
+    );
+    assert_eq!(
+        target_record.fingerprint,
+        fingerprint(&target),
+        "target 记录带自己的指纹"
+    );
+}

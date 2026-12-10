@@ -1696,6 +1696,91 @@ pub(crate) fn adopt_plaintext_live_credentials(account: &Value) -> Option<Value>
     Some(next)
 }
 
+/// 只读对账：live 属于同一账号、是明文、且时间戳更新时回填账号库（0 次刷新请求）。
+///
+/// # 为什么必须与「该不该续期」解耦
+///
+/// `keepalive_is_due` 只按「闲置 / 到期」挑账号（默认 12 小时）。客户端在自己的进程里
+/// 轮换 refresh token 之后，账号库最长 12 小时不会知道；等真去续期时手上那条已是死票
+/// （`12153 invalid_grant` → `revoked` 粘性，只能 OAuth）。对账比续期轻得多（0 HTTP、
+/// 不经过 RT 闸门），因此每轮保活都先跑一次，不看 `not_due`。
+///
+/// 三种处置：
+/// - live 是明文且更新 → 回填账号库 + owner=official_client（持有同一代副本、不抢刷）；
+/// - live 是信封但确实更新 → `note_live_rotated`：改判所有权阻断，别拿死票去刷；
+/// - 客户端已不在用该账号（live 缺失 / 别的 uid）且手上一代已登记 → 收回所有权。
+pub(crate) async fn try_adopt_live_only(account: &Value) -> Option<Value> {
+    let variant = crate::modules::account::variant_of(account);
+    let identity = account_identity(account)?;
+    let root = match read_live_auth_state(variant) {
+        LiveAuthState::Parsed(root) => root,
+        // 文件正在被客户端写：此刻没有任何可信结论，下一轮再来。
+        LiveAuthState::Unreadable => return None,
+        // 本档位没有登录的客户端：这是「别的账号在用客户端」的常态，不是信号。
+        // 什么都不判，交给后面的续期判据（不能在这里收回所有权 —— 那会把所有
+        // 非当前账号都当成「客户端已释放」）。
+        LiveAuthState::Absent => return None,
+    };
+    if !auth_file::same_account(account, &root) {
+        // live 是**另一个**账号：常态（客户端只登一个号）。只有一种情况要处理 ——
+        // 切号留下的 handoff_pending：切走时 live 还是它，现在客户端已经换成别人，
+        // 交接对象不存在了，把所有权收回本机，否则该账号永远不可续期（切一次死一个）。
+        // 收不回来（指纹对不上等）就维持阻断，交给手工交接 / OAuth。
+        if credential_owner::owner_state_lookup(account)
+            == credential_owner::OwnerLookup::State(credential_owner::OwnerState::HandoffPending)
+        {
+            let _ = credential_owner::claim_back_ownership(account);
+        }
+        return None;
+    }
+    // 「live 确实更新」只认时间戳，判据与 adopt / 切号写回的新鲜度校验完全同源。
+    let _ = auth_file::CredentialFreshness::of_auth_file(&root)
+        .newer_than(&auth_file::CredentialFreshness::of_account(account))?;
+    // 与刷新路径同序：先同账号进程内互斥，再取凭据写入锁；锁内重读后判定，避免覆盖
+    // 并发刷新 / 切号刚写下的那一代。
+    let _account_lock = account_refresh_mutex(&identity).await.lock_owned().await;
+    let lock = auth_file::try_acquire_credential_write_lock().ok()?;
+    let stored =
+        crate::modules::account::find_account(&identity).unwrap_or_else(|| account.clone());
+    let Some(mut next) = adopt_plaintext_live_credentials(&stored) else {
+        drop(lock);
+        // 信封：拿不到明文，但「live 更新」已经证明这一代被客户端轮换过。
+        let _ = credential_owner::note_live_rotated(&stored);
+        return None;
+    };
+    if next.get("refresh_token") == stored.get("refresh_token") {
+        drop(lock);
+        return None;
+    }
+    if persist_account_bounded(&next).await.is_err() {
+        drop(lock);
+        return None;
+    }
+    drop(lock);
+    // 这一代来自客户端：登记成 official_client（本工具持有同一代副本、不主动刷新）。
+    let _ = credential_owner::adopt_from_client(&next);
+    next[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_ADOPTED);
+    credential_events::record_for_account(&next, ACTION_ADOPTED, REASON_OK);
+    Some(next)
+}
+
+/// live 认证文件是否已比账号库这一代更新（不看能否解密，只看时间戳）。
+///
+/// 信封 live 的「接不上」不在于读不到值，而在于没人把「客户端已经轮换过」这件事记下来：
+/// owner 仍是 `shift`、指纹仍是旧代，闸门于是照常放行，拿死票去刷。本函数只提供那条
+/// 证据，副作用由 `credential_owner::note_live_rotated` 承担。
+fn live_rotated_since(account: &Value, variant: WbVariant) -> bool {
+    let LiveAuthState::Parsed(root) = read_live_auth_state(variant) else {
+        return false;
+    };
+    if !auth_file::same_account(account, &root) {
+        return false;
+    }
+    auth_file::CredentialFreshness::of_auth_file(&root)
+        .newer_than(&auth_file::CredentialFreshness::of_account(account))
+        .is_some()
+}
+
 /// 闸门 Block 的返回：0 HTTP、0 账号库写入、0 needs_relogin 新标记；只放内存字段。
 ///
 /// 宿主投影（refresh_result_meta 已支持）：refreshSkipped=机器码 /
@@ -2926,8 +3011,19 @@ async fn refresh_account_token_inner(
             // R6-01：live 是信封、库内明文仍有效 → 明文比信封值钱（信封还要客户端 keyblob
             // 才能解）。不 `upsert_account`（否则会把 adopt 的旧行为又带回来）、不写
             // `needs_relogin`、不发请求；只留一个内存诊断值供保活与诊断包区分。
+            //
+            // P0：但「live 更新」本身就是客户端已经轮换 refresh token 的证据。此时若
+            // owner 仍是 shift，闸门按旧指纹判「代次一致」放行，下一次续期就发一条死 RT
+            // （12153 → revoked 粘性）。因此这里把所有权改判给客户端 —— 改判要写 owner
+            // 文件，必须在 `drop(lock)` 之后做（持 credentials.lock 期间不得再取其它锁）。
+            let rotated = live_rotated_since(&account, crate::modules::account::variant_of(&account));
             drop(lock);
             credential_owner::finish_inflight_attempt(&account, &attempt_id);
+            if rotated {
+                if let Err(reason) = credential_owner::note_live_rotated(&account) {
+                    eprintln!("[refresh] live 已轮换但所有权改判失败：{reason}");
+                }
+            }
             account[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_KEPT_PLAINTEXT);
             eprintln!("[refresh] 保留账号库明文：官方客户端已换用加密信封凭据");
             credential_events::record_for_account(&account, ACTION_KEPT_PLAINTEXT, REASON_OK);
@@ -2936,8 +3032,15 @@ async fn refresh_account_token_inner(
         LiveAction::SkipEncrypted => {
             // R6-01：live 是信封且不该刷新（来源非 oauth / 库内已是信封）。
             // 与 KeepPlaintext 同一处置：不发请求、不改库、不写标记。
+            // 同上：live 更新时把所有权改判给客户端，避免后续续期拿死票去撞。
+            let rotated = live_rotated_since(&account, crate::modules::account::variant_of(&account));
             drop(lock);
             credential_owner::finish_inflight_attempt(&account, &attempt_id);
+            if rotated {
+                if let Err(reason) = credential_owner::note_live_rotated(&account) {
+                    eprintln!("[refresh] live 已轮换但所有权改判失败：{reason}");
+                }
+            }
             account[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_SKIPPED_ENCRYPTED);
             eprintln!("[refresh] 跳过刷新：凭据为客户端加密信封态（不改库、不发请求）");
             credential_events::record_for_account(&account, ACTION_SKIPPED_ENCRYPTED, REASON_OK);
@@ -8955,10 +9058,13 @@ mod tests {
         );
     }
 
-    /// 验收 1（保活）：客户端激活态账号在保活轮次里 **0 次**刷新请求、账号库逐字节不变，
-    /// 结论单列 `active_client`。
+    /// 验收 1（保活）：客户端激活态账号在保活轮次里 **0 次**刷新请求。
+    ///
+    /// 契约变化（本轮补丁）：旧实现整轮跳过、账号库一个字节不改，于是「客户端已经轮换
+    /// 过这一代」这件事永远没人记下来。现在改成 **只读回填**：仍然 0 次刷新请求，但要把
+    /// live 的新凭据接进账号库，并把所有权记成 official_client（客户端持有，本工具不抢刷）。
     #[tokio::test]
-    async fn keepalive_skips_active_client_account_with_zero_requests() {
+    async fn keepalive_adopts_active_client_new_credentials_with_zero_requests() {
         let _env = lock_env().await;
         let _sandbox = SandboxHome::new();
         let account = active_client_fixture("acc-active-keepalive");
@@ -8980,21 +9086,26 @@ mod tests {
             0,
             "激活态账号必须 0 次刷新请求（一次重放就吊销整个令牌族）：{summary}"
         );
-        assert_eq!(summary["candidates"], json!(1), "{summary}");
-        assert_eq!(summary["processed"], json!(0), "{summary}");
-        assert_eq!(
-            summary["skipped"]["official_client"],
-            json!(1),
-            "闸门阻断原因映射为 official_client 跳过：{summary}"
-        );
+        assert_eq!(summary["processed"], json!(1), "{summary}");
         assert_eq!(summary["needsRelogin"], json!(0), "{summary}");
         let account_row = &summary["accounts"][0];
-        assert_eq!(account_row["status"], "skipped", "{summary}");
-        assert_eq!(account_row["reason"], "official_client", "{summary}");
+        assert_eq!(account_row["status"], "processed", "{summary}");
+        assert_eq!(account_row["outcome"], "live_adopted", "{summary}");
+
+        // 「客户端写入之后及时接上」的验收点：账号库里必须是 live 新一代的令牌。
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(crate::modules::config::accounts_file())
+                .expect("读取账号库"))
+            .expect("账号库是 JSON");
         assert_eq!(
+            after[0]["refresh_token"], json!("rt-live"),
+            "必须回填客户端新一代的 refresh token：{after}"
+        );
+        assert_eq!(after[0]["access_token"], json!("at-live"), "{after}");
+        assert_ne!(
             std::fs::read(crate::modules::config::accounts_file()).expect("读取账号库"),
             before,
-            "跳过时账号库必须逐字节不变（不改库、不写标记、不写 refreshedAt）"
+            "回填必须真的写进账号库（否则下一次续期仍是死票）"
         );
         // 凭证事件里也不能出现任何「续期过 / 续期失败」的结论。
         assert!(
@@ -9002,7 +9113,7 @@ mod tests {
                 .iter()
                 .all(|event| event["action"] != ACTION_REFRESHED
                     && event["action"] != ACTION_REFRESH_FAILED),
-            "激活态跳过不得记成 refreshed / refresh_failed"
+            "只读回填不得记成 refreshed / refresh_failed"
         );
     }
 
