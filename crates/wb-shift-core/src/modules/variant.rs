@@ -299,18 +299,71 @@ impl WbVariant {
     // -----------------------------------------------------------------------
     // 本地
     // -----------------------------------------------------------------------
-    /// 官方登录态文件路径（两档位同目录、不同文件）。
+    /// 官方登录态文件路径（读侧：当前生效的那一份）。
+    ///
+    /// 国内版客户端 5.13.0（2026-12-09）把登录态从扩展数据根迁到客户端数据根下的
+    /// `auth/`（迁移标记 `<name>.migrated`），此后**不再读旧位置**：写旧位置切号无效，
+    /// 读旧位置得到的「当前账号」也与客户端不一致（本机 2026-12-10 实证）。
+    /// 因此国内版优先新位置；国际版**未适配**，始终用旧位置。
     pub fn auth_file_path(self) -> PathBuf {
         self.auth_file_path_at(&home_dir(), HostOs::current())
     }
 
     fn auth_file_path_at(self, home: &Path, os: HostOs) -> PathBuf {
+        let legacy = self.legacy_auth_file_path_at(home, os);
+        if !matches!(self, Self::Cn) {
+            return legacy;
+        }
+        let migrated = self.migrated_auth_file_path_at(home);
+        if migrated.exists() {
+            migrated
+        } else {
+            legacy
+        }
+    }
+
+    /// 旧位置：扩展数据根下的 `Public/auth/<name>`（5.13 之前；国际版至今仍用）。
+    fn legacy_auth_file_path_at(self, home: &Path, os: HostOs) -> PathBuf {
         // 平台目录口径与 IDE 用量统计共用 `extension_data_dir_at`：两处必须同源，
         // 否则沙箱里会变成「登录态读沙箱、统计读真实家目录」的一半隔离。
         extension_data_dir_at(home, os)
             .join("Public")
             .join("auth")
             .join(self.auth_file_name())
+    }
+
+    /// 5.13 迁移后的新位置：客户端数据根下的 `auth/<name>`。
+    fn migrated_auth_file_path_at(self, home: &Path) -> PathBuf {
+        self.data_root_at(home)
+            .join("auth")
+            .join(self.auth_file_name())
+    }
+
+    /// 切号写回的目标集合。
+    ///
+    /// - 新位置已存在 → 只写新位置（客户端只读它）；
+    /// - 只有旧位置存在 → 只写旧位置（老客户端，行为与改造前逐字一致）；
+    /// - 两者都不存在（从未登录过）→ 两份都写：客户端版本未知时两边都覆盖到，
+    ///   客户端只读它认的那一份。
+    ///
+    /// 国际版未适配，恒为旧位置这一份。
+    pub fn auth_file_write_targets(self) -> Vec<PathBuf> {
+        self.auth_file_write_targets_at(&home_dir(), HostOs::current())
+    }
+
+    fn auth_file_write_targets_at(self, home: &Path, os: HostOs) -> Vec<PathBuf> {
+        let legacy = self.legacy_auth_file_path_at(home, os);
+        if !matches!(self, Self::Cn) {
+            return vec![legacy];
+        }
+        let migrated = self.migrated_auth_file_path_at(home);
+        if migrated.exists() {
+            vec![migrated]
+        } else if legacy.exists() {
+            vec![legacy]
+        } else {
+            vec![migrated, legacy]
+        }
     }
 
     /// 登录态文件名。
@@ -582,19 +635,19 @@ mod tests {
         let home = Path::new("/home/tester");
         // 比较 Path 而非 to_string_lossy：Windows 的 Path::join 产出 `\` 分隔符，
         // 写死正斜杠的字符串断言会在 Windows 上失败——分隔符不是被测行为的一部分。
-        let cn = WbVariant::Cn.auth_file_path_at(home, HostOs::Macos);
+        let cn = WbVariant::Cn.legacy_auth_file_path_at(home, HostOs::Macos);
         assert_eq!(
             cn,
             home.join("Library/Application Support/CodeBuddyExtension/Data/Public/auth")
                 .join("workbuddy-desktop.info")
         );
-        let cn_win = WbVariant::Cn.auth_file_path_at(home, HostOs::Windows);
+        let cn_win = WbVariant::Cn.legacy_auth_file_path_at(home, HostOs::Windows);
         assert_eq!(
             cn_win,
             home.join("AppData/Local/CodeBuddyExtension/Data/Public/auth")
                 .join("workbuddy-desktop.info")
         );
-        let cn_linux = WbVariant::Cn.auth_file_path_at(home, HostOs::Linux);
+        let cn_linux = WbVariant::Cn.legacy_auth_file_path_at(home, HostOs::Linux);
         assert_eq!(
             cn_linux,
             home.join(".local/share/CodeBuddyExtension/Data/Public/auth")
@@ -602,14 +655,14 @@ mod tests {
         );
 
         for os in [HostOs::Macos, HostOs::Windows, HostOs::Linux] {
-            let ai = WbVariant::Ai.auth_file_path_at(home, os);
+            let ai = WbVariant::Ai.legacy_auth_file_path_at(home, os);
             assert!(
                 ai.to_string_lossy().ends_with("workbuddy-desktop-ai.info"),
                 "国际版文件名: {ai:?}"
             );
             assert_eq!(
                 ai.parent(),
-                WbVariant::Cn.auth_file_path_at(home, os).parent(),
+                WbVariant::Cn.legacy_auth_file_path_at(home, os).parent(),
                 "两档位同目录不同文件"
             );
         }
@@ -638,7 +691,7 @@ mod tests {
                 (WbVariant::Cn, CN_AUTH_FILE_NAME),
                 (WbVariant::Ai, AI_AUTH_FILE_NAME),
             ] {
-                let auth = variant.auth_file_path_at(home, os);
+                let auth = variant.legacy_auth_file_path_at(home, os);
                 assert!(
                     auth.starts_with(&dir),
                     "登录态不在数据根下: {}",
@@ -649,9 +702,9 @@ mod tests {
         }
     }
 
-    /// 回归：国内版路径与本模块改造前逐字一致。
+    /// 回归：旧位置路径与本模块改造前逐字一致（不依赖磁盘状态）。
     #[test]
-    fn current_platform_auth_path_keeps_cn_default() {
+    fn legacy_auth_path_keeps_cn_default() {
         #[cfg(target_os = "macos")]
         let legacy = home_dir()
             .join("Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info");
@@ -662,11 +715,95 @@ mod tests {
         let legacy = home_dir()
             .join(".local/share/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info");
 
-        assert_eq!(WbVariant::Cn.auth_file_path(), legacy);
-        assert_ne!(
-            WbVariant::Cn.auth_file_path(),
-            WbVariant::Ai.auth_file_path()
-        );
+        let cn = WbVariant::Cn.legacy_auth_file_path_at(&home_dir(), HostOs::current());
+        let ai = WbVariant::Ai.legacy_auth_file_path_at(&home_dir(), HostOs::current());
+        assert_eq!(cn, legacy);
+        assert_ne!(cn, ai);
+    }
+
+    /// 临时家目录夹具：判据要用到 `exists()`，必须落盘；绝不触碰真实家目录。
+    struct TempHome(PathBuf);
+
+    impl TempHome {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "workbuddy-shift-variant-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&path).expect("创建临时目录");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn touch(&self, relative: &str) -> PathBuf {
+            let target = self.0.join(relative);
+            let parent = target.parent().expect("有父目录");
+            std::fs::create_dir_all(parent).expect("创建父目录");
+            std::fs::write(&target, "{}").expect("写入占位文件");
+            target
+        }
+    }
+
+    impl Drop for TempHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 国内版优先新位置：5.13 迁移后客户端只读 `<data_root>/auth/<name>`，
+    /// 写旧位置切号无效、读旧位置与客户端不一致（2026-12-10 本机实证）。
+    #[test]
+    fn cn_auth_path_prefers_migrated_location_when_present() {
+        let home = TempHome::new();
+        let migrated = home.touch(".workbuddy/auth/workbuddy-desktop.info");
+
+        let read = WbVariant::Cn.auth_file_path_at(home.path(), HostOs::Windows);
+        assert_eq!(read, migrated, "读侧必须走新位置");
+        let targets = WbVariant::Cn.auth_file_write_targets_at(home.path(), HostOs::Windows);
+        assert_eq!(targets, vec![migrated], "写侧只写新位置");
+    }
+
+    /// 只有旧位置存在（老客户端）：读写都保持改造前行为。
+    #[test]
+    fn cn_auth_path_falls_back_to_legacy_when_only_legacy_exists() {
+        let home = TempHome::new();
+        let legacy =
+            home.touch("AppData/Local/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info");
+
+        let read = WbVariant::Cn.auth_file_path_at(home.path(), HostOs::Windows);
+        assert_eq!(read, legacy);
+        let targets = WbVariant::Cn.auth_file_write_targets_at(home.path(), HostOs::Windows);
+        assert_eq!(targets, vec![legacy]);
+    }
+
+    /// 两份都不存在（从未登录过）：写回两份，客户端版本未知时两边都覆盖到。
+    #[test]
+    fn cn_write_targets_cover_both_locations_when_nothing_exists() {
+        let home = TempHome::new();
+        let migrated = WbVariant::Cn.migrated_auth_file_path_at(home.path());
+        let legacy = WbVariant::Cn.legacy_auth_file_path_at(home.path(), HostOs::Windows);
+
+        let targets = WbVariant::Cn.auth_file_write_targets_at(home.path(), HostOs::Windows);
+        assert_eq!(targets, vec![migrated, legacy.clone()]);
+        // 读侧在两份都不存在时回落旧位置（与改造前逐字一致）。
+        let read = WbVariant::Cn.auth_file_path_at(home.path(), HostOs::Windows);
+        assert_eq!(read, legacy);
+    }
+
+    /// 国际版**未适配**：即使数据根下存在同构的新位置，也仍然用旧位置。
+    #[test]
+    fn ai_auth_path_keeps_legacy_location_even_if_migrated_exists() {
+        let home = TempHome::new();
+        home.touch(".workbuddy-ai/auth/workbuddy-desktop-ai.info");
+        let legacy = WbVariant::Ai.legacy_auth_file_path_at(home.path(), HostOs::Windows);
+
+        let read = WbVariant::Ai.auth_file_path_at(home.path(), HostOs::Windows);
+        assert_eq!(read, legacy);
+        let targets = WbVariant::Ai.auth_file_write_targets_at(home.path(), HostOs::Windows);
+        assert_eq!(targets, vec![legacy]);
     }
 
     #[test]

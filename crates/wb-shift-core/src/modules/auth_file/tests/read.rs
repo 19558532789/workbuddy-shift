@@ -128,23 +128,23 @@
         );
     }
 
+    /// 两档位的登录态文件名（位置判据见 `variant` 模块：国内版优先新位置、
+    /// 国际版恒为旧位置，这里只断言与磁盘状态无关的文件名部分）。
     #[test]
     fn auth_file_path_is_expected_location() {
-        let p = WbVariant::Cn.auth_file_path();
-        let s = p.to_string_lossy();
-        assert!(
-            s.contains("CodeBuddyExtension"),
-            "路径应包含 CodeBuddyExtension: {s}"
-        );
-        assert!(
-            s.ends_with("workbuddy-desktop.info"),
-            "文件名应为 workbuddy-desktop.info: {s}"
-        );
-
-        // 国际版：同目录、不同文件
+        let cn = WbVariant::Cn.auth_file_path();
         let ai = WbVariant::Ai.auth_file_path();
-        assert_eq!(ai.parent(), p.parent());
-        assert!(ai.to_string_lossy().ends_with("workbuddy-desktop-ai.info"));
+        assert!(
+            cn.to_string_lossy()
+                .ends_with("workbuddy-desktop.info"),
+            "国内版文件名: {cn:?}"
+        );
+        assert!(
+            ai.to_string_lossy()
+                .ends_with("workbuddy-desktop-ai.info"),
+            "国际版文件名: {ai:?}"
+        );
+        assert_ne!(cn, ai, "两档位不能落在同一个文件");
     }
 
     #[test]

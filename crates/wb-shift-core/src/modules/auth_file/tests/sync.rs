@@ -388,3 +388,53 @@
             "正控失败：写回成功时文件字节必须发生变化"
         );
     }
+
+    /// 多目标写回（两份都不存在时的分支）：每个目标都要写成功。
+    #[test]
+    fn write_back_writes_every_target() {
+        let dir = TempCredentialDir::new();
+        let migrated = dir.0.join("migrated").join("workbuddy-desktop.info");
+        let legacy = dir.0.join("legacy").join("workbuddy-desktop.info");
+        std::fs::create_dir_all(migrated.parent().expect("有父目录")).expect("创建目录");
+        std::fs::create_dir_all(legacy.parent().expect("有父目录")).expect("创建目录");
+        let snapshot = account_record("acc-multi", 10_000, 0);
+
+        write_back_credentials_to_paths_at(
+            &snapshot,
+            &[migrated.clone(), legacy.clone()],
+            &dir.store_root(),
+            || Some(snapshot.clone()),
+        )
+        .expect("多目标写回必须成功");
+
+        for path in [&migrated, &legacy] {
+            let written = read_auth_file_at(path).expect("目标必须可读");
+            assert_eq!(written["account"]["uid"], "uid-202");
+        }
+    }
+
+    /// 只写新位置时，旧位置必须逐字节不变（客户端已不读它，但仍是用户的现场）。
+    #[test]
+    fn write_back_to_single_target_leaves_other_location_untouched() {
+        let dir = TempCredentialDir::new();
+        let migrated = dir.0.join("migrated").join("workbuddy-desktop.info");
+        let legacy = dir.0.join("legacy").join("workbuddy-desktop.info");
+        std::fs::create_dir_all(migrated.parent().expect("有父目录")).expect("创建目录");
+        std::fs::create_dir_all(legacy.parent().expect("有父目录")).expect("创建目录");
+        std::fs::write(&legacy, "{\"account\":{\"uid\":\"uid-old\"}}\n").expect("写入旧位置");
+        let before = std::fs::read(&legacy).expect("读回旧位置字节");
+        let snapshot = account_record("acc-single", 10_000, 0);
+
+        write_back_credentials_to_paths_at(
+            &snapshot,
+            std::slice::from_ref(&migrated),
+            &dir.store_root(),
+            || Some(snapshot.clone()),
+        )
+        .expect("写回必须成功");
+
+        let after = std::fs::read(&legacy).expect("读回旧位置字节");
+        assert_eq!(after, before, "旧位置必须逐字节不变");
+        let written = read_auth_file_at(&migrated).expect("新位置可读");
+        assert_eq!(written["account"]["uid"], "uid-202");
+    }
