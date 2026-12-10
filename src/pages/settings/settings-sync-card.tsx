@@ -14,6 +14,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
+import { notifyFailure } from "@/lib/failure-notice";
 import { Button } from "@/components/ui/button";
 import { CardContent } from "@/components/ui/card";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -280,7 +281,7 @@ export function SettingsSyncContent() {
       await loadStatus();
       await runPreview(true);
     } catch (cause) {
-      toast.error("同步失败（未写入）", { description: api.asError(cause) });
+      notifyFailure("同步失败（未写入）", cause);
     } finally {
       setBusy(false);
     }

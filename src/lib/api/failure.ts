@@ -41,6 +41,10 @@ export interface FailureDetails {
   message: string;
   failureKind: FailureKind | null;
   httpStatus: number | null;
+  /** 宿主信封的稳定错误码 `SHIFT-<模块>-<原因>`（字符串，与数值 `code` 不是一回事）。 */
+  shiftCode?: string | null;
+  /** 宿主信封的下一步（`hint`，含入口路径）。 */
+  hint?: string | null;
 }
 
 const FAILURE_KINDS: ReadonlySet<string> = new Set<FailureKind>([
@@ -78,6 +82,10 @@ export class ApiFailure extends Error {
   readonly httpStatus: number | null;
   /** 由 `failureKind` 映射出的下一步动作；`null` 表示「没有可执行的下一步」。 */
   readonly action: RecoveryAction | null;
+  /** 宿主信封的稳定错误码；老后端 / 缺字段时为 `null`。 */
+  readonly shiftCode: string | null;
+  /** 宿主信封的下一步文案；缺字段时为 `null`。 */
+  readonly hint: string | null;
 
   constructor(details: FailureDetails) {
     super(details.message);
@@ -86,6 +94,8 @@ export class ApiFailure extends Error {
     this.failureKind = details.failureKind;
     this.httpStatus = details.httpStatus;
     this.action = actionForKind(details.failureKind);
+    this.shiftCode = details.shiftCode ?? null;
+    this.hint = details.hint ?? null;
   }
 }
 
@@ -127,14 +137,28 @@ export function parseFailurePayload(value: unknown): FailureDetails | null {
   const failureKind = asKind(record.failureKind);
   const httpStatus = asNumber(record.httpStatus);
   const code = asNumber(record.code);
-  if (failureKind === null && httpStatus === null && code === null) return null;
+  // 宿主信封（ISS-05）额外下发字符串 `code` 与 `hint`：它们不参与数值分支的判定，
+  // 但必须一起带出来，否则界面只能拿到一句话、拿不到「下一步」。
+  const shiftCode =
+    typeof record.code === "string" && record.code.trim() ? record.code.trim() : null;
+  const hint =
+    typeof record.hint === "string" && record.hint.trim() ? record.hint.trim() : null;
+  if (
+    failureKind === null &&
+    httpStatus === null &&
+    code === null &&
+    shiftCode === null &&
+    hint === null
+  ) {
+    return null;
+  }
   const message =
     typeof record.message === "string"
       ? record.message
       : typeof record.error === "string"
         ? record.error
         : "";
-  return { code, message, failureKind, httpStatus };
+  return { code, message, failureKind, httpStatus, shiftCode, hint };
 }
 
 /**
@@ -156,6 +180,9 @@ export function failureFromResponse(status: number, data: unknown): ApiFailure {
     failureKind: parsed?.failureKind ?? null,
     // 网页版恒可从响应本身拿到状态码（后端没在 body 里带也能补上）。
     httpStatus: parsed?.httpStatus ?? status,
+    // 宿主信封的 `code` / `hint` 必须原样带出：界面据此给出稳定的错误码与下一步。
+    shiftCode: parsed?.shiftCode ?? null,
+    hint: parsed?.hint ?? null,
   });
 }
 

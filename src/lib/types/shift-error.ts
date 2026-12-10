@@ -86,7 +86,14 @@ export function parseShiftError(value: unknown): ShiftErrorInfo {
     return { message: value, code: extractCode(value), hint: null };
   }
   if (value instanceof Error) {
-    return { message: value.message, code: extractCode(value.message), hint: null };
+    // `ApiFailure` 会把宿主信封的字符串 `code` / `hint` 挂在实例上（ISS-05）：优先取字段，
+    // 缺字段再回落到「从文案里提取错误码」的旧口径，保证既有调用点行为不变。
+    const structured = value as Error & { shiftCode?: unknown; hint?: unknown };
+    return {
+      message: value.message,
+      code: asNonEmptyString(structured.shiftCode) ?? extractCode(value.message),
+      hint: asNonEmptyString(structured.hint),
+    };
   }
 
   const record = asRecord(value);

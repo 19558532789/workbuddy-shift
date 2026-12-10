@@ -66,6 +66,17 @@ export function SwitchAccountPermissionAlert({
     <Alert variant={needsPermission ? "warning" : "destructive"} className="min-w-0 shrink-0 break-all">
       <AlertDescription className="min-w-0 break-all">
         <div className="min-w-0 break-all">{error}</div>
+        {/* ISS-05：把宿主下发的「下一步」和稳定错误码摆出来，而不是只留一句原因。 */}
+        {failure?.hint && (
+          <div className="mt-1 min-w-0 break-all text-xs text-muted-foreground">
+            下一步：{failure.hint}
+          </div>
+        )}
+        {failure?.shiftCode && (
+          <div className="mt-1 min-w-0 break-all text-[11px] text-muted-foreground">
+            错误码：{failure.shiftCode}
+          </div>
+        )}
         <FailureActions failure={failure ?? null} source="switch-account" />
         {needsPermission && (
           <div className="mt-2 space-y-2">

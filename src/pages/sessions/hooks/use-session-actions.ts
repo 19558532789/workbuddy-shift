@@ -2,6 +2,7 @@ import { useState } from "react";
 import { toast } from "sonner";
 
 import * as api from "@/lib/api";
+import { notifyFailure } from "@/lib/failure-notice";
 import type {
   SessionGroupClient,
   SessionGroupMemberDetail,
@@ -217,7 +218,7 @@ export function useSessionActions({
       emitSyncToasts(report);
       await detail.reloadSelectedGroup();
     } catch (error) {
-      toast.error("批量同步失败", { description: api.asError(error) });
+      notifyFailure("批量同步失败", error);
     } finally {
       setActionBusy(false);
     }
@@ -266,7 +267,7 @@ export function useSessionActions({
       if (detail.detail) await detail.reloadSelectedGroup();
     } catch (error) {
       // 失败时保留确认框，方便直接重试（后端在失败路径上不写入半条记录）。
-      toast.error("跨组同步失败", { description: api.asError(error) });
+      notifyFailure("跨组同步失败", error);
     } finally {
       setActionBusy(false);
     }

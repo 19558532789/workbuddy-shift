@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { asError, shiftErrorOf } from "./index";
+import { ApiFailure, asError, shiftErrorOf } from "./index";
 import {
   BLOCKING_CODES,
   buildDiagnostic,
@@ -55,6 +55,20 @@ describe("asError / shiftErrorOf 错误信封读取", () => {
     const parsed = shiftErrorOf(failure);
     expect(parsed.message).toBe("SHIFT-CREDENTIAL-REVOKED: 凭据已被吊销");
     expect(parsed.code).toBe("SHIFT-CREDENTIAL-REVOKED");
+  });
+
+  it("ApiFailure 上挂的信封 code / hint 优先于「从文案提取」", () => {
+    const failure = new ApiFailure({
+      code: 409,
+      message: "仍有其它账号的会话残留",
+      failureKind: null,
+      httpStatus: 409,
+      shiftCode: "SHIFT-SWITCH-PROFILE-RESIDUE",
+      hint: "先到客户端退出其它账号后再切号",
+    });
+    const parsed = shiftErrorOf(failure);
+    expect(parsed.code).toBe("SHIFT-SWITCH-PROFILE-RESIDUE");
+    expect(parsed.hint).toBe("先到客户端退出其它账号后再切号");
   });
 
   it("null / undefined / 数字：保留既有 asError 怪癖，不抛错、不造假码", () => {

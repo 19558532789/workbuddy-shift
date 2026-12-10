@@ -128,3 +128,24 @@ describe("结构化失败通道", () => {
     expect(text).not.toContain("<!DOCTYPE");
   });
 });
+
+describe("宿主错误信封的 code / hint", () => {
+  it("failureFromResponse 原样带出字符串 code 与 hint，message 仍取 error", () => {
+    const failure = failureFromResponse(400, {
+      ok: false,
+      error: "复制后的内容无法校验（内容为空），未复制",
+      code: "SHIFT-SESSION-COPY-NOT-READ",
+      hint: "到「设置 → 未完成的写入」结束这条记录后重试",
+    });
+    expect(failure.message).toBe("复制后的内容无法校验（内容为空），未复制");
+    expect(failure.shiftCode).toBe("SHIFT-SESSION-COPY-NOT-READ");
+    expect(failure.hint).toBe("到「设置 → 未完成的写入」结束这条记录后重试");
+  });
+
+  it("旧后端（只有 error）不会凭空造出 code / hint", () => {
+    const failure = failureFromResponse(400, { ok: false, error: "缺少 accountId" });
+    expect(failure.message).toBe("缺少 accountId");
+    expect(failure.shiftCode).toBeNull();
+    expect(failure.hint).toBeNull();
+  });
+});

@@ -12,6 +12,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { displayName } from "@/lib/account-display";
 import * as api from "@/lib/api";
+import { notifyFailure } from "@/lib/failure-notice";
 import { toggleGroupSelection, toggleSessionSelection, toggleSetKey } from "@/lib/session-selection";
 import {
   SESSION_USAGE_ATTRIBUTION,
@@ -419,8 +420,8 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
       }
     } catch (error) {
       // 换代后也要报失败：请求已经发出，静默会让用户以为没执行。
-      const failure = linkedSessionCopyFailureToast(api.asError(error));
-      toast.error(failure.title, failure.description ? { description: failure.description } : undefined);
+      // 异常路径优先用结构化提示：带上宿主下发的「下一步」与错误码（ISS-05）。
+      notifyFailure("复制并关联失败", error);
     } finally {
       if (copyRequestId.current === copyId) setBusy(false);
     }
@@ -544,7 +545,7 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
           });
         } else {
           // 换代后也要报失败：请求已经发出，静默会让用户以为没执行。
-          toast.error(`复制到「${targetName}」失败`, { description: message });
+          notifyFailure(`复制到「${targetName}」失败`, error);
         }
         results = mergeTargetResults(results, [failedTargetResult(targetId, message)]);
       }
