@@ -63,7 +63,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDk1Q0E1NTU3REZEMDFBQUEKUldTcUd0RGZWMVhLbGMzYklIT3pXaU9rTzJuVXBieXZpWWFRZlpaUVhnUVJEeFZodGRZajVBQ2YK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDcwM0ZENkMwRkE4OUZDRTIKUldUaS9JbjZ3TlkvY09TV1dqMDh4YkJoZ2RsS0l0UHlRdzNIL2lOTDJ3Mm9ldW1mUzg2clAvd0kK",
       "endpoints": [
         "https://github.com/magicapple123/workbuddy-shift/releases/latest/download/latest.json",
         "https://github.com/magicapple123/workbuddy-shift/releases/latest/download/latest-{{target}}-{{arch}}.json"
