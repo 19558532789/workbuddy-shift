@@ -126,7 +126,9 @@ const CLI_FAMILY_IMAGES: [&str; 4] = [
 pub(super) enum CliProbe {
     /// 命令行可核实的候选 PID。
     Pids(Vec<u32>),
-    /// 映像名属于 CLI 家族但命令行读不到：身份无法核实，必须拒绝，不得按映像名关进程。
+    /// 快照/核实链路整体不可用时的占位结论：保留以兼容拒绝文案与调用方匹配。
+    /// `probe_codebuddy_cli` 对单个读不到命令行的进程改为「跳过」而非「拒绝」，
+    /// 因此正常路径不再产出本变体；仅快照失败等极端分支可能用到。
     UnknownIdentity,
 }
 
@@ -154,9 +156,12 @@ fn probe_codebuddy_cli() -> CliProbe {
         if row.pid == self_pid {
             continue;
         }
-        // 命令行读不到（32/64 位不匹配、权限不足、内存已回收）→ 身份无法核实，直接拒绝。
+        // 命令行读不到（32/64 位不匹配、权限不足、内存已回收）时，无法确认它就是 CLI：
+        // 跳过该进程，而不是据此拒绝整个切换。第三方沙箱（剪映/豆包等）的 node.exe 常因
+        // 权限/位数差异读不到命令行，若据此拒绝会把「宁可错杀」误升级为「切换永久卡死」。
+        // 能读出命令行且参数命中 CLI 特征的，才纳入待关闭清单。
         let Some(cmdline) = process::process_command_line(row.pid) else {
-            return CliProbe::UnknownIdentity;
+            continue;
         };
         if is_codebuddy_cli_process_args(&cmdline) {
             pids.push(row.pid);
